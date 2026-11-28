@@ -22,6 +22,7 @@ import {
 } from "./interactive-tmux";
 import type { PaneLiveness } from "./multiplexer";
 import { parseJsonValue } from "./json-input";
+import { assertNever } from "./assert-never";
 
 export const ORCHESTRATOR_ROUTING_SCHEMA_VERSION = 1;
 export const ORCHESTRATOR_ROUTING_AUTHORITY_SCHEMA_VERSION = 1;
@@ -559,16 +560,22 @@ export function loadOrchestratorRoutingMetadata(
       entries: records,
     };
   }
-  if (result.status === "missing") {
-    return { status: result.status, entries: [] };
+  switch (result.status) {
+    case "missing":
+      return { status: result.status, entries: [] };
+    case "empty":
+    case "loaded":
+      return {
+        status: result.status,
+        entries: result.overlay.records.map(cloneEntry),
+      };
+    case "malformed":
+    case "unsupported":
+    case "unreadable":
+      throw routingLoadError(result);
+    default:
+      return assertNever(result);
   }
-  if (result.status === "empty" || result.status === "loaded") {
-    return {
-      status: result.status,
-      entries: result.overlay.records.map(cloneEntry),
-    };
-  }
-  throw routingLoadError(result);
 }
 
 export function listOrchestratorRoutingEntries(
@@ -1202,11 +1209,19 @@ function overlayForWrite(
       ),
     };
   }
-  if (result.status === "missing") return emptyOverlay(routingProjectId(cwd));
-  if (result.status === "empty" || result.status === "loaded") {
-    return result.overlay;
+  switch (result.status) {
+    case "missing":
+      return emptyOverlay(routingProjectId(cwd));
+    case "empty":
+    case "loaded":
+      return result.overlay;
+    case "malformed":
+    case "unsupported":
+    case "unreadable":
+      throw routingLoadError(result);
+    default:
+      return assertNever(result);
   }
-  throw routingLoadError(result);
 }
 
 function routingLoadError(
