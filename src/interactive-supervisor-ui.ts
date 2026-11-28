@@ -23,6 +23,7 @@ import {
   responsiveFlowColumnWidths,
   responsiveFlowMinimumWidth,
 } from "./rendering";
+import { parseJsonRecord } from "./json-input";
 
 export const INTERACTIVE_SUPERVISOR_SHORTCUT = "ctrl+alt+a";
 const DEFAULT_REFRESH_INTERVAL_MS = 1_000;
@@ -1017,8 +1018,8 @@ function summarizeRecentEvents(content: string): string {
   const summaries: string[] = [];
   for (const line of content.trim().split("\n")) {
     try {
-      const event = JSON.parse(line) as Record<string, unknown>;
-      if (typeof event.type !== "string") continue;
+      const event = parseJsonRecord(line);
+      if (typeof event?.type !== "string") continue;
       const detail =
         typeof event.outcome === "string"
           ? event.outcome

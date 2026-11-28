@@ -21,6 +21,7 @@ import {
   type InteractiveSubagentStatus,
 } from "./interactive-tmux";
 import type { PaneLiveness } from "./multiplexer";
+import { parseJsonValue } from "./json-input";
 
 export const ORCHESTRATOR_ROUTING_SCHEMA_VERSION = 1;
 export const ORCHESTRATOR_ROUTING_AUTHORITY_SCHEMA_VERSION = 1;
@@ -152,7 +153,7 @@ export type OrchestratorAgentReason =
   | "routing_metadata_missing"
   | "routing_metadata_untrusted";
 
-export interface OrchestratorAgentView {
+interface OrchestratorAgentFields {
   childId: string;
   name?: string;
   description?: string;
@@ -160,17 +161,28 @@ export interface OrchestratorAgentView {
   provenance?: OrchestratorRoutingProvenance;
   updatedAt?: string;
   taskPreview?: string;
-  status: InteractiveSubagentStatus;
-  liveness: PaneLiveness;
-  stale: boolean;
-  attachable: boolean;
-  actionable: boolean;
   reason?: OrchestratorAgentReason;
   attachCommand?: string;
   focusCommand?: string;
   artifactDir?: string;
   sessionFile?: string;
 }
+type AgentAvailability =
+  | {
+      actionable: true;
+      attachable: true;
+      stale: false;
+      status: "running" | "idle";
+      liveness: "alive";
+    }
+  | {
+      actionable: false;
+      attachable: boolean;
+      stale: boolean;
+      status: InteractiveSubagentStatus;
+      liveness: PaneLiveness;
+    };
+export type OrchestratorAgentView = OrchestratorAgentFields & AgentAvailability;
 
 export interface OrchestratorAgentProjection {
   agents: OrchestratorAgentView[];
@@ -321,7 +333,7 @@ export function loadOrchestratorRoutingOverlay(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = parseJsonValue(content);
   } catch (error) {
     return { status: "malformed", error: errorMessage(error) };
   }
@@ -823,9 +835,12 @@ async function projectOrchestratorAgent(
   }
 
   const liveness = await probeInteractiveLiveness(state, signal, deadlineAt);
-  const attachable =
-    isValidOrchestratorChildId(childId) && isRuntimeActionable(state, liveness);
-  const actionable = attachable && metadata !== undefined && metadataTrusted;
+  const availability = projectAvailability(
+    childId,
+    state,
+    liveness,
+    metadata !== undefined && metadataTrusted,
+  );
   const reason =
     metadata !== undefined && !metadataTrusted
       ? "routing_metadata_untrusted"
@@ -839,13 +854,9 @@ async function projectOrchestratorAgent(
       state.task.replace(/\s+/g, " ").trim(),
       MAX_ORCHESTRATOR_TASK_PREVIEW_BYTES,
     ),
-    status: state.status,
-    liveness,
-    stale: false,
-    attachable,
-    actionable,
+    ...availability,
     ...(reason === undefined ? {} : { reason }),
-    ...(attachable
+    ...(availability.attachable
       ? {
           attachCommand: state.attachCommand,
           focusCommand: state.selectPaneCommand,
@@ -885,15 +896,34 @@ async function probeInteractiveLiveness(
   });
 }
 
-function isRuntimeActionable(
+function projectAvailability(
+  childId: string,
   state: InteractiveSubagentState,
   liveness: PaneLiveness,
-): boolean {
-  return (
+  trustedMetadata: boolean,
+): AgentAvailability {
+  const status = state.status;
+  if (
+    isValidOrchestratorChildId(childId) &&
     liveness === "alive" &&
-    (state.status === "running" || state.status === "idle") &&
+    (status === "running" || status === "idle") &&
     !isWorkflowOwnedRuntimeBlocked(state)
-  );
+  ) {
+    return {
+      actionable: trustedMetadata,
+      attachable: true,
+      stale: false,
+      status,
+      liveness,
+    };
+  }
+  return {
+    actionable: false,
+    attachable: false,
+    stale: false,
+    status,
+    liveness,
+  };
 }
 
 function orchestratorAgentReason(
@@ -909,7 +939,7 @@ function orchestratorAgentReason(
   return undefined;
 }
 
-function isWorkflowOwnedRuntimeBlocked(
+export function isWorkflowOwnedRuntimeBlocked(
   state: InteractiveSubagentState,
 ): boolean {
   return (

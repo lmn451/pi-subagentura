@@ -134,6 +134,8 @@ import {
 // helper is the only place that reads it back. The artifact's `done`
 // event is the source of truth in production.
 import { TmuxMultiplexer } from "./multiplexer-tmux";
+import { parseJsonRecord } from "./json-input";
+
 export { readPaneExitCode } from "./multiplexer-tmux";
 
 const CHILD_COORDINATION_PROMPT = readFileSync(
@@ -1597,10 +1599,11 @@ function appendCancellation(
 ): void {
   let turnId = "process";
   try {
-    const active = JSON.parse(
+    const active = parseJsonRecord(
       readFileSync(join(state.artifactDir, "active-turn.json"), "utf8"),
-    ) as { turnId?: string };
-    if (active.turnId) turnId = active.turnId;
+    );
+    if (typeof active?.turnId === "string" && active.turnId.length > 0)
+      turnId = active.turnId;
   } catch {
     /* cancellation before the first turn uses the process turn */
   }

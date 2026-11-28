@@ -17,6 +17,7 @@ import {
   type PaneLiveness,
   type PaneRef,
 } from "./multiplexer-contracts";
+import { parseJsonRecord } from "./json-input";
 
 const TIMEOUT_MS = 5_000;
 const MAX_READ_LINES = 4096;
@@ -39,20 +40,21 @@ export function herdrCoreEnv(
   };
 }
 
-export function parseHerdrCoreTerminal(output: string, id: string) {
-  const row = JSON.parse(output);
-  return row?.address === id &&
-    (row.state === "live" || row.state === "finished")
-    ? (row as { state: "live" | "finished"; pid?: unknown })
-    : undefined;
+export function parseHerdrCoreTerminal(
+  output: string,
+  id: string,
+): { state: "live" | "finished"; pid?: unknown } | undefined {
+  const row = parseJsonRecord(output);
+  if (row?.address !== id || (row.state !== "live" && row.state !== "finished"))
+    return undefined;
+  return { state: row.state, pid: row.pid };
 }
 
-function requireTerminal(id: string): string {
+function requireTerminal(id: string) {
   if (!isHerdrCoreTerminalId(id))
     throw new Error("Invalid Herdr Core terminal ID");
   return id;
 }
-
 function options(server: unknown) {
   return {
     encoding: "utf8" as const,
@@ -149,7 +151,7 @@ export class HerdrCoreMultiplexer implements Multiplexer {
       ],
       options(context.server),
     );
-    const paneId: unknown = JSON.parse(output)?.address;
+    const paneId: unknown = parseJsonRecord(output)?.address;
     if (!isHerdrCoreTerminalId(paneId) || paneId === context.paneId) {
       throw new Error("Herdr Core did not return a new local terminal ID");
     }
@@ -238,7 +240,7 @@ export class HerdrCoreMultiplexer implements Multiplexer {
       ref.server,
       6 * MAX_CAPTURE_READ_BYTES,
     );
-    const result = JSON.parse(output);
+    const result = parseJsonRecord(output);
     if (
       typeof result?.text !== "string" ||
       typeof result.complete !== "boolean"

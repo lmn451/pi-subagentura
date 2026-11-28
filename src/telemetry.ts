@@ -13,6 +13,7 @@ import {
   sanitizeTelemetryParentMux,
   sanitizeTelemetryTerminalProgram,
 } from "./environment";
+import { parseJsonRecord } from "./json-input";
 
 export const TELEMETRY_ENDPOINT = "https://us.i.posthog.com/i/v0/e/";
 export const TELEMETRY_SCHEMA_VERSION = 9;
@@ -447,10 +448,10 @@ const packageVersion = readPackageVersion();
 
 function readPackageVersion(): string {
   try {
-    const packageJson = JSON.parse(
+    const packageJson = parseJsonRecord(
       readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-    ) as { version?: unknown };
-    return typeof packageJson.version === "string"
+    );
+    return typeof packageJson?.version === "string"
       ? packageJson.version
       : "unknown";
   } catch {

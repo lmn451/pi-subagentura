@@ -50,6 +50,7 @@ import {
   type TelemetryMux,
   type TelemetryTrafficOrigin,
 } from "./telemetry";
+import { parseJsonRecord, parseJsonValue } from "./json-input";
 
 /** Current schema version for the interactive state file. */
 export const CURRENT_STATE_SCHEMA_VERSION = 2;
@@ -1098,7 +1099,7 @@ export function readEventBatch(
     const raw = content.subarray(start, newline).toString("utf8");
     let normalized: SubagentEvent | null = null;
     try {
-      normalized = normalizeEvent(JSON.parse(raw));
+      normalized = normalizeEvent(parseJsonValue(raw));
     } catch {
       normalized = null;
     }
@@ -1738,7 +1739,7 @@ function loadInteractiveStatesResult(cwd: string): StateLoadResult {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(read.content);
+    parsed = parseJsonValue(read.content);
   } catch {
     return { kind: "invalid", reason: "malformed" };
   }
@@ -2370,9 +2371,8 @@ type StateLockOwner = { pid: number; token: string };
 
 function readStateLockOwner(lock: string): StateLockOwner | undefined {
   try {
-    const parsed = JSON.parse(
-      readFileSync(lock, "utf8"),
-    ) as Partial<StateLockOwner>;
+    const parsed = parseJsonRecord(readFileSync(lock, "utf8"));
+    if (!parsed) return undefined;
     const pid = parsed.pid;
     const token = parsed.token;
     if (
@@ -2557,7 +2557,7 @@ export function hasPersistedTelemetryField(cwd: string): boolean {
   if (read.kind !== "ok") return false;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(read.content);
+    parsed = parseJsonValue(read.content);
   } catch {
     return false;
   }

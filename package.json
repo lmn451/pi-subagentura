@@ -70,6 +70,7 @@
     "src/artifact-read-model.ts",
     "src/artifact-read-rendering.ts",
     "src/identifier-types.ts",
+    "src/json-input.ts",
     "src/artifact-poller.ts",
     "src/child-artifact-ownership.ts",
     "src/child-protocol.ts",

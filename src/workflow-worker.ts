@@ -38,7 +38,7 @@ import {
   createSemaphore,
   defaultConcurrency,
   defaultProcessConcurrency,
-  extractJson,
+  parseWorkflowOutput,
   validateSchemaDefinition,
   validateSchema,
   type RunWorkflowOptions,
@@ -80,6 +80,7 @@ import {
   runtimeFailureDedupeKey,
 } from "./telemetry-runtime";
 import { captureTelemetry, type TelemetrySession } from "./telemetry";
+import { parseJsonValue } from "./json-input";
 
 // ── Engine (shared across nested workflows) ──────────────────────────
 
@@ -508,10 +509,10 @@ async function executeScript(
             lastErr = verrs.slice(0, 5).join("; ");
             continue;
           }
-          const raw = extractJson(res.output);
-          if (raw != null) {
+          const decoded = parseWorkflowOutput(res.output);
+          if (decoded !== null) {
             try {
-              const parsed = JSON.parse(raw);
+              const parsed = decoded.value;
               const verrs = validateSchema(parsed, agentOpts.schema);
               if (verrs.length === 0) return { value: parsed, tokensDelta };
               status = "error";
@@ -798,7 +799,7 @@ function consumeSessionUsageLine(
   if (!line.trim()) return;
   let entry: unknown;
   try {
-    entry = JSON.parse(line);
+    entry = parseJsonValue(line);
   } catch {
     /* skip malformed lines */
     return;

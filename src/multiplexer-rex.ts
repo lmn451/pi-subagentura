@@ -19,6 +19,7 @@ import {
   safeSegment,
   shellEscape,
 } from "./multiplexer-contracts";
+import { parseJsonValue } from "./json-input";
 
 const REX_TIMEOUT_MS = 5_000;
 const REX_CREATE_TIMEOUT_MS = 10_000;
@@ -109,7 +110,7 @@ function parseWhoami(
   output: string,
   expected: { sessionId: string; blockId: string },
 ): string {
-  const parsed: unknown = JSON.parse(output);
+  const parsed: unknown = parseJsonValue(output);
   if (
     !isRecord(parsed) ||
     parsed.session_id !== expected.sessionId ||
@@ -122,7 +123,7 @@ function parseWhoami(
 }
 
 function parseBlockIds(output: string): Set<string> {
-  const parsed: unknown = JSON.parse(output);
+  const parsed: unknown = parseJsonValue(output);
   if (!isRecord(parsed) || !Array.isArray(parsed.blocks)) {
     throw new Error("Malformed Rex block listing");
   }
@@ -265,7 +266,7 @@ function contextArgs(context: RexTarget, command: readonly string[]): string[] {
 }
 
 function parseCreatedBlockId(output: string): string {
-  const parsed: unknown = JSON.parse(output);
+  const parsed: unknown = parseJsonValue(output);
   if (!isRecord(parsed)) throw new Error("Malformed Rex create response");
   const block = isRecord(parsed.block) ? parsed.block : undefined;
   const firstId = Array.isArray(parsed.block_ids)
