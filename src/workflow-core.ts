@@ -563,10 +563,9 @@ export { parseWorkflow };
  * - A fenced code block whose full content is valid JSON.
  */
 export function extractJson(text: string): string | null {
-  const candidates: string[] = [];
+  const candidates = [text.trim()];
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
   if (fenced) candidates.push(fenced[1].trim());
-  candidates.push(text.trim());
 
   for (const candidate of candidates) {
     if (!candidate) continue;
