@@ -33,6 +33,7 @@ import type {
 } from "../routing-engine";
 import { isValidRoutingEvidence } from "../routing-engine";
 import { isOrchestratorSplitEnabled } from "../settings";
+import { assertNever } from "../artifact";
 
 /** Maximum task size handed to the provider adapter. */
 export const MAX_ORCHESTRATOR_ROUTE_TASK_BYTES = 16 * 1024;
@@ -912,6 +913,8 @@ function adviceText(decision: RoutingDecision): string {
       return "Routing advisor cancelled this routing request.";
     case "error":
       return `Routing advisor could not decide (${decision.reason}).`;
+    default:
+      return assertNever(decision);
   }
 }
 function routingAdviceResult(
