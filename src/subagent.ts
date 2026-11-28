@@ -55,7 +55,8 @@ import { registerCancelAllFlows } from "./cancel-all-flows-registration";
 import { renderSubagentNotify } from "./rendering";
 import { registerInteractiveSupervisor } from "./interactive-supervisor-registration";
 import {
-  isOrchestratorSplitEnabled,
+  type OrchestratorSplitMode,
+  readOrchestratorSplitMode,
   registerExtensionSettings,
 } from "./settings";
 import {
@@ -109,6 +110,13 @@ const ORCHESTRATOR_V2_SYSTEM_PROMPT = readFileSync(
 ).trim();
 const ORCHESTRATOR_V2_SPLIT_SYSTEM_PROMPT = readFileSync(
   new URL("../ORCHESTRATOR_V2_SPLIT_SYSTEM_PROMPT.md", import.meta.url),
+  "utf8",
+).trim();
+const ORCHESTRATOR_V2_RECURSIVE_SPLIT_SYSTEM_PROMPT = readFileSync(
+  new URL(
+    "../ORCHESTRATOR_V2_RECURSIVE_SPLIT_SYSTEM_PROMPT.md",
+    import.meta.url,
+  ),
   "utf8",
 ).trim();
 const ORCA_INTERACTIVE_SYSTEM_PROMPT = readFileSync(
@@ -250,10 +258,10 @@ export default function (pi: ExtensionAPI) {
     const includeOrchestrator = !isChild && pi.getFlag("orchestrator") === true;
     const includeOrchestratorV2 =
       !isChild && pi.getFlag("orchestratorv2") === true;
-    let includeSplit = false;
+    let splitMode: OrchestratorSplitMode = "off";
     if (!isChild) {
       try {
-        includeSplit = isOrchestratorSplitEnabled(pi);
+        splitMode = readOrchestratorSplitMode(pi);
       } catch (error) {
         // Pi catches before_agent_start errors and otherwise continues with the base prompt.
         ctx.abort();
@@ -273,7 +281,11 @@ export default function (pi: ExtensionAPI) {
     }
     if (includeOrchestratorV2) {
       prompts.push(ORCHESTRATOR_V2_SYSTEM_PROMPT);
-      if (includeSplit) prompts.push(ORCHESTRATOR_V2_SPLIT_SYSTEM_PROMPT);
+      if (splitMode === "recursive") {
+        prompts.push(ORCHESTRATOR_V2_RECURSIVE_SPLIT_SYSTEM_PROMPT);
+      } else if (splitMode === "split") {
+        prompts.push(ORCHESTRATOR_V2_SPLIT_SYSTEM_PROMPT);
+      }
       if (isForceJevEnabled(pi)) {
         prompts.push(
           ORCHESTRATOR_V2_FORCE_JEV_GUIDANCE,
@@ -332,7 +344,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("input", (_event, ctx) => {
     try {
-      isOrchestratorSplitEnabled(pi);
+      readOrchestratorSplitMode(pi);
     } catch (error) {
       ctx.ui.notify(
         error instanceof Error ? error.message : String(error),

@@ -229,17 +229,28 @@ function nativeDecision(
   const childId = input.candidates.find(
     (candidate) => candidate.token === parsed.choice,
   )?.childId;
-  if (input.assessSplit) {
-    const reason = routingEvidenceFailureReason(parsed.evidence, config.policy);
-    if (reason)
-      return { kind: "split_uncertain", reason, evidence: parsed.evidence };
-  }
-  return decideFromRoutingChoice(
+  const decision = decideFromRoutingChoice(
     childId ?? parsed.choice,
     input.candidates.map((candidate) => candidate.childId),
     parsed.evidence,
     config.policy,
   );
+  if (
+    input.recursiveSplit &&
+    decision.kind === "no_match" &&
+    decision.reason !== "new_child_recommended"
+  ) {
+    const splitProbability = parsed.probabilities.get("split") ?? 0;
+    const gap = parsed.evidence.topProbability - splitProbability;
+    if (splitProbability > 0 && (gap === 0 || gap < config.policy.minMargin)) {
+      return {
+        kind: "split_uncertain",
+        reason: decision.reason,
+        evidence: parsed.evidence,
+      };
+    }
+  }
+  return decision;
 }
 
 function classifierUsage(result: unknown): Usage | undefined {
