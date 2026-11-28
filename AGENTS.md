@@ -299,6 +299,7 @@ When Pi exposes the repository's `pi-subagentura-debug` skill, explicitly load i
 
 - **Read before write.** This codebase has lots of small invariants that aren't documented anywhere except inline. Open the file you'll change before you start.
 - **Minimal changes.** Don't refactor unrelated code, don't rename for taste, don't reformat the file you're in. One concern per commit.
+- **Handle closed alternatives exhaustively.** When behavior depends on a parsed discriminated union, switch on its tag and use `default: return assertNever(value)` from `src/assert-never.ts`. Do not cast to `never`. Keep guards for independent conditions and keep safe fallback behavior for unknown inputs, external events, and partial observers.
 - **Parse external input at the boundary.** Treat decoded JSON as unknown. Return typed domain values from parsers; use the existing identifier brands only after validation. Represent related fields with discriminated unions when their combinations matter. Recheck live state and authority at the time of an action.
 - **Verify after every change.** `npm test` and `npm run typecheck` are fast. Run them. If your change is in a hot path (`subagent.ts`), also exercise the relevant test file in isolation.
 - **Write the regression test first** for any bug fix. Watch it fail on the unfixed code, then fix, then watch it pass. No "I'll add the test later."

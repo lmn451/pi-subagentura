@@ -51,6 +51,8 @@ import {
   type TelemetryTrafficOrigin,
 } from "./telemetry";
 import { parseJsonRecord, parseJsonValue } from "./json-input";
+import { assertNever } from "./assert-never";
+export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
 export const CURRENT_STATE_SCHEMA_VERSION = 2;
@@ -225,11 +227,6 @@ export type TurnTerminalEvent = Extract<SubagentEvent, { type: "completion" }>;
 export type CompletionEvent = TurnTerminalEvent;
 
 // ── Exhaustive event classification helpers ────────────────────────
-
-/** Exhaustiveness checker for discriminated unions. */
-export function assertNever(value: never): never {
-  throw new Error(`Unexpected value: ${String(value)}`);
-}
 
 /** Workflow waits for authoritative turn completions, not process exit. */
 export function isTurnTerminal(

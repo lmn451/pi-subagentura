@@ -1,5 +1,6 @@
 import type { OutputSnapshotError, SubagentEvent } from "./artifact";
 import type { TelemetryResultReadOutcome } from "./telemetry";
+import { assertNever } from "./assert-never";
 
 export interface SelectedCompletion {
   turnId: string;
@@ -101,10 +102,6 @@ export type OutputReadResult = ArtifactReadResultContext & {
 };
 
 export type ArtifactReadResult = MetadataReadResult | OutputReadResult;
-
-function assertNever(value: never): never {
-  throw new Error(`Unexpected artifact read variant: ${String(value)}`);
-}
 
 function isSettled(event: SubagentEvent): boolean {
   switch (event.type) {

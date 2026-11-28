@@ -594,7 +594,7 @@ function logMuxProbeUnknown(
 
 function runtimeFailureKindForIssue(
   issue: EventReadIssue,
-): ArtifactRuntimeFailureKind | undefined {
+): ArtifactRuntimeFailureKind {
   switch (issue.kind) {
     case "artifact_unreadable":
       return "artifact_unreadable";
@@ -603,7 +603,7 @@ function runtimeFailureKindForIssue(
     case "record_too_large":
       return "artifact_oversized";
     default:
-      return undefined;
+      return assertNever(issue);
   }
 }
 
@@ -657,7 +657,6 @@ function reportArtifactReadIssues(
   const observedKinds = new Set<ArtifactRuntimeFailureKind>();
   for (const issue of issues) {
     const kind = runtimeFailureKindForIssue(issue);
-    if (kind === undefined) continue;
     observedKinds.add(kind);
     reportRuntimeFailure(state, telemetry, kind, "artifact", "polling");
   }

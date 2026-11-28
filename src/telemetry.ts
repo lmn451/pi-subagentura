@@ -14,6 +14,7 @@ import {
   sanitizeTelemetryTerminalProgram,
 } from "./environment";
 import { parseJsonRecord } from "./json-input";
+import { assertNever } from "./assert-never";
 
 export const TELEMETRY_ENDPOINT = "https://us.i.posthog.com/i/v0/e/";
 export const TELEMETRY_SCHEMA_VERSION = 9;
@@ -1313,6 +1314,8 @@ export function buildTelemetryPayload(
         ...durationProperties("read_latency", event.read_latency_ms),
       };
       break;
+    default:
+      return assertNever(event);
   }
   return {
     api_key: TELEMETRY_PROJECT_TOKEN,
