@@ -567,10 +567,9 @@ export { parseWorkflow };
 export function parseWorkflowOutput(
   text: string,
 ): { raw: string; value: unknown } | null {
-  const candidates: string[] = [];
+  const candidates = [text.trim()];
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
   if (fenced) candidates.push(fenced[1].trim());
-  candidates.push(text.trim());
 
   for (const candidate of candidates) {
     if (!candidate) continue;

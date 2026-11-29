@@ -1143,6 +1143,17 @@ describe("schema enforcement", () => {
     expect(r.result).toEqual({ n: 7 });
   });
 
+  it("keeps fenced text inside a valid JSON document without retrying", async () => {
+    const expected = { summary: "```42```" };
+    const runAgent = vi.fn(async () => ok(JSON.stringify(expected)));
+    const body = `return await agent("summarize", { isolation: "process",
+      schema: { type: "object", required: ["summary"], properties: { summary: { type: "string" } } }
+    });`;
+    const result = await runWorkflow(meta + body, { runAgent });
+    expect(result.result).toEqual(expected);
+    expect(runAgent).toHaveBeenCalledTimes(1);
+  });
+
   it("retries on invalid output then succeeds", async () => {
     let call = 0;
     const runAgent: WorkflowAgentRunner = async () => {
