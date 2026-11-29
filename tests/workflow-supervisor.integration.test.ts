@@ -11,7 +11,7 @@
  * and the real `session_shutdown` handler.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { annotateSpawnFailure, type SubagentResult } from "../src/helpers";
@@ -367,6 +367,122 @@ afterEach(() => {
 });
 
 describe("workflow supervisor integration", () => {
+  it("omits the process model option on every retry and uses observed evidence", async () => {
+    const { context } = liveSessionContext({ id: 61, sessionId: "session-a" });
+    const { pi, findTool } = makePi();
+    registerWorkflowTool(pi as never, context);
+    for (const output of ["invalid JSON", '{"ok":true}']) {
+      mockAwaitInteractiveResult.mockImplementationOnce(
+        async ({ artifactDir }) => {
+          writeFileSync(
+            join(artifactDir, "model-evidence.json"),
+            JSON.stringify({
+              status: "verified",
+              actual: { provider: "child-default", id: "observed" },
+            }),
+          );
+          return subagentResult(output);
+        },
+      );
+    }
+    const execution = findTool().execute(
+      "call-process-default",
+      {
+        script:
+          `export const meta = { name: "process-default", description: "d" };\n` +
+          'return await agent("inspect", { label: "reviewer", schema: { type: "object" } });',
+        async: false,
+      },
+      undefined,
+      undefined,
+      workflowToolContext(),
+    );
+    const [job] = workflowJobRegistry.values();
+    const result = await execution;
+    expect(result.details).toMatchObject({
+      status: "done",
+      agentsSpawned: 2,
+      errorCount: 0,
+    });
+    expect(mockLaunch).toHaveBeenCalledTimes(2);
+    expect(mockStartSubagentJob).not.toHaveBeenCalled();
+    for (const [params] of mockLaunch.mock.calls) {
+      expect(params).not.toHaveProperty("model");
+    }
+    expect(job.snapshot.agentRecords).toHaveLength(2);
+    for (const record of job.snapshot.agentRecords ?? []) {
+      expect(record.model).toBe("child-default/observed");
+      expect(record).not.toHaveProperty("requestedModel");
+    }
+  });
+
+  it.each([
+    ["process", true],
+    ["process", false],
+    ["in-process", true],
+    ["in-process", false],
+  ])(
+    "dispatches an omitted model with isolation %s and caller present: %s",
+    async (isolation, hasCaller) => {
+      const { context } = liveSessionContext({
+        id: 62,
+        sessionId: "session-a",
+      });
+      const { pi, findTool } = makePi();
+      registerWorkflowTool(pi as never, context);
+      mockLaunch.mockImplementationOnce(() => {
+        throw new Error("mux unavailable");
+      });
+      const observed = hasCaller ? "test/model" : "sdk-default/model";
+      mockStartSubagentJob.mockResolvedValueOnce({
+        jobId: "omitted-model-child",
+        jobPromise: Promise.resolve({
+          ...subagentResult("done"),
+          model: observed,
+        }),
+        liveStatus: { turn: 0, output: "", usage: {} },
+        session: { abort: vi.fn() },
+        modelLabel: observed,
+        thinkingLevel: "medium",
+        start: () => true,
+      });
+      const execution = findTool().execute(
+        "call-default",
+        {
+          script:
+            `export const meta = { name: "legacy-default", description: "d" };\n` +
+            `return await agent("inspect", { label: "reviewer", isolation: ${JSON.stringify(isolation)} });`,
+          async: false,
+        },
+        undefined,
+        undefined,
+        {
+          ...workflowToolContext(),
+          model: hasCaller ? workflowCallerModel : undefined,
+        },
+      );
+      const [job] = workflowJobRegistry.values();
+      const result = await execution;
+      expect(result.details).toMatchObject({
+        status: "done",
+        agentsSpawned: 1,
+        errorCount: 0,
+      });
+      expect(mockLaunch).toHaveBeenCalledTimes(isolation === "process" ? 1 : 0);
+      if (isolation === "process")
+        expect(mockLaunch.mock.calls[0][0]).not.toHaveProperty("model");
+      expect(mockStartSubagentJob).toHaveBeenCalledOnce();
+      const [params] = mockStartSubagentJob.mock.calls[0];
+      expect(params.selectedModel).toBe(
+        hasCaller ? workflowCallerModel : undefined,
+      );
+      expect(params).not.toHaveProperty("requestedModel");
+      const [record] = job.snapshot.agentRecords ?? [];
+      expect(record?.model).toBe(observed);
+      expect(record).not.toHaveProperty("requestedModel");
+    },
+  );
+
   it("isolates every concrete backend construction and pane creation path", async () => {
     const backends = [
       (await import("../src/multiplexer-tmux")).TmuxMultiplexer,

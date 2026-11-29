@@ -30,8 +30,9 @@ export function resolveLaunchModel(
   choice: ModelChoice,
   caller: Model<Api> | undefined,
   registry?: Pick<ModelRegistry, "find">,
-): Model<Api> {
+): Model<Api> | undefined {
   const { model, inheritModel } = choice;
+  if (model === undefined && inheritModel === undefined) return undefined;
   if (model === undefined && inheritModel === true) {
     if (
       !caller ||
@@ -46,7 +47,7 @@ export function resolveLaunchModel(
   }
   if (!validIdentifier(model) || inheritModel !== undefined) {
     throw new Error(
-      'Choose exactly one: model: "provider/exact-id" or inheritModel: true.',
+      'Use either model: "provider/exact-id" or inheritModel: true, not both.',
     );
   }
 

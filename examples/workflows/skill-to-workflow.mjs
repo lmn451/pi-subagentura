@@ -70,7 +70,6 @@ const discovery = await agent(
     "{ skillMd: { path, size, exists }, rolePrompts: [{ path, size, role, inferredType }], references: [{ path, size }], scripts: [{ path }], subdirs: [string], totalSize: number }",
   ].join("\n"),
   {
-    inheritModel: true,
     schema: {
       type: "object",
       properties: {
@@ -155,7 +154,6 @@ const analysis = await agent(
     "Return JSON.",
   ].join("\n"),
   {
-    inheritModel: true,
     schema: {
       type: "object",
       properties: {
@@ -226,7 +224,6 @@ const design = await agent(
     "{ algorithm (pseudocode), mappings: [{ skillElement, primitive, fidelityGap? }], fidelityLimitations: [string], args: [{ name, type, required, default, description }], returnShape }",
   ].join("\n"),
   {
-    inheritModel: true,
     schema: {
       type: "object",
       properties: {
@@ -290,12 +287,11 @@ const generated = await agent(
     "5. Implement state machine per the design",
     "6. Implement gate / deliberate / interactive / boundary logic per the design",
     "7. Self-contained — no imports, no external file reads at runtime",
-    "8. Every agent() call must specify exactly one of model: '<provider>/<id>' or inheritModel: true.",
+    "8. Omit model and inheritModel to use runner defaults. To select a model explicitly, set either model: '<provider>/<id>' or inheritModel: true, not both.",
     "",
     "Return ONLY the script content as a single string in field 'script'. No markdown fences, no commentary.",
   ].join("\n"),
   {
-    inheritModel: true,
     schema: {
       type: "object",
       properties: {
@@ -334,7 +330,6 @@ const validation = await agent(
     "Return JSON: { valid: boolean, issues: [string], scriptPath: string, lineCount: number }",
   ].join("\n"),
   {
-    inheritModel: true,
     schema: {
       type: "object",
       properties: {

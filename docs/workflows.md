@@ -63,16 +63,23 @@ supported JSON Schema subset. In-process agents use native structured output;
 process agents use textual JSON extraction and validation as a fallback. Both
 reject non-finite numbers in structured results, including nested values.
 
-Every new `agent()` launch, whether process-backed or in-process (including a
-fallback runner), must set exactly one of `model: "provider/exact-model"` or
-`inheritModel: true`. Inheritance uses the immediate caller's current
-provider/model pair and fails when that model is unavailable; it never selects
-the machine default. A bare model ID resolves only against the caller's provider,
-and the first slash separates provider from model so namespaced model IDs keep
-their remaining slashes. Missing, conflicting, invalid, and unknown choices are
-rejected. The requested model is not evidence of the model actually used: use
-assistant/provider metadata when available, otherwise treat the actual model as
-unverified. This applies to launches, not to messages sent to an existing agent.
+For a new `agent()` launch, pass the user's model choice as
+`model: "provider/exact-model"`, or set `inheritModel: true` to use the immediate
+caller's exact current provider/model pair. If there is no caller model,
+explicit inheritance fails. Use at most one field. Invalid values and unknown
+explicit IDs are rejected. A bare ID resolves only against the caller's provider.
+The first slash separates provider from model; any other slashes are part of
+the model ID.
+
+If both fields are omitted, process-backed agents let child Pi startup and
+configuration select the model. In-process agents, including permitted
+fallbacks, use the caller's current model or let the Pi SDK select its default
+when the caller has no model.
+
+An explicit choice can be reported as `requestedModel`. This is not evidence of
+the model actually used. Use assistant/provider metadata to verify the actual
+model; without that evidence the actual model is unverified. These options
+apply to launches, not to messages sent to an existing agent.
 
 ## Inventory
 
@@ -370,7 +377,7 @@ By default, each `agent()` call spawns a separate `pi` process inside tmux,
 Zellij, Herdr, WezTerm, or Rex when the current Rex context is verified:
 
 ```js
-await agent(prompt, { model: "provider/exact-model", label: "verify:claim-x" });
+await agent(prompt, { label: "verify:claim-x" });
 ```
 
 Ambiguous or unverifiable current-mux ownership rejects the agent attempt; it

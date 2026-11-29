@@ -292,8 +292,9 @@ each terminal record becomes immediately eligible, while records that finish
 while the parent is busy coalesce into a safe-idle continuation. Related work
 uses an explicit `completionPolicy: "group"` and caller-declared
 `completionGroupId`; relatedness is never inferred from being launched in the
-same turn or from task text. Every new launch also requires exactly one model
-choice: `model` or `inheritModel: true`; see [child model selection](#child-model-selection).
+same turn or from task text. For a new launch, use the tool description and
+conversation to honor any model the user selected. Otherwise, the model fields
+can be omitted. See [child model selection](#child-model-selection).
 
 ### Orchestratorv2 thin-router mode
 
@@ -627,7 +628,7 @@ Parameters:
 
 - `task` — required task for the sub-agent
 - `persona` — optional system-style persona
-- `model` or `inheritModel` — exactly one is required; see [child model selection](#child-model-selection)
+- `model` or `inheritModel: true` — optional and mutually exclusive; see [child model selection](#child-model-selection)
 - `cwd` — optional working directory override
 - `async` — run in background; returns a jobId immediately instead of blocking
 - `completionPolicy` — async completion coordination: `"each"` (default) or `"group"`; group errors are eligible before the barrier, while success and cancellation wait for it
@@ -649,7 +650,7 @@ Parameters:
 
 - `task` — required task for the sub-agent
 - `persona` — optional system-style persona
-- `model` or `inheritModel` — exactly one is required; see [child model selection](#child-model-selection)
+- `model` or `inheritModel: true` — optional and mutually exclusive; see [child model selection](#child-model-selection)
 - `cwd` — optional working directory override
 - `async` — run in background; returns a jobId immediately instead of blocking
 - `completionPolicy` — async completion coordination: `"each"` (default) or `"group"`; group errors are eligible before the barrier, while success and cancellation wait for it
@@ -667,19 +668,28 @@ Best for:
 
 ### Child model selection
 
-Every new child launch through `subagent_interactive`, `subagent_with_context`,
-`subagent_isolated`, or workflow `agent()` must make exactly one choice:
+A new child launch through `subagent_interactive`, `subagent_with_context`,
+`subagent_isolated`, or workflow `agent()` accepts either an exact model choice
+or no model choice:
 
-- Set `model` to an exact model ID. A bare ID such as `claude-sonnet-4-5`
-  resolves only against the caller's provider. A qualified ID such as
-  `anthropic/claude-sonnet-4-5` selects that provider and model; the first
-  slash separates provider from model, so slashes in the model ID are kept.
-- Set `inheritModel: true` to use the immediate caller's current
-  provider/model pair. This fails if the caller has no current model; it never
-  falls back to the machine default.
+- Set `model` to the exact model the user selected. A bare ID such as
+  `claude-sonnet-4-5` resolves only against the caller's provider. A qualified
+  ID such as `anthropic/claude-sonnet-4-5` selects that provider and model.
+  The first slash separates provider from model; any subsequent slashes are
+  part of the model ID.
+- Set `inheritModel: true` to explicitly use the immediate caller's current
+  provider/model pair. This fails if the caller has no current model. It does
+  not fall back to another model.
+- Omit both fields to use the existing defaults. An in-process launch uses the
+  caller's current model, or the Pi SDK default if the caller has no model.
+  For an interactive or process-backed workflow launch, child Pi startup and
+  configuration select the model; the launcher does not force the caller's
+  model. If a workflow is allowed to fall back to in-process execution, it
+  uses the in-process defaults.
 
-Do not set both fields or omit both. Missing, conflicting, invalid, or unknown
-choices are rejected rather than silently selecting a default. For example:
+Do not set both fields. The launch rejects invalid values (including
+`inheritModel: false`) and unknown explicit IDs instead of selecting a default.
+For example:
 
 ```js
 subagent_isolated({
@@ -694,16 +704,16 @@ subagent_with_context({
 
 subagent_interactive({
   task: "Inspect the failing test and report the cause",
-  inheritModel: true,
   includeContext: false,
   context: "The failing test is tests/parser.test.ts.",
 });
 ```
 
 This applies to launches only. Sending a message to or reusing an existing
-child does not launch a new worker or change that worker's model. A requested
-model is not proof of the model actually used: rely on assistant/provider
-metadata when available, and otherwise report the actual model as unverified.
+child does not launch a new worker or change its model. An explicit choice can
+be reported as `requestedModel`; a default is not a request. The requested ID
+is not proof of the model used. Use assistant/provider metadata when available.
+Otherwise, report the actual model as unverified.
 
 ### Async Workflow Tools
 
@@ -786,7 +796,7 @@ Parameters:
 - `task` — required initial task
 - `name` — optional display name for the pane/session
 - `persona` — optional system prompt appended to the child session
-- `model` or `inheritModel` — exactly one is required; see [child model selection](#child-model-selection)
+- `model` or `inheritModel: true` — optional and mutually exclusive; see [child model selection](#child-model-selection)
 - `cwd` — optional working directory
 - `includeContext` — context mode selector: `true` includes the canonical parent session projection (including omission and replacement edits); `false` permits an explicit `context`; omitting both fields keeps the legacy independent mode
 - `context` — optional explicit handoff when `includeContext: false`; capped at 64 KiB and never concatenated with the parent branch
@@ -1077,6 +1087,14 @@ so old private files can remain after a replacement session starts.
 #### `get_interactive_subagent_status`
 
 Lists tracked interactive sub-agents, attach/select commands, and session paths. It intentionally does **not** capture pane output to avoid consuming model context.
+
+`requestedModel` is present only for an explicit launch choice. Read
+`modelEvidence` to check which model ran:
+
+- `verified`: An assistant message identifies the actual model. If there was
+  an explicit request, the observed model matches it.
+- `mismatch`: The observed model differs from an explicit request.
+- `unverified`: There is no verified `actual` model identity to report.
 
 Parameters:
 

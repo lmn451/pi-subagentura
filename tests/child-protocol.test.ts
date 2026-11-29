@@ -15,7 +15,7 @@ import {
   writeChildArtifactBootstrap,
 } from "../src/child-artifact-ownership";
 
-function registerHandlers() {
+function registerHandlers(pinModel = false) {
   const artifactDir = process.env.ARTIFACT_DIR;
   if (!artifactDir) {
     throw new Error("PI_SUBAGENTURA_CHILD requires ARTIFACT_DIR");
@@ -28,7 +28,7 @@ function registerHandlers() {
   const pi = {
     on: vi.fn((name: string, handler: Function) => handlers.set(name, handler)),
     registerFlag: vi.fn(),
-    getFlag: vi.fn(() => false),
+    getFlag: vi.fn(() => pinModel),
   };
   registerChildProtocol(pi as any, ownership);
   return handlers;
@@ -57,7 +57,7 @@ describe("child protocol lifecycle", () => {
 
   it("fails closed at startup when Pi selected a different model", () => {
     process.env.PI_SUBAGENTURA_EXPECTED_MODEL = "mock/requested-id";
-    const handlers = registerHandlers();
+    const handlers = registerHandlers(true);
     const exit = vi.spyOn(process, "exit").mockImplementation((() => {
       throw new Error("exited");
     }) as never);
@@ -83,7 +83,7 @@ describe("child protocol lifecycle", () => {
     "fails closed when the %s check or reporting fails",
     (failure) => {
       process.env.PI_SUBAGENTURA_EXPECTED_MODEL = "mock/requested-id";
-      const handlers = registerHandlers();
+      const handlers = registerHandlers(true);
       const exit = vi.spyOn(process, "exit").mockImplementation(() => {
         throw new Error("exited");
       });
@@ -108,6 +108,62 @@ describe("child protocol lifecycle", () => {
       expect(exit).toHaveBeenCalledExactlyOnceWith(1);
     },
   );
+
+  it("ignores leftover model-pin environment without the pin flag and records the assistant model", () => {
+    process.env.PI_SUBAGENTURA_EXPECTED_MODEL = "mock/requested-id";
+    const handlers = registerHandlers();
+    const ctx = {
+      model: { provider: "mock", id: "configured-id" },
+      modelRegistry: { find: vi.fn() },
+    };
+    handlers.get("turn_start")!({ timestamp: 100 }, ctx);
+    handlers.get("agent_end")!(
+      {
+        messages: [
+          {
+            role: "assistant",
+            provider: "mock",
+            model: "configured-id",
+            stopReason: "stop",
+          },
+        ],
+      },
+      ctx,
+    );
+    expect(ctx.modelRegistry.find).not.toHaveBeenCalled();
+    expect(readChildModelEvidence(artifactDir)).toEqual({
+      status: "verified",
+      actual: { provider: "mock", id: "configured-id" },
+    });
+  });
+
+  it("does not accept mismatch evidence without a requested model", () => {
+    registerHandlers();
+    writeFileSync(
+      join(artifactDir, "model-evidence.json"),
+      JSON.stringify({
+        status: "mismatch",
+        actual: { provider: "mock", id: "configured-id" },
+      }),
+    );
+    expect(readChildModelEvidence(artifactDir)).toEqual({
+      status: "unverified",
+    });
+  });
+
+  it("fails closed if a pinned child has no requested model identity", () => {
+    const handlers = registerHandlers(true);
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+      throw new Error("exited");
+    });
+    expect(() => handlers.get("turn_start")!({ timestamp: 100 }, {})).toThrow(
+      "exited",
+    );
+    expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+    expect(readChildModelEvidence(artifactDir)).toEqual({
+      status: "unverified",
+    });
+  });
 
   it("binds persisted turns and records activity plus settled completion", () => {
     const handlers = registerHandlers();

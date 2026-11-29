@@ -38,7 +38,7 @@ import {
   type SubagentResult,
   type Usage,
 } from "../helpers";
-import { resolveLaunchModel } from "../launch-model";
+import { formatModelIdentity, resolveLaunchModel } from "../launch-model";
 import type { SubagentDetails } from "../subagent";
 import { resolveSpawnDepth } from "../orchestration-context";
 import {
@@ -506,10 +506,28 @@ function showModelEvidence(result: SubagentResult, text: string): string {
   return `Requested model: ${result.requestedModel}. Runtime model: ${result.model ?? "unverified"}.\n\n${text}`;
 }
 
+type InProcessModelSelection = Pick<
+  StartSubagentJobParams,
+  "selectedModel" | "requestedModel"
+>;
+
+function resolveInProcessModel(
+  choice: Parameters<typeof resolveLaunchModel>[0],
+  ctx: Pick<ExtensionToolContext, "model" | "modelRegistry">,
+): InProcessModelSelection {
+  const requested = resolveLaunchModel(choice, ctx.model, ctx.modelRegistry);
+  return requested
+    ? {
+        selectedModel: requested,
+        requestedModel: formatModelIdentity(requested),
+      }
+    : { selectedModel: ctx.model };
+}
+
 async function runSubagent(
   task: string,
   persona: string | undefined,
-  selectedModel: StartSubagentJobParams["selectedModel"],
+  modelSelection: InProcessModelSelection,
   cwd: string,
   contextText: string | null,
   signal: AbortSignal | undefined,
@@ -528,7 +546,7 @@ async function runSubagent(
     const { jobPromise, start } = await startSubagentJob({
       task,
       persona,
-      selectedModel,
+      ...modelSelection,
       cwd,
       contextText,
       signal,
@@ -605,14 +623,15 @@ function registerSubagentWithContextTool(
       "3. Consider summarizing the context before passing to subagent",
       "",
       "The sub-agent sees everything discussed so far plus the new task.",
-      'Choose exactly one: model: "provider/exact-id" or inheritModel: true for the calling session’s model.',
-      "Honor any provider or model explicitly requested by the user. A bare exact ID uses only the calling provider.",
+      'Set model: "provider/exact-id" for a model explicitly chosen by the user. A bare exact ID uses only the calling provider.',
+      "Otherwise, you may omit both options to use the caller model, or the Pi default if the caller has no model.",
+      "Set inheritModel: true to pin the caller model explicitly; do not combine it with model.",
       "Use list_available_models to see which models have configured auth before setting model.",
       "Use thinkingLevel to control reasoning depth (off|minimal|low|medium|high|xhigh|max). Higher levels use more tokens.",
       "Streams output in real-time when sync.",
       "",
       "Examples:",
-      '  - task: "Review this PR", inheritModel: true, persona: "You are a senior security auditor"',
+      '  - task: "Review this PR", persona: "You are a senior code reviewer"',
       '  - task: "Review one module", inheritModel: true, completionPolicy: "each"',
       '  - task: "Review one shard", inheritModel: true, completionPolicy: "group", completionGroupId: "review"',
       "",
@@ -739,13 +758,9 @@ function registerSubagentWithContextTool(
         return depthLimitResult(spawn.limit);
       }
 
-      let selectedModel: StartSubagentJobParams["selectedModel"];
+      let modelSelection: InProcessModelSelection;
       try {
-        selectedModel = resolveLaunchModel(
-          params,
-          ctx.model,
-          ctx.modelRegistry,
-        );
+        modelSelection = resolveInProcessModel(params, ctx);
       } catch (error) {
         captureSpawnFailure(telemetry, "model_resolution", spawnRequestedAt);
         resolveFailedLaunch("model_resolution");
@@ -810,7 +825,7 @@ function registerSubagentWithContextTool(
         const startResult = await startSubagentJob({
           task: params.task,
           persona: params.persona,
-          selectedModel,
+          ...modelSelection,
           cwd: targetCwd,
           contextText: conversationText,
           signal: abort.signal,
@@ -980,7 +995,7 @@ function registerSubagentWithContextTool(
       const result = await runSubagent(
         params.task,
         params.persona,
-        selectedModel,
+        modelSelection,
         targetCwd,
         conversationText,
         signal,
@@ -1053,14 +1068,15 @@ function registerSubagentIsolatedTool(
     description: [
       "Spawn an in-process sub-agent with a fresh, empty context window.",
       "Only receives the task and optional persona. No conversation history.",
-      'Choose exactly one: model: "provider/exact-id" or inheritModel: true for the calling session’s model.',
-      "Honor any provider or model explicitly requested by the user. A bare exact ID uses only the calling provider.",
+      'Set model: "provider/exact-id" for a model explicitly chosen by the user. A bare exact ID uses only the calling provider.',
+      "Otherwise, you may omit both options to use the caller model, or the Pi default if the caller has no model.",
+      "Set inheritModel: true to pin the caller model explicitly; do not combine it with model.",
       "Use list_available_models to see which models have configured auth before setting model.",
       "Use thinkingLevel to control reasoning depth (off|minimal|low|medium|high|xhigh|max). Higher levels use more tokens.",
       "Streams output in real-time when sync.",
       "",
       "Examples:",
-      '  - task: "Propose a README outline", inheritModel: true, persona: "You are a technical writer"',
+      '  - task: "Propose a README outline", persona: "You are a technical writer"',
       '  - task: "Review one module", inheritModel: true, completionPolicy: "each"',
       '  - task: "Review one shard", inheritModel: true, completionPolicy: "group", completionGroupId: "review"',
       "",
@@ -1187,13 +1203,9 @@ function registerSubagentIsolatedTool(
         return depthLimitResult(spawn.limit);
       }
 
-      let selectedModel: StartSubagentJobParams["selectedModel"];
+      let modelSelection: InProcessModelSelection;
       try {
-        selectedModel = resolveLaunchModel(
-          params,
-          ctx.model,
-          ctx.modelRegistry,
-        );
+        modelSelection = resolveInProcessModel(params, ctx);
       } catch (error) {
         captureSpawnFailure(telemetry, "model_resolution", spawnRequestedAt);
         resolveFailedLaunch("model_resolution");
@@ -1220,7 +1232,7 @@ function registerSubagentIsolatedTool(
         const startResult = await startSubagentJob({
           task: params.task,
           persona: params.persona,
-          selectedModel,
+          ...modelSelection,
           cwd: targetCwd,
           contextText: null,
           signal: abort.signal,
@@ -1368,7 +1380,7 @@ function registerSubagentIsolatedTool(
       const result = await runSubagent(
         params.task,
         params.persona,
-        selectedModel,
+        modelSelection,
         params.cwd ?? ctx.cwd,
         null,
         signal,

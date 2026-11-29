@@ -233,6 +233,33 @@ describe("interactive-tmux", () => {
     ).toBe(false);
   });
 
+  it("launches without model arguments or inherited model pin when omitted", async () => {
+    const tmp = makeTmp();
+    process.env.PI_CODING_AGENT_SESSION_DIR = tmp;
+    process.env.TMUX = makeArgs().TMUX;
+    process.env.TMUX_PANE = "%9";
+    installMockExec((_file, args) => {
+      if (args[0] === "new-window") return `${MOCK_PANE_ID}\n`;
+      if (args[0] === "display-message") return MOCK_LOCATION;
+      return "";
+    });
+    const mod = await importFresh<typeof import("../src/interactive-tmux")>(
+      "../src/interactive-tmux",
+    );
+    const state = mod.launchInteractiveSubagent({
+      name: "Default model",
+      task: "Use Pi settings",
+      cwd: tmp,
+      sessionScope: scope,
+    });
+    const script = readFileSync(state.launchScriptFile, "utf8");
+    expect(script).not.toContain("--model");
+    expect(script).not.toContain("--subagentura-pin-model");
+    expect(script).not.toContain("export PI_SUBAGENTURA_EXPECTED_MODEL=");
+    expect(script).toContain("unset PI_SUBAGENTURA_EXPECTED_MODEL");
+    expect(state.model).toBeUndefined();
+  });
+
   it("launches in background mode by default (new-window) and stores index-based attach commands", async () => {
     const tmp = makeTmp();
     process.env.PI_CODING_AGENT_SESSION_DIR = tmp;
@@ -282,6 +309,9 @@ describe("interactive-tmux", () => {
     expect(launchScript).toContain("@pi-exit-code");
     expect(launchScript).toContain("--subagentura-pin-model");
     expect(launchScript).toContain("--model 'fixture/child-model'");
+    expect(launchScript).toContain(
+      "export PI_SUBAGENTURA_EXPECTED_MODEL='fixture/child-model'",
+    );
     // Tightened perms — only the owning user can read the script.
     expect(statSync(state.launchScriptFile).mode & 0o777).toBe(0o700);
 
@@ -1770,18 +1800,17 @@ describe("interactive-tmux", () => {
       expect(cmd).toMatch(/'\@\/p\.md'$/);
     });
 
-    it("rejects an omitted model instead of starting Pi", async () => {
+    it("leaves model selection to Pi when no model is supplied", async () => {
       const { buildPiInteractiveCommand } = await importFresh<
         typeof import("../src/interactive-tmux")
       >("../src/interactive-tmux");
-      expect(() =>
-        buildPiInteractiveCommand({
-          sessionFile: "/s.jsonl",
-          name: "n",
-          promptFile: "/p.md",
-          cwd: "/c",
-        } as never),
-      ).toThrow(/model is required/);
+      const command = buildPiInteractiveCommand({
+        sessionFile: "/s.jsonl",
+        name: "n",
+        promptFile: "/p.md",
+        cwd: "/c",
+      });
+      expect(command).not.toMatch(/--model|--subagentura-pin-model/);
     });
 
     it("includes --model when set, escaped", async () => {

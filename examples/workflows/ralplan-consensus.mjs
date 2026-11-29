@@ -408,7 +408,6 @@ for (let round = 1; round <= maxIterations; round++) {
   // ── Planner ──
   phase(`Round ${round} — Planner`);
   const planResult = await agent(plannerPrompt(round, feedback), {
-    inheritModel: true,
     schema: plannerResultSchema,
     label: `planner-${round}`,
   });
@@ -430,7 +429,6 @@ for (let round = 1; round <= maxIterations; round++) {
   phase(`Round ${round} — Architect`);
   const archReviewPath = `${artifactsDir}/drafts/architect_review.md`;
   const archVerdict = await agent(architectPrompt(lastDraftPath), {
-    inheritModel: true,
     schema: architectVerdictSchema,
     label: `architect-${round}`,
   });
@@ -471,7 +469,6 @@ for (let round = 1; round <= maxIterations; round++) {
   phase(`Round ${round} — Critic`);
   const critReviewPath = `${artifactsDir}/drafts/critic_review.md`;
   const critVerdict = await agent(criticPrompt(lastDraftPath, archReviewPath), {
-    inheritModel: true,
     schema: criticVerdictSchema,
     label: `critic-${round}`,
   });
@@ -497,11 +494,7 @@ for (let round = 1; round <= maxIterations; round++) {
     log("Architect and Critic both APPROVED. Consolidating final plan.");
     const consolidated = await agent(
       consolidatePrompt(lastDraftPath, archReviewPath, critReviewPath),
-      {
-        schema: consolidateResultSchema,
-        label: "consolidate",
-        inheritModel: true,
-      },
+      { schema: consolidateResultSchema, label: "consolidate" },
     );
     if (!consolidated || !consolidated.path) {
       log("Consolidate step returned no path. Falling back to draft path.");

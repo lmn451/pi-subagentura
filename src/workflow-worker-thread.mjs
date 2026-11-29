@@ -4,6 +4,7 @@ import {
   isParentWorkerMessage,
   isWorkerParentMessage,
   isWorkflowAgentIsolation,
+  isWorkflowModelChoice,
 } from "./workflow-rpc.mjs";
 import {
   makeGuardedDate,
@@ -137,16 +138,14 @@ async function executeBody(meta, body, args, depth) {
   }
 
   /** @param {unknown} prompt @param {WorkerAgentOpts} opts */
-  function agent(prompt, opts) {
+  function agent(prompt, opts = {}) {
     const call = (async () => {
       checkAbort();
       if (typeof prompt !== "string" || prompt.trim() === "") {
         throw new Error("agent(prompt): prompt must be a non-empty string.");
       }
-      if (!opts || typeof opts !== "object") {
-        throw new Error(
-          "agent(prompt): set exactly one of a non-empty model or inheritModel: true.",
-        );
+      if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+        throw new Error("agent(prompt): options must be an object.");
       }
       if (
         opts.isolation !== undefined &&
@@ -156,16 +155,10 @@ async function executeBody(meta, body, args, depth) {
           'agent(prompt): isolation must be "process" or "in-process".',
         );
       }
-      const hasModel =
-        typeof opts.model === "string" && opts.model.trim() !== "";
-      const inheritsModel = opts.inheritModel === true;
-      if (
-        hasModel === inheritsModel ||
-        (opts.model !== undefined && !hasModel) ||
-        (opts.inheritModel !== undefined && !inheritsModel)
-      ) {
+      const { model, inheritModel, ...otherOpts } = opts;
+      if (!isWorkflowModelChoice(model, inheritModel)) {
         throw new Error(
-          "agent(prompt): set exactly one of a non-empty model or inheritModel: true.",
+          "agent(prompt): omit both model and inheritModel, or set a non-empty model or inheritModel: true, not both.",
         );
       }
       if (workerConfig.budgetTotal != null && budgetRemaining() <= 0) {
@@ -179,7 +172,13 @@ async function executeBody(meta, body, args, depth) {
         hasExplicitPhase && opts.phase != null
           ? String(opts.phase)
           : currentPhase;
-      const callOpts = { ...opts, phase: resolvedPhase };
+      const modelChoice =
+        model !== undefined
+          ? { model }
+          : inheritModel === true
+            ? { inheritModel }
+            : {};
+      const callOpts = { ...otherOpts, ...modelChoice, phase: resolvedPhase };
       return await rpc({
         method: "agent",
         payload: {

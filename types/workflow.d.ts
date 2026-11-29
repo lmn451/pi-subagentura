@@ -67,6 +67,7 @@ export type WorkflowAgentOptions = WorkflowAgentOptionFields &
   (
     | { readonly model: string; readonly inheritModel?: never }
     | { readonly model?: never; readonly inheritModel: true }
+    | { readonly model?: never; readonly inheritModel?: never }
   );
 
 export type WorkflowThunk<T> = () => T | PromiseLike<T>;
@@ -111,7 +112,7 @@ export interface WorkflowBudget {
 declare global {
   function agent(
     prompt: string,
-    options: WorkflowAgentOptions & { readonly schema?: undefined },
+    options?: WorkflowAgentOptions & { readonly schema?: undefined },
   ): Promise<string | null>;
   function agent<T extends WorkflowJSONValue = WorkflowJSONValue>(
     prompt: string,

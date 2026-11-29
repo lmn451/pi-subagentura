@@ -777,7 +777,9 @@ export function buildLiveUpdate(
 export interface StartSubagentJobParams {
   task: string;
   persona: string | undefined;
-  selectedModel: Model<Api>;
+  selectedModel?: Model<Api>;
+  /** Canonical identity only when the caller opted into exact model selection. */
+  requestedModel?: string;
   cwd: string;
   contextText: string | null;
   signal: AbortSignal | undefined;
@@ -838,6 +840,7 @@ export async function startSubagentJob(
     task,
     persona,
     selectedModel: targetModel,
+    requestedModel: modelLabel,
     cwd,
     contextText,
     signal,
@@ -857,13 +860,9 @@ export async function startSubagentJob(
   if (!resolveLiveSessionScope(owner)) {
     throw new Error("A live session owner is required to start a sub-agent.");
   }
-  if (!targetModel?.provider || !targetModel.id) {
-    throw annotateSpawnFailure(
-      new Error("A resolved model is required to start a sub-agent."),
-      "model_resolution",
-    );
-  }
-  const modelLabel = formatModelIdentity(targetModel);
+  const selectedModelLabel = targetModel
+    ? formatModelIdentity(targetModel)
+    : undefined;
 
   // Enforce the cap within this exact scope; peer sessions never evict each other.
   while (inProcessJobsForOwner(owner).size >= MAX_REGISTRY_SIZE) {
@@ -890,11 +889,13 @@ export async function startSubagentJob(
   }
 
   try {
-    copyProviderConfig(
-      sessionRuntime,
-      parentModelRegistry,
-      targetModel.provider,
-    );
+    if (targetModel) {
+      copyProviderConfig(
+        sessionRuntime,
+        parentModelRegistry,
+        targetModel.provider,
+      );
+    }
   } catch (error) {
     throw annotateSpawnFailure(error, "model_resolution");
   }
@@ -949,7 +950,7 @@ export async function startSubagentJob(
   // Create session
   debugLog("info", "session_creating", {
     jobId,
-    model: modelLabel,
+    model: selectedModelLabel,
     cwd,
   });
   const {
@@ -978,8 +979,10 @@ export async function startSubagentJob(
     throw annotateSpawnFailure(error, "session_creation");
   }
   if (
-    session.model?.provider !== targetModel.provider ||
-    session.model.id !== targetModel.id
+    modelLabel !== undefined &&
+    targetModel &&
+    (session.model?.provider !== targetModel.provider ||
+      session.model.id !== targetModel.id)
   ) {
     session.dispose();
     throw annotateSpawnFailure(
@@ -1021,7 +1024,7 @@ export async function startSubagentJob(
             jobId,
             session,
             cwd,
-            model: modelLabel,
+            model: selectedModelLabel,
             activeTool: liveStatus.activeTool,
             partialOutput: liveStatus.output,
             source: info.source,
@@ -1181,7 +1184,7 @@ export async function startSubagentJob(
       execution: "in-process" as const,
       mux: "none" as const,
       invocation_source: telemetry?.invocationSource ?? ("isolated" as const),
-      model: modelLabel,
+      model: selectedModelLabel,
       async: telemetry?.async ?? false,
       depth: telemetryDepth(telemetry?.depth),
       depth_bucket: telemetryDepthBucket(telemetry?.depth),
@@ -1361,7 +1364,7 @@ export async function startSubagentJob(
         });
       }
     } finally {
-      result.requestedModel = modelLabel;
+      if (modelLabel !== undefined) result.requestedModel = modelLabel;
       const messages = session.agent.state.messages;
       for (let i = messages.length - 1; i >= 0; i--) {
         const model = assistantModelIdentity(messages[i]);
@@ -1404,7 +1407,7 @@ export async function startSubagentJob(
             mux: "none",
             unit: "job",
             invocation_source: telemetry?.invocationSource ?? "isolated",
-            model: modelLabel,
+            model: selectedModelLabel,
             async: telemetry?.async ?? false,
             depth: telemetryDepth(telemetry?.depth),
             depth_bucket: telemetryDepthBucket(telemetry?.depth),

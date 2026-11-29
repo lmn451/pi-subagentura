@@ -86,6 +86,8 @@ function parseModelEvidence(value: unknown): ChildModelEvidence | undefined {
     return undefined;
   if (candidate.status !== "unverified" && candidate.actual === undefined)
     return undefined;
+  if (candidate.status === "mismatch" && candidate.requested === undefined)
+    return undefined;
   return {
     status: candidate.status as ChildModelEvidence["status"],
     ...(candidate.requested === undefined
@@ -414,12 +416,14 @@ export function registerChildProtocol(
   const expectedModel = process.env.PI_SUBAGENTURA_EXPECTED_MODEL;
   const separator = expectedModel?.indexOf("/") ?? -1;
   const requested =
-    separator > 0
+    expectedModel && separator > 0
       ? {
-          provider: expectedModel!.slice(0, separator),
-          id: expectedModel!.slice(separator + 1),
+          provider: expectedModel.slice(0, separator),
+          id: expectedModel.slice(separator + 1),
         }
       : undefined;
+  const hasModelPin = (): boolean =>
+    pi.getFlag("subagentura-pin-model") === true;
   const persistModelEvidence = (): void => {
     const path = join(art.dir, "model-evidence.json");
     const temporary = `${path}.tmp`;
@@ -451,15 +455,13 @@ export function registerChildProtocol(
     model: unknown,
     registry: { find: (provider: string, id: string) => unknown } | undefined,
   ): void => {
-    if (!requested) {
+    if (!hasModelPin()) return;
+    if (!validModelIdentity(requested)) {
       childModelEvidence = { status: "unverified" };
-      if (pi.getFlag("subagentura-pin-model") === true) {
-        persistModelEvidence();
-        return abortWrongModel(
-          "Pinned child launch is missing a valid requested model identity.",
-        );
-      }
-      return;
+      persistModelEvidence();
+      return abortWrongModel(
+        "Pinned child launch is missing a valid requested model identity.",
+      );
     }
     const selected = model as { provider?: unknown; id?: unknown } | undefined;
     let registeredExactly: boolean;
@@ -675,15 +677,17 @@ export function registerChildProtocol(
       .reverse()
       .map(assistantModelIdentity)
       .find(Boolean);
-    if (identity && requested) {
+    if (identity) {
       const separator = identity.indexOf("/");
+      const expected = hasModelPin() ? requested : undefined;
       childModelEvidence = {
-        requested,
+        ...(expected === undefined ? {} : { requested: expected }),
         actual: {
           provider: identity.slice(0, separator),
           id: identity.slice(separator + 1),
         },
-        status: identity === expectedModel ? "verified" : "mismatch",
+        status:
+          expected && identity !== expectedModel ? "mismatch" : "verified",
       };
       persistModelEvidence();
     }

@@ -275,6 +275,7 @@ export type WorkflowAgentOpts = {
 } & (
   | { model: string; inheritModel?: never }
   | { model?: never; inheritModel: true }
+  | { model?: never; inheritModel?: never }
 );
 export type WorkflowAgentProgress =
   | {

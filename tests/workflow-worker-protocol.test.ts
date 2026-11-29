@@ -43,20 +43,23 @@ describe("workflow RPC narrowing", () => {
     expectTypeOf<WorkerAgentOpts>().toEqualTypeOf<WorkflowAgentOpts>();
   });
 
-  it("requires exactly one explicit model choice over RPC", () => {
+  it("accepts omission and rejects invalid model choices over RPC", () => {
     const request = (opts: unknown) => ({
       id: 1,
       method: "agent",
       payload: { prompt: "literal", opts },
     });
+    expect(isWorkerParentMessage(request({}))).toBe(true);
+    expect(isWorkerParentMessage(request({ label: "review" }))).toBe(true);
     expect(isWorkerParentMessage(request({ inheritModel: true }))).toBe(true);
     expect(isWorkerParentMessage(request({ model: "provider/model" }))).toBe(
       true,
     );
     for (const opts of [
-      {},
       { inheritModel: false },
       { model: "" },
+      { model: "   " },
+      { model: null },
       { model: "provider/model", inheritModel: true },
       { model: "provider/model", inheritModel: false },
     ]) {
@@ -130,16 +133,48 @@ describe("workflow RPC narrowing", () => {
 });
 
 describe("published raw workflow worker protocol", () => {
-  it("rejects an omitted model choice inside the VM before RPC dispatch", async () => {
+  it.each([
+    ["agent('literal')", { phase: undefined }],
+    [
+      "agent('literal', { label: 'review' })",
+      { label: "review", phase: undefined },
+    ],
+  ])(
+    "passes omitted model choices across the VM boundary: %s",
+    async (call, opts) => {
+      await withWorker(async (worker) => {
+        const requestPromise = message(worker);
+        worker.postMessage(init(`return await ${call};`));
+        const request = await requestPromise;
+        expect(isWorkerParentMessage(request)).toBe(true);
+        expect(request).toStrictEqual({
+          id: 1,
+          method: "agent",
+          payload: { prompt: "literal", opts },
+        });
+        const resultPromise = message(worker);
+        worker.postMessage({ id: 1, ok: true, value: "done", tokensDelta: 1 });
+        await expect(resultPromise).resolves.toMatchObject({
+          type: "result",
+          value: { result: "done" },
+        });
+      });
+    },
+  );
+
+  it.each([
+    { model: "   " },
+    { inheritModel: false },
+    { model: "provider/model", inheritModel: true },
+  ])("rejects invalid model choices inside the VM: %j", async (opts) => {
     await withWorker(async (worker) => {
+      const result = message(worker);
       worker.postMessage(
-        init(
-          `try { await agent("missing choice"); return false; } catch { return true; }`,
-        ),
+        init(`return await agent("literal", ${JSON.stringify(opts)});`),
       );
-      await expect(message(worker)).resolves.toMatchObject({
-        type: "result",
-        value: { result: true },
+      await expect(result).resolves.toMatchObject({
+        type: "error",
+        error: expect.stringMatching(/model/i),
       });
     });
   });

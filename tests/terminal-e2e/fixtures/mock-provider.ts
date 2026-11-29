@@ -157,6 +157,7 @@ const KNOWN_MARKERS = new Set([
   "[E2E:WORKFLOW_SYNC]",
   "[E2E:WORKFLOW_ASYNC]",
   "[E2E:WORKFLOW_PROCESS]",
+  "[E2E:WORKFLOW_PROCESS_DEFAULT]",
   "[E2E:WORKFLOW_PARTIAL]",
   "[E2E:ASYNC_STATUS]",
   "[E2E:ASYNC_RESULT]",
@@ -172,6 +173,10 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CHILD_INTERACTIVE_READ]",
   "[E2E:CHILD_INTERACTIVE_READ_FOLLOWUP]",
   "[E2E:INTERACTIVE]",
+  "[E2E:INTERACTIVE_MODEL_DEFAULT]",
+  "[E2E:INTERACTIVE_MODEL_INHERIT]",
+  "[E2E:CHILD_INTERACTIVE_MODEL_DEFAULT]",
+  "[E2E:CHILD_INTERACTIVE_MODEL_INHERIT]",
   "[E2E:INTERACTIVE_MODEL_PIN]",
   "[E2E:INTERACTIVE_MODEL_MISMATCH]",
   "[E2E:CHILD_INTERACTIVE_MODEL_MISMATCH]",
@@ -443,6 +448,10 @@ async function runRequest(
   context: TranscriptContext,
   options: SimpleStreamOptions | undefined,
 ): Promise<void> {
+  const reply = (...args: Parameters<typeof message>): AssistantMessage => ({
+    ...message(...args),
+    model: model.id,
+  });
   const toolResultId = latestToolResult(context);
   const explicitMarker = newestMarker(context);
   const continuationMarker = toolResultId
@@ -502,7 +511,7 @@ async function runRequest(
     marker === "[E2E:CHILD_WORKFLOW_ERROR]" ||
     marker === "[E2E:CHILD_PROVIDER_ERROR]"
   ) {
-    const error = message([], "error", "scripted provider error");
+    const error = reply([], "error", "scripted provider error");
     state = { stage: "failed", requestSeq };
     states.set(marker, state);
     stream.push({ type: "start", partial: { ...error, content: [] } });
@@ -532,7 +541,7 @@ async function runRequest(
             `[E2E:INTERACTIVE_OUTPUT_${interactiveTurn}]\n`,
         },
       );
-      const final = message([call], "toolUse");
+      const final = reply([call], "toolUse");
       states.set(marker, {
         stage: "toolIssued",
         requestSeq,
@@ -555,7 +564,7 @@ async function runRequest(
       const call = toolCall(`e2e-interactive-done-${interactiveTurn}`, "bash", {
         command: `node ${shellQuote(join(artifactDir(), "cli.mjs"))} done 0`,
       });
-      const final = message([call], "toolUse");
+      const final = reply([call], "toolUse");
       states.set(marker, {
         stage: "toolIssued",
         requestSeq,
@@ -583,7 +592,7 @@ async function runRequest(
         if (options?.signal?.aborted) throw new AbortError();
       } catch (error) {
         const reason = error instanceof AbortError ? "aborted" : "error";
-        const final = message([], reason, reason);
+        const final = reply([], reason, reason);
         states.set(marker, { stage: "failed", requestSeq });
         stream.push({ type: "start", partial: { ...final, content: [] } });
         stream.push({ type: "error", reason, error: final });
@@ -599,7 +608,7 @@ async function runRequest(
         return;
       }
     }
-    const final = message([
+    const final = reply([
       {
         type: "text",
         text: marker.includes("INTERACTIVE")
@@ -786,11 +795,17 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
     });
   }
   if (marker.includes("WORKFLOW")) {
-    const childMarker = marker.includes("PROCESS")
+    const usesProcess = marker.includes("PROCESS");
+    const childMarker = usesProcess
       ? "[E2E:CHILD_WORKFLOW_PROCESS]"
       : "[E2E:CHILD_WORKFLOW]";
+    const model = usesProcess ? E2E_CHILD_MODEL : E2E_MODEL;
+    const modelOption =
+      marker === "[E2E:WORKFLOW_PROCESS_DEFAULT]"
+        ? ""
+        : `, model: "${E2E_PROVIDER}/${model}"`;
     return toolCall("e2e-workflow-1", "workflow", {
-      script: `export const meta = { name: "e2e-workflow", description: "terminal fixture", phases: [{ title: "phase" }] }; phase("phase"); return await agent("${childMarker} Return the workflow fixture.", { label: "e2e-worker", model: "${marker.includes("PROCESS") ? `${E2E_PROVIDER}/${E2E_CHILD_MODEL}` : `${E2E_PROVIDER}/${E2E_MODEL}`}", isolation: "${marker.includes("PROCESS") ? "process" : "in-process"}" });`,
+      script: `export const meta = { name: "e2e-workflow", description: "terminal fixture", phases: [{ title: "phase" }] }; phase("phase"); return await agent("${childMarker} Return the workflow fixture.", { label: "e2e-worker", isolation: "${usesProcess ? "process" : "in-process"}"${modelOption} });`,
       async: marker.includes("ASYNC"),
     });
   }
@@ -809,6 +824,15 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       model: "subagentura-e2e/mock",
       mux: "herdr-core",
       routingDescription: "Reviews the Core startup fixture.",
+    });
+  }
+  if (/\[E2E:INTERACTIVE_MODEL_(DEFAULT|INHERIT)\]/.test(marker)) {
+    const inheritModel = marker.includes("INHERIT");
+    return toolCall("e2e-interactive-model-option", "subagent_interactive", {
+      name: "E2E optional model child",
+      task: `${marker.replace(":INTERACTIVE", ":CHILD_INTERACTIVE")} Complete the fixture.`,
+      ...(inheritModel ? { inheritModel } : {}),
+      background: true,
     });
   }
   if (marker.includes("INTERACTIVE_MODEL_MISMATCH")) {

@@ -9,10 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- Require exactly one explicit model choice (`model` or `inheritModel: true`) for
-  every new `subagent_interactive`, `subagent_with_context`, `subagent_isolated`,
-  and workflow `agent()` launch. Callers must migrate launch arguments; see the
-  child model selection guidance in README.md.
+- Reject invalid or unknown explicit model overrides instead of selecting a
+  default. Bare IDs resolve only against the caller's provider. Use a
+  qualified ID to select a different provider. The first slash separates
+  provider from model; later slashes stay in the model ID.
+  See [child model selection](README.md#child-model-selection).
+
+### Added
+
+- Add optional `inheritModel: true` for exact inheritance from the immediate
+  caller. It cannot be combined with `model`. Omitting both fields keeps the
+  existing launch defaults.
+
+### Changed
+
+- Report an explicit model request separately from the model verified at
+  runtime. Leave the actual model unverified when runtime evidence is absent.
 
 ### Fixed
 

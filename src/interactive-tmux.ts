@@ -478,15 +478,14 @@ export function buildPiInteractiveCommand(params: {
     "--name",
     escape(params.name),
   ];
-  if (!params.model) throw new Error("interactive child model is required");
-  parts.push("--model", escape(params.model));
+  if (params.model !== undefined) parts.push("--model", escape(params.model));
   if (params.thinkingLevel) {
     parts.push("--thinking", escape(params.thinkingLevel));
   }
   if (params.systemPromptFile) {
     parts.push("--append-system-prompt", escape(params.systemPromptFile));
   }
-  parts.push("--subagentura-pin-model");
+  if (params.model !== undefined) parts.push("--subagentura-pin-model");
   parts.push(escape(`@${params.promptFile}`));
   return `cd ${escape(params.cwd)} && ${parts.join(" ")}`;
 }
@@ -521,6 +520,8 @@ export function writeLaunchScript(
     "set -e",
     `export ARTIFACT_DIR=${escape(artifactDir)}`,
     "export PI_SUBAGENTURA_CHILD=1",
+    // The mux may give this wrapper a previously pinned parent's environment.
+    "unset PI_SUBAGENTURA_EXPECTED_MODEL",
     ...Object.entries(internalEnv).map(
       ([name, value]) => `export ${name}=${escape(value)}`,
     ),
@@ -1131,11 +1132,7 @@ export function launchInteractiveSubagent(params: {
       name: params.name,
       promptFile: paths.promptFile,
       systemPromptFile,
-      model:
-        params.model ??
-        (() => {
-          throw new Error("interactive child model is required");
-        })(),
+      model: params.model,
       cwd,
       thinkingLevel: params.thinkingLevel,
     });
@@ -1180,7 +1177,9 @@ export function launchInteractiveSubagent(params: {
         ? { PATH: process.env.PATH }
         : {}),
       [CHILD_ARTIFACT_BOOTSTRAP_ENV]: childArtifactBootstrapPath,
-      PI_SUBAGENTURA_EXPECTED_MODEL: params.model ?? "",
+      ...(params.model === undefined
+        ? {}
+        : { PI_SUBAGENTURA_EXPECTED_MODEL: params.model }),
       ...(lineageBootstrapPath
         ? { [LINEAGE_BOOTSTRAP_ENV]: lineageBootstrapPath }
         : {}),

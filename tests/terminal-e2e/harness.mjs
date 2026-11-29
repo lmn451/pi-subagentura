@@ -288,6 +288,22 @@ export class TerminalHarness {
       }),
       { mode: 0o600 },
     );
+    if (
+      [
+        "interactive-model-default",
+        "interactive-model-inherit",
+        "process-workflow-default",
+      ].includes(this.scenario)
+    ) {
+      writeFileSync(
+        join(this.agentDir, "settings.json"),
+        JSON.stringify({
+          defaultProvider: "subagentura-e2e",
+          defaultModel: "child-pin",
+        }),
+        { mode: 0o600 },
+      );
+    }
     const wrapper = join(this.wrapperBin, "pi");
     cpSync(join(HERE, "fixtures/pi-child-wrapper.sh"), wrapper);
     chmodSync(wrapper, 0o700);
@@ -324,6 +340,10 @@ export class TerminalHarness {
       SUBAGENTURA_E2E_REAL_PI: resolvePi(),
       ...(this.scenario === "interactive-model-pin-mismatch"
         ? { SUBAGENTURA_E2E_FORCE_MODEL_MISMATCH: "1" }
+        : {}),
+      // Reproduce the environment a nested launch can get from a pinned parent.
+      ...(this.scenario === "interactive-model-default"
+        ? { PI_SUBAGENTURA_EXPECTED_MODEL: "subagentura-e2e/mock" }
         : {}),
       NODE_OPTIONS: `--require=${join(HERE, "fixtures/deny-network.cjs")}`,
       // Node ignores these, but tool-issued `curl`/`git`/`wget` do not, so

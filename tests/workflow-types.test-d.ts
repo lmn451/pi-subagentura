@@ -17,14 +17,13 @@ const schema: WorkflowJSONSchema = {
   additionalProperties: false,
 };
 
-// @ts-expect-error Every workflow agent call needs an explicit model choice.
-const missingModelChoice: WorkflowAgentOptions = { label: "missing" };
+const omittedModelChoice: WorkflowAgentOptions = { label: "legacy" };
 const conflictingModelChoice: WorkflowAgentOptions = {
   model: "provider/id",
   // @ts-expect-error Model selection is exclusive.
   inheritModel: true,
 };
-void missingModelChoice;
+void omittedModelChoice;
 void conflictingModelChoice;
 
 const options = {
@@ -47,6 +46,13 @@ async function authorWorkflow(): Promise<unknown> {
     inheritModel: true,
   });
   const structured = await agent<{ ok: boolean }>("Return status", options);
+  const defaultText: string | null = await agent("Use default options");
+  const labelledText: string | null = await agent("Inspect", {
+    label: "legacy",
+  });
+  const defaultStructured = await agent<{ ok: boolean }>("Return status", {
+    schema,
+  });
   const parallelResults = await parallel([
     () => agent("Task A", { inheritModel: true }),
     () => agent("Task B", { inheritModel: true }),
@@ -58,7 +64,16 @@ async function authorWorkflow(): Promise<unknown> {
   );
   const nested = await workflow("child", { parentCwd: cwd });
 
-  return { text, structured, parallelResults, piped, nested };
+  return {
+    text,
+    structured,
+    defaultText,
+    labelledText,
+    defaultStructured,
+    parallelResults,
+    piped,
+    nested,
+  };
 }
 
 // @ts-expect-error cwd is an immutable workflow global.

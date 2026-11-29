@@ -74,6 +74,17 @@ The table below is abbreviated; see [architecture.md §13](./architecture.md#13-
 
 These are non-obvious behaviors that have bitten people. Read them before touching the relevant code.
 
+### Child launch model selection
+
+Read the launch tool description and the current conversation. Pass the user's
+model choice explicitly as `model: "provider/exact-model"`. Use
+`inheritModel: true` only to request the immediate caller's exact current
+model. Otherwise, you can omit both fields. An in-process launch then uses the
+caller model or the Pi SDK default; child Pi startup selects the model for a
+process launch. A permitted workflow fallback uses the in-process defaults.
+Do not report a request as the actual model without assistant/provider
+evidence. See [child model selection](README.md#child-model-selection).
+
 ### Configuration sources and telemetry opt-outs
 
 Configuration has three source families: environment variables, persisted

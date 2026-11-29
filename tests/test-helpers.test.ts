@@ -378,9 +378,13 @@ describe("resolveLaunchModel", () => {
     ),
   };
 
-  it("requires a valid exclusive choice", () => {
+  it("leaves omission to the backend without treating it as inheritance", () => {
+    expect(resolveLaunchModel({}, caller, registry)).toBeUndefined();
+    expect(resolveLaunchModel({}, undefined)).toBeUndefined();
+  });
+
+  it("rejects invalid or conflicting supplied choices", () => {
     for (const choice of [
-      {},
       { inheritModel: false },
       { inheritModel: 1 },
       { inheritModel: true, model: "caller/parent" },

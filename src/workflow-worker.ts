@@ -337,18 +337,6 @@ async function executeScript(
 
     const prompt = payload.prompt;
     const agentOpts = payload.opts;
-    const hasModel =
-      typeof agentOpts.model === "string" && agentOpts.model.trim() !== "";
-    const inheritsModel = agentOpts.inheritModel === true;
-    if (
-      hasModel === inheritsModel ||
-      (agentOpts.model !== undefined && !hasModel) ||
-      (agentOpts.inheritModel !== undefined && !inheritsModel)
-    ) {
-      throw new Error(
-        "agent(prompt): set exactly one of a non-empty model or inheritModel: true.",
-      );
-    }
     const hasSchema = agentOpts.schema != null;
     if (hasSchema) {
       const schemaValidation = validateSchemaDefinition(agentOpts.schema);
@@ -419,8 +407,12 @@ async function executeScript(
             engine.runAgent({
               prompt: finalPrompt,
               persona: agentOpts.persona,
-              model: agentOpts.model,
-              inheritModel: agentOpts.inheritModel,
+              ...(agentOpts.model === undefined
+                ? {}
+                : { model: agentOpts.model }),
+              ...(agentOpts.inheritModel === undefined
+                ? {}
+                : { inheritModel: agentOpts.inheritModel }),
               signal: engine.signal,
               isolation,
               label: agentOpts.label,

@@ -592,7 +592,7 @@ export function registerInteractiveSubagentTools(
       "Use this when the user wants to attach to the sub-agent session and continue follow-ups there.",
       "Works inside tmux, Zellij, Herdr, Herdr Core, WezTerm, or a verified live Rex context. The tool returns attach/focus commands and the child session file.",
       "This is intentionally separate from SDK subagents: it favors observability and attachability over in-process execution.",
-      "Choose exactly one: model: an exact provider/model ID, or inheritModel: true to use the immediate caller's exact model.",
+      "Omit both model choices to let the child Pi select its startup model. To pin a model, set either model (an exact provider/model ID) or inheritModel: true (the immediate caller's exact model), not both.",
       "A bare model ID uses only the immediate caller's provider; a slash-qualified ID preserves the provider/model separator exactly.",
       "The requested model is pinned and checked at child startup. Runtime model evidence is reported separately and is unverified when Pi provides no successful assistant model identity.",
       "Completion coordination defaults to each: every terminal turn creates one TUI-only notice, while safely-idle results are coalesced into a compact immutable-reference manifest that resumes the parent.",
@@ -884,7 +884,9 @@ export function registerInteractiveSubagentTools(
           name,
           task: params.task,
           persona: params.persona,
-          model: formatModelIdentity(selectedModel),
+          ...(selectedModel === undefined
+            ? {}
+            : { model: formatModelIdentity(selectedModel) }),
           cwd: targetCwd,
           contextText,
           background: params.background, // defaults to true (hidden) inside the helper
@@ -1113,7 +1115,10 @@ export function registerInteractiveSubagentTools(
       );
       const sections = states.map((state) => {
         const evidence = evidenceById.get(state.id)!;
-        return `${formatInteractiveState(state)}\nRequested model: ${state.model ?? "unavailable"}. Actual model evidence: ${evidence.status}${evidence.actual ? ` (${evidence.actual.provider}/${evidence.actual.id})` : ""}.`;
+        const requested = state.model
+          ? `Requested model: ${state.model}. `
+          : "";
+        return `${formatInteractiveState(state)}\n${requested}Actual model evidence: ${evidence.status}${evidence.actual ? ` (${evidence.actual.provider}/${evidence.actual.id})` : ""}.`;
       });
 
       return {

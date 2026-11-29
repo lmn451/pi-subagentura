@@ -622,7 +622,6 @@ for (; iterations < maxIterations; iterations++) {
       feedback,
     ),
     {
-      inheritModel: true,
       label: "ralplan-planner-" + iterNum,
       persona: PLANNER_PERSONA,
       phase: "Planning",
@@ -636,7 +635,6 @@ for (; iterations < maxIterations; iterations++) {
   const arch = await agent(
     architectPromptBuilder(DRAFT_PATH, ARCH_REVIEW_PATH),
     {
-      inheritModel: true,
       label: "ralplan-architect-" + iterNum,
       persona: ARCHITECT_PERSONA,
       phase: "Planning",
@@ -657,7 +655,6 @@ for (; iterations < maxIterations; iterations++) {
       mode,
     ),
     {
-      inheritModel: true,
       label: "ralplan-critic-" + iterNum,
       persona: CRITIC_PERSONA,
       phase: "Planning",

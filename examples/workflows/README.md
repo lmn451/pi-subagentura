@@ -179,4 +179,7 @@ source is parsed in the test suite before it is accepted.
   a workflow cannot suspend and later resume at an `AskUserQuestion` checkpoint.
 - File-writing examples depend on the delegated agents having appropriate read
   and write tools and permissions.
-- Model overrides must name models configured in the active Pi installation.
+- Model overrides must name exact models configured in Pi. Use `provider/model`
+  to select a provider explicitly. The bundled workflows use the
+  [workflow launch defaults](../../docs/workflows.md#authoring-contract) for
+  calls that omit both model options. Invalid explicit overrides are rejected.

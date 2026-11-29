@@ -72,6 +72,15 @@ export const scenarios = {
     child: "[E2E:CHILD_WORKFLOW_PROCESS]",
     expected: 'Workflow "e2e-workflow" complete',
   },
+  "process-workflow-default": {
+    name: "process-workflow-default",
+    marker: "[E2E:WORKFLOW_PROCESS_DEFAULT]",
+    gate: "release-workflow-process",
+    prompt:
+      "[E2E:WORKFLOW_PROCESS_DEFAULT] Run a process workflow without a model override.",
+    child: "[E2E:CHILD_WORKFLOW_PROCESS]",
+    expected: 'Workflow "e2e-workflow" complete',
+  },
   "workflow-partial": {
     name: "workflow-partial",
     marker: "[E2E:WORKFLOW_PARTIAL]",
@@ -86,6 +95,23 @@ export const scenarios = {
     gate: "release-interactive",
     prompt: "[E2E:INTERACTIVE] Start the interactive artifact fixture.",
     child: "[E2E:CHILD_INTERACTIVE]",
+    expected: "Interactive sub-agent",
+  },
+  "interactive-model-default": {
+    name: "interactive-model-default",
+    marker: "[E2E:INTERACTIVE_MODEL_DEFAULT]",
+    gate: null,
+    prompt: "[E2E:INTERACTIVE_MODEL_DEFAULT] Launch an unpinned child.",
+    child: "[E2E:CHILD_INTERACTIVE_MODEL_DEFAULT]",
+    expected: "Interactive sub-agent",
+  },
+  "interactive-model-inherit": {
+    name: "interactive-model-inherit",
+    marker: "[E2E:INTERACTIVE_MODEL_INHERIT]",
+    gate: null,
+    prompt:
+      "[E2E:INTERACTIVE_MODEL_INHERIT] Pin the caller's model for the child.",
+    child: "[E2E:CHILD_INTERACTIVE_MODEL_INHERIT]",
     expected: "Interactive sub-agent",
   },
   "interactive-model-pin-mismatch": {

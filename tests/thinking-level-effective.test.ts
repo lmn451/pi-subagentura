@@ -62,6 +62,7 @@ function params(
     task: "test task",
     persona: undefined,
     selectedModel,
+    requestedModel: `${selectedModel.provider}/${selectedModel.id}`,
     cwd: "/tmp",
     contextText: null,
     signal: undefined,

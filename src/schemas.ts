@@ -31,22 +31,19 @@ const modelChoiceFields = {
     Type.String({
       minLength: 1,
       description:
-        'Choose exactly one of model or inheritModel. Use an exact ID, e.g. "anthropic/claude-sonnet-4-5". A bare ID uses only the calling provider.',
+        'Set for an explicit model choice, e.g. "anthropic/claude-sonnet-4-5". A bare exact ID uses only the calling provider. Do not combine with inheritModel.',
     }),
   ),
   inheritModel: Type.Optional(
     Type.Literal(true, {
       description:
-        "Choose exactly one of model or inheritModel. True uses the calling session's exact provider and model. Never uses a machine default.",
+        "Optional. True pins the calling session's exact provider and model. Do not combine with model.",
     }),
   ),
 };
 
 const modelChoiceConstraint = {
-  anyOf: [
-    { required: ["model"], not: { required: ["inheritModel"] } },
-    { required: ["inheritModel"], not: { required: ["model"] } },
-  ],
+  not: { required: ["model", "inheritModel"] },
 };
 
 export const BaseParams = Type.Object(

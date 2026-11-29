@@ -25,10 +25,10 @@ import {
   parseWorkflow,
   registerWorkflowTool,
   renderProgress,
-  runWorkflow as runWorkflowRaw,
+  runWorkflow,
   saveWorkflowScript,
   sanitizeWorkflowName,
-  startWorkflowJob as startWorkflowJobRaw,
+  startWorkflowJob,
   type WorkflowAgentRunner,
   type WorkflowJobState,
   type WorkflowProgress,
@@ -71,7 +71,6 @@ import { join } from "node:path";
 import { createTelemetrySession } from "../src/telemetry";
 import { createTestSessionScope } from "./session-scope-fixture";
 import { WorkflowTreeComponent } from "../src/workflow-tree-ui";
-import { parse as parseJavaScript } from "acorn";
 
 let workflowScope: SessionScope;
 beforeEach(() => {
@@ -83,80 +82,6 @@ afterEach(() => {
   clearSessionScopes();
   workflowJobRegistry.clear();
 });
-/** These mock-runner tests focus on workflow mechanics; model-choice rejection is covered by the worker protocol contract. */
-function withFixtureModelChoices(script: string): string {
-  const ast = parseJavaScript(script, {
-    sourceType: "module",
-    ecmaVersion: "latest",
-    allowReturnOutsideFunction: true,
-  }) as unknown as { body: Array<Record<string, any>> };
-  const insertions: Array<{ index: number; text: string }> = [];
-  const visit = (value: unknown): void => {
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
-    }
-    if (!value || typeof value !== "object") return;
-    const node = value as Record<string, any>;
-    if (
-      node.type === "CallExpression" &&
-      node.callee?.type === "Identifier" &&
-      node.callee.name === "agent"
-    ) {
-      const args = node.arguments as Array<Record<string, any>>;
-      if (args.length === 1) {
-        insertions.push({
-          index: args[0].end,
-          text: ", { inheritModel: true }",
-        });
-      } else if (args[1]?.type === "ObjectExpression") {
-        const hasChoice = args[1].properties.some(
-          (property: any) =>
-            property.key?.name === "model" ||
-            property.key?.name === "inheritModel",
-        );
-        if (!hasChoice)
-          insertions.push({
-            index: args[1].start + 1,
-            text: " inheritModel: true,",
-          });
-      }
-    }
-    for (const child of Object.values(node)) visit(child);
-  };
-  visit(ast.body);
-  let result = script;
-  for (const insertion of insertions.sort((a, b) => b.index - a.index)) {
-    result =
-      result.slice(0, insertion.index) +
-      insertion.text +
-      result.slice(insertion.index);
-  }
-  return result;
-}
-
-const runWorkflow = (
-  script: string,
-  options: Parameters<typeof runWorkflowRaw>[1],
-): ReturnType<typeof runWorkflowRaw> => {
-  const normalized = {
-    ...options,
-    ...(options.loadWorkflow
-      ? {
-          loadWorkflow: (name: string) => {
-            const child = options.loadWorkflow!(name);
-            return child === null ? null : withFixtureModelChoices(child);
-          },
-        }
-      : {}),
-  };
-  return runWorkflowRaw(withFixtureModelChoices(script), normalized);
-};
-
-const startWorkflowJob = (...args: Parameters<typeof startWorkflowJobRaw>) => {
-  const [name, script, ...rest] = args;
-  return startWorkflowJobRaw(name, withFixtureModelChoices(script), ...rest);
-};
 
 // ── Mock sub-agent runner ────────────────────────────────────────────
 function ok(output: string, outTokens = 0): SubagentResult {
@@ -1489,6 +1414,37 @@ describe("workflow() composition", () => {
 });
 
 describe("saved workflows", () => {
+  it("runs a saved legacy script without changing either agent call", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wf-saved-default-model-"));
+    try {
+      const script =
+        'export const meta = { name: "legacy", description: "d" };\n' +
+        'await agent("first"); return await agent("second", { label: "review" });';
+      saveWorkflowScript("legacy", script, dir);
+      const runAgent = vi.fn<WorkflowAgentRunner>(async ({ prompt }) =>
+        ok(prompt),
+      );
+      const loaded = loadWorkflowScript("legacy", dir);
+      expect(loaded).toBe(script);
+      if (loaded === null) throw new Error("Expected saved workflow.");
+      const result = await runWorkflow(loaded, { runAgent });
+      expect(result.result).toBe("second");
+      expect(runAgent).toHaveBeenCalledTimes(2);
+      expect(
+        runAgent.mock.calls.map(([{ model, inheritModel, label }]) => [
+          model,
+          inheritModel,
+          label,
+        ]),
+      ).toEqual([
+        [undefined, undefined, undefined],
+        [undefined, undefined, "review"],
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("saves, loads, and lists a workflow by name", () => {
     const dir = mkdtempSync(join(tmpdir(), "wf-saved-"));
     const script = `export const meta = { name: "greet", description: "say hi" };\nreturn "hi";`;
@@ -2999,7 +2955,7 @@ describe("registerWorkflowTool", () => {
     };
     registerWorkflowTool(pi as any, workflowScope);
     const wf = tools.find((t) => t.name === "workflow")!;
-    expect(wf.description).toContain("agent(prompt, options)");
+    expect(wf.description).toContain("agent(prompt, options?)");
     expect(wf.description).toContain("workflow(name, args?)");
     expect(wf.description).toContain("immutable parent working directory");
     expect(wf.promptSnippet).toContain("decomposable multi-agent work");
@@ -3015,11 +2971,13 @@ describe("registerWorkflowTool", () => {
     expect(guidance).toContain("plain JSON Schema");
     expect(guidance).toContain("null results");
     expect(guidance).toContain("final synthesis");
-    expect(wf.description).toContain(
-      "every agent() call must explicitly set model or inheritModel: true",
-    );
+    const useExplicitUserChoice =
+      "Set model for a model the user explicitly chose; otherwise you may omit both.";
+    expect(wf.description).toContain(useExplicitUserChoice);
+    expect(guidance).toContain(useExplicitUserChoice);
+    expect(wf.description).toContain("Model selection is optional");
     expect(wf.description).toContain("exact provider and model");
-    expect(guidance).toContain("Every agent() call must set exactly one");
+    expect(guidance).toContain("Omit both model and inheritModel");
     expect(guidance).toContain("exact workflow caller model");
     expect(wf.parameters).toBeDefined();
     expect(wf.parameters.properties).toBeDefined();

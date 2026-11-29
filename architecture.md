@@ -388,21 +388,28 @@ An empty projection is rejected.
 `subagent_isolated` supplies no branch context.
 Both tools inherit orchestration lineage from `resolveSpawnDepth` and reject depth beyond `SUBAGENTURA_MAX_ORCHESTRATION_DEPTH`, default three.
 
-Every new child launch requires exactly one model choice: an exact `model` ID or
-`inheritModel: true`. `resolveLaunchModel` in `src/launch-model.ts` performs the
-shared resolution for interactive, in-process, and workflow launches. A bare
-model ID is resolved only under the immediate caller's provider; a qualified ID
-is split at its first slash, preserving any further slashes in the model ID.
-Inheritance reuses the immediate caller's current provider/model pair and fails
-when that pair is unavailable. Missing, conflicting, invalid, and unknown choices
-are rejected; there is no implicit or machine-default fallback.
+`resolveLaunchModel` in `src/launch-model.ts` validates the optional model
+choice for interactive, in-process, and workflow launches. It returns
+`undefined` only when both fields are omitted. It rejects conflicting or
+invalid values and unknown explicit IDs. A bare `model` ID resolves only
+under the immediate caller's provider. A qualified ID is split at its first
+slash, preserving later slashes in the model ID. `inheritModel: true` selects
+the immediate caller's exact current provider/model pair and fails if there
+is no caller model.
 
-For in-process terminal results, the launch request is recorded as
-`requestedModel`. The `model` field is populated only when a successful
-assistant message supplies provider/model identity; if that evidence is absent,
-`model` remains absent and the actual model is unverified. A requested ID is not
-evidence of which model ran. Child sessions use Pi SDK's `ModelRuntime` directly,
-and helpers copy the parent's extension-added custom and native provider
+With no choice, the in-process runner selects the caller's current model when
+available and leaves selection to the Pi SDK otherwise. The process runner
+passes no model override and leaves selection to child Pi startup and
+configuration. A permitted workflow fallback without an explicit choice uses
+the in-process defaults.
+
+For in-process terminal results, `requestedModel` is the canonical ID from an
+explicit `model` or `inheritModel: true` choice; it is absent for defaults.
+The `model` field is populated only when a successful assistant message
+supplies the provider/model identity. If that evidence is absent, `model` is
+absent and the actual model is unverified. A requested ID is not evidence of
+which model ran. Child sessions use Pi SDK's `ModelRuntime` directly, and
+helpers copy the parent's extension-added custom and native provider
 registrations. Result details continue to expose the effective thinking level,
 including Pi capability clamping.
 
@@ -555,6 +562,13 @@ It installs an `EXIT` trap that runs `cli.mjs process-exit`, then executes:
 pi --session <child-session.jsonl> --name <name> [model/thinking flags]
    --append-system-prompt <system.md> @<prompt.md>
 ```
+
+The wrapper passes a model override only for an explicit launch choice;
+otherwise Pi startup selects the model.
+An explicit `model` or `inheritModel: true` also enables the startup pin check.
+The wrapper clears any inherited expected-model value before setting one for
+this child. Without a pin, model evidence reports observed assistant identity
+without comparing it to a request.
 
 Agent turn starts come from child Pi lifecycle hooks, not the shell wrapper.
 
@@ -1042,7 +1056,7 @@ Canonical displays render provider cost as `$`, estimates as `~$`, unavailable c
 
 Each runner attempt is accounted at most once, including returned errors, schema retries, thrown errors carrying usage, and bounded cancellation drains. Process cancellation uses the abort-responsive artifact wait; in-process cancellation aggregates the child session messages.
 
-Background jobs retain live samples by agent ID and aggregate only still-running agents that have reported a sample, so one parallel completion cannot erase another agent's sample. Terminal settlement clears live usage. In-process terminal records keep the launch choice in `requestedModel`; `model` reports assistant-message provider/model identity only when evidenced and is otherwise absent (unverified).
+Background jobs retain live samples by agent ID and aggregate only still-running agents that have reported a sample, so one parallel completion cannot erase another agent's sample. Terminal settlement clears live usage. In-process terminal records keep an explicit launch choice in `requestedModel`, which is absent for defaults. `model` reports assistant-message provider/model identity only when evidenced and is otherwise absent (unverified).
 
 ---
 
@@ -1346,7 +1360,7 @@ The restrictive exports map matters: shipping all source files in `package.json#
 - [ ] Output budget and `tokensSpent` remain completed output-token values, not USD.
 - [ ] Live usage is cumulative per agent and aggregates every still-running agent that has reported a live sample.
 - [ ] Cancellation/error usage reaches the terminal background snapshot before completion delivery.
-- [ ] In-process terminal records keep the launch choice in `requestedModel`; `model` is populated only from assistant/provider identity evidence, otherwise it is absent (unverified).
+- [ ] In-process terminal records keep an explicit launch choice in `requestedModel`, which is absent for defaults. `model` is populated only from assistant/provider identity evidence, otherwise it is absent (unverified).
 - [ ] Workflow-owned children never publish directly; the background workflow aggregate carries the result-tool reference.
 - [ ] Workflow state is never claimed to survive process restart.
 - [ ] Nested saved workflow execution reuses the same Worker and shared budgets.

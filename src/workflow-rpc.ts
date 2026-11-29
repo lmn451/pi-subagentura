@@ -1,14 +1,7 @@
 import type { ParsedWorkflowMeta } from "./workflow-script";
 import type { WorkflowAgentOpts } from "./workflow-core";
 
-export type WorkerAgentOpts = Omit<
-  WorkflowAgentOpts,
-  "model" | "inheritModel"
-> &
-  (
-    | { model: string; inheritModel?: never }
-    | { model?: never; inheritModel: true }
-  );
+export type WorkerAgentOpts = WorkflowAgentOpts;
 
 export type WorkerRpcRequest =
   | {

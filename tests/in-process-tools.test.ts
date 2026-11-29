@@ -486,18 +486,16 @@ describe("peer session scope isolation", () => {
 
 describe("model selection guidance", () => {
   it.each(["subagent_with_context", "subagent_isolated"])(
-    "%s describes and validates the required model choice",
+    "%s describes defaults and validates supplied model choices",
     (name) => {
       const tool = getToolDef(setupExtension(), name);
       const { model, inheritModel } = tool.parameters.properties;
-      expect(tool.description).toContain("Choose exactly one");
+      expect(tool.description).toContain("you may omit both options");
       expect(tool.description).toContain("only the calling provider");
-      expect(model.description).toContain("Choose exactly one");
-      expect(inheritModel.description).toContain(
-        "Never uses a machine default",
-      );
+      expect(model.description).toContain("explicit model choice");
+      expect(inheritModel.description).toContain("pins the calling session");
       for (const [choice, valid] of [
-        [{}, false],
+        [{}, true],
         [{ inheritModel: true }, true],
         [{ inheritModel: false }, false],
         [{ model: "provider/id" }, true],

@@ -139,8 +139,8 @@ describe("BaseParams", () => {
 
   /* ---------- optional `model` ---------- */
 
-  it("rejects missing model choice", () => {
-    expect(check(BaseParams)({ task: "t" })).toBe(false);
+  it("accepts an omitted model choice", () => {
+    expect(check(BaseParams)({ task: "t" })).toBe(true);
   });
 
   it("accepts model as string", () => {
@@ -525,8 +525,8 @@ describe("InteractiveParams", () => {
 
   /* ---------- optional `model` ---------- */
 
-  it("rejects missing model choice", () => {
-    expect(check(InteractiveParams)({ task: "t" })).toBe(false);
+  it("accepts an omitted model choice", () => {
+    expect(check(InteractiveParams)({ task: "t" })).toBe(true);
   });
 
   it("accepts model as string", () => {

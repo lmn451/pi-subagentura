@@ -111,10 +111,10 @@ it.each([
 );
 
 it.each([BaseParams, InteractiveParams])(
-  "requires an exclusive launch model choice in Pi",
+  "allows omission but rejects conflicting or invalid model choices in Pi",
   (schema) => {
+    expect(validate(schema, { task: "review" })).toEqual({ task: "review" });
     for (const choice of [
-      {},
       { inheritModel: false },
       { model: "" },
       { model: "test/model", inheritModel: true },

@@ -271,19 +271,34 @@ describe("subagent_interactive tool lifecycle", () => {
     );
   });
 
-  it("describes provider-aware model selection", () => {
+  it("describes optional provider-aware model selection", () => {
     const tool = getInteractiveToolDef(api);
     const { model, inheritModel } = tool.parameters.properties;
-    expect(tool.description).toMatch(/exactly one/i);
-    expect(model.description).toContain("Choose exactly one");
-    expect(inheritModel.description).toContain("Never uses a machine default");
+    expect(tool.description).toMatch(/omit both/i);
+    expect(model.description).toMatch(/explicit model choice/i);
+    expect(inheritModel.description).toMatch(/calling session/i);
+  });
+
+  it("launches without a model request when both options are omitted", async () => {
+    const tool = getInteractiveToolDef(api);
+    const result = await tool.execute(
+      "default-model",
+      { task: "use the child Pi default" },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    expect(result.details.status).toBe("started");
+    expect(mockLaunchInteractiveSubagent.mock.calls[0]?.[0]).not.toHaveProperty(
+      "model",
+    );
+    expect(result.details).not.toHaveProperty("requestedModel");
   });
 
   it("rejects invalid or unresolved models before calling the launcher", async () => {
     const tool = getInteractiveToolDef(api);
     const ctx = { ...mockCtx(), modelRegistry: { find: () => undefined } };
     for (const choice of [
-      {},
       { model: "" },
       { inheritModel: false },
       { model: "fixture/parent-model", inheritModel: true },
