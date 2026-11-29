@@ -52,12 +52,17 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-async function setup(mode: "plain" | "optional" | "forced", split = true) {
+async function setup(
+  mode: "plain" | "optional" | "forced",
+  split = true,
+  recursive = false,
+) {
   vi.stubEnv("PI_ORCHESTRATOR_ROUTER", mode === "optional" ? "jev" : undefined);
   const modelRegistry = nativeClassifierRegistry();
   const flags = [
     "orchestratorv2",
     ...(split ? ["split"] : []),
+    ...(recursive ? ["recursive-split"] : []),
     ...(mode === "forced" ? ["force-jev"] : []),
   ];
   const pi = {
@@ -179,7 +184,7 @@ describe("composed native split and privacy guidance", () => {
   it.each(["plain", "optional", "forced"] as const)(
     "keeps whole-first policy consistent for %s",
     async (mode) => {
-      const { prompt, tool } = await setup(mode);
+      const { prompt, tool } = await setup(mode, true, true);
       expect(prompt).toContain(
         "Without an applicable native routing advisor, decompose broad requests",
       );
@@ -189,9 +194,9 @@ describe("composed native split and privacy guidance", () => {
       expect(prompt).toContain("Only on `split_needed`");
       expect(prompt).toContain("even with zero eligible children");
       expect(prompt).toContain("a single handoff, not a split");
-      expect(prompt).toContain("Never split a part again");
+      expect(prompt).toContain("Repeat this assessment at every level");
       expect(prompt).toContain(
-        "On `no_match`, including `low_confidence` or `ambiguous`, apply the base owner-selection policy to the assessed whole request or part. When that policy calls for creation, create exactly one child for that scope without splitting.",
+        "Only a confident match or new-child recommendation confirms readiness for one owner.",
       );
       expect(prompt).toContain(
         "Do not guess a split or handoff from an error or unavailable result.",
@@ -225,7 +230,7 @@ describe("registered split advisor with a stub classifier", () => {
   it.each(["optional", "forced"] as const)(
     "assesses a complete empty registry in %s mode",
     async (mode) => {
-      const scenario = await setup(mode);
+      const scenario = await setup(mode, true, true);
       const { modelRegistry, call } = scenario;
       modelRegistry.classify
         .mockResolvedValueOnce(
@@ -242,12 +247,15 @@ describe("registered split advisor with a stub classifier", () => {
       expectSafePayload(scenario, 0, whole);
       expect(
         (await call(advisor, { routingDescription: apiWork, part: true }))
-          .details.decision,
-      ).toEqual({
-        kind: "no_match",
-        reason: "new_child_recommended",
+          .details,
+      ).toMatchObject({
+        readyForOneOwner: true,
+        decision: { kind: "no_match", reason: "new_child_recommended" },
       });
-      expect(modelRegistry.classify).toHaveBeenCalledOnce();
+      expect(modelRegistry.classify).toHaveBeenCalledTimes(2);
+      modelRegistry.classify.mockResolvedValueOnce(
+        classifierResult("none", { split: 0.05, none: 0.95 }),
+      );
       expect(
         (await call(advisor, { routingDescription: whole })).details.decision,
       ).toMatchObject({
@@ -259,6 +267,62 @@ describe("registered split advisor with a stub classifier", () => {
       expect(launch).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["optional", "forced"] as const)(
+    "keeps single-level split behavior in %s mode",
+    async (mode) => {
+      const s = await setup(mode);
+      expect(s.prompt).toContain("Never split a part again");
+      const part = { routingDescription: apiWork, part: true };
+      expect((await s.call(advisor, part)).details).toEqual({
+        status: "advice",
+        decision: { kind: "no_match", reason: "new_child_recommended" },
+      });
+      expect(s.modelRegistry.classify).not.toHaveBeenCalled();
+      addOwner(s, apiId, "Own API compatibility");
+      s.modelRegistry.classify.mockResolvedValue(
+        classifierResult("candidate_0", { candidate_0: 0.99, none: 0.01 }),
+      );
+      expect((await s.call(advisor, part)).details.decision.kind).toBe("match");
+      expect(choices(s.modelRegistry)).toEqual(["candidate_0", "none"]);
+      s.modelRegistry.classify.mockResolvedValue(
+        classifierResult("candidate_0", {
+          candidate_0: 0.99,
+          split: 0,
+          none: 0.01,
+        }),
+      );
+      for (let i = 0; i < 33; i++) {
+        const result = await s.call(advisor, { routingDescription: whole });
+        expect(result.details.decision.kind).toBe("match");
+        expect(result.details).not.toHaveProperty("readyForOneOwner");
+      }
+      expect(s.modelRegistry.classify).toHaveBeenCalledTimes(34);
+    },
+  );
+
+  it("does not ask to split when only the owner is uncertain", async () => {
+    const s = await setup("forced", true, true);
+    addOwner(s, apiId, "Review API contracts");
+    addOwner(s, releaseId, "Review compatibility of this API");
+    s.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("candidate_0", {
+        candidate_0: 0.5,
+        candidate_1: 0.49,
+        split: 0.005,
+        none: 0.005,
+      }),
+    );
+    const result = await s.call(advisor, {
+      routingDescription: apiWork,
+      part: true,
+    });
+    expect(result.details.decision.kind).toBe("no_match");
+    expect(result.details).not.toHaveProperty("readyForOneOwner");
+    expect(result.content[0].text).not.toContain("whether to split");
+    expect(send).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
+  });
 
   it("abstains on weak split evidence with one eligible child", async () => {
     const scenario = await setup("forced");
@@ -288,17 +352,18 @@ describe("registered split advisor with a stub classifier", () => {
   it.each(["optional", "forced"] as const)(
     "advises on parts and separately sends two authorized handoffs in %s mode",
     async (mode) => {
-      const scenario = await setup(mode);
+      const scenario = await setup(mode, true, true);
       const { modelRegistry, call } = scenario;
       addOwner(scenario, apiId, "Own API compatibility review");
       addOwner(scenario, releaseId, "Own release packaging verification");
       modelRegistry.classify.mockImplementation(async (_model, context) => {
         const offered = Object.keys(context.questions.route.criteria);
-        const choice = offered.includes("split")
-          ? "split"
-          : context.state.task === apiWork
-            ? "candidate_0"
-            : "candidate_1";
+        const choice =
+          context.state.task === whole
+            ? "split"
+            : context.state.task === apiWork
+              ? "candidate_0"
+              : "candidate_1";
         return classifierResult(
           choice,
           Object.fromEntries(
@@ -340,6 +405,7 @@ describe("registered split advisor with a stub classifier", () => {
         expect(choices(modelRegistry, index)).toEqual([
           "candidate_0",
           "candidate_1",
+          "split",
           "none",
         ]);
         expect(expectSafePayload(scenario, index, description)).not.toContain(
@@ -363,12 +429,50 @@ describe("registered split advisor with a stub classifier", () => {
     },
   );
 
-  it("rejects a classifier trying to split a part again", async () => {
-    const scenario = await setup("forced");
+  it("stops recursive assessments at the request budget", async () => {
+    const s = await setup("forced", true, true);
+    s.modelRegistry.classify.mockResolvedValue(
+      classifierResult("split", { split: 0.95, none: 0.05 }),
+    );
+    for (let i = 0; i < 32; i++)
+      expect(
+        (
+          await s.call(advisor, {
+            routingDescription: `Review area ${i}`,
+            part: i > 0,
+          })
+        ).details.decision.kind,
+      ).toBe("split_needed");
+    expect(
+      (await s.call(advisor, { routingDescription: apiWork, part: true }))
+        .details.decision,
+    ).toEqual({ kind: "error", reason: "planning_limit" });
+    expect(s.modelRegistry.classify).toHaveBeenCalledTimes(32);
+    s.branch.push({
+      type: "message",
+      id: "next-request",
+      message: { role: "user", content: "New review" },
+    });
+    expect(
+      (await s.call(advisor, { routingDescription: whole })).details.decision
+        .kind,
+    ).toBe("split_needed");
+    expect(s.modelRegistry.classify).toHaveBeenCalledTimes(33);
+  });
+
+  it("recursively assesses a part before recommending a leaf handoff", async () => {
+    const scenario = await setup("forced", true, true);
     addOwner(scenario, apiId, "Own API compatibility review");
     scenario.modelRegistry.classify.mockResolvedValueOnce(
       classifierResult("split", { candidate_0: 0.02, split: 0.95, none: 0.03 }),
     );
+    scenario.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("split", { candidate_0: 0.02, split: 0.95, none: 0.03 }),
+    );
+    expect(
+      (await scenario.call(advisor, { routingDescription: whole })).details
+        .decision.kind,
+    ).toBe("split_needed");
     expect(
       (
         await scenario.call(advisor, {
@@ -376,11 +480,27 @@ describe("registered split advisor with a stub classifier", () => {
           part: true,
         })
       ).details.decision,
-    ).toEqual({
-      kind: "error",
-      reason: "invalid_response",
+    ).toMatchObject({ kind: "split_needed" });
+    scenario.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("candidate_0", {
+        candidate_0: 0.98,
+        split: 0.01,
+        none: 0.01,
+      }),
+    );
+    expect(
+      (
+        await scenario.call(advisor, {
+          part: true,
+          routingDescription: "Inspect one API signature",
+        })
+      ).details,
+    ).toMatchObject({
+      readyForOneOwner: true,
+      decision: { kind: "match", childId: apiId },
     });
-    expect(choices(scenario.modelRegistry)).toEqual(["candidate_0", "none"]);
+    expect(send).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
   });
 
   it.each(["optional", "forced"] as const)(
@@ -437,43 +557,47 @@ describe("registered split advisor with a stub classifier", () => {
     expect(scenario.modelRegistry.classify).not.toHaveBeenCalled();
   });
 
-  it("reserves one of llama.cpp's 62 labels for whole split assessment only", async () => {
-    const scenario = await setup("forced");
-    scenario.modelRegistry.model.api = "llama-cpp-classify";
-    const { modelRegistry, call } = scenario;
-    modelRegistry.classify.mockImplementation(async (_model, context) => {
-      const offered = Object.keys(context.questions.route.criteria);
-      return classifierResult(
-        "none",
-        Object.fromEntries(
-          offered.map((option) => [option, option === "none" ? 1 : 0]),
-        ),
-      );
-    });
-    for (let index = 0; index < 60; index++) {
-      addOwner(
-        scenario,
-        (index + 1).toString(16).padStart(16, "0"),
-        `Own area ${index}`,
-      );
-    }
-    expect(
-      (await call(advisor, { routingDescription: whole })).details.decision,
-    ).toMatchObject({ reason: "new_child_recommended" });
-    expect(choices(modelRegistry)).toHaveLength(62);
-    expect(choices(modelRegistry).slice(-2)).toEqual(["split", "none"]);
-    addOwner(scenario, releaseId, "Own release packaging verification");
-    expect(
-      (await call(advisor, { routingDescription: whole })).details.decision,
-    ).toMatchObject({ reason: "payload_too_large" });
-    expect(modelRegistry.classify).toHaveBeenCalledOnce();
-    expect(
-      (await call(advisor, { routingDescription: apiWork, part: true })).details
-        .decision,
-    ).toMatchObject({ reason: "new_child_recommended" });
-    expect(choices(modelRegistry, 1)).toHaveLength(62);
-    expect(choices(modelRegistry, 1)).not.toContain("split");
-  });
+  it.each([false, true])(
+    "reserves a llama.cpp part label only with recursive split (%s)",
+    async (recursive) => {
+      const scenario = await setup("forced", true, recursive);
+      scenario.modelRegistry.model.api = "llama-cpp-classify";
+      const { modelRegistry, call } = scenario;
+      modelRegistry.classify.mockImplementation(async (_model, context) => {
+        const offered = Object.keys(context.questions.route.criteria);
+        return classifierResult(
+          "none",
+          Object.fromEntries(
+            offered.map((option) => [option, option === "none" ? 1 : 0]),
+          ),
+        );
+      });
+      for (let index = 0; index < 60; index++) {
+        addOwner(
+          scenario,
+          (index + 1).toString(16).padStart(16, "0"),
+          `Own area ${index}`,
+        );
+      }
+      expect(
+        (await call(advisor, { routingDescription: whole })).details.decision,
+      ).toMatchObject({ reason: "new_child_recommended" });
+      expect(choices(modelRegistry)).toHaveLength(62);
+      expect(choices(modelRegistry).slice(-2)).toEqual(["split", "none"]);
+      addOwner(scenario, releaseId, "Own release packaging verification");
+      expect(
+        (await call(advisor, { routingDescription: whole })).details.decision,
+      ).toMatchObject({ reason: "payload_too_large" });
+      expect(modelRegistry.classify).toHaveBeenCalledOnce();
+      expect(
+        (await call(advisor, { routingDescription: apiWork, part: true }))
+          .details.decision,
+      ).toMatchObject({
+        reason: recursive ? "payload_too_large" : "new_child_recommended",
+      });
+      expect(modelRegistry.classify).toHaveBeenCalledTimes(recursive ? 1 : 2);
+    },
+  );
 });
 it.each(["optional", "forced"] as const)(
   "asks about a narrow split decision with no children in %s mode",

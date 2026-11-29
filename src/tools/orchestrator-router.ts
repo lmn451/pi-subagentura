@@ -32,7 +32,8 @@ import type {
   RoutingNoMatchReason,
 } from "../routing-engine";
 import { isValidRoutingEvidence } from "../routing-engine";
-import { isOrchestratorSplitEnabled } from "../settings";
+import { readOrchestratorSplitMode } from "../settings";
+import { assertNever } from "../artifact";
 
 /** Maximum task size handed to the provider adapter. */
 export const MAX_ORCHESTRATOR_ROUTE_TASK_BYTES = 16 * 1024;
@@ -92,6 +93,7 @@ const ROUTING_ERROR_REASONS: ReadonlySet<string> = new Set([
   "invalid_config",
   "invalid_input",
   "payload_too_large",
+  "planning_limit",
   "timeout",
   "unavailable",
   "invalid_response",
@@ -198,6 +200,10 @@ export function registerOrchestratorRouterTool(
   return true;
 }
 
+const splitBudgets = new WeakMap<
+  SessionScope,
+  { owner: ReturnType<typeof sessionOwner>; requestId?: string; calls: number }
+>();
 async function resolveOrchestratorRoute(params: {
   pi: ExtensionAPI;
   toolToken: SessionToolToken | undefined;
@@ -206,10 +212,7 @@ async function resolveOrchestratorRoute(params: {
   ctx: unknown;
   forceJev: boolean;
   createEngine?: () => RoutingEngine | undefined;
-}): Promise<{
-  content: [{ type: "text"; text: string }];
-  details: { status: "advice"; decision: RoutingDecision };
-}> {
+}): Promise<RoutingAdviceResult> {
   let decision: RoutingDecision;
   if (
     !isOrchestratorV2Enabled(params.pi) ||
@@ -227,7 +230,9 @@ async function resolveOrchestratorRoute(params: {
     return routingAdviceResult({ kind: "cancelled" });
   }
 
-  const split = isOrchestratorSplitEnabled(params.pi);
+  const splitMode = readOrchestratorSplitMode(params.pi);
+  const split = splitMode !== "off";
+  const recursiveSplit = splitMode === "recursive";
   const description = readRoutingDescription(
     params.params,
     !params.forceJev && !split,
@@ -307,7 +312,7 @@ async function resolveOrchestratorRoute(params: {
   ) {
     return routingAdviceResult(errorDecision("incomplete_registry"));
   }
-  const assessSplit = split && params.params.part !== true;
+  const assessSplit = split && (recursiveSplit || params.params.part !== true);
   if (initialCandidates.length === 0 && !assessSplit) {
     return routingAdviceResult({
       kind: "no_match",
@@ -323,6 +328,7 @@ async function resolveOrchestratorRoute(params: {
   }));
   const input = {
     ...(assessSplit ? { assessSplit } : {}),
+    ...(recursiveSplit ? { recursiveSplit } : {}),
     task: description,
     candidates: snapshots.map(({ candidate }) => candidate),
   };
@@ -331,6 +337,20 @@ async function resolveOrchestratorRoute(params: {
   try {
     const engine = params.createEngine?.();
     if (!engine) return routingAdviceResult(errorDecision("unavailable"));
+    if (recursiveSplit) {
+      let budget = splitBudgets.get(scope);
+      if (
+        !budget ||
+        budget.owner.generation !== owner.generation ||
+        budget.requestId !== requestIdentity?.id
+      ) {
+        budget = { owner, requestId: requestIdentity?.id, calls: 0 };
+        splitBudgets.set(scope, budget);
+      }
+      if (budget.calls >= 32)
+        return routingAdviceResult(errorDecision("planning_limit"));
+      budget.calls++;
+    }
     engineDecision = await engine.decide(input, params.signal);
   } catch {
     if (params.signal?.aborted) {
@@ -426,7 +446,7 @@ async function resolveOrchestratorRoute(params: {
     return routingAdviceResult(errorDecision("incomplete_registry"));
   }
 
-  return routingAdviceResult(decision);
+  return routingAdviceResult(decision, recursiveSplit);
 }
 
 function routingAuthoritySnapshot(
@@ -857,26 +877,69 @@ function errorDecision(reason: RoutingErrorReason): RoutingDecision {
   return { kind: "error", reason };
 }
 
-function routingAdviceResult(decision: RoutingDecision): {
+type ReadyDecision =
+  | Extract<RoutingDecision, { kind: "match" }>
+  | (Extract<RoutingDecision, { kind: "no_match" }> & {
+      reason: "new_child_recommended";
+    });
+type AdviceDetails = { status: "advice" } & (
+  | { decision: ReadyDecision; readyForOneOwner: true }
+  | { decision: RoutingDecision; readyForOneOwner?: never }
+);
+interface RoutingAdviceResult {
   content: [{ type: "text"; text: string }];
-  details: { status: "advice"; decision: RoutingDecision };
-} {
-  const text =
-    decision.kind === "split_uncertain"
-      ? "Ask the user whether to split the request. Do not split, send, or create a child until the user answers."
-      : decision.kind === "split_needed"
-        ? "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. If no safe description is sufficient, abstain for that part. Send only the authorized part to its owner, not the combined request."
-        : decision.kind === "match"
-          ? `Routing advisor selected existing child ${decision.childId}.`
-          : decision.kind === "no_match"
-            ? decision.reason === "new_child_recommended"
-              ? "Routing advisor recommends creating a new child for this task; this is advice only."
-              : `Routing advisor abstained (${decision.reason}).`
-            : decision.kind === "cancelled"
-              ? "Routing advisor cancelled this routing request."
-              : `Routing advisor could not decide (${decision.reason}).`;
+  details: AdviceDetails;
+}
+function isReadyDecision(decision: RoutingDecision): decision is ReadyDecision {
+  return (
+    decision.kind === "match" ||
+    (decision.kind === "no_match" &&
+      decision.reason === "new_child_recommended")
+  );
+}
+function adviceText(
+  decision: RoutingDecision,
+  recursiveSplit: boolean,
+): string {
+  switch (decision.kind) {
+    case "split_uncertain":
+      return "Ask the user whether to split the request. Do not split, send, or create a child until the user answers.";
+    case "split_needed":
+      return recursiveSplit
+        ? "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. Do not dispatch intermediate tasks."
+        : "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. If no safe description is sufficient, abstain for that part. Send only the authorized part to its owner, not the combined request.";
+    case "match":
+      return `Routing advisor selected existing child ${decision.childId}.`;
+    case "no_match":
+      if (recursiveSplit && decision.reason !== "new_child_recommended") {
+        return "No owner selected. Check confirmed responsibilities. If the owner choice remains unclear, clarify who should own this task; do not dispatch unresolved work.";
+      }
+      return decision.reason === "new_child_recommended"
+        ? "Routing advisor recommends creating a new child for this task; this is advice only."
+        : `Routing advisor abstained (${decision.reason}).`;
+    case "cancelled":
+      return "Routing advisor cancelled this routing request.";
+    case "error":
+      return `Routing advisor could not decide (${decision.reason}).`;
+    default:
+      return assertNever(decision);
+  }
+}
+function routingAdviceResult(
+  decision: RoutingDecision,
+  recursiveSplit = false,
+): RoutingAdviceResult {
+  const details: AdviceDetails =
+    recursiveSplit && isReadyDecision(decision)
+      ? { status: "advice", decision, readyForOneOwner: true }
+      : { status: "advice", decision };
   return {
-    content: [{ type: "text", text: `${text}\n${JSON.stringify(decision)}` }],
-    details: { status: "advice", decision },
+    content: [
+      {
+        type: "text",
+        text: `${adviceText(decision, recursiveSplit)}\n${JSON.stringify(decision)}`,
+      },
+    ],
+    details,
   };
 }
