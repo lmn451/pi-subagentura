@@ -280,9 +280,19 @@ describe("subagent_interactive tool lifecycle", () => {
     ];
 
     for (const rule of rules) {
-      expect(tool.description).toContain(rule);
       expect(modelDescription).toContain(rule);
     }
+
+    expect(tool.description).toContain(
+      "Before each spawn, check the conversation",
+    );
+    expect(tool.description).toContain("pass it in the model field");
+    expect(tool.description).toContain(
+      "verify the effective provider and model from launch or runtime metadata",
+    );
+    expect(tool.description).toContain("report the launch as unverified");
+    expect(tool.description).toContain("stop the mismatched work");
+    expect(tool.description).toContain("Do not silently substitute");
   });
 
   afterEach(() => {
