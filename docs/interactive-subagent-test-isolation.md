@@ -43,6 +43,11 @@ reset the module cache when changing that destination. Remove the temporary
 directory in teardown. The test process does not modify existing runtime logs
 or the launching process's environment.
 
+The standard Vitest config gives each test file its own `PI_CODING_AGENT_DIR`
+before the file imports Pi or reads extension settings. Each file removes its
+directory in `afterAll`. Vitest's global teardown also removes the private run
+directory, including directories for skipped files whose hooks did not run.
+
 ## Creating a child-mode Pi fixture
 
 `tests/helpers/pi-session-harness.ts` exports `createPiSessionHarness`. It
