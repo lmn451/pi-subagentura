@@ -41,6 +41,13 @@ export const MAX_ORCHESTRATOR_ROUTE_TASK_BYTES = 16 * 1024;
 const MAX_ORCHESTRATOR_ROUTE_TASK_CHARS = 16 * 1024;
 
 const ResolveOrchestratorRouteParams = Type.Object({
+  scopeCheckChildId: Type.Optional(
+    Type.String({
+      pattern: "^(?:[a-f0-9]{8}|[a-f0-9]{16})$",
+      description:
+        "Optional separate scope check for a selected child, not owner selection. Supply only this ID and a minimal safe routingDescription. Does not authorize or send work.",
+    }),
+  ),
   part: Type.Optional(
     Type.Boolean({
       description: "Set true only for one independent part after split_needed.",
@@ -65,6 +72,7 @@ const ResolveOrchestratorRouteParams = Type.Object({
 });
 
 interface RouteInput {
+  scopeCheckChildId?: string;
   routingDescription?: string;
   task?: string;
   part?: boolean;
@@ -77,6 +85,15 @@ function readRoutingDescription(
   if (!input || (input.part !== undefined && typeof input.part !== "boolean")) {
     return undefined;
   }
+  if (
+    input.scopeCheckChildId !== undefined &&
+    (typeof input.scopeCheckChildId !== "string" ||
+      !/^(?:[a-f0-9]{8}|[a-f0-9]{16})$/.test(input.scopeCheckChildId) ||
+      Object.keys(input).some(
+        (key) => key !== "scopeCheckChildId" && key !== "routingDescription",
+      ))
+  )
+    return undefined;
   if (input.task === undefined) return input.routingDescription;
   if (
     !legacyAllowed ||
@@ -194,7 +211,11 @@ export function registerOrchestratorRouterTool(
           ? createNativeEngine
           : (options.createEngine ?? createNativeEngine),
       });
-      return { ...result, ...(usage ? { usage } : {}) };
+      const advice =
+        params?.scopeCheckChildId === undefined
+          ? result
+          : scopeAdviceResult(result.details.decision);
+      return { ...advice, ...(usage ? { usage } : {}) };
     },
   });
   return true;
@@ -232,7 +253,8 @@ async function resolveOrchestratorRoute(params: {
 
   const splitMode = readOrchestratorSplitMode(params.pi);
   const split = splitMode !== "off";
-  const recursiveSplit = splitMode === "recursive";
+  const recursiveSplit =
+    splitMode === "recursive" && params.params.scopeCheckChildId === undefined;
   const description = readRoutingDescription(
     params.params,
     !params.forceJev && !split,
@@ -250,12 +272,13 @@ async function resolveOrchestratorRoute(params: {
   const owner = sessionOwner(scope);
   const sessionId = sessionIdForScope(scope);
   const requestIdentity = latestUserRequestIdentity(params.ctx);
+  const target = params.params.scopeCheckChildId;
   const authorityEntries = parentBranchEntries(params.ctx);
   let initialAuthority: ReturnType<typeof routingAuthoritySnapshot>;
   let initialAuthorityUnchanged: boolean;
   let initialView: OrchestratorAgentRegistryView;
   try {
-    initialAuthority = routingAuthoritySnapshot(cwd, authorityEntries);
+    initialAuthority = routingAuthoritySnapshot(cwd, authorityEntries, target);
     initialView = await loadOrchestratorAgentRegistryView(
       cwd,
       scope.interactiveStates,
@@ -266,7 +289,8 @@ async function resolveOrchestratorRoute(params: {
     );
     initialAuthorityUnchanged =
       initialAuthority.digest ===
-      routingAuthoritySnapshot(cwd, parentBranchEntries(params.ctx)).digest;
+      routingAuthoritySnapshot(cwd, parentBranchEntries(params.ctx), target)
+        .digest;
   } catch {
     if (params.signal?.aborted) {
       return routingAdviceResult({ kind: "cancelled" });
@@ -299,9 +323,15 @@ async function resolveOrchestratorRoute(params: {
     return routingAdviceResult(errorDecision("state_changed"));
   }
   const trustedIds = initialAuthority.childIds;
+  const targetIsUncertain =
+    target !== undefined &&
+    hasUncertainRoutingOwner(initialView, [target], scope, owner, sessionId);
   if (
-    registryIncomplete(initialView, trustedIds, scope, owner, sessionId) ||
-    (initialCandidates.length === 0 &&
+    (target === undefined &&
+      registryIncomplete(initialView, trustedIds, scope, owner, sessionId)) ||
+    targetIsUncertain ||
+    (target === undefined &&
+      initialCandidates.length === 0 &&
       hasUncertainRoutingOwner(
         initialView,
         trustedIds,
@@ -312,7 +342,18 @@ async function resolveOrchestratorRoute(params: {
   ) {
     return routingAdviceResult(errorDecision("incomplete_registry"));
   }
-  const assessSplit = split && (recursiveSplit || params.params.part !== true);
+  const offered =
+    target === undefined
+      ? initialCandidates
+      : initialCandidates.filter(
+          ({ candidate }) => candidate.childId === target,
+        );
+  if (target !== undefined && !offered.length)
+    return routingAdviceResult(errorDecision("unavailable"));
+  const assessSplit =
+    target === undefined &&
+    split &&
+    (recursiveSplit || params.params.part !== true);
   if (initialCandidates.length === 0 && !assessSplit) {
     return routingAdviceResult({
       kind: "no_match",
@@ -326,11 +367,34 @@ async function resolveOrchestratorRoute(params: {
     runtime: entry.runtime,
     view: entry.view,
   }));
+  const siblingIds =
+    target === undefined
+      ? []
+      : initialCandidates
+          .map(({ candidate }) => candidate.childId)
+          .filter((childId) => childId !== target)
+          .sort(
+            (left, right) =>
+              right.length - left.length || left.localeCompare(right),
+          );
+  const redactSiblingIds = (value: string) =>
+    siblingIds.reduce(
+      (text, childId) => text.split(childId).join("[sibling]"),
+      value,
+    );
   const input = {
     ...(assessSplit ? { assessSplit } : {}),
     ...(recursiveSplit ? { recursiveSplit } : {}),
-    task: description,
-    candidates: snapshots.map(({ candidate }) => candidate),
+    task: target === undefined ? description : redactSiblingIds(description),
+    candidates: offered.map(({ candidate }) =>
+      target === undefined
+        ? candidate
+        : {
+            childId: candidate.childId,
+            description: redactSiblingIds(candidate.description),
+            status: candidate.status,
+          },
+    ),
   };
 
   let engineDecision: unknown;
@@ -374,7 +438,7 @@ async function resolveOrchestratorRoute(params: {
     return routingAdviceResult({ kind: "cancelled" });
   }
 
-  decision = sanitizeDecision(engineDecision, snapshots, assessSplit);
+  decision = sanitizeDecision(engineDecision, offered, assessSplit);
   if (decision.kind === "cancelled") {
     return routingAdviceResult(decision);
   }
@@ -388,7 +452,7 @@ async function resolveOrchestratorRoute(params: {
     const currentAuthorityEntries = parentBranchEntries(params.ctx);
     if (
       initialAuthority.digest !==
-      routingAuthoritySnapshot(cwd, currentAuthorityEntries).digest
+      routingAuthoritySnapshot(cwd, currentAuthorityEntries, target).digest
     ) {
       return routingAdviceResult(errorDecision("state_changed"));
     }
@@ -403,7 +467,8 @@ async function resolveOrchestratorRoute(params: {
     // Liveness probes yield; recheck the same authority after the projection.
     authorityUnchanged =
       initialAuthority.digest ===
-      routingAuthoritySnapshot(cwd, parentBranchEntries(params.ctx)).digest;
+      routingAuthoritySnapshot(cwd, parentBranchEntries(params.ctx), target)
+        .digest;
   } catch {
     if (params.signal?.aborted) {
       return routingAdviceResult({ kind: "cancelled" });
@@ -428,19 +493,38 @@ async function resolveOrchestratorRoute(params: {
   if (
     !authorityUnchanged ||
     !snapshotsMatchCurrentView(
-      snapshots,
+      target === undefined
+        ? snapshots
+        : snapshots.filter(({ candidate }) => candidate.childId === target),
       currentView,
       trustedIds,
       scope,
       owner,
       sessionId,
+      target !== undefined,
     )
   ) {
     return routingAdviceResult(errorDecision("state_changed"));
   }
+  // Recheck live in-memory status after sibling probes yield.
+  if (target !== undefined) {
+    const targetState = scope.interactiveStates.get(target);
+    const targetSnapshot = snapshots.find(
+      ({ candidate }) => candidate.childId === target,
+    );
+    if (
+      !targetState ||
+      targetState !== targetSnapshot?.state ||
+      (targetState.status !== "running" && targetState.status !== "idle") ||
+      !isStandaloneRoutingRuntime(targetState, owner, sessionId)
+    ) {
+      return routingAdviceResult(errorDecision("state_changed"));
+    }
+  }
   if (
     decision.kind === "no_match" &&
     decision.reason === "new_child_recommended" &&
+    target === undefined &&
     hasUncertainRoutingOwner(currentView, trustedIds, scope, owner, sessionId)
   ) {
     return routingAdviceResult(errorDecision("incomplete_registry"));
@@ -449,14 +533,37 @@ async function resolveOrchestratorRoute(params: {
   return routingAdviceResult(decision, recursiveSplit);
 }
 
+/** Scope checks never return a route, a creation recommendation, or dispatch authority. */
+function scopeAdviceResult(decision: RoutingDecision) {
+  const outcome =
+    decision.kind === "match"
+      ? { kind: "fit" }
+      : decision.kind === "no_match"
+        ? {
+            kind:
+              decision.reason === "new_child_recommended" && decision.evidence
+                ? "mismatch"
+                : "uncertain",
+          }
+        : decision.kind === "cancelled" || decision.kind === "error"
+          ? decision
+          : errorDecision("invalid_response");
+  const text = `Handoff scope check: ${JSON.stringify(outcome)}. Advice only; no authorization or dispatch.`;
+  return {
+    content: [{ type: "text" as const, text }],
+    details: { status: "scope_advice" as const, decision: outcome },
+  };
+}
+
 function routingAuthoritySnapshot(
   cwd: string,
   authorityEntries: readonly unknown[],
+  target?: string,
 ): { digest: string; childIds: string[] } {
   const records = listOrchestratorRoutingAuthorityEntries(
     cwd,
     authorityEntries,
-  );
+  ).filter((record) => target === undefined || record.childId === target);
   records.sort((left, right) => left.childId.localeCompare(right.childId));
   return {
     digest: JSON.stringify(records),
@@ -650,11 +757,22 @@ function snapshotsMatchCurrentView(
   scope: SessionScope,
   owner: ReturnType<typeof sessionOwner>,
   sessionId: string | undefined,
+  selectedChildScope: boolean,
 ): boolean {
-  if (registryIncomplete(currentView, trustedIds, scope, owner, sessionId)) {
+  if (
+    !selectedChildScope &&
+    registryIncomplete(currentView, trustedIds, scope, owner, sessionId)
+  ) {
     return false;
   }
-  const current = eligibleCandidates(currentView, scope, owner, sessionId);
+  const allCurrent = eligibleCandidates(currentView, scope, owner, sessionId);
+  const current = selectedChildScope
+    ? allCurrent.filter(({ candidate }) =>
+        snapshots.some(
+          (snapshot) => snapshot.candidate.childId === candidate.childId,
+        ),
+      )
+    : allCurrent;
   if (current.length !== snapshots.length) return false;
   const currentById = new Map(
     current.map((snapshot) => [snapshot.candidate.childId, snapshot]),
