@@ -1,10 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll } from "vitest";
+import { afterAll, inject } from "vitest";
 
 // Set the directory before test modules import Pi or read extension settings.
-const agentDir = mkdtempSync(join(tmpdir(), "subagentura-test-agent-"));
+const agentDir = mkdtempSync(join(inject("testAgentDirRoot"), "agent-"));
 const previous = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 

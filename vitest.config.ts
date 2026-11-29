@@ -15,6 +15,7 @@ export default defineConfig({
     // default, a genuine failure can surface as a confusing hook timeout.
     hookTimeout: 30_000,
     sequence: { setupFiles: "list" },
+    globalSetup: "./tests/setup-agent-dir-root.ts",
     setupFiles: [
       "./tests/setup-agent-dir.ts",
       "./tests/setup-telemetry-fetch-sentinel.ts",
