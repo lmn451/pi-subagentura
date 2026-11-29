@@ -12,6 +12,7 @@ import {
   type ProcessContext,
 } from "./multiplexer-process-context";
 import { herdrCoreEnv, parseHerdrCoreTerminal } from "./multiplexer-herdr-core";
+import { parseJsonValue } from "./json-input";
 
 export interface LiveMuxTarget {
   readonly mux: MuxName;
@@ -162,7 +163,7 @@ function herdrProbe(
     args: ["pane", "process-info", "--pane", target.paneId],
     env: { ...env, HERDR_SOCKET_PATH: path },
     parse(output) {
-      const parsed: unknown = JSON.parse(output);
+      const parsed: unknown = parseJsonValue(output);
       if (
         !record(parsed) ||
         parsed.error !== undefined ||
@@ -209,7 +210,7 @@ function rexProbe(
     ],
     env,
     parse(output) {
-      const parsed: unknown = JSON.parse(output);
+      const parsed: unknown = parseJsonValue(output);
       if (!record(parsed)) return UNKNOWN;
       const candidates = [parsed.child, parsed.foreground]
         .filter(record)
@@ -235,7 +236,7 @@ function zellijProbe(
     args: ["--session", target.session, "action", "list-panes", "--json"],
     env,
     parse(output) {
-      const parsed: unknown = JSON.parse(output);
+      const parsed: unknown = parseJsonValue(output);
       if (!Array.isArray(parsed)) return UNKNOWN;
       for (const row of parsed) {
         if (
@@ -279,7 +280,7 @@ function weztermProbe(
     args: ["cli", "--no-auto-start", "list", "--format", "json"],
     env: { ...env, WEZTERM_UNIX_SOCKET: target.server },
     parse(output) {
-      const rows: unknown = JSON.parse(output);
+      const rows: unknown = parseJsonValue(output);
       if (!Array.isArray(rows)) return UNKNOWN;
       const row = rows.find(
         (item) => record(item) && item.pane_id === Number(target.paneId),

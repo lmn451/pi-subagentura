@@ -19,6 +19,7 @@ import type {
   ParentCancellationLifecycleReason,
   ParentCancellationOrigin,
 } from "./artifact";
+import { parseJsonValue } from "./json-input";
 
 export const CANCELLATION_SNAPSHOT_SCHEMA_VERSION = 1;
 export const DEFAULT_CANCEL_SNAPSHOT_MAX_BYTES = 1024 * 1024;
@@ -263,7 +264,7 @@ function jsonClone(value: unknown): unknown {
     seen.add(candidate);
     return candidate;
   });
-  return encoded === undefined ? undefined : JSON.parse(encoded);
+  return encoded === undefined ? undefined : parseJsonValue(encoded);
 }
 
 function utf8Prefix(value: string, maxBytes: number): string {

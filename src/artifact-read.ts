@@ -16,6 +16,7 @@ import {
   type ArtifactReadSource,
   type ArtifactReadValue,
 } from "./artifact-read-model";
+import { assertNever } from "./assert-never";
 
 export interface ArtifactReadParams {
   readonly includeOutput?: boolean;
@@ -50,6 +51,8 @@ function readSelectedOutput(
         ? { kind: "missing" }
         : { kind: "content", content };
     }
+    default:
+      return assertNever(source);
   }
 }
 

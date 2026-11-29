@@ -21,6 +21,8 @@ import {
   type InteractiveSubagentStatus,
 } from "./interactive-tmux";
 import type { PaneLiveness } from "./multiplexer";
+import { parseJsonValue } from "./json-input";
+import { assertNever } from "./assert-never";
 
 export const ORCHESTRATOR_ROUTING_SCHEMA_VERSION = 1;
 export const ORCHESTRATOR_ROUTING_AUTHORITY_SCHEMA_VERSION = 1;
@@ -152,7 +154,7 @@ export type OrchestratorAgentReason =
   | "routing_metadata_missing"
   | "routing_metadata_untrusted";
 
-export interface OrchestratorAgentView {
+interface OrchestratorAgentFields {
   childId: string;
   name?: string;
   description?: string;
@@ -160,17 +162,28 @@ export interface OrchestratorAgentView {
   provenance?: OrchestratorRoutingProvenance;
   updatedAt?: string;
   taskPreview?: string;
-  status: InteractiveSubagentStatus;
-  liveness: PaneLiveness;
-  stale: boolean;
-  attachable: boolean;
-  actionable: boolean;
   reason?: OrchestratorAgentReason;
   attachCommand?: string;
   focusCommand?: string;
   artifactDir?: string;
   sessionFile?: string;
 }
+type AgentAvailability =
+  | {
+      actionable: true;
+      attachable: true;
+      stale: false;
+      status: "running" | "idle";
+      liveness: "alive";
+    }
+  | {
+      actionable: false;
+      attachable: boolean;
+      stale: boolean;
+      status: InteractiveSubagentStatus;
+      liveness: PaneLiveness;
+    };
+export type OrchestratorAgentView = OrchestratorAgentFields & AgentAvailability;
 
 export interface OrchestratorAgentProjection {
   agents: OrchestratorAgentView[];
@@ -214,17 +227,6 @@ type JsonRecord = Record<string, unknown>;
 
 export function orchestratorRoutingFilePath(cwd: string): string {
   return join(cwd, ".pi", "subagentura-routing.json");
-}
-
-/** Delete the project-local routing cache for an intentional fresh session. */
-export function deleteOrchestratorRoutingFile(cwd: string): void {
-  withInteractiveStateLock(cwd, () => {
-    try {
-      rmSync(orchestratorRoutingFilePath(cwd), { force: true });
-    } catch {
-      /* Best effort, matching interactive state cleanup semantics. */
-    }
-  });
 }
 
 export function routingProjectId(cwd: string): ProjectId {
@@ -321,7 +323,7 @@ export function loadOrchestratorRoutingOverlay(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = parseJsonValue(content);
   } catch (error) {
     return { status: "malformed", error: errorMessage(error) };
   }
@@ -547,16 +549,22 @@ export function loadOrchestratorRoutingMetadata(
       entries: records,
     };
   }
-  if (result.status === "missing") {
-    return { status: result.status, entries: [] };
+  switch (result.status) {
+    case "missing":
+      return { status: result.status, entries: [] };
+    case "empty":
+    case "loaded":
+      return {
+        status: result.status,
+        entries: result.overlay.records.map(cloneEntry),
+      };
+    case "malformed":
+    case "unsupported":
+    case "unreadable":
+      throw routingLoadError(result);
+    default:
+      return assertNever(result);
   }
-  if (result.status === "empty" || result.status === "loaded") {
-    return {
-      status: result.status,
-      entries: result.overlay.records.map(cloneEntry),
-    };
-  }
-  throw routingLoadError(result);
 }
 
 export function listOrchestratorRoutingEntries(
@@ -823,9 +831,12 @@ async function projectOrchestratorAgent(
   }
 
   const liveness = await probeInteractiveLiveness(state, signal, deadlineAt);
-  const attachable =
-    isValidOrchestratorChildId(childId) && isRuntimeActionable(state, liveness);
-  const actionable = attachable && metadata !== undefined && metadataTrusted;
+  const availability = projectAvailability(
+    childId,
+    state,
+    liveness,
+    metadata !== undefined && metadataTrusted,
+  );
   const reason =
     metadata !== undefined && !metadataTrusted
       ? "routing_metadata_untrusted"
@@ -839,13 +850,9 @@ async function projectOrchestratorAgent(
       state.task.replace(/\s+/g, " ").trim(),
       MAX_ORCHESTRATOR_TASK_PREVIEW_BYTES,
     ),
-    status: state.status,
-    liveness,
-    stale: false,
-    attachable,
-    actionable,
+    ...availability,
     ...(reason === undefined ? {} : { reason }),
-    ...(attachable
+    ...(availability.attachable
       ? {
           attachCommand: state.attachCommand,
           focusCommand: state.selectPaneCommand,
@@ -885,15 +892,34 @@ async function probeInteractiveLiveness(
   });
 }
 
-function isRuntimeActionable(
+function projectAvailability(
+  childId: string,
   state: InteractiveSubagentState,
   liveness: PaneLiveness,
-): boolean {
-  return (
+  trustedMetadata: boolean,
+): AgentAvailability {
+  const status = state.status;
+  if (
+    isValidOrchestratorChildId(childId) &&
     liveness === "alive" &&
-    (state.status === "running" || state.status === "idle") &&
+    (status === "running" || status === "idle") &&
     !isWorkflowOwnedRuntimeBlocked(state)
-  );
+  ) {
+    return {
+      actionable: trustedMetadata,
+      attachable: true,
+      stale: false,
+      status,
+      liveness,
+    };
+  }
+  return {
+    actionable: false,
+    attachable: false,
+    stale: false,
+    status,
+    liveness,
+  };
 }
 
 function orchestratorAgentReason(
@@ -909,7 +935,7 @@ function orchestratorAgentReason(
   return undefined;
 }
 
-function isWorkflowOwnedRuntimeBlocked(
+export function isWorkflowOwnedRuntimeBlocked(
   state: InteractiveSubagentState,
 ): boolean {
   return (
@@ -1172,11 +1198,19 @@ function overlayForWrite(
       ),
     };
   }
-  if (result.status === "missing") return emptyOverlay(routingProjectId(cwd));
-  if (result.status === "empty" || result.status === "loaded") {
-    return result.overlay;
+  switch (result.status) {
+    case "missing":
+      return emptyOverlay(routingProjectId(cwd));
+    case "empty":
+    case "loaded":
+      return result.overlay;
+    case "malformed":
+    case "unsupported":
+    case "unreadable":
+      throw routingLoadError(result);
+    default:
+      return assertNever(result);
   }
-  throw routingLoadError(result);
 }
 
 function routingLoadError(

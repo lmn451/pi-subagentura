@@ -24,6 +24,7 @@ import {
   type TelemetryMode,
   type TelemetryTrafficOrigin,
 } from "./telemetry";
+import { parseJsonValue } from "./json-input";
 
 export const LINEAGE_BOOTSTRAP_SCHEMA_VERSION = 1;
 export const LINEAGE_BOOTSTRAP_ENV = "PI_SUBAGENTURA_LINEAGE_BOOTSTRAP";
@@ -348,7 +349,7 @@ function readBoundedJson(descriptor: number): unknown {
   if (offset > MAX_LINEAGE_BOOTSTRAP_BYTES) {
     throw new Error("Lineage bootstrap is too large");
   }
-  return JSON.parse(buffer.subarray(0, offset).toString("utf8"));
+  return parseJsonValue(buffer.subarray(0, offset).toString("utf8"));
 }
 
 function readClaimedBootstrap(path: string): ParsedSpawnTreeContext {

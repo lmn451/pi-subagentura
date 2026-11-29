@@ -28,6 +28,7 @@ import {
   writeOutput,
   type SubagentEventV2,
 } from "./artifact";
+import { parseJsonValue } from "./json-input";
 
 interface ActiveTool {
   name: string;
@@ -200,7 +201,7 @@ export function readActiveTurn(
       if (bytesRead <= 0) return null;
       offset += bytesRead;
     }
-    return normalizeActiveTurn(JSON.parse(buffer.toString("utf8")));
+    return normalizeActiveTurn(parseJsonValue(buffer.toString("utf8")));
   } catch {
     return null;
   } finally {

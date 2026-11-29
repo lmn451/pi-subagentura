@@ -23,6 +23,7 @@ import {
   appendEvent,
   appendInteractiveState,
   artifactPath,
+  MAX_TURN_ID_LENGTH,
   readEvents,
 } from "../src/artifact";
 import { registerInProcessJob, type JobState } from "../src/helpers";
@@ -301,6 +302,44 @@ describe("session_shutdown handler", () => {
     }
     vi.restoreAllMocks();
   });
+
+  const validTurnId = ":turn_A.1-".padEnd(MAX_TURN_ID_LENGTH, "x");
+  it.each([
+    ["invalid character", "turn/1", "process"],
+    ["wrong type", 42, "process"],
+    ["over length limit", `${validTurnId}x`, "process"],
+    ["valid at length limit", validTurnId, validTurnId],
+  ] as const)(
+    "writes a readable parent cancellation: %s",
+    (_, turnId, expected) => {
+      tmpRoot = mkdtempSync(join(tmpdir(), "cancel-turn-"));
+      const art = artifactPath(tmpRoot, "child");
+      const state = makeState(art.id, "running", art.dir);
+      mkdirSync(art.dir);
+      writeFileSync(
+        join(art.dir, "active-turn.json"),
+        JSON.stringify({ turnId }),
+      );
+      __setTmuxMultiplexer({
+        getPaneLiveness: () => "dead",
+      } as unknown as Multiplexer);
+
+      interactiveTmux.cancelInteractiveSubagent(
+        state.id,
+        "cancel_interactive_subagent",
+        state,
+      );
+
+      expect(readEvents(art)).toMatchObject([
+        {
+          type: "completion",
+          source: "parent",
+          outcome: "cancelled",
+          turnId: expected,
+        },
+      ]);
+    },
+  );
 
   it("shares one poller across peer scopes and tears it down after the final scope", () => {
     const a = setupExtension({ startSession: false });
