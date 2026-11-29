@@ -7,30 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Breaking
-
-- Reject invalid or unknown explicit model overrides instead of selecting a
-  default. Bare IDs resolve only against the caller's provider. Use a
-  qualified ID to select a different provider. The first slash separates
-  provider from model; later slashes stay in the model ID.
-  See [child model selection](README.md#child-model-selection).
-
-### Added
-
-- Add optional `inheritModel: true` for exact inheritance from the immediate
-  caller. It cannot be combined with `model`. Omitting both fields keeps the
-  existing launch defaults.
-
-### Changed
-
-- Report an explicit model request separately from the model verified at
-  runtime. Leave the actual model unverified when runtime evidence is absent.
-
 ### Fixed
 
 - Scope `new`/`fork` persisted-state retirement to the outgoing parent's exact
   rows under the state lock, preserving peer recovery and the shared routing
   cache.
+
+### Changed
+
+- Add opt-in `inheritModel: true` for exact inheritance from the immediate
+  caller. Do not combine it with `model`. Omitting both fields preserves
+  existing launch defaults.
+- Report an explicit model request separately from the model verified at
+  runtime. Leave the actual model unverified when runtime evidence is absent.
+- **Compatibility:** Reject invalid or unknown explicit model overrides instead
+  of selecting a default. Bare IDs resolve only against the caller's provider.
+  Use a qualified ID to select a different provider. The first slash separates
+  provider from model; later slashes stay in the model ID.
+  See [child model selection](README.md#child-model-selection).
 
 ## [4.4.0] - 2026-11-19
 
