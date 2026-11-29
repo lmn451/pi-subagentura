@@ -513,10 +513,7 @@ function eligibleCandidates(
 ): CandidateSnapshot[] {
   const snapshots: CandidateSnapshot[] = [];
   for (const agent of view.agents) {
-    if (!agent.actionable || agent.stale || agent.liveness !== "alive") {
-      continue;
-    }
-    if (agent.status !== "running" && agent.status !== "idle") continue;
+    if (!agent.actionable) continue;
     if (
       typeof agent.description !== "string" ||
       agent.description.length === 0

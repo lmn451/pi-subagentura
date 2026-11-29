@@ -96,6 +96,7 @@ import {
   type TelemetrySpawnFailureStage,
 } from "./telemetry";
 import { createLaunchResolutionReporter } from "./telemetry-launch";
+import { parseJsonValue } from "./json-input";
 
 const WORKFLOW_SESSION_SCOPE_MESSAGE =
   "Workflow jobs are scoped to the current parent session and do not survive reload/resume/new/quit.";
@@ -1989,7 +1990,7 @@ export function registerWorkflowTool(
 
   function parseArgsJson(raw: string): unknown {
     try {
-      return JSON.parse(raw);
+      return parseJsonValue(raw);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`Workflow args must be valid JSON: ${msg}`);

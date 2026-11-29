@@ -48,6 +48,7 @@ import {
   selectManifestRecords,
   type CompletionManifestMessage,
 } from "./completion-manifest";
+import { parseJsonRecord, parseJsonValue } from "./json-input";
 
 export {
   COMPLETION_ENTRY_TYPE,
@@ -569,7 +570,7 @@ function completionConsumptionPath(owner: SessionOwnerToken): string {
 
 function parseLedgerCompletion(line: string): CompletionRecord | undefined {
   try {
-    return normalizeRecord(JSON.parse(line));
+    return normalizeRecord(parseJsonValue(line));
   } catch {
     return undefined;
   }
@@ -584,8 +585,8 @@ function overflowLedgerMeta(line: string):
     }
   | undefined {
   try {
-    const value = JSON.parse(line) as Record<string, unknown>;
-    if (value.kind !== "overflow-meta") return undefined;
+    const value = parseJsonRecord(line);
+    if (value?.kind !== "overflow-meta") return undefined;
     return {
       rotated: value.rotated === true,
       retirementBlocked: value.retirementBlocked === true,
@@ -761,7 +762,7 @@ function loadFallbackConsumptions(
       const consumption = normalizeConsumption(
         (() => {
           try {
-            return JSON.parse(line);
+            return parseJsonValue(line);
           } catch {
             return undefined;
           }
@@ -782,7 +783,7 @@ function parsedFallbackConsumption(
   line: string,
 ): CompletionConsumption | undefined {
   try {
-    return normalizeConsumption(JSON.parse(line));
+    return normalizeConsumption(parseJsonValue(line));
   } catch {
     return undefined;
   }

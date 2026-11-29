@@ -11,6 +11,7 @@ import {
 } from "@juanibiapina/pi-extension-settings";
 import { debugLog } from "./helpers";
 import { resolveTelemetryTrafficOrigin } from "./telemetry";
+import { parseJsonValue } from "./json-input";
 
 export { TELEMETRY_ORIGIN_ENV } from "./telemetry";
 
@@ -425,7 +426,7 @@ function readSettingsFile(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = parseJsonValue(content);
   } catch {
     reportInvalidPersistedSetting(
       setting,

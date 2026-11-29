@@ -67,6 +67,7 @@ import {
   MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
   appendOrchestratorRoutingAuthorityEntry,
   isValidOrchestratorChildId,
+  isWorkflowOwnedRuntimeBlocked,
   upsertOrchestratorRoutingEntry,
   type OrchestratorRoutingEntry,
 } from "../orchestrator-routing";
@@ -1304,10 +1305,7 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
-      if (
-        state.completionOwner === "workflow" &&
-        (!state.workflowResultConsumed || state.status !== "idle")
-      ) {
+      if (isWorkflowOwnedRuntimeBlocked(state)) {
         return {
           content: [
             {

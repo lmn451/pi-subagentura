@@ -551,6 +551,8 @@ export interface RunWorkflowOptions {
 // ── Script parsing ───────────────────────────────────────────────────
 
 import { parseWorkflow } from "./workflow-script";
+import { parseJsonValue } from "./json-input";
+
 export { parseWorkflow };
 
 // ── Minimal JSON-Schema validation (dependency-free) ─────────────────
@@ -562,7 +564,9 @@ export { parseWorkflow };
  * - The full trimmed output if it is valid JSON, or
  * - A fenced code block whose full content is valid JSON.
  */
-export function extractJson(text: string): string | null {
+export function parseWorkflowOutput(
+  text: string,
+): { raw: string; value: unknown } | null {
   const candidates = [text.trim()];
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
   if (fenced) candidates.push(fenced[1].trim());
@@ -570,14 +574,16 @@ export function extractJson(text: string): string | null {
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {
-      JSON.parse(candidate);
-      return candidate;
+      return { raw: candidate, value: parseJsonValue(candidate) };
     } catch {
       /* invalid candidate */
     }
   }
 
   return null;
+}
+export function extractJson(text: string): string | null {
+  return parseWorkflowOutput(text)?.raw ?? null;
 }
 
 /** Validate `value` against a small JSON-Schema subset. Returns a list of human-readable errors. */
