@@ -1,6 +1,6 @@
 # How a request moves through pi-subagentura
 
-Choose a **parent mode** to set the delegation policy. In Orchestrator v2, two separate settings change that policy: `--split` controls decomposition; classifier advice helps decide where work belongs. None of these settings selects a terminal backend, changes the parent model, or grants a child permission to edit files.
+Choose a **parent mode** to set the delegation policy. In Orchestrator v2, `--split` asks whether the request has independent parts. `--recursive-split` adds the same question for each part and requires `--orchestratorv2 --split`. Classifier advice is a separate opt-in. None of these settings selects a terminal backend, changes the parent model, or grants permission to edit files.
 
 ## Trace a prompt to its task
 
@@ -15,10 +15,10 @@ Prompt
    │  ├─ 3  Advisor off        → parent selects owner → handoff → result
    │  ├─ 4  Advisor optional   → clear owner? use it; unclear choice? ask advisor → resolve owner → handoff → result
    │  └─ 5  Advisor forced     → assess implicit owner choice → resolve owner → handoff → result
-   └─ With --split
-      ├─ 6  Advisor off        → parent identifies independent tasks → resolve owner per task → handoffs → combine results
-      ├─ 7  Advisor optional   → advisor registered? assess whole prompt; otherwise use path 6
-      └─ 8  Advisor forced     → assess whole prompt; if required advice is unavailable, stop and report why
+   └─ With --split (add --recursive-split to consider further splits)
+      ├─ 6  Advisor off        → parent plans parts without classifier calls → resolve owners → handoffs → combine results
+      ├─ 7  Advisor optional   → advisor registered? assess whole request; otherwise use path 6
+      └─ 8  Advisor forced     → assess whole request; if required advice is unavailable, report the blocker
 ```
 
 | Path | Launch command                                           |
@@ -32,26 +32,26 @@ Prompt
 | 7    | `PI_ORCHESTRATOR_ROUTER=jev pi --orchestratorv2 --split` |
 | 8    | `pi --orchestratorv2 --split --force-jev`                |
 
-For advisor-off paths, leave `PI_ORCHESTRATOR_ROUTER` unset. Setting it to `jev` **and** using `--force-jev` selects forced mode, not a ninth path. On path 5, a complete registry with no eligible children needs no classifier call. On paths 7 and 8, the whole-prompt assessment still runs with no children: **one task or several?** is a separate question from **who owns it?**
+Add `--recursive-split` to any launch on paths 6–8. For example, `pi --orchestratorv2 --split --recursive-split` uses no classifier if `PI_ORCHESTRATOR_ROUTER` is unset. Adding `--force-jev` selects required advice, with or without the environment switch. On path 5, a complete registry with no eligible children needs no classification. On paths 7 and 8 with an applicable advisor, assess the whole request even with no children: **one task or several?** is separate from **who owns it?**
 
 ### Follow the whole-prompt result (paths 7 and 8)
 
 ```mermaid
 flowchart TD
-    P[Parser review and release notes audit] --> A[Assess the whole prompt once]
-    A -->|match| M[Send both deliverables to the verified owner]
-    A -->|no_match| N[Resolve one owner for the whole prompt]
-    N --> H[One authorized handoff]
-    A -->|split_needed| S[Assess each part separately]
-    S -->|part still needs splitting| S
-    S --> T[Resolve owner for parser review]
-    S --> U[Resolve owner for release notes audit]
-    T --> R[Send review task and collect findings]
-    U --> V[Send audit task and collect findings]
-    R --> F[Parent combines both results]
-    V --> F
-    A -->|split_uncertain| Q[Ask user whether to split and wait]
-    A -->|error or unavailable| E[Do not infer a split or send work from this result]
+    P[Assess whole request] -->|match or no_match| O[Resolve owner from advice and current authority]
+    P -->|split_uncertain| Q[Ask whether to split and wait]
+    P -->|split_needed| S{Recursive split enabled?}
+    S -->|No| N[Check only the owner candidates for each part]
+    N --> O
+    S -->|Yes| B{Smaller scope and within limits?}
+    B -->|No| X[Stop this branch without dispatch]
+    B -->|Yes| A[Assess each smaller part even with no eligible children]
+    A -->|split_needed| B
+    A -->|split_uncertain| Q
+    A -->|match or no_match| O
+    O -->|owner choice unresolved| W[Ask which owner and wait]
+    O -->|owner resolved| H[Parent makes authorized handoff]
+    H --> F[Parent collects reports and combines results]
 ```
 
 **Explicit target takes a different path.** “Send the parser review to child A” → verify A and its authority → send the authorized task to A. Do not run implicit owner selection, even in forced mode. On versions with the [selected-child scope check](#4-use-an-explicit-target-does-advice-override-the-user), the parent may ask about A before sending: `fit` → proceed if authorized; `mismatch` → do not assign out-of-scope work; `uncertain` → clarify. None of these results sends the task.
@@ -65,7 +65,7 @@ flowchart TD
 | `pi --orchestratorv2`         | The parent routes clear work to a specialist. It checks for an existing owner before creating one.                                    | Decomposition is optional. Do not assume that several steps require several owners.                                                 |
 | `pi --orchestratorv2 --split` | Keep one coherent handoff together.                                                                                                   | Route independent parts separately, respect dependencies, and return one combined answer. `--split` does not split a terminal pane. |
 
-Do not combine `--orchestrator` and `--orchestratorv2`. Use `--split` only with v2. In any mode, clarify an unresolved requirement or permission rather than guessing. A request to inspect a problem is not permission to implement a fix.
+Do not combine `--orchestrator` and `--orchestratorv2`. Use `--split` only with v2. Without `--recursive-split`, the parent resolves one owner per part; it does not assess parts for another split. In any mode, clarify an unresolved requirement or permission rather than guessing. A request to inspect a problem is not permission to implement a fix.
 
 ## 2. Select an owner: when does the classifier run?
 
@@ -79,18 +79,20 @@ This table applies to a **parent v2 session** with a clear request and no explic
 
 For example, use `pi --orchestratorv2 --split --force-jev` for required whole-request assessment. Forced mode does not need the environment switch. Both advisor modes need a configured, supported classifier. Send only a minimal safe description of the action, scope, deliverable, and access. Do not send transcripts, secrets, code excerpts, or the worker's full message. See [classifier setup and the no-call path](docs/jev-routing.md).
 
+After `split_needed`, ordinary `--split` uses `part: true` for an owner-only decision. A complete registry with no eligible owners for that part needs no classifier request. With `--recursive-split` and an applicable advisor, every part instead gets a split assessment, even with no eligible owners. The engine permits up to 32 assessments per user request, including the whole request. The prompt limits decomposition to four levels and requires each part to have a strictly smaller scope. Extra classifier calls may incur provider charges. A planning limit is not permission to dispatch.
+
 ## 3. Act on advice: what happens next?
 
 | Result                              | Parent action                                                                                                                                                                                                 |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `match`                             | Check current authority and send the assessed work to that child. Advice does not send or reserve anything.                                                                                                   |
 | `no_match`                          | No owner was selected. Reuse an exact authorized owner if current records establish one. Ask if multiple plausible owners remain. Create one specialist only when complete discovery shows no suitable owner. |
-| `split_needed`                      | Split the whole request into independent authorized parts. Assess each part with `part: true` and its own description. Repeat for any part that still needs a split. Only assign tasks ready for one owner.   |
-| `split_uncertain`                   | Ask the user whether to split. Wait before sending work or creating a child.                                                                                                                                  |
+| `split_needed`                      | Identify independent authorized parts. Resolve each part's owner in ordinary split mode. Only recursive mode assesses each part for another split.                                                            |
+| `split_uncertain`                   | Evidence for a split is weak. Ask whether to split and wait. If only the owner choice is uncertain, use the `no_match` rule instead.                                                                          |
 | `state_changed`                     | Refresh the relevant ownership and runtime evidence before deciding. Do not act on stale advice.                                                                                                              |
 | Unavailable, error, or cancellation | No valid recommendation. Apply the mode's failure rule above; stop on cancellation.                                                                                                                           |
 
-**Example:** “Review the parser and write a report” can be one handoff: the report is the review's output. “Review the parser for compatibility and independently audit the release notes” can be two. With split assessment, only `split_needed` starts per-part classification. The [prompt comparison in PR #279](https://github.com/lmn451/pi-subagentura/pull/279) is an evaluation, not a runtime mode.
+**Example:** “Review the parser and write a report” can be one handoff: the report is the review's output. “Review the parser for compatibility and independently audit the release notes” can be two. The advisor does not send either handoff. A failed assessment authorizes neither a split nor a send.
 
 ## 4. Use an explicit target: does advice override the user?
 

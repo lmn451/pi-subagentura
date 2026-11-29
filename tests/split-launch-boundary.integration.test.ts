@@ -279,10 +279,13 @@ describe("split configuration at the Pi launch boundary", () => {
     },
   );
 
-  it("does not partially start a session for invalid split flags", async () => {
-    await withHarness(
-      { ...noOrchestration, split: true },
-      async (harness, _provider, previousScopeIds) => {
+  it.each([
+    { ...noOrchestration, split: true },
+    { ...noOrchestration, orchestratorv2: true, "recursive-split": true },
+  ])(
+    "does not partially start a session for invalid split flags: %j",
+    async (flags) => {
+      await withHarness(flags, async (harness, _provider, previousScopeIds) => {
         const startupErrors: string[] = [];
         await harness.session.bindExtensions({
           onError: (error) => startupErrors.push(error.error),
@@ -301,9 +304,9 @@ describe("split configuration at the Pi launch boundary", () => {
         expect(scope?.cwd).toBeUndefined();
         expect(scope?.sessionManager).toBeUndefined();
         expect(scope?.telemetry).toBeUndefined();
-      },
-    );
-  });
+      });
+    },
+  );
 
   it.each([
     {

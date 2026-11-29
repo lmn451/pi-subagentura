@@ -32,7 +32,7 @@ import type {
   RoutingNoMatchReason,
 } from "../routing-engine";
 import { isValidRoutingEvidence } from "../routing-engine";
-import { isOrchestratorSplitEnabled } from "../settings";
+import { readOrchestratorSplitMode } from "../settings";
 import { assertNever } from "../artifact";
 
 /** Maximum task size handed to the provider adapter. */
@@ -230,7 +230,9 @@ async function resolveOrchestratorRoute(params: {
     return routingAdviceResult({ kind: "cancelled" });
   }
 
-  const split = isOrchestratorSplitEnabled(params.pi);
+  const splitMode = readOrchestratorSplitMode(params.pi);
+  const split = splitMode !== "off";
+  const recursiveSplit = splitMode === "recursive";
   const description = readRoutingDescription(
     params.params,
     !params.forceJev && !split,
@@ -310,7 +312,7 @@ async function resolveOrchestratorRoute(params: {
   ) {
     return routingAdviceResult(errorDecision("incomplete_registry"));
   }
-  const assessSplit = split;
+  const assessSplit = split && (recursiveSplit || params.params.part !== true);
   if (initialCandidates.length === 0 && !assessSplit) {
     return routingAdviceResult({
       kind: "no_match",
@@ -326,6 +328,7 @@ async function resolveOrchestratorRoute(params: {
   }));
   const input = {
     ...(assessSplit ? { assessSplit } : {}),
+    ...(recursiveSplit ? { recursiveSplit } : {}),
     task: description,
     candidates: snapshots.map(({ candidate }) => candidate),
   };
@@ -334,7 +337,7 @@ async function resolveOrchestratorRoute(params: {
   try {
     const engine = params.createEngine?.();
     if (!engine) return routingAdviceResult(errorDecision("unavailable"));
-    if (assessSplit) {
+    if (recursiveSplit) {
       let budget = splitBudgets.get(scope);
       if (
         !budget ||
@@ -443,7 +446,7 @@ async function resolveOrchestratorRoute(params: {
     return routingAdviceResult(errorDecision("incomplete_registry"));
   }
 
-  return routingAdviceResult(decision, assessSplit);
+  return routingAdviceResult(decision, recursiveSplit);
 }
 
 function routingAuthoritySnapshot(
@@ -897,15 +900,23 @@ function isReadyDecision(decision: RoutingDecision): decision is ReadyDecision {
       decision.reason === "new_child_recommended")
   );
 }
-function adviceText(decision: RoutingDecision): string {
+function adviceText(
+  decision: RoutingDecision,
+  recursiveSplit: boolean,
+): string {
   switch (decision.kind) {
     case "split_uncertain":
       return "Ask the user whether to split the request. Do not split, send, or create a child until the user answers.";
     case "split_needed":
-      return "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. Do not dispatch intermediate tasks.";
+      return recursiveSplit
+        ? "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. Do not dispatch intermediate tasks."
+        : "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. If no safe description is sufficient, abstain for that part. Send only the authorized part to its owner, not the combined request.";
     case "match":
       return `Routing advisor selected existing child ${decision.childId}.`;
     case "no_match":
+      if (recursiveSplit && decision.reason !== "new_child_recommended") {
+        return "No owner selected. Check confirmed responsibilities. If the owner choice remains unclear, clarify who should own this task; do not dispatch unresolved work.";
+      }
       return decision.reason === "new_child_recommended"
         ? "Routing advisor recommends creating a new child for this task; this is advice only."
         : `Routing advisor abstained (${decision.reason}).`;
@@ -919,17 +930,17 @@ function adviceText(decision: RoutingDecision): string {
 }
 function routingAdviceResult(
   decision: RoutingDecision,
-  assessSplit = false,
+  recursiveSplit = false,
 ): RoutingAdviceResult {
   const details: AdviceDetails =
-    assessSplit && isReadyDecision(decision)
+    recursiveSplit && isReadyDecision(decision)
       ? { status: "advice", decision, readyForOneOwner: true }
       : { status: "advice", decision };
   return {
     content: [
       {
         type: "text",
-        text: `${adviceText(decision)}\n${JSON.stringify(decision)}`,
+        text: `${adviceText(decision, recursiveSplit)}\n${JSON.stringify(decision)}`,
       },
     ],
     details,

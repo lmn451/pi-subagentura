@@ -16,6 +16,7 @@ export interface RoutingCandidate {
 export interface RoutingInput {
   task: string;
   assessSplit?: boolean;
+  recursiveSplit?: boolean;
   candidates: readonly RoutingCandidate[];
 }
 

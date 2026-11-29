@@ -214,7 +214,9 @@ describe("orchestrator routing advisor", () => {
     function startRoute() {
       const value = api();
       value.getFlag.mockImplementation((name) =>
-        ["orchestratorv2", "force-jev", "split"].includes(name),
+        ["orchestratorv2", "force-jev", "split", "recursive-split"].includes(
+          name,
+        ),
       );
       const scope = registerSessionScope({
         id: 1,

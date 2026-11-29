@@ -14,9 +14,10 @@ Herdr Core, WezTerm, or a verified live Superlogical Rex block.
 For routing-first delegation, start Pi with `--orchestratorv2`. The prompt
 guides the parent to route clear work to attachable specialists, ask for
 clarification when a request is ambiguous, and leave repository work to
-specialists. Add `--split` for automatic decomposition, recursive coordination,
-and one synthesized result. Shared host-aware parent prompt guidance applies in
-ordinary sessions and both orchestration modes; see
+specialists. Add `--split` to route independent parts and get one combined
+result. Add `--recursive-split` as well to consider smaller parts at each
+level. Shared host-aware parent prompt guidance applies in ordinary sessions
+and both orchestration modes; see
 [host-aware interactive agent spawning](#host-aware-interactive-agent-spawning).
 The detailed Orca guide is supplied only to matching Orca parent roots, not
 interactive children or unrelated hosts. Compatibility workflow and in-process
@@ -88,8 +89,9 @@ Review the authentication layer across the API and database boundaries.
 The parent routes work to attachable interactive subagents and asks for
 clarification when a request is ambiguous. A clear scoped request may create
 one child when fresh discovery establishes that no suitable owner exists.
-Add `--split` for automatic decomposition and recursive coordination. For
-reusable workflows, use the workflow-oriented `--orchestrator` mode:
+Add `--split` for a single level of decomposition, or `--split --recursive-split`
+for recursive planning. Neither option enables the Jev classifier. For reusable
+workflows, use the workflow-oriented `--orchestrator` mode:
 
 ```text
 pi --orchestrator
@@ -320,16 +322,32 @@ require a multiplexer that supports pane splits.
 pi --orchestratorv2 --split
 ```
 
-This appends `ORCHESTRATOR_V2_SPLIT_SYSTEM_PROMPT.md`, which requires routing
-each independent part to a specialist while preserving the base routing and
-host safeguards. Without `--split`, decomposition remains optional. The flag
-requires `--orchestratorv2` and cannot be combined with `--orchestrator`.
+With an applicable classifier advisor, the parent assesses the whole request
+first, even if no children are eligible. Only `split_needed` starts planning
+for separate parts. In ordinary `--split`, each part gets an **owner decision**,
+not another split decision. A complete registry with no eligible owners for
+that part needs no classifier request.
 
-With `--split`, talk to the main agent about the outcome you need. It owns decomposition,
-delegation, dependencies, and one unified result; routine specialist creation
-does not need another approval. Children can coordinate their own children when
-useful, without making you manage the internal tree. Meaningful scope decisions
-and blockers still come back through the main agent.
+To consider **whether each part should itself split**, start Pi with:
+
+```bash
+pi --orchestratorv2 --split --recursive-split
+```
+
+`--recursive-split` requires `--orchestratorv2 --split`. Neither split flag
+enables Jev. Without an advisor, the parent plans from scope and current
+authority. With an applicable advisor, assess every part even when no child
+is eligible. The engine allows up to 32 assessments per user request, counting
+the whole request and its parts. Extra classifier calls may incur charges.
+The prompt tells the parent to stop after four levels of decomposition or if
+a part is not strictly smaller than its parent. These are planning limits,
+not child-process depth settings.
+
+A weak split recommendation calls for “Should this work be split?” If only
+ownership is uncertain, consult current authority and ask “Which owner?” if
+the choice remains unresolved. The advisor never dispatches work. The parent
+makes each authorized handoff, reads the reports, and combines the results.
+See the [routing decision flow](FLOWS.md).
 
 ### Host-aware interactive agent spawning
 
@@ -450,6 +468,7 @@ validated launch flags for advanced configurations:
 
 - `--subagentura-max-depth <n>` — override `max-depth` for the current run; legacy orchestration keeps its existing depth of `8`. Unlike the persisted setting, an invalid value here fails fast.
 - `--split` — automatically decompose broad requests; requires `--orchestratorv2` without `--orchestrator`.
+- `--recursive-split` — consider further splits for individual parts; requires `--orchestratorv2 --split` and does not enable classifier advice.
 - `--subagentura-hide-agent-list` — force `hide-agent-list` on for the current run without changing the persisted global setting. It also works without the optional settings panel. The flag is on-only: it cannot override a persisted `hide-agent-list` of `true`, so to show the rows again clear the global setting.
 - `--subagentura-telemetry` — presence-only boolean flag, enabled by default; it
   is not an opt-out and does not bypass persisted telemetry precedence.
@@ -471,14 +490,6 @@ project-local `telemetry: "true"` deliberately overrides a global persisted
 This is the core v2 model in miniature: **you can keep talking with the orchestrator, or attach and talk directly with a child.** Children can create and supervise their own descendants, while important outcomes flow back through the child and the parent’s existing artifact and notification paths. The replay annotations mark the parent-to-child handoff and the two specialist launches.
 
 > Replays generated with [vibe-replay](https://github.com/tuo-lei/vibe-replay), an interactive replay and sharing tool for AI coding sessions.
-
-With `--orchestratorv2 --split`, the parent decomposes broad requests into one
-interactive child per independent part when no native advisor applies. With an
-applicable advisor, it assesses a safe whole-request description first, even
-with zero eligible children. Only `split_needed` leads to separate part
-assessments and handoffs. The parent reuses exact live owners, reads reports,
-and synthesizes the result. This is prompt guidance, not a runtime dispatch
-gate. Existing authority checks, explicit targets, and host guidance still apply.
 
 For interactive children in the matching parent session, artifacts, routing state,
 pending deliveries, and receipts persist and rehydrate across same-session

@@ -334,6 +334,10 @@ describe("extension registration", () => {
     )![1];
     const result = await hook({ systemPrompt: "base prompt" }, {});
     expect(result.systemPrompt).toContain("# Orchestratorv2 Split Policy");
+    expect(result.systemPrompt).toContain("Never split a part again.");
+    expect(result.systemPrompt).not.toContain(
+      "# Orchestratorv2 Recursive Split Policy",
+    );
     expect(result.systemPrompt).toContain(
       "Do not ask the user to design the agent tree",
     );
@@ -349,28 +353,62 @@ describe("extension registration", () => {
     expect(result.systemPrompt).toContain("execution-surface precedence");
   });
 
+  it("selects only the recursive policy when both split flags are set without an advisor", async () => {
+    const flags = new Set(["orchestratorv2", "split", "recursive-split"]);
+    const api = mockApi({ getFlag: (name: string) => flags.has(name) });
+    registerExtension(api as any);
+    expect(api.registerFlag).toHaveBeenCalledWith("recursive-split", {
+      description: expect.stringContaining("--orchestratorv2 --split"),
+      type: "boolean",
+      default: false,
+    });
+    const hook = api.on.mock.calls.find(
+      ([event]) => event === "before_agent_start",
+    )![1];
+    const { systemPrompt } = await hook({ systemPrompt: "base" }, {});
+    expect(systemPrompt).toContain("# Orchestratorv2 Recursive Split Policy");
+    expect(systemPrompt).not.toContain("Never split a part again.");
+    expect(systemPrompt).toContain("32 assessments");
+    expect(systemPrompt).not.toContain("## Optional routing advisor");
+  });
+
   it.each([
-    { split: true, v2: false, legacy: false },
-    { split: true, v2: true, legacy: true },
-    { split: "true", v2: true, legacy: false },
+    { split: true, v2: false, legacy: false, flag: "--split" },
+    { split: true, v2: true, legacy: true, flag: "--split" },
+    { split: "true", v2: true, legacy: false, flag: "--split" },
+    {
+      recursive: true,
+      split: false,
+      v2: true,
+      legacy: false,
+      flag: "--recursive-split",
+    },
+    {
+      recursive: "true",
+      split: true,
+      v2: true,
+      legacy: false,
+      flag: "--recursive-split",
+    },
+    { recursive: true, split: true, v2: false, legacy: false, flag: "--split" },
+    { recursive: true, split: true, v2: true, legacy: true, flag: "--split" },
   ])(
     "rejects invalid split configuration: %j",
-    async ({ split, v2, legacy }) => {
-      const api = mockApi({
-        getFlag: vi.fn(
-          (name: string) =>
-            ({ split, orchestratorv2: v2, orchestrator: legacy })[
-              name as "split" | "orchestratorv2" | "orchestrator"
-            ],
-        ),
-      });
+    async ({ recursive, split, v2, legacy, flag }) => {
+      const flags: Record<string, unknown> = {
+        "recursive-split": recursive,
+        split,
+        orchestratorv2: v2,
+        orchestrator: legacy,
+      };
+      const api = mockApi({ getFlag: (name: string) => flags[name] });
       registerExtension(api as any);
       const hook = api.on.mock.calls.find(
         ([event]) => event === "before_agent_start",
       )![1];
       const abort = vi.fn();
       expect(() => hook({ systemPrompt: "base prompt" }, { abort })).toThrow(
-        "--split",
+        flag,
       );
       expect(abort).toHaveBeenCalledOnce();
       const inputHook = api.on.mock.calls.find(
@@ -381,7 +419,7 @@ describe("extension registration", () => {
         inputHook({ text: "Return a short answer." }, { ui: { notify } }),
       ).toEqual({ action: "handled" });
       expect(notify).toHaveBeenCalledWith(
-        expect.stringContaining("--split"),
+        expect.stringContaining(flag),
         "error",
       );
     },
