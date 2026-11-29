@@ -448,6 +448,23 @@ describe("registered split advisor with a stub classifier", () => {
         .details.decision,
     ).toEqual({ kind: "error", reason: "planning_limit" });
     expect(s.modelRegistry.classify).toHaveBeenCalledTimes(32);
+    // A named-child scope check is not a split-planning assessment.
+    addOwner(s, apiId, "Review the API, read-only");
+    s.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("candidate_0", { candidate_0: 0.99, none: 0.01 }),
+    );
+    const explicit = await s.call(advisor, {
+      scopeCheckChildId: apiId,
+      routingDescription: apiWork,
+    });
+    expect(explicit.details).toMatchObject({
+      status: "scope_advice",
+      decision: { kind: "fit" },
+    });
+    expect(choices(s.modelRegistry, 32)).toEqual(["candidate_0", "none"]);
+    s.modelRegistry.classify.mockResolvedValue(
+      classifierResult("split", { candidate_0: 0.01, split: 0.98, none: 0.01 }),
+    );
     s.branch.push({
       type: "message",
       id: "next-request",
@@ -457,7 +474,7 @@ describe("registered split advisor with a stub classifier", () => {
       (await s.call(advisor, { routingDescription: whole })).details.decision
         .kind,
     ).toBe("split_needed");
-    expect(s.modelRegistry.classify).toHaveBeenCalledTimes(33);
+    expect(s.modelRegistry.classify).toHaveBeenCalledTimes(34);
   });
 
   it("recursively assesses a part before recommending a leaf handoff", async () => {
