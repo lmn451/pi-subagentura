@@ -49,6 +49,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { CLI_SOURCE } from "./subagent-artifact-cli";
 import {
   appendInteractiveState,
@@ -465,22 +466,27 @@ export function buildPiInteractiveCommand(params: {
   thinkingLevel?: ThinkingLevel;
 }): string {
   const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+  const extensionPath = fileURLToPath(
+    new URL("./subagent.ts", import.meta.url),
+  );
   const parts = [
     "pi",
+    "-e",
+    escape(extensionPath),
     "--session",
     escape(params.sessionFile),
     "--name",
     escape(params.name),
   ];
-  if (params.model) {
-    parts.push("--model", escape(params.model));
-  }
+  if (!params.model) throw new Error("interactive child model is required");
+  parts.push("--model", escape(params.model));
   if (params.thinkingLevel) {
     parts.push("--thinking", escape(params.thinkingLevel));
   }
   if (params.systemPromptFile) {
     parts.push("--append-system-prompt", escape(params.systemPromptFile));
   }
+  parts.push("--subagentura-pin-model");
   parts.push(escape(`@${params.promptFile}`));
   return `cd ${escape(params.cwd)} && ${parts.join(" ")}`;
 }
@@ -1125,7 +1131,11 @@ export function launchInteractiveSubagent(params: {
       name: params.name,
       promptFile: paths.promptFile,
       systemPromptFile,
-      model: params.model,
+      model:
+        params.model ??
+        (() => {
+          throw new Error("interactive child model is required");
+        })(),
       cwd,
       thinkingLevel: params.thinkingLevel,
     });
@@ -1170,6 +1180,7 @@ export function launchInteractiveSubagent(params: {
         ? { PATH: process.env.PATH }
         : {}),
       [CHILD_ARTIFACT_BOOTSTRAP_ENV]: childArtifactBootstrapPath,
+      PI_SUBAGENTURA_EXPECTED_MODEL: params.model ?? "",
       ...(lineageBootstrapPath
         ? { [LINEAGE_BOOTSTRAP_ENV]: lineageBootstrapPath }
         : {}),

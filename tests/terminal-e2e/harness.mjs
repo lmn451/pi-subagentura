@@ -322,6 +322,9 @@ export class TerminalHarness {
       SUBAGENTURA_E2E_REPO: REPO,
       SUBAGENTURA_E2E_API_KEY: "subagentura-e2e-test-key",
       SUBAGENTURA_E2E_REAL_PI: resolvePi(),
+      ...(this.scenario === "interactive-model-pin-mismatch"
+        ? { SUBAGENTURA_E2E_FORCE_MODEL_MISMATCH: "1" }
+        : {}),
       NODE_OPTIONS: `--require=${join(HERE, "fixtures/deny-network.cjs")}`,
       // Node ignores these, but tool-issued `curl`/`git`/`wget` do not, so
       // non-Node egress fails closed instead of silently succeeding.

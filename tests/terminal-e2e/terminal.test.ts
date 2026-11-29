@@ -365,6 +365,17 @@ describe("real Pi terminal E2E", () => {
               event.afterStage === "complete",
           ),
       ).toBe(true);
+      const providerEvents = harness.providerEvents();
+      expect(
+        providerEvents.find(
+          (event) => event.marker === "[E2E:WORKFLOW_PROCESS]",
+        )?.model,
+      ).toBe("mock");
+      expect(
+        providerEvents.find(
+          (event) => event.marker === "[E2E:CHILD_WORKFLOW_PROCESS]",
+        )?.model,
+      ).toBe("child-pin");
     },
     timeout,
   );
@@ -536,6 +547,60 @@ describe("real Pi terminal E2E", () => {
       expect(
         harness.panes().some((candidate) => candidate.id === pane?.id),
       ).toBe(true);
+      await harness.assertNoNetwork();
+    },
+    timeout,
+  );
+
+  it(
+    "launches an interactive child with a different exact model from its parent",
+    async () => {
+      const scenario = getScenario("interactive-model-pin");
+      await startScenario(scenario.name);
+      await harness.waitForProvider(
+        (events) => hasStage(events, scenario.child!, "gated"),
+        "model-pinned child provider gate",
+      );
+      const events = harness.providerEvents();
+      expect(
+        events.find((event) => event.marker === scenario.marker)?.model,
+      ).toBe("mock");
+      expect(
+        events.find((event) => event.marker === scenario.child)?.model,
+      ).toBe("child-pin");
+      harness.release(scenario.gate!);
+      await harness.waitForProvider(
+        (current) => hasStage(current, scenario.child!, "complete"),
+        "model-pinned child completion",
+      );
+      await harness.assertNoNetwork();
+    },
+    timeout,
+  );
+
+  it(
+    "makes zero child provider requests when startup selects another model",
+    async () => {
+      const scenario = getScenario("interactive-model-pin-mismatch");
+      await startScenario(scenario.name);
+      await harness.waitFor(
+        () =>
+          harness
+            .artifactEvents()
+            .some(
+              (event) =>
+                event.type === "completion" &&
+                event.outcome === "error" &&
+                String(event.message).includes("does not match requested"),
+            ),
+        "startup model mismatch completion",
+      );
+      await waitForParentSettled(scenario.marker);
+      expect(
+        harness
+          .providerEvents()
+          .some((event) => event.marker === scenario.child),
+      ).toBe(false);
       await harness.assertNoNetwork();
     },
     timeout,

@@ -51,13 +51,21 @@ it("retains literal thinking levels across Pi SDK versions", () => {
 });
 
 it("validates tool schemas through the installed Pi SDK", () => {
-  expect(validate(BaseParams, { task: "review", maxAge: "1000" })).toEqual({
+  expect(
+    validate(BaseParams, {
+      task: "review",
+      inheritModel: true,
+      maxAge: "1000",
+    }),
+  ).toEqual({
     task: "review",
+    inheritModel: true,
     maxAge: 1000,
   });
   expect(
     validate(InteractiveParams, {
       task: "review",
+      inheritModel: true,
       includeContext: false,
       context: "handoff",
       routingDescription: "reviewer",
@@ -74,7 +82,9 @@ it.each([
   { completionGroupId: "x".repeat(129) },
   { notifyOnComplete: "inject" },
 ])("retains spawn bounds through Pi validation (case %#)", (args) => {
-  expect(() => validate(BaseParams, { task: "review", ...args })).toThrow();
+  expect(() =>
+    validate(BaseParams, { task: "review", inheritModel: true, ...args }),
+  ).toThrow();
 });
 
 it.each([
@@ -91,8 +101,29 @@ it.each([
   "retains interactive constraints through Pi validation (case %#)",
   (args) => {
     expect(() =>
-      validate(InteractiveParams, { task: "review", ...args }),
+      validate(InteractiveParams, {
+        task: "review",
+        inheritModel: true,
+        ...args,
+      }),
     ).toThrow();
+  },
+);
+
+it.each([BaseParams, InteractiveParams])(
+  "requires an exclusive launch model choice in Pi",
+  (schema) => {
+    for (const choice of [
+      {},
+      { inheritModel: false },
+      { model: "" },
+      { model: "test/model", inheritModel: true },
+    ]) {
+      expect(() => validate(schema, { task: "review", ...choice })).toThrow();
+    }
+    expect(
+      validate(schema, { task: "review", model: "test/namespace/model" }),
+    ).toMatchObject({ model: "test/namespace/model" });
   },
 );
 

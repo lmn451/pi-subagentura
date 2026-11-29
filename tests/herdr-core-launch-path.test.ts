@@ -101,6 +101,7 @@ it("runs Pi and the artifact CLI from a Core-restricted PATH", async () => {
   const state = launchInteractiveSubagent({
     name: "Core worker's test",
     task: "Run with a restricted PATH",
+    model: "fixture/child-model",
     cwd: root,
     sessionScope: createTestSessionScope(),
   });
@@ -116,15 +117,22 @@ it("runs Pi and the artifact CLI from a Core-restricted PATH", async () => {
 
   expect(child.status, `${child.stdout}\n${child.stderr}`).toBe(0);
   const piArgs = readFileSync(piArgsFile, "utf8").trimEnd().split("\n");
-  expect(piArgs.slice(0, 5)).toEqual([
+  const sessionArg = piArgs.indexOf("--session");
+  expect(sessionArg).toBeGreaterThanOrEqual(0);
+  expect(piArgs.slice(sessionArg, sessionArg + 7)).toEqual([
     "--session",
     state.sessionFile,
     "--name",
     "Core worker's test",
+    "--model",
+    "fixture/child-model",
     "--append-system-prompt",
   ]);
-  expect(readFileSync(piArgs[5]!, "utf8")).toContain(state.artifactDir);
-  expect(readFileSync(piArgs[6]!.slice(1), "utf8")).toContain(
+  expect(readFileSync(piArgs[sessionArg + 7]!, "utf8")).toContain(
+    state.artifactDir,
+  );
+  expect(piArgs).toContain("--subagentura-pin-model");
+  expect(readFileSync(piArgs.at(-1)!.slice(1), "utf8")).toContain(
     "Run with a restricted PATH",
   );
   expect(readFileSync(nodeArgsFile, "utf8")).toContain(
@@ -142,6 +150,7 @@ it("does not copy the parent PATH into non-Core launch scripts", async () => {
   const state = launchInteractiveSubagent({
     name: "Other backend",
     task: "Keep existing PATH behavior",
+    model: "fixture/child-model",
     cwd: root,
     sessionScope: createTestSessionScope(),
   });

@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactPath, readEvents } from "../src/artifact";
-import { readActiveTurn, registerChildProtocol } from "../src/child-protocol";
+import {
+  readActiveTurn,
+  readChildModelEvidence,
+  registerChildProtocol,
+} from "../src/child-protocol";
 import {
   acquireRuntimeChildArtifactOwnership,
   CHILD_ARTIFACT_BOOTSTRAP_ENV,
@@ -23,6 +27,8 @@ function registerHandlers() {
   const handlers = new Map<string, Function>();
   const pi = {
     on: vi.fn((name: string, handler: Function) => handlers.set(name, handler)),
+    registerFlag: vi.fn(),
+    getFlag: vi.fn(() => false),
   };
   registerChildProtocol(pi as any, ownership);
   return handlers;
@@ -41,11 +47,67 @@ describe("child protocol lifecycle", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
     delete process.env.ARTIFACT_DIR;
     delete process.env[CHILD_ARTIFACT_BOOTSTRAP_ENV];
+    delete process.env.PI_SUBAGENTURA_EXPECTED_MODEL;
     resetRuntimeChildArtifactOwnershipForTests();
     rmSync(root, { recursive: true, force: true });
   });
+
+  it("fails closed at startup when Pi selected a different model", () => {
+    process.env.PI_SUBAGENTURA_EXPECTED_MODEL = "mock/requested-id";
+    const handlers = registerHandlers();
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+      throw new Error("exited");
+    }) as never);
+    expect(() =>
+      handlers.get("session_start")!(
+        { reason: "startup" },
+        {
+          model: { provider: "mock", id: "different-id" },
+          modelRegistry: {
+            find: () => ({ provider: "mock", id: "requested-id" }),
+          },
+        },
+      ),
+    ).toThrow(/exited/);
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(readChildModelEvidence()).toEqual({
+      requested: { provider: "mock", id: "requested-id" },
+      status: "unverified",
+    });
+  });
+
+  it.each(["registry", "artifacts"])(
+    "fails closed when the %s check or reporting fails",
+    (failure) => {
+      process.env.PI_SUBAGENTURA_EXPECTED_MODEL = "mock/requested-id";
+      const handlers = registerHandlers();
+      const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+        throw new Error("exited");
+      });
+      if (failure === "artifacts") {
+        rmSync(artifactDir, { recursive: true });
+        writeFileSync(artifactDir, "unavailable");
+      }
+      expect(() =>
+        handlers.get("session_start")!(
+          { reason: "startup" },
+          {
+            model: { provider: "mock", id: "different-id" },
+            modelRegistry: {
+              find() {
+                if (failure === "registry") throw new Error("lookup failed");
+                return { provider: "mock", id: "requested-id" };
+              },
+            },
+          },
+        ),
+      ).toThrow("exited");
+      expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+    },
+  );
 
   it("binds persisted turns and records activity plus settled completion", () => {
     const handlers = registerHandlers();

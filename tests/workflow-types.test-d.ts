@@ -17,6 +17,16 @@ const schema: WorkflowJSONSchema = {
   additionalProperties: false,
 };
 
+// @ts-expect-error Every workflow agent call needs an explicit model choice.
+const missingModelChoice: WorkflowAgentOptions = { label: "missing" };
+const conflictingModelChoice: WorkflowAgentOptions = {
+  model: "provider/id",
+  // @ts-expect-error Model selection is exclusive.
+  inheritModel: true,
+};
+void missingModelChoice;
+void conflictingModelChoice;
+
 const options = {
   schema,
   label: "scan",
@@ -32,11 +42,14 @@ async function authorWorkflow(): Promise<unknown> {
   phase(meta.phases?.[0]?.title ?? "Scan");
   log({ cwd, args, remaining: budget.remaining() });
 
-  const text = await agent("Inspect the repository", { label: "inspect" });
+  const text = await agent("Inspect the repository", {
+    label: "inspect",
+    inheritModel: true,
+  });
   const structured = await agent<{ ok: boolean }>("Return status", options);
   const parallelResults = await parallel([
-    () => agent("Task A"),
-    () => agent("Task B"),
+    () => agent("Task A", { inheritModel: true }),
+    () => agent("Task B", { inheritModel: true }),
   ]);
   const piped = await pipeline(
     [1, 2],

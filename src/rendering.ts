@@ -86,7 +86,11 @@ export function renderSubagentResult(
     const runningDetails =
       result.details?.status === "running" ? result.details : undefined;
     const status = runningDetails?.subagentStatus;
-    const model = runningDetails?.model;
+    const model =
+      runningDetails?.model ??
+      (runningDetails?.requestedModel
+        ? `requested: ${runningDetails.requestedModel}`
+        : undefined);
     const thinkingLevel =
       runningDetails?.thinkingLevel ?? status?.thinkingLevel;
 

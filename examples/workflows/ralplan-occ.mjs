@@ -34,6 +34,18 @@ function parseWorkflowArgs(raw) {
 }
 
 const workflowArgs = parseWorkflowArgs(args);
+if (
+  (Object.hasOwn(workflowArgs, "architectModel") &&
+    (typeof workflowArgs.architectModel !== "string" ||
+      workflowArgs.architectModel === "")) ||
+  (Object.hasOwn(workflowArgs, "criticModel") &&
+    (typeof workflowArgs.criticModel !== "string" ||
+      workflowArgs.criticModel === ""))
+) {
+  throw new Error(
+    "Architect and Critic model overrides must be non-empty strings.",
+  );
+}
 
 const PLANNER_PERSONA = `---
 name: planner
@@ -936,6 +948,7 @@ for (let iteration = 1; iteration <= maxIter; iteration++) {
   const plannerOut = await agent(
     buildPlannerPrompt(idea, mode, feedback, iteration),
     {
+      inheritModel: true,
       schema: PLANNER_SCHEMA,
       phase: "Round " + iteration + " - Planner",
       label: "planner",
@@ -949,6 +962,7 @@ for (let iteration = 1; iteration <= maxIter; iteration++) {
 
   phase("Round " + iteration + " - Architect");
   const architectOptions = {
+    inheritModel: true,
     schema: ARCHITECT_SCHEMA,
     phase: "Round " + iteration + " - Architect",
     label: "architect",
@@ -957,6 +971,7 @@ for (let iteration = 1; iteration <= maxIter; iteration++) {
     typeof workflowArgs.architectModel === "string" &&
     workflowArgs.architectModel
   ) {
+    delete architectOptions.inheritModel;
     architectOptions.model = workflowArgs.architectModel;
   }
   const archOut = await agent(
@@ -1011,6 +1026,7 @@ for (let iteration = 1; iteration <= maxIter; iteration++) {
 
   phase("Round " + iteration + " - Critic");
   const criticOptions = {
+    inheritModel: true,
     schema: CRITIC_SCHEMA,
     phase: "Round " + iteration + " - Critic",
     label: "critic",
@@ -1019,6 +1035,7 @@ for (let iteration = 1; iteration <= maxIter; iteration++) {
     typeof workflowArgs.criticModel === "string" &&
     workflowArgs.criticModel
   ) {
+    delete criticOptions.inheritModel;
     criticOptions.model = workflowArgs.criticModel;
   }
   const critOut = await agent(

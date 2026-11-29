@@ -731,6 +731,9 @@ function recordWorkflowAgentProgress(
       status: "running",
     };
     if (progress.model !== undefined) nextRecord.model = progress.model;
+    if (progress.requestedModel !== undefined) {
+      nextRecord.requestedModel = progress.requestedModel;
+    }
     records.push(nextRecord);
   } else {
     const record = records.find(
@@ -740,6 +743,9 @@ function recordWorkflowAgentProgress(
       record.status = progress.status ?? "done";
       if (progress.agentUsage) record.usage = { ...progress.agentUsage };
       if (progress.model !== undefined) record.model = progress.model;
+      if (progress.requestedModel !== undefined) {
+        record.requestedModel = progress.requestedModel;
+      }
     } else {
       const nextRecord: WorkflowAgentRecord = {
         agentId: progress.agentId,
@@ -749,6 +755,9 @@ function recordWorkflowAgentProgress(
       };
       if (progress.agentUsage) nextRecord.usage = { ...progress.agentUsage };
       if (progress.model !== undefined) nextRecord.model = progress.model;
+      if (progress.requestedModel !== undefined) {
+        nextRecord.requestedModel = progress.requestedModel;
+      }
       records.push(nextRecord);
     }
   }

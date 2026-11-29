@@ -15,6 +15,7 @@ import {
   type ChildArtifactOwnership,
 } from "./child-artifact-ownership";
 import { debugLog } from "./helpers";
+import { assistantModelIdentity } from "./launch-model";
 import {
   MAX_ACTIVE_TOOL_ID_LENGTH,
   MAX_ACTIVE_TOOL_RECORDS,
@@ -46,6 +47,99 @@ interface ActiveTurn {
 }
 
 let latestAgentMessages: unknown[] = [];
+export interface ChildModelEvidence {
+  requested?: { provider: string; id: string };
+  actual?: { provider: string; id: string };
+  status: "verified" | "mismatch" | "unverified";
+}
+let childModelEvidence: ChildModelEvidence = { status: "unverified" };
+function validModelIdentity(
+  value: unknown,
+): value is { provider: string; id: string } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return [candidate.provider, candidate.id].every(
+    (part) =>
+      typeof part === "string" &&
+      part.length > 0 &&
+      part.length <= 256 &&
+      !/[\x00-\x1f\x7f]/.test(part),
+  );
+}
+
+function parseModelEvidence(value: unknown): ChildModelEvidence | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (
+    !["verified", "mismatch", "unverified"].includes(String(candidate.status))
+  )
+    return undefined;
+  if (
+    candidate.requested !== undefined &&
+    !validModelIdentity(candidate.requested)
+  )
+    return undefined;
+  if (candidate.actual !== undefined && !validModelIdentity(candidate.actual))
+    return undefined;
+  if (candidate.status === "unverified" && candidate.actual !== undefined)
+    return undefined;
+  if (candidate.status !== "unverified" && candidate.actual === undefined)
+    return undefined;
+  return {
+    status: candidate.status as ChildModelEvidence["status"],
+    ...(candidate.requested === undefined
+      ? {}
+      : { requested: candidate.requested }),
+    ...(candidate.actual === undefined ? {} : { actual: candidate.actual }),
+  };
+}
+
+export function readChildModelEvidence(
+  artifactDir?: string,
+): ChildModelEvidence {
+  if (artifactDir) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(
+        join(artifactDir, "model-evidence.json"),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      const metadata = fstatSync(fd);
+      if (!metadata.isFile() || metadata.size > 4096)
+        return { status: "unverified" };
+      const buffer = Buffer.alloc(metadata.size);
+      let offset = 0;
+      while (offset < metadata.size) {
+        const count = readSync(
+          fd,
+          buffer,
+          offset,
+          metadata.size - offset,
+          offset,
+        );
+        if (count <= 0) return { status: "unverified" };
+        offset += count;
+      }
+      return (
+        parseModelEvidence(parseJsonValue(buffer.toString("utf8"))) ?? {
+          status: "unverified",
+        }
+      );
+    } catch {
+      return { status: "unverified" };
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* The bounded evidence read is already complete. */
+        }
+      }
+    }
+  }
+  return parseModelEvidence(childModelEvidence) ?? { status: "unverified" };
+}
 
 function getArtifact(ownership: ChildArtifactOwnership) {
   if (!isCurrentChildArtifactOwnership(ownership)) {
@@ -312,7 +406,103 @@ export function registerChildProtocol(
   ownership: ChildArtifactOwnership,
 ): void {
   const art = getArtifact(ownership);
+  pi.registerFlag("subagentura-pin-model", {
+    description: "Verify the requested model before the first child prompt",
+    type: "boolean",
+    default: false,
+  });
+  const expectedModel = process.env.PI_SUBAGENTURA_EXPECTED_MODEL;
+  const separator = expectedModel?.indexOf("/") ?? -1;
+  const requested =
+    separator > 0
+      ? {
+          provider: expectedModel!.slice(0, separator),
+          id: expectedModel!.slice(separator + 1),
+        }
+      : undefined;
+  const persistModelEvidence = (): void => {
+    const path = join(art.dir, "model-evidence.json");
+    const temporary = `${path}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify(childModelEvidence), {
+        mode: 0o600,
+      });
+      renameSync(temporary, path);
+    } catch {
+      /* Evidence remains unverified if the child cannot persist it. */
+    }
+  };
+  const abortWrongModel = (reason: string): never => {
+    try {
+      appendCompletionEvent(art, {
+        turnId: "process",
+        outcome: "error",
+        source: "explicit",
+        exitCode: 1,
+        message: reason,
+        errorMessage: reason,
+      });
+    } finally {
+      // Pi logs hook exceptions and continues. Even failed reporting must stop launch.
+      process.exit(1);
+    }
+  };
+  const verifyModel = (
+    model: unknown,
+    registry: { find: (provider: string, id: string) => unknown } | undefined,
+  ): void => {
+    if (!requested) {
+      childModelEvidence = { status: "unverified" };
+      if (pi.getFlag("subagentura-pin-model") === true) {
+        persistModelEvidence();
+        return abortWrongModel(
+          "Pinned child launch is missing a valid requested model identity.",
+        );
+      }
+      return;
+    }
+    const selected = model as { provider?: unknown; id?: unknown } | undefined;
+    let registeredExactly: boolean;
+    try {
+      const registered = registry?.find(requested.provider, requested.id) as
+        | { provider?: unknown; id?: unknown }
+        | undefined;
+      registeredExactly =
+        registered?.provider === requested.provider &&
+        registered.id === requested.id;
+    } catch {
+      return abortWrongModel(
+        "Cannot verify the requested child model in the registry.",
+      );
+    }
+    if (!registeredExactly) {
+      childModelEvidence = { requested, status: "unverified" };
+      persistModelEvidence();
+      return abortWrongModel(
+        `Requested child model ${expectedModel} is not exactly registered.`,
+      );
+    }
+    if (
+      typeof selected?.provider !== "string" ||
+      typeof selected.id !== "string"
+    ) {
+      childModelEvidence = { requested, status: "unverified" };
+      persistModelEvidence();
+      return abortWrongModel(
+        "Cannot verify the selected child model at startup.",
+      );
+    }
+    const matches =
+      requested.provider === selected.provider && requested.id === selected.id;
+    childModelEvidence = { requested, status: "unverified" };
+    persistModelEvidence();
+    if (!matches)
+      return abortWrongModel(
+        `Selected child model ${selected.provider}/${selected.id} does not match requested ${expectedModel}.`,
+      );
+  };
   let startupAgentStarted = false;
+  let firstTurnModelChecked = false;
   let deferredBind: ReturnType<typeof setTimeout> | undefined;
   const cancelDeferredBind = () => {
     clearTimeout(deferredBind);
@@ -321,6 +511,7 @@ export function registerChildProtocol(
 
   pi.on("session_shutdown", cancelDeferredBind);
   pi.on("session_start", (event, ctx) => {
+    if (event.reason === "startup") verifyModel(ctx.model, ctx.modelRegistry);
     const model = ctx.model;
     if (event.reason !== "startup" || !model) return;
     void ctx.modelRegistry
@@ -452,6 +643,10 @@ export function registerChildProtocol(
 
   pi.on("turn_start", (event, ctx) => {
     cancelDeferredBind();
+    if (!firstTurnModelChecked) {
+      verifyModel(ctx.model, ctx.modelRegistry);
+      firstTurnModelChecked = true;
+    }
     bindPersistedTurn(ctx, event.timestamp);
     deferredBind = setTimeout(() => {
       deferredBind = undefined;
@@ -476,6 +671,22 @@ export function registerChildProtocol(
   pi.on("agent_end", (event, ctx) => {
     bindPersistedTurn(ctx, Date.now());
     latestAgentMessages = [...event.messages];
+    const identity = [...event.messages]
+      .reverse()
+      .map(assistantModelIdentity)
+      .find(Boolean);
+    if (identity && requested) {
+      const separator = identity.indexOf("/");
+      childModelEvidence = {
+        requested,
+        actual: {
+          provider: identity.slice(0, separator),
+          id: identity.slice(separator + 1),
+        },
+        status: identity === expectedModel ? "verified" : "mismatch",
+      };
+      persistModelEvidence();
+    }
   });
   pi.on("agent_settled", (_event, ctx) => {
     // Print mode can invalidate ctx before the deferred bind gets to run.

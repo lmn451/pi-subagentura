@@ -26,6 +26,29 @@ function thinkingLevelSchema(description: string) {
   });
 }
 
+const modelChoiceFields = {
+  model: Type.Optional(
+    Type.String({
+      minLength: 1,
+      description:
+        'Choose exactly one of model or inheritModel. Use an exact ID, e.g. "anthropic/claude-sonnet-4-5". A bare ID uses only the calling provider.',
+    }),
+  ),
+  inheritModel: Type.Optional(
+    Type.Literal(true, {
+      description:
+        "Choose exactly one of model or inheritModel. True uses the calling session's exact provider and model. Never uses a machine default.",
+    }),
+  ),
+};
+
+const modelChoiceConstraint = {
+  anyOf: [
+    { required: ["model"], not: { required: ["inheritModel"] } },
+    { required: ["inheritModel"], not: { required: ["model"] } },
+  ],
+};
+
 export const BaseParams = Type.Object(
   {
     task: Type.String({ description: "Task to delegate to the sub-agent" }),
@@ -35,16 +58,7 @@ export const BaseParams = Type.Object(
           "Optional persona / system prompt (e.g. 'You are a senior TypeScript reviewer')",
       }),
     ),
-    model: Type.Optional(
-      Type.String({
-        description:
-          "Optional model override. By default, prefer the current/parent provider and model. " +
-          "Honor any provider or model explicitly requested by the user. " +
-          "If a requested model omits its provider, qualify it with the current/parent provider " +
-          "unless the user explicitly requested another provider. " +
-          "For example, 'anthropic/claude-sonnet-4-5'.",
-      }),
-    ),
+    ...modelChoiceFields,
     thinkingLevel: Type.Optional(
       thinkingLevelSchema(
         'Thinking/reasoning level. Default: from settings, else "medium". Higher levels use more tokens. Clamped to model capabilities automatically.',
@@ -84,7 +98,7 @@ export const BaseParams = Type.Object(
       }),
     ),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, ...modelChoiceConstraint },
 );
 
 export const StatusParams = Type.Object({
@@ -138,16 +152,7 @@ const InteractiveSpawnFields = Type.Object({
         "Optional persona / system prompt appended to the child Pi session",
     }),
   ),
-  model: Type.Optional(
-    Type.String({
-      description:
-        "Optional model override for the child Pi process. By default, prefer the current/parent provider and model. " +
-        "Honor any provider or model explicitly requested by the user. " +
-        "If a requested model omits its provider, qualify it with the current/parent provider " +
-        "unless the user explicitly requested another provider. " +
-        "For example, 'anthropic/claude-sonnet-4-5'.",
-    }),
-  ),
+  ...modelChoiceFields,
   thinkingLevel: Type.Optional(
     thinkingLevelSchema(
       'Thinking/reasoning level for the child Pi process. Default: from settings, else "medium". Clamped to model capabilities.',
@@ -215,7 +220,7 @@ const InteractiveSpawnFields = Type.Object({
     ),
   ),
 });
-Object.assign(InteractiveSpawnFields, {
+Object.assign(InteractiveSpawnFields, modelChoiceConstraint, {
   dependentRequired: { routingAliases: ["routingDescription"] },
 });
 

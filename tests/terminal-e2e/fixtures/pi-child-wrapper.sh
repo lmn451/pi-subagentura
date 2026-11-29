@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+args=()
+for arg in "$@"; do
+  if [[ "$arg" == "subagentura-e2e/child-pin-mismatch" ]]; then
+    args+=("subagentura-e2e/mock")
+  else
+    args+=("$arg")
+  fi
+done
+set -- "${args[@]}"
+
+if [[ "${SUBAGENTURA_E2E_FORCE_MODEL_MISMATCH:-}" == "1" ]]; then
+  args=()
+  for arg in "$@"; do
+    if [[ "$arg" == "subagentura-e2e/child-pin" ]]; then
+      args+=("subagentura-e2e/mock")
+    else
+      args+=("$arg")
+    fi
+  done
+  set -- "${args[@]}"
+fi
+
 exec "$SUBAGENTURA_E2E_REAL_PI" \
   --offline \
   --approve \

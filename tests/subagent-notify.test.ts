@@ -82,6 +82,12 @@ function mockCtx() {
   return {
     cwd: "/tmp",
     model: { provider: "test", id: "test-model" },
+    modelRegistry: {
+      find: (provider: string, id: string) =>
+        provider === "override" && id === "provider-model"
+          ? { provider, id }
+          : undefined,
+    },
     ui: { setStatus: vi.fn() },
   };
 }
@@ -265,7 +271,7 @@ describe("coordinated completion", () => {
 
           await toolDef.execute(
             "call-footer",
-            { async: true, task: "test" },
+            { async: true, task: "test", inheritModel: true },
             undefined,
             undefined,
             ctx,
@@ -296,7 +302,7 @@ describe("coordinated completion", () => {
 
           const spawnResult = await toolDef.execute(
             "call-default-completion",
-            { async: true, task: "test" },
+            { async: true, task: "test", inheritModel: true },
             undefined,
             undefined,
             getCtx(),
@@ -339,7 +345,7 @@ describe("coordinated completion", () => {
           );
           await toolDef.execute(
             "call-3",
-            { async: true, task: "test" },
+            { async: true, task: "test", inheritModel: true },
             undefined,
             undefined,
             getCtx(),
@@ -373,7 +379,7 @@ describe("coordinated completion", () => {
       );
       await isolatedToolDef.execute(
         "call-transient-append-failure",
-        { async: true, task: "test" },
+        { async: true, task: "test", inheritModel: true },
         undefined,
         undefined,
         mockCtx(),
@@ -394,7 +400,7 @@ describe("coordinated completion", () => {
       );
       await isolatedToolDef.execute(
         "call-2",
-        { async: true, task: "test" },
+        { async: true, task: "test", inheritModel: true },
         undefined,
         undefined,
         mockCtx(),
@@ -421,7 +427,12 @@ describe("coordinated completion", () => {
       );
       await isolatedToolDef.execute(
         "call-4",
-        { async: true, task: "test", completionPolicy: "each" },
+        {
+          async: true,
+          task: "test",
+          inheritModel: true,
+          completionPolicy: "each",
+        },
         undefined,
         undefined,
         mockCtx(),
@@ -451,7 +462,12 @@ describe("coordinated completion", () => {
         );
         await isolatedToolDef.execute(
           `call-sequential-${index}`,
-          { async: true, task: "test", completionPolicy: "each" },
+          {
+            async: true,
+            task: "test",
+            inheritModel: true,
+            completionPolicy: "each",
+          },
           undefined,
           undefined,
           mockCtx(),
@@ -491,6 +507,7 @@ describe("coordinated completion", () => {
         {
           async: true,
           task: "test",
+          inheritModel: true,
           completionPolicy: "each",
         },
         undefined,
@@ -545,7 +562,7 @@ describe("coordinated completion", () => {
   });
 
   describe("async status", () => {
-    it("shows the resolved async job model instead of the parent model", async () => {
+    it("shows the requested async job model without claiming runtime evidence", async () => {
       const jobId = "status-override-model";
       const control = createJobControl();
       mockStartSubagentJob.mockImplementationOnce(() =>
@@ -568,9 +585,8 @@ describe("coordinated completion", () => {
         mockCtx(),
       );
 
-      expect((result.details as Record<string, unknown>).model).toBe(
-        "override/provider-model",
-      );
+      expect(result.details.model).toBeUndefined();
+      expect(result.details.requestedModel).toBe("override/provider-model");
 
       control.resolve(SUCCESS_RESULT);
     });
@@ -587,7 +603,7 @@ describe("coordinated completion", () => {
 
       await isolatedToolDef.execute(
         "call-6",
-        { async: true, task: "test" },
+        { async: true, task: "test", inheritModel: true },
         undefined,
         undefined,
         mockCtx(),
@@ -625,7 +641,7 @@ describe("coordinated completion", () => {
 
       await isolatedToolDef.execute(
         "call-9",
-        { async: true, task: "test" },
+        { async: true, task: "test", inheritModel: true },
         undefined,
         undefined,
         mockCtx(),
@@ -652,7 +668,7 @@ describe("coordinated completion", () => {
 
       await isolatedToolDef.execute(
         "call-10",
-        { async: true, task: "test" },
+        { async: true, task: "test", inheritModel: true },
         undefined,
         undefined,
         mockCtx(),
@@ -683,7 +699,7 @@ describe("coordinated completion", () => {
 
       await isolatedToolDef.execute(
         "call-12",
-        { async: true, task: "test" },
+        { async: true, task: "test", inheritModel: true },
         undefined,
         undefined,
         mockCtx(),
@@ -723,14 +739,14 @@ describe("coordinated completion", () => {
       await Promise.all([
         isolatedToolDef.execute(
           "call-15",
-          { async: true, task: "test-1" },
+          { async: true, task: "test-1", inheritModel: true },
           undefined,
           undefined,
           mockCtx(),
         ),
         isolatedToolDef.execute(
           "call-16",
-          { async: true, task: "test-2" },
+          { async: true, task: "test-2", inheritModel: true },
           undefined,
           undefined,
           mockCtx(),
@@ -766,7 +782,7 @@ describe("coordinated completion", () => {
 
       await isolatedToolDef.execute(
         "call-stale-pi",
-        { async: true, task: "test" },
+        { async: true, task: "test", inheritModel: true },
         undefined,
         undefined,
         mockCtx(),
@@ -797,7 +813,7 @@ describe("coordinated completion", () => {
       // continues through the coordinated delivery path.
       await isolatedToolDef.execute(
         "call-stale-ctx",
-        { async: true, task: "test" },
+        { async: true, task: "test", inheritModel: true },
         undefined,
         undefined,
         mockStaleCtx(),

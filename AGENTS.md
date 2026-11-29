@@ -43,7 +43,8 @@ The table below is abbreviated; see [architecture.md §13](./architecture.md#13-
 | `src/session-handlers.ts`                                            | `session_start`/`session_shutdown` handlers; poller interval setup/teardown on extension load/reload/shutdown.                                                                                                    |
 | `src/artifact-poller.ts`                                             | Per-tick byte-ordered v2 artifact walk, coordinated delivery enqueue, and UI activity updates.                                                                                                                    |
 | `src/rehydrate.ts`                                                   | Reconstruct persisted cursors, queues, and delivery receipts on session start/reload/resume.                                                                                                                      |
-| `src/helpers.ts`                                                     | `startSubagentJob` primitive (in-process sub-agent runner), `resolveModel`, `formatUsage`, job registry and cleanup.                                                                                              |
+| `src/helpers.ts`                                                     | `startSubagentJob` primitive (in-process sub-agent runner), `formatUsage`, job registry and cleanup.                                                                                                              |
+| `src/launch-model.ts`                                                | Exact child launch model choice and assistant model evidence.                                                                                                                                                     |
 | `src/artifact.ts`                                                    | Protocol-v2 artifacts, immutable `outputs/<eventId>.md`, byte readers, and current state-v2 helpers.                                                                                                              |
 | `src/child-protocol.ts`                                              | Child Pi lifecycle hooks registered only after one-use artifact ownership validation.                                                                                                                             |
 | `src/child-artifact-ownership.ts`                                    | Parent-issued, mode-0600 one-use bootstrap credentials bound to a child artifact directory.                                                                                                                       |
@@ -331,7 +332,8 @@ src/
   delivery.ts                      # bounded coordinated-delivery queue and receipt reconciliation
   completion-coordinator.ts         # TUI notices, barriers, manifests, consumption
   rehydrate.ts                     # restore persisted cursors, queues, and receipts
-  helpers.ts                       # startSubagentJob, resolveModel, job registry
+  helpers.ts                       # startSubagentJob, job registry
+  launch-model.ts                  # exact model choice and runtime evidence
   artifact.ts                      # v2-only events, immutable outputs, current state schema
   interactive-tmux.ts              # InteractiveSubagentState, registry, mux dispatch
   multiplexer{,-contracts,-tmux,-zellij,-herdr,-rex,-wezterm}.ts # mux contracts/helpers and backends (tmux + Zellij + Herdr + Rex + WezTerm)

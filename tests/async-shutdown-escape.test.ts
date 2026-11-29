@@ -34,7 +34,7 @@ function fakeCtx(withContext: boolean) {
   return {
     cwd: "/tmp",
     ui: { setStatus: vi.fn(), notify: vi.fn() },
-    model: undefined,
+    model: { provider: "test", id: "model" },
     modelRegistry: {
       getAvailable: () => [],
       getAll: () => [],
@@ -74,8 +74,14 @@ describe("async spawn shutdown handoff", () => {
   });
 
   it.each([
-    ["subagent_isolated", { task: "late spawn", async: true }],
-    ["subagent_with_context", { task: "late spawn", async: true }],
+    [
+      "subagent_isolated",
+      { task: "late spawn", inheritModel: true, async: true },
+    ],
+    [
+      "subagent_with_context",
+      { task: "late spawn", inheritModel: true, async: true },
+    ],
   ])(
     "discards a pending %s spawn after its parent shuts down",
     async (toolName, params) => {
@@ -159,7 +165,7 @@ describe("async spawn shutdown handoff", () => {
     expect(sessionOwner(otherScope)).not.toEqual(sessionOwner(parentScope));
     const spawn = tools.subagent_isolated.execute(
       "call",
-      { task: "parent-owned spawn", async: true },
+      { task: "parent-owned spawn", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,
@@ -207,8 +213,14 @@ describe("async spawn shutdown handoff", () => {
   });
 
   it.each([
-    ["subagent_isolated", { task: "nested spawn", async: true }],
-    ["subagent_with_context", { task: "nested spawn", async: true }],
+    [
+      "subagent_isolated",
+      { task: "nested spawn", inheritModel: true, async: true },
+    ],
+    [
+      "subagent_with_context",
+      { task: "nested spawn", inheritModel: true, async: true },
+    ],
   ])(
     "starts a pending %s spawn when a peer scope becomes active",
     async (toolName, params) => {

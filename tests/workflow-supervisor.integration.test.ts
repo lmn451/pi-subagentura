@@ -285,7 +285,13 @@ function makePi() {
 
 const SINGLE_AGENT_SCRIPT = (name: string) =>
   `export const meta = { name: "${name}", description: "d" };\n` +
-  'return await agent("inspect", { label: "reviewer" });';
+  'return await agent("inspect", { label: "reviewer", inheritModel: true });';
+const workflowCallerModel = { provider: "test", id: "model" } as any;
+const workflowToolContext = () => ({
+  cwd: "/tmp",
+  model: workflowCallerModel,
+  modelRegistry: {},
+});
 type TelemetryPayload = {
   event?: string;
   properties?: Record<string, unknown>;
@@ -433,7 +439,7 @@ describe("workflow supervisor integration", () => {
       { script: SINGLE_AGENT_SCRIPT("sync-cancelled-child"), async: false },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
 
     expect(result.details).toMatchObject({
@@ -506,8 +512,8 @@ describe("workflow supervisor integration", () => {
         {
           script:
             'export const meta = { name: "mixed-cancellation", description: "d" };\n' +
-            'await agent("failed", { label: "failed" });\n' +
-            'await agent("cancelled", { label: "cancelled" });\n' +
+            'await agent("failed", { label: "failed", inheritModel: true });\n' +
+            'await agent("cancelled", { label: "cancelled", inheritModel: true });\n' +
             'return "finished";',
           async: true,
           completionPolicy: "group",
@@ -515,7 +521,7 @@ describe("workflow supervisor integration", () => {
         },
         undefined,
         vi.fn(),
-        { cwd: "/tmp", modelRegistry: {} },
+        workflowToolContext(),
       );
       const id = started.details.workflowId;
       if (typeof id !== "string") {
@@ -587,7 +593,7 @@ describe("workflow supervisor integration", () => {
         { script: SINGLE_AGENT_SCRIPT(`policy-${expectedPolicy}`), ...params },
         undefined,
         vi.fn(),
-        { cwd: "/tmp", modelRegistry: {} },
+        workflowToolContext(),
       );
       await vi.waitFor(() => expect(mockLaunch).toHaveBeenCalledOnce());
 
@@ -615,7 +621,7 @@ describe("workflow supervisor integration", () => {
       { script: SINGLE_AGENT_SCRIPT("ownerless-process"), async: true },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
 
     expect(result).toMatchObject({
@@ -639,7 +645,7 @@ describe("workflow supervisor integration", () => {
       { script: SINGLE_AGENT_SCRIPT("sync-visible"), async: false },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
 
     await vi.waitFor(() => expect(mockLaunch).toHaveBeenCalledOnce());
@@ -713,7 +719,7 @@ describe("workflow supervisor integration", () => {
       { script: SINGLE_AGENT_SCRIPT("widget-visible"), async: false },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
     await vi.waitFor(() => expect(mockLaunch).toHaveBeenCalledOnce());
     expect(a.context.interactiveStates.get("workflow-child")).toBe(
@@ -811,7 +817,7 @@ describe("workflow supervisor integration", () => {
         vi.fn(),
         {
           cwd: "/tmp",
-          modelRegistry: {},
+          model: workflowCallerModel,
           sessionManager: { getSessionId: () => "session-a" },
         },
       );
@@ -922,14 +928,14 @@ describe("workflow supervisor integration", () => {
         script:
           `export const meta = { name: "unverified-mux", description: "d" };\n` +
           `let message; ` +
-          `try { await agent("inspect"); } catch (error) { ` +
+          `try { await agent("inspect", { inheritModel: true }); } catch (error) { ` +
           `message = error instanceof Error ? error.message : String(error); } ` +
           `return message;`,
         async: false,
       },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
 
     expect(result.details).toMatchObject({ status: "done", errorCount: 1 });
@@ -992,7 +998,7 @@ describe("workflow supervisor integration", () => {
           },
           undefined,
           vi.fn(),
-          { cwd: "/tmp", modelRegistry: {} },
+          { ...workflowToolContext() },
         );
 
         expect(result.details.status).toBe("error");
@@ -1075,7 +1081,7 @@ describe("workflow supervisor integration", () => {
         { script: SINGLE_AGENT_SCRIPT("declined-fallback"), async: false },
         undefined,
         vi.fn(),
-        { cwd: "/tmp", modelRegistry: {} },
+        workflowToolContext(),
       );
 
       const resolutions = payloads.filter(
@@ -1131,7 +1137,7 @@ describe("workflow supervisor integration", () => {
       { script: SINGLE_AGENT_SCRIPT("escape"), async: false },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
     await vi.waitFor(() => expect(mockStartSubagentJob).toHaveBeenCalledOnce());
 
@@ -1214,7 +1220,7 @@ describe("workflow supervisor integration", () => {
       { script: SINGLE_AGENT_SCRIPT("unowned"), async: false },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
 
     expect(result).toMatchObject({
@@ -1256,7 +1262,7 @@ describe("workflow supervisor integration", () => {
       vi.fn(),
       // No ambient orchestration context and no session manager to fall back
       // on: the child runs, it just carries no root attribution.
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
 
     await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
@@ -1278,13 +1284,13 @@ describe("workflow supervisor integration", () => {
       {
         script:
           'export const meta = { name: "failing", description: "d" };\n' +
-          'await agent("inspect", { label: "reviewer" });\n' +
+          'await agent("inspect", { label: "reviewer", inheritModel: true });\n' +
           'throw new Error("script blew up");',
         async: false,
       },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
     await vi.waitFor(() => expect(mockLaunch).toHaveBeenCalledOnce());
     expect(context.interactiveStates.has("workflow-child")).toBe(true);
@@ -1334,7 +1340,7 @@ describe("workflow supervisor integration", () => {
       { script: SINGLE_AGENT_SCRIPT("async-capped") },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
     expect(refused.isError).toBe(true);
     expect(refused.content[0]?.text).toContain(
@@ -1359,7 +1365,7 @@ describe("workflow supervisor integration", () => {
       { script: SINGLE_AGENT_SCRIPT("sync-capped"), async: false },
       undefined,
       vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
+      workflowToolContext(),
     );
     await Promise.race([
       childReady,

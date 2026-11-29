@@ -329,14 +329,26 @@ async function executeScript(
   };
   const runAgentCall = async (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts: WorkflowAgentOpts;
   }): Promise<{ value: unknown; tokensDelta: number }> => {
     if (typeof payload.prompt !== "string" || payload.prompt.trim() === "") {
       throw new Error("agent(prompt): prompt must be a non-empty string.");
     }
 
     const prompt = payload.prompt;
-    const agentOpts = payload.opts ?? {};
+    const agentOpts = payload.opts;
+    const hasModel =
+      typeof agentOpts.model === "string" && agentOpts.model.trim() !== "";
+    const inheritsModel = agentOpts.inheritModel === true;
+    if (
+      hasModel === inheritsModel ||
+      (agentOpts.model !== undefined && !hasModel) ||
+      (agentOpts.inheritModel !== undefined && !inheritsModel)
+    ) {
+      throw new Error(
+        "agent(prompt): set exactly one of a non-empty model or inheritModel: true.",
+      );
+    }
     const hasSchema = agentOpts.schema != null;
     if (hasSchema) {
       const schemaValidation = validateSchemaDefinition(agentOpts.schema);
@@ -378,13 +390,14 @@ async function executeScript(
         const agentId: WorkflowAttemptId =
           asNumericIdentifier<"workflow-attempt">(++engine.nextAgentAttemptId);
         engine.counters.runningCount++;
-        let finalModel = agentOpts.model;
+        let finalModel: string | undefined;
+        let finalRequestedModel = agentOpts.model;
         try {
           emit({
             kind: "agent_start",
             label: agentOpts.label,
             phase: resolvedPhase,
-            model: agentOpts.model,
+            requestedModel: agentOpts.model,
             agentId,
           });
           const finalPrompt = hasSchema
@@ -407,6 +420,7 @@ async function executeScript(
               prompt: finalPrompt,
               persona: agentOpts.persona,
               model: agentOpts.model,
+              inheritModel: agentOpts.inheritModel,
               signal: engine.signal,
               isolation,
               label: agentOpts.label,
@@ -438,7 +452,8 @@ async function executeScript(
           try {
             try {
               res = await agentRun;
-              finalModel = res.model ?? agentOpts.model;
+              finalModel = res.model;
+              finalRequestedModel = res.requestedModel ?? agentOpts.model;
               const resultFailure = workflowFailureClassification(res);
               if (resultFailure && engine.failure === undefined) {
                 engine.failure = resultFailure;
@@ -546,6 +561,7 @@ async function executeScript(
             label: agentOpts.label,
             phase: resolvedPhase,
             model: finalModel,
+            requestedModel: finalRequestedModel,
             status,
             agentId,
             agentUsage,
@@ -584,7 +600,7 @@ function runWorkflowWorker(
   emit: (p: WorkflowProgressUpdate) => void,
   runAgentCall: (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts: WorkflowAgentOpts;
   }) => Promise<{ value: unknown; tokensDelta: number }>,
 ): Promise<{ meta: WorkflowMeta; result: unknown }> {
   return new Promise((resolve, reject) => {
@@ -708,7 +724,7 @@ async function handleWorkerRpc(
   engine: Engine,
   runAgentCall: (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts: WorkflowAgentOpts;
   }) => Promise<{ value: unknown; tokensDelta: number }>,
 ): Promise<void> {
   if (msg.method === "agent") {

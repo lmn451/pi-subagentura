@@ -52,17 +52,22 @@ export type WorkflowThinkingLevel =
   | "xhigh"
   | "max";
 
-export interface WorkflowAgentOptions {
+export interface WorkflowAgentOptionFields {
   readonly schema?: WorkflowJSONSchema;
   readonly label?: string;
   readonly phase?: string;
-  readonly model?: string;
   readonly persona?: string;
   readonly isolation?: "process" | "in-process";
   /** Accepted for compatibility with callers; the workflow runtime ignores it. */
   readonly agentType?: string;
   readonly thinkingLevel?: WorkflowThinkingLevel;
 }
+
+export type WorkflowAgentOptions = WorkflowAgentOptionFields &
+  (
+    | { readonly model: string; readonly inheritModel?: never }
+    | { readonly model?: never; readonly inheritModel: true }
+  );
 
 export type WorkflowThunk<T> = () => T | PromiseLike<T>;
 
@@ -106,7 +111,7 @@ export interface WorkflowBudget {
 declare global {
   function agent(
     prompt: string,
-    options?: WorkflowAgentOptions & { readonly schema?: undefined },
+    options: WorkflowAgentOptions & { readonly schema?: undefined },
   ): Promise<string | null>;
   function agent<T extends WorkflowJSONValue = WorkflowJSONValue>(
     prompt: string,

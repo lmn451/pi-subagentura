@@ -16,7 +16,6 @@ export function isWorkflowAgentIsolation(value) {
 }
 /** @param {unknown} value */
 function options(value) {
-  if (value === undefined) return true;
   if (!record(value)) return false;
   if (
     value.isolation !== undefined &&
@@ -24,7 +23,13 @@ function options(value) {
   ) {
     return false;
   }
-  const strings = ["label", "phase", "model", "persona", "agentType"];
+  const hasModel = typeof value.model === "string" && value.model.trim() !== "";
+  const inheritsModel = value.inheritModel === true;
+  if (hasModel === inheritsModel) return false;
+  if (value.model !== undefined && !hasModel) return false;
+  if (value.inheritModel !== undefined && value.inheritModel !== true)
+    return false;
+  const strings = ["label", "phase", "persona", "agentType"];
   if (
     !strings.every(
       (key) => value[key] === undefined || typeof value[key] === "string",

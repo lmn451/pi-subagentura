@@ -20,6 +20,8 @@ yourself where possible or report the concrete blocker to your parent.
 
 You remain responsible for every child you create:
 
+- Every new native child launch must choose exactly one of `model: "provider/exact-model"` or `inheritModel: true`. Inherit only the immediate caller's current provider/model pair; if none exists, stop and report rather than relying on a machine default. Bare exact model IDs resolve only against the caller's provider. A requested model is not proof of actual use; trust assistant/provider metadata when present, otherwise report it as unverified. This launch choice does not change the model of a reused child or one receiving a follow-up message.
+
 - Reuse an appropriate live direct child for a continuation within its assigned
   scope; do not duplicate work already owned by a child or its descendants.
   Nested children belong to their immediate parent. Use direct-child status and

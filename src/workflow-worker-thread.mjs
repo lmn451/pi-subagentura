@@ -137,11 +137,16 @@ async function executeBody(meta, body, args, depth) {
   }
 
   /** @param {unknown} prompt @param {WorkerAgentOpts} opts */
-  function agent(prompt, opts = {}) {
+  function agent(prompt, opts) {
     const call = (async () => {
       checkAbort();
       if (typeof prompt !== "string" || prompt.trim() === "") {
         throw new Error("agent(prompt): prompt must be a non-empty string.");
+      }
+      if (!opts || typeof opts !== "object") {
+        throw new Error(
+          "agent(prompt): set exactly one of a non-empty model or inheritModel: true.",
+        );
       }
       if (
         opts.isolation !== undefined &&
@@ -149,6 +154,18 @@ async function executeBody(meta, body, args, depth) {
       ) {
         throw new Error(
           'agent(prompt): isolation must be "process" or "in-process".',
+        );
+      }
+      const hasModel =
+        typeof opts.model === "string" && opts.model.trim() !== "";
+      const inheritsModel = opts.inheritModel === true;
+      if (
+        hasModel === inheritsModel ||
+        (opts.model !== undefined && !hasModel) ||
+        (opts.inheritModel !== undefined && !inheritsModel)
+      ) {
+        throw new Error(
+          "agent(prompt): set exactly one of a non-empty model or inheritModel: true.",
         );
       }
       if (workerConfig.budgetTotal != null && budgetRemaining() <= 0) {

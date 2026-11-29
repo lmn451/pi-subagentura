@@ -58,8 +58,10 @@ function piAnthropicInputSchema(schema: any) {
 describe("BaseParams", () => {
   /* ---------- required `task` ---------- */
 
-  it("passes with required task only", () => {
-    expect(check(BaseParams)({ task: "do something" })).toBe(true);
+  it("passes with task and explicit inheritance", () => {
+    expect(
+      check(BaseParams)({ task: "do something", inheritModel: true }),
+    ).toBe(true);
   });
 
   it("passes with task and all optionals", () => {
@@ -81,15 +83,17 @@ describe("BaseParams", () => {
   });
 
   it("fails when task has wrong type (number)", () => {
-    expect(check(BaseParams)({ task: 42 })).toBe(false);
+    expect(check(BaseParams)({ task: 42, inheritModel: true })).toBe(false);
   });
 
   it("fails when task has wrong type (null)", () => {
-    expect(check(BaseParams)({ task: null })).toBe(false);
+    expect(check(BaseParams)({ task: null, inheritModel: true })).toBe(false);
   });
 
   it("fails when task has wrong type (object)", () => {
-    expect(check(BaseParams)({ task: { ref: "x" } })).toBe(false);
+    expect(check(BaseParams)({ inheritModel: true, task: { ref: "x" } })).toBe(
+      false,
+    );
   });
 
   it("errors for missing task include 'required' message", () => {
@@ -98,32 +102,45 @@ describe("BaseParams", () => {
   });
 
   it("errors for wrong task type include 'string' keyword", () => {
-    const msgs = collectErrorMessages(BaseParams, { task: 42 });
+    const msgs = collectErrorMessages(BaseParams, {
+      task: 42,
+      inheritModel: true,
+    });
     expect(msgs.some((m) => /string/i.test(m))).toBe(true);
   });
 
   /* ---------- optional `persona` ---------- */
 
   it("accepts missing persona", () => {
-    expect(check(BaseParams)({ task: "t" })).toBe(true);
+    expect(check(BaseParams)({ task: "t", inheritModel: true })).toBe(true);
   });
 
   it("accepts persona as string", () => {
-    expect(check(BaseParams)({ task: "t", persona: "A reviewer" })).toBe(true);
+    expect(
+      check(BaseParams)({
+        task: "t",
+        inheritModel: true,
+        persona: "A reviewer",
+      }),
+    ).toBe(true);
   });
 
   it("rejects persona as number", () => {
-    expect(check(BaseParams)({ task: "t", persona: 123 })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, persona: 123 }),
+    ).toBe(false);
   });
 
   it("rejects persona as boolean", () => {
-    expect(check(BaseParams)({ task: "t", persona: true })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, persona: true }),
+    ).toBe(false);
   });
 
   /* ---------- optional `model` ---------- */
 
-  it("accepts missing model", () => {
-    expect(check(BaseParams)({ task: "t" })).toBe(true);
+  it("rejects missing model choice", () => {
+    expect(check(BaseParams)({ task: "t" })).toBe(false);
   });
 
   it("accepts model as string", () => {
@@ -144,106 +161,162 @@ describe("BaseParams", () => {
       "xhigh",
       "max",
     ]) {
-      expect(check(BaseParams)({ task: "t", thinkingLevel })).toBe(true);
+      expect(
+        check(BaseParams)({ task: "t", inheritModel: true, thinkingLevel }),
+      ).toBe(true);
     }
-    expect(check(BaseParams)({ task: "t", thinkingLevel: "extreme" })).toBe(
-      false,
-    );
+    expect(
+      check(BaseParams)({
+        task: "t",
+        inheritModel: true,
+        thinkingLevel: "extreme",
+      }),
+    ).toBe(false);
   });
 
   /* ---------- optional `cwd` ---------- */
 
   it("accepts missing cwd", () => {
-    expect(check(BaseParams)({ task: "t" })).toBe(true);
+    expect(check(BaseParams)({ task: "t", inheritModel: true })).toBe(true);
   });
 
   it("accepts cwd as string", () => {
-    expect(check(BaseParams)({ task: "t", cwd: "/tmp" })).toBe(true);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, cwd: "/tmp" }),
+    ).toBe(true);
   });
 
   it("rejects cwd as array", () => {
-    expect(check(BaseParams)({ task: "t", cwd: ["/tmp"] })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, cwd: ["/tmp"] }),
+    ).toBe(false);
   });
 
   /* ---------- optional `async` (boolean) ---------- */
 
   it("accepts missing async", () => {
-    expect(check(BaseParams)({ task: "t" })).toBe(true);
+    expect(check(BaseParams)({ task: "t", inheritModel: true })).toBe(true);
   });
 
   it("accepts async as true", () => {
-    expect(check(BaseParams)({ task: "t", async: true })).toBe(true);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, async: true }),
+    ).toBe(true);
   });
 
   it("accepts async as false", () => {
-    expect(check(BaseParams)({ task: "t", async: false })).toBe(true);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, async: false }),
+    ).toBe(true);
   });
 
   it("rejects async as string", () => {
-    expect(check(BaseParams)({ task: "t", async: "yes" })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, async: "yes" }),
+    ).toBe(false);
   });
 
   it("rejects async as number", () => {
-    expect(check(BaseParams)({ task: "t", async: 1 })).toBe(false);
+    expect(check(BaseParams)({ task: "t", inheritModel: true, async: 1 })).toBe(
+      false,
+    );
   });
 
   it("rejects async as null", () => {
-    expect(check(BaseParams)({ task: "t", async: null })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, async: null }),
+    ).toBe(false);
   });
 
   it("rejects deprecated completion controls", () => {
-    expect(check(BaseParams)({ task: "t", notifyOnComplete: "inject" })).toBe(
-      false,
-    );
-    expect(check(BaseParams)({ task: "t", triggerTurnOnComplete: true })).toBe(
-      false,
-    );
+    expect(
+      check(BaseParams)({
+        task: "t",
+        inheritModel: true,
+        notifyOnComplete: "inject",
+      }),
+    ).toBe(false);
+    expect(
+      check(BaseParams)({
+        task: "t",
+        inheritModel: true,
+        triggerTurnOnComplete: true,
+      }),
+    ).toBe(false);
   });
 
   /* ---------- optional `maxAge` (integer milliseconds) ---------- */
 
   it("accepts missing maxAge", () => {
-    expect(check(BaseParams)({ task: "t" })).toBe(true);
+    expect(check(BaseParams)({ task: "t", inheritModel: true })).toBe(true);
   });
 
   it("accepts maxAge as a positive integer", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: 5000 })).toBe(true);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, maxAge: 5000 }),
+    ).toBe(true);
   });
 
   it("accepts maxAge as zero for indefinite retention", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: 0 })).toBe(true);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, maxAge: 0 }),
+    ).toBe(true);
   });
 
   it("accepts maxAge at the Node timer maximum", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: 2_147_483_647 })).toBe(true);
+    expect(
+      check(BaseParams)({
+        task: "t",
+        inheritModel: true,
+        maxAge: 2_147_483_647,
+      }),
+    ).toBe(true);
   });
 
   it("rejects maxAge as a negative number", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: -1 })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, maxAge: -1 }),
+    ).toBe(false);
   });
 
   it("rejects maxAge as a fraction", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: 1.5 })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, maxAge: 1.5 }),
+    ).toBe(false);
   });
 
   it("rejects maxAge beyond the Node timer maximum", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: 2_147_483_648 })).toBe(false);
+    expect(
+      check(BaseParams)({
+        task: "t",
+        inheritModel: true,
+        maxAge: 2_147_483_648,
+      }),
+    ).toBe(false);
   });
 
   it("rejects maxAge as string", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: "5000" })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, maxAge: "5000" }),
+    ).toBe(false);
   });
 
   it("rejects maxAge as boolean", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: true })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, maxAge: true }),
+    ).toBe(false);
   });
 
   it("rejects maxAge as null", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: null })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, maxAge: null }),
+    ).toBe(false);
   });
 
   it("rejects maxAge as object", () => {
-    expect(check(BaseParams)({ task: "t", maxAge: {} })).toBe(false);
+    expect(
+      check(BaseParams)({ task: "t", inheritModel: true, maxAge: {} }),
+    ).toBe(false);
   });
 
   /* ---------- edge: empty/null/undefined input ---------- */
@@ -267,7 +340,10 @@ describe("BaseParams", () => {
   /* ---------- Error shape ---------- */
 
   it("Errors returns [false, error[]] for invalid input", () => {
-    const [valid, errs] = Schema.Compile(BaseParams).Errors({ task: 42 });
+    const [valid, errs] = Schema.Compile(BaseParams).Errors({
+      task: 42,
+      inheritModel: true,
+    });
     expect(valid).toBe(false);
     expect(Array.isArray(errs)).toBe(true);
     expect(errs.length).toBeGreaterThan(0);
@@ -282,6 +358,7 @@ describe("BaseParams", () => {
   it("Errors returns [true, []] for valid input", () => {
     const [valid, errs] = Schema.Compile(BaseParams).Errors({
       task: "hello",
+      inheritModel: true,
     });
     expect(valid).toBe(true);
     expect(errs).toHaveLength(0);
@@ -353,8 +430,10 @@ runJobIdTests("CancelParams", CancelParams);
 describe("InteractiveParams", () => {
   /* ---------- required `task` ---------- */
 
-  it("passes with required task only", () => {
-    expect(check(InteractiveParams)({ task: "explore API" })).toBe(true);
+  it("passes with task and explicit inheritance", () => {
+    expect(
+      check(InteractiveParams)({ task: "explore API", inheritModel: true }),
+    ).toBe(true);
   });
 
   it("passes with task and all optionals", () => {
@@ -380,11 +459,15 @@ describe("InteractiveParams", () => {
   });
 
   it("fails when task has wrong type", () => {
-    expect(check(InteractiveParams)({ task: false })).toBe(false);
+    expect(check(InteractiveParams)({ task: false, inheritModel: true })).toBe(
+      false,
+    );
   });
 
   it("fails when task is null", () => {
-    expect(check(InteractiveParams)({ task: null })).toBe(false);
+    expect(check(InteractiveParams)({ task: null, inheritModel: true })).toBe(
+      false,
+    );
   });
 
   it("errors for missing task mention 'required'", () => {
@@ -395,39 +478,55 @@ describe("InteractiveParams", () => {
   /* ---------- optional `name` ---------- */
 
   it("accepts missing name", () => {
-    expect(check(InteractiveParams)({ task: "t" })).toBe(true);
-  });
-
-  it("accepts name as string", () => {
-    expect(check(InteractiveParams)({ task: "t", name: "My Agent" })).toBe(
+    expect(check(InteractiveParams)({ task: "t", inheritModel: true })).toBe(
       true,
     );
   });
 
+  it("accepts name as string", () => {
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        name: "My Agent",
+      }),
+    ).toBe(true);
+  });
+
   it("rejects name as boolean", () => {
-    expect(check(InteractiveParams)({ task: "t", name: true })).toBe(false);
+    expect(
+      check(InteractiveParams)({ task: "t", inheritModel: true, name: true }),
+    ).toBe(false);
   });
 
   /* ---------- optional `persona` ---------- */
 
   it("accepts missing persona", () => {
-    expect(check(InteractiveParams)({ task: "t" })).toBe(true);
-  });
-
-  it("accepts persona as string", () => {
-    expect(check(InteractiveParams)({ task: "t", persona: "A tester" })).toBe(
+    expect(check(InteractiveParams)({ task: "t", inheritModel: true })).toBe(
       true,
     );
   });
 
+  it("accepts persona as string", () => {
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        persona: "A tester",
+      }),
+    ).toBe(true);
+  });
+
   it("rejects persona as number", () => {
-    expect(check(InteractiveParams)({ task: "t", persona: 99 })).toBe(false);
+    expect(
+      check(InteractiveParams)({ task: "t", inheritModel: true, persona: 99 }),
+    ).toBe(false);
   });
 
   /* ---------- optional `model` ---------- */
 
-  it("accepts missing model", () => {
-    expect(check(InteractiveParams)({ task: "t" })).toBe(true);
+  it("rejects missing model choice", () => {
+    expect(check(InteractiveParams)({ task: "t" })).toBe(false);
   });
 
   it("accepts model as string", () => {
@@ -453,51 +552,80 @@ describe("InteractiveParams", () => {
       "xhigh",
       "max",
     ]) {
-      expect(check(InteractiveParams)({ task: "t", thinkingLevel })).toBe(true);
+      expect(
+        check(InteractiveParams)({
+          task: "t",
+          inheritModel: true,
+          thinkingLevel,
+        }),
+      ).toBe(true);
     }
     expect(
-      check(InteractiveParams)({ task: "t", thinkingLevel: "extreme" }),
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        thinkingLevel: "extreme",
+      }),
     ).toBe(false);
   });
 
   /* ---------- optional `cwd` ---------- */
 
   it("accepts missing cwd", () => {
-    expect(check(InteractiveParams)({ task: "t" })).toBe(true);
+    expect(check(InteractiveParams)({ task: "t", inheritModel: true })).toBe(
+      true,
+    );
   });
 
   it("accepts cwd as string", () => {
-    expect(check(InteractiveParams)({ task: "t", cwd: "/app" })).toBe(true);
+    expect(
+      check(InteractiveParams)({ task: "t", inheritModel: true, cwd: "/app" }),
+    ).toBe(true);
   });
 
   it("rejects cwd as object", () => {
-    expect(check(InteractiveParams)({ task: "t", cwd: { dir: "/" } })).toBe(
-      false,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        cwd: { dir: "/" },
+      }),
+    ).toBe(false);
   });
 
   /* ---------- discriminated context source ---------- */
 
   it("accepts missing includeContext", () => {
-    expect(check(InteractiveParams)({ task: "t" })).toBe(true);
+    expect(check(InteractiveParams)({ task: "t", inheritModel: true })).toBe(
+      true,
+    );
   });
 
   it("accepts includeContext true", () => {
-    expect(check(InteractiveParams)({ task: "t", includeContext: true })).toBe(
-      true,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        includeContext: true,
+      }),
+    ).toBe(true);
   });
 
   it("accepts includeContext false", () => {
-    expect(check(InteractiveParams)({ task: "t", includeContext: false })).toBe(
-      true,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        includeContext: false,
+      }),
+    ).toBe(true);
   });
 
   it("accepts arbitrary explicit context only with includeContext false", () => {
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         includeContext: false,
         context: "User-provided handoff\nwith arbitrary detail.",
       }),
@@ -505,15 +633,20 @@ describe("InteractiveParams", () => {
   });
 
   it("rejects explicit context without includeContext false", () => {
-    expect(check(InteractiveParams)({ task: "t", context: "handoff" })).toBe(
-      false,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        context: "handoff",
+      }),
+    ).toBe(false);
   });
 
   it("rejects explicit context with includeContext true", () => {
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         includeContext: true,
         context: "handoff",
       }),
@@ -524,6 +657,7 @@ describe("InteractiveParams", () => {
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         includeContext: false,
         context: { handoff: true },
       }),
@@ -531,15 +665,23 @@ describe("InteractiveParams", () => {
   });
 
   it("rejects includeContext as string", () => {
-    expect(check(InteractiveParams)({ task: "t", includeContext: "yes" })).toBe(
-      false,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        includeContext: "yes",
+      }),
+    ).toBe(false);
   });
 
   it("rejects includeContext as number", () => {
-    expect(check(InteractiveParams)({ task: "t", includeContext: 1 })).toBe(
-      false,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        includeContext: 1,
+      }),
+    ).toBe(false);
   });
 
   it("declares common fields intersected with three strict context variants", () => {
@@ -580,6 +722,7 @@ describe("InteractiveParams", () => {
         "context",
         "cwd",
         "includeContext",
+        "inheritModel",
         "model",
         "mux",
         "name",
@@ -601,21 +744,31 @@ describe("InteractiveParams", () => {
 
   it("accepts coordinated completion policies and validates group identifiers", () => {
     expect(
-      check(InteractiveParams)({ task: "t", completionPolicy: "each" }),
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        completionPolicy: "each",
+      }),
     ).toBe(true);
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         completionPolicy: "group",
         completionGroupId: "review-shards",
       }),
     ).toBe(true);
     expect(
-      check(InteractiveParams)({ task: "t", completionPolicy: "invalid" }),
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        completionPolicy: "invalid",
+      }),
     ).toBe(false);
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         completionPolicy: "group",
         completionGroupId: "-invalid",
       }),
@@ -625,6 +778,7 @@ describe("InteractiveParams", () => {
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         routingDescription: "Own the API migration",
         routingAliases: ["api", "migration"],
       }),
@@ -633,17 +787,26 @@ describe("InteractiveParams", () => {
 
   it("rejects routing aliases without a routing description", () => {
     expect(
-      check(InteractiveParams)({ task: "t", routingAliases: ["api"] }),
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        routingAliases: ["api"],
+      }),
     ).toBe(false);
   });
 
   it("rejects empty routing descriptions and aliases", () => {
     expect(
-      check(InteractiveParams)({ task: "t", routingDescription: "" }),
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        routingDescription: "",
+      }),
     ).toBe(false);
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         routingDescription: "Own the API migration",
         routingAliases: [""],
       }),
@@ -654,6 +817,7 @@ describe("InteractiveParams", () => {
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         routingDescription: "Own the API migration",
         routingAliases: Array.from({ length: 17 }, (_, index) => `a${index}`),
       }),
@@ -661,6 +825,7 @@ describe("InteractiveParams", () => {
     expect(
       check(InteractiveParams)({
         task: "t",
+        inheritModel: true,
         routingDescription: "Own the API migration",
         routingAliases: ["a".repeat(257)],
       }),
@@ -670,93 +835,152 @@ describe("InteractiveParams", () => {
   /* ---------- optional `background` (boolean) ---------- */
 
   it("accepts missing background", () => {
-    expect(check(InteractiveParams)({ task: "t" })).toBe(true);
+    expect(check(InteractiveParams)({ task: "t", inheritModel: true })).toBe(
+      true,
+    );
   });
 
   it("accepts background true", () => {
-    expect(check(InteractiveParams)({ task: "t", background: true })).toBe(
-      true,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        background: true,
+      }),
+    ).toBe(true);
   });
 
   it("accepts background false", () => {
-    expect(check(InteractiveParams)({ task: "t", background: false })).toBe(
-      true,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        background: false,
+      }),
+    ).toBe(true);
   });
 
   it("rejects background as string", () => {
-    expect(check(InteractiveParams)({ task: "t", background: "yes" })).toBe(
-      false,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        background: "yes",
+      }),
+    ).toBe(false);
   });
 
   it("rejects background as null", () => {
-    expect(check(InteractiveParams)({ task: "t", background: null })).toBe(
-      false,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        background: null,
+      }),
+    ).toBe(false);
   });
 
   it("rejects deprecated completion controls", () => {
     expect(
-      check(InteractiveParams)({ task: "t", notifyOnComplete: "inject" }),
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        notifyOnComplete: "inject",
+      }),
     ).toBe(false);
     expect(
-      check(InteractiveParams)({ task: "t", triggerTurnOnComplete: true }),
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        triggerTurnOnComplete: true,
+      }),
     ).toBe(false);
   });
 
   /* ---------- optional `mux` (auto | tmux | zellij | herdr | rex) ---------- */
 
   it("accepts missing mux", () => {
-    expect(check(InteractiveParams)({ task: "t" })).toBe(true);
+    expect(check(InteractiveParams)({ task: "t", inheritModel: true })).toBe(
+      true,
+    );
   });
 
   it("accepts mux 'auto'", () => {
-    expect(check(InteractiveParams)({ task: "t", mux: "auto" as const })).toBe(
-      true,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        mux: "auto" as const,
+      }),
+    ).toBe(true);
   });
 
   it("accepts mux 'tmux'", () => {
-    expect(check(InteractiveParams)({ task: "t", mux: "tmux" as const })).toBe(
-      true,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        mux: "tmux" as const,
+      }),
+    ).toBe(true);
   });
 
   it("accepts mux 'zellij'", () => {
     expect(
-      check(InteractiveParams)({ task: "t", mux: "zellij" as const }),
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        mux: "zellij" as const,
+      }),
     ).toBe(true);
   });
 
   it("accepts mux 'herdr'", () => {
-    expect(check(InteractiveParams)({ task: "t", mux: "herdr" as const })).toBe(
-      true,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        mux: "herdr" as const,
+      }),
+    ).toBe(true);
   });
 
   it("accepts mux 'rex'", () => {
-    expect(check(InteractiveParams)({ task: "t", mux: "rex" as const })).toBe(
-      true,
-    );
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        mux: "rex" as const,
+      }),
+    ).toBe(true);
   });
 
   it("rejects mux 'screen'", () => {
-    expect(check(InteractiveParams)({ task: "t", mux: "screen" })).toBe(false);
+    expect(
+      check(InteractiveParams)({
+        task: "t",
+        inheritModel: true,
+        mux: "screen",
+      }),
+    ).toBe(false);
   });
 
   it("rejects mux empty string", () => {
-    expect(check(InteractiveParams)({ task: "t", mux: "" })).toBe(false);
+    expect(
+      check(InteractiveParams)({ task: "t", inheritModel: true, mux: "" }),
+    ).toBe(false);
   });
 
   it("rejects mux boolean", () => {
-    expect(check(InteractiveParams)({ task: "t", mux: false })).toBe(false);
+    expect(
+      check(InteractiveParams)({ task: "t", inheritModel: true, mux: false }),
+    ).toBe(false);
   });
 
   it("produces meaningful errors for invalid mux value", () => {
     const msgs = collectErrorMessages(InteractiveParams, {
       task: "t",
+      inheritModel: true,
       mux: "hyper",
     });
     expect(
@@ -779,7 +1003,10 @@ describe("InteractiveParams", () => {
   });
 
   it("Error shape includes keyword/schemaPath/instancePath/message", () => {
-    const [, errs] = Schema.Compile(InteractiveParams).Errors({ task: 42 });
+    const [, errs] = Schema.Compile(InteractiveParams).Errors({
+      task: 42,
+      inheritModel: true,
+    });
     expect(errs.length).toBeGreaterThan(0);
     for (const e of errs) {
       expect(e).toHaveProperty("keyword");
@@ -796,7 +1023,12 @@ describe("InteractiveParams", () => {
 
 describe("Parse (decoding)", () => {
   it("BaseParams.Parse returns the decoded value for valid input", () => {
-    const value = { task: "hello", async: true, maxAge: 1000 };
+    const value = {
+      task: "hello",
+      inheritModel: true,
+      async: true,
+      maxAge: 1000,
+    };
     const result = parse(BaseParams)(value);
     expect(result).toEqual(value);
   });
@@ -805,6 +1037,7 @@ describe("Parse (decoding)", () => {
     expect(() =>
       parse(BaseParams)({
         task: "hello",
+        inheritModel: true,
         extraField: "should be rejected",
       }),
     ).toThrow();
@@ -831,6 +1064,7 @@ describe("Parse (decoding)", () => {
     expect(() =>
       parse(InteractiveParams)({
         task: "test",
+        inheritModel: true,
         unknownProp: 1,
       }),
     ).toThrow();
@@ -839,10 +1073,16 @@ describe("Parse (decoding)", () => {
   it("InteractiveParams.Parse preserves optionals when present", () => {
     const result = parse(InteractiveParams)({
       task: "test",
+      inheritModel: true,
       name: "My Agent",
       mux: "tmux" as const,
     });
-    expect(result).toEqual({ task: "test", name: "My Agent", mux: "tmux" });
+    expect(result).toEqual({
+      task: "test",
+      inheritModel: true,
+      name: "My Agent",
+      mux: "tmux",
+    });
   });
 
   it("StatusParams.Parse passes through unknown properties", () => {

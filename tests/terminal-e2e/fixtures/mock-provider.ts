@@ -15,6 +15,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const E2E_PROVIDER = "subagentura-e2e";
 export const E2E_MODEL = "mock";
+export const E2E_CHILD_MODEL = "child-pin";
+export const E2E_MISMATCH_MODEL = "child-pin-mismatch";
 export const E2E_API = "subagentura-e2e";
 const FIXED_TIMESTAMP = 1_700_000_000_000;
 const GATE_TIMEOUT_MS = 30_000;
@@ -170,6 +172,10 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CHILD_INTERACTIVE_READ]",
   "[E2E:CHILD_INTERACTIVE_READ_FOLLOWUP]",
   "[E2E:INTERACTIVE]",
+  "[E2E:INTERACTIVE_MODEL_PIN]",
+  "[E2E:INTERACTIVE_MODEL_MISMATCH]",
+  "[E2E:CHILD_INTERACTIVE_MODEL_MISMATCH]",
+  "[E2E:CHILD_INTERACTIVE_MODEL_PIN]",
   "[E2E:HERDR_CORE_INTERACTIVE]",
   "[E2E:INTERACTIVE_FOLLOWUP_PARENT]",
   "[E2E:INTERACTIVE_CANCEL_PARENT]",
@@ -204,6 +210,7 @@ const GATES = new Map<string, string>([
     "release-interactive-read-followup",
   ],
   ["[E2E:CHILD_INTERACTIVE]", "release-interactive"],
+  ["[E2E:CHILD_INTERACTIVE_MODEL_PIN]", "release-interactive-model-pin"],
   ["[E2E:CHILD_CANCEL]", "release-cancel"],
 ]);
 
@@ -461,7 +468,7 @@ async function runRequest(
   }
   if (
     model.provider !== E2E_PROVIDER ||
-    model.id !== E2E_MODEL ||
+    ![E2E_MODEL, E2E_CHILD_MODEL, E2E_MISMATCH_MODEL].includes(model.id) ||
     model.api !== E2E_API
   ) {
     throw new Error("mock provider received a provider/model/API mismatch");
@@ -470,6 +477,7 @@ async function runRequest(
   const tools = getCurrentTools(context.messages);
   diagnostic({
     marker,
+    model: model.id,
     requestSeq,
     beforeStage: previous?.stage ?? "initial",
     route: "scripted",
@@ -782,7 +790,7 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       ? "[E2E:CHILD_WORKFLOW_PROCESS]"
       : "[E2E:CHILD_WORKFLOW]";
     return toolCall("e2e-workflow-1", "workflow", {
-      script: `export const meta = { name: "e2e-workflow", description: "terminal fixture", phases: [{ title: "phase" }] }; phase("phase"); return await agent("${childMarker} Return the workflow fixture.", { label: "e2e-worker", model: "subagentura-e2e/mock", isolation: "${marker.includes("PROCESS") ? "process" : "in-process"}" });`,
+      script: `export const meta = { name: "e2e-workflow", description: "terminal fixture", phases: [{ title: "phase" }] }; phase("phase"); return await agent("${childMarker} Return the workflow fixture.", { label: "e2e-worker", model: "${marker.includes("PROCESS") ? `${E2E_PROVIDER}/${E2E_CHILD_MODEL}` : `${E2E_PROVIDER}/${E2E_MODEL}`}", isolation: "${marker.includes("PROCESS") ? "process" : "in-process"}" });`,
       async: marker.includes("ASYNC"),
     });
   }
@@ -801,6 +809,22 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       model: "subagentura-e2e/mock",
       mux: "herdr-core",
       routingDescription: "Reviews the Core startup fixture.",
+    });
+  }
+  if (marker.includes("INTERACTIVE_MODEL_MISMATCH")) {
+    return toolCall("e2e-interactive-model-mismatch", "subagent_interactive", {
+      name: "E2E mismatched child model",
+      task: "[E2E:CHILD_INTERACTIVE_MODEL_MISMATCH] Must not invoke provider.",
+      model: `${E2E_PROVIDER}/${E2E_MISMATCH_MODEL}`,
+      background: true,
+    });
+  }
+  if (marker.includes("INTERACTIVE_MODEL_PIN")) {
+    return toolCall("e2e-interactive-model-pin", "subagent_interactive", {
+      name: "E2E model-pinned child",
+      task: "[E2E:CHILD_INTERACTIVE_MODEL_PIN] Complete the model pin fixture.",
+      model: `${E2E_PROVIDER}/${E2E_CHILD_MODEL}`,
+      background: true,
     });
   }
   if (marker.includes("INTERACTIVE")) {
@@ -841,6 +865,26 @@ export function createMockProviderConfig() {
       {
         id: E2E_MODEL,
         name: "E2E Mock",
+        api: E2E_API,
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 200_000,
+        maxTokens: 4096,
+      },
+      {
+        id: E2E_CHILD_MODEL,
+        name: "E2E Child Pin",
+        api: E2E_API,
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 200_000,
+        maxTokens: 4096,
+      },
+      {
+        id: E2E_MISMATCH_MODEL,
+        name: "E2E Mismatch Child",
         api: E2E_API,
         reasoning: true,
         input: ["text"],

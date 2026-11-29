@@ -388,14 +388,23 @@ An empty projection is rejected.
 `subagent_isolated` supplies no branch context.
 Both tools inherit orchestration lineage from `resolveSpawnDepth` and reject depth beyond `SUBAGENTURA_MAX_ORCHESTRATION_DEPTH`, default three.
 
-`resolveModel` uses exact model lookup.
-It tries the parent registry, including extension-added models, then scans the
-SDK's generated built-in provider catalog. A bare ID resolves only when an
-exact match is found; an unresolved override falls back to the parent default.
-Child sessions use Pi SDK's `ModelRuntime` directly, and helpers copy the
-parent's extension-added custom and native provider registrations. The legacy
-auth/model-registry compatibility path has been removed.
-The returned details expose the session's effective thinking level, including Pi capability clamping.
+Every new child launch requires exactly one model choice: an exact `model` ID or
+`inheritModel: true`. `resolveLaunchModel` in `src/launch-model.ts` performs the
+shared resolution for interactive, in-process, and workflow launches. A bare
+model ID is resolved only under the immediate caller's provider; a qualified ID
+is split at its first slash, preserving any further slashes in the model ID.
+Inheritance reuses the immediate caller's current provider/model pair and fails
+when that pair is unavailable. Missing, conflicting, invalid, and unknown choices
+are rejected; there is no implicit or machine-default fallback.
+
+For in-process terminal results, the launch request is recorded as
+`requestedModel`. The `model` field is populated only when a successful
+assistant message supplies provider/model identity; if that evidence is absent,
+`model` remains absent and the actual model is unverified. A requested ID is not
+evidence of which model ran. Child sessions use Pi SDK's `ModelRuntime` directly,
+and helpers copy the parent's extension-added custom and native provider
+registrations. Result details continue to expose the effective thinking level,
+including Pi capability clamping.
 
 ### 5.3 Synchronous path
 
@@ -1033,7 +1042,7 @@ Canonical displays render provider cost as `$`, estimates as `~$`, unavailable c
 
 Each runner attempt is accounted at most once, including returned errors, schema retries, thrown errors carrying usage, and bounded cancellation drains. Process cancellation uses the abort-responsive artifact wait; in-process cancellation aggregates the child session messages.
 
-Background jobs retain live samples by agent ID and aggregate only still-running agents that have reported a sample, so one parallel completion cannot erase another agent's sample. Terminal settlement clears live usage, while final agent records prefer the runner-reported model and fall back to the requested model.
+Background jobs retain live samples by agent ID and aggregate only still-running agents that have reported a sample, so one parallel completion cannot erase another agent's sample. Terminal settlement clears live usage. In-process terminal records keep the launch choice in `requestedModel`; `model` reports assistant-message provider/model identity only when evidenced and is otherwise absent (unverified).
 
 ---
 
@@ -1337,7 +1346,7 @@ The restrictive exports map matters: shipping all source files in `package.json#
 - [ ] Output budget and `tokensSpent` remain completed output-token values, not USD.
 - [ ] Live usage is cumulative per agent and aggregates every still-running agent that has reported a live sample.
 - [ ] Cancellation/error usage reaches the terminal background snapshot before completion delivery.
-- [ ] Final per-agent model attribution prefers the runner result and falls back to the request.
+- [ ] In-process terminal records keep the launch choice in `requestedModel`; `model` is populated only from assistant/provider identity evidence, otherwise it is absent (unverified).
 - [ ] Workflow-owned children never publish directly; the background workflow aggregate carries the result-tool reference.
 - [ ] Workflow state is never claimed to survive process restart.
 - [ ] Nested saved workflow execution reuses the same Worker and shared budgets.

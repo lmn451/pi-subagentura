@@ -9,7 +9,6 @@ import {
   formatTokens,
   formatUsage,
   extractTextFromContent,
-  resolveModel,
   SubagentLiveStatus,
   SubagentResult,
   MAX_REGISTRY_SIZE,
@@ -21,6 +20,7 @@ import {
   type JobState,
   type JobStatus,
 } from "../src/helpers";
+import { resolveLaunchModel } from "../src/launch-model";
 import { sessionOwner, type SessionOwnerToken } from "../src/session-scope";
 import { createTestSessionScope } from "./session-scope-fixture";
 
@@ -160,7 +160,7 @@ describe("buildLiveUpdate", () => {
     expect(result.details).toEqual({
       status: "running",
       subagentStatus: status,
-      model: "test/model",
+      requestedModel: "test/model",
     });
   });
 
@@ -364,45 +364,72 @@ describe("active tool debouncing", () => {
   });
 });
 
-describe("resolveModel", () => {
-  it("should return undefined when no modelId and no defaultModel", () => {
-    expect(resolveModel(undefined, undefined)).toBeUndefined();
-  });
+describe("resolveLaunchModel", () => {
+  const builtin = getBuiltinModels(getBuiltinProviders()[0])[0];
+  const caller = { ...builtin, provider: "caller", id: "parent" };
+  const duplicate = { ...builtin, provider: "other", id: "duplicate" };
+  const expected = { ...duplicate, provider: "caller" };
+  const namespaced = { ...builtin, provider: "other", id: "namespace/child" };
+  const registry = {
+    find: vi.fn((provider: string, id: string) =>
+      [duplicate, expected, namespaced].find(
+        (candidate) => candidate.provider === provider && candidate.id === id,
+      ),
+    ),
+  };
 
-  it("should return defaultModel when modelId is undefined", () => {
-    const defaultModel = {
-      provider: "anthropic",
-      id: "claude-3-5-sonnet-20241022",
-    } as any;
-    expect(resolveModel(undefined, defaultModel)).toBe(defaultModel);
-  });
-
-  it("should parse provider/id format correctly", () => {
-    const provider = getBuiltinProviders()[0];
-    const expected = getBuiltinModels(provider)[0];
-    const result = resolveModel(
-      `${expected.provider}/${expected.id}`,
-      undefined,
+  it("requires a valid exclusive choice", () => {
+    for (const choice of [
+      {},
+      { inheritModel: false },
+      { inheritModel: 1 },
+      { inheritModel: true, model: "caller/parent" },
+      { model: "" },
+      { model: " caller/parent" },
+      { model: "/parent" },
+      { model: "caller/" },
+    ]) {
+      expect(() => resolveLaunchModel(choice, caller, registry)).toThrow(
+        /model/i,
+      );
+    }
+    expect(() => resolveLaunchModel({ inheritModel: true }, undefined)).toThrow(
+      /calling session has no model/,
     );
-    expect(result).toEqual(expected);
   });
 
-  it("should return undefined for unknown provider/id when no default", () => {
+  it("inherits the immediate caller and resolves only exact matches", () => {
+    expect(resolveLaunchModel({ inheritModel: true }, caller, registry)).toBe(
+      caller,
+    );
     expect(
-      resolveModel("unknown/impossibly-long-model-id", undefined),
-    ).toBeUndefined();
+      resolveLaunchModel(
+        { model: `${builtin.provider}/${builtin.id}` },
+        undefined,
+      ),
+    ).toEqual(builtin);
+    expect(
+      resolveLaunchModel({ model: "other/namespace/child" }, caller, registry),
+    ).toBe(namespaced);
+    expect(() =>
+      resolveLaunchModel({ model: "unknown/model" }, caller, registry),
+    ).toThrow(/unknown exact model/i);
   });
 
-  it("should fall back to defaultModel when provider not found", () => {
-    const defaultModel = { provider: "openai", id: "gpt-4o" } as any;
-    expect(resolveModel("unknown/model", defaultModel)).toBe(defaultModel);
-  });
-
-  it("should search built-in providers dynamically for bare id", () => {
-    // resolveModel scans the generated provider catalog for bare IDs.
-    const providers = getBuiltinProviders();
-    expect(providers.length).toBeGreaterThan(0);
-    expect(providers).toContain("anthropic");
+  it("scopes bare IDs to the calling provider even if another provider has the same ID", () => {
+    expect(resolveLaunchModel({ model: "duplicate" }, caller, registry)).toBe(
+      expected,
+    );
+    expect(() =>
+      resolveLaunchModel({ model: "duplicate" }, undefined, registry),
+    ).toThrow(/requires a caller provider/);
+    expect(() =>
+      resolveLaunchModel(
+        { model: "duplicate" },
+        { ...caller, provider: "unrelated" },
+        registry,
+      ),
+    ).toThrow(/unknown exact model/i);
   });
 });
 
@@ -413,7 +440,6 @@ describe("error handling scenarios", () => {
   });
 
   it("should handle undefined optional parameters gracefully", () => {
-    expect(resolveModel(undefined, undefined)).toBeUndefined();
     expect(
       formatUsage(
         { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },

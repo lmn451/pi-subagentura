@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- Require exactly one explicit model choice (`model` or `inheritModel: true`) for
+  every new `subagent_interactive`, `subagent_with_context`, `subagent_isolated`,
+  and workflow `agent()` launch. Callers must migrate launch arguments; see the
+  child model selection guidance in README.md.
+
 ### Fixed
 
 - Scope `new`/`fork` persisted-state retirement to the outgoing parent's exact

@@ -38,6 +38,7 @@ import {
   type SubagentResult,
   type Usage,
 } from "../helpers";
+import { resolveLaunchModel } from "../launch-model";
 import type { SubagentDetails } from "../subagent";
 import { resolveSpawnDepth } from "../orchestration-context";
 import {
@@ -122,6 +123,7 @@ const InProcessReadOutputSchema = Type.Object({
   ),
   usage: Type.Optional(InProcessUsageOutputSchema),
   model: Type.Optional(Type.String()),
+  requestedModel: Type.Optional(Type.String()),
   usageSummary: Type.Optional(Type.String()),
   thinkingLevel: Type.Optional(Type.String()),
   error: Type.Optional(Type.String()),
@@ -498,15 +500,20 @@ function formatResolvedCompletionBehavior(
     : "Completion will notify the user immediately and resume the parent with a compact result reference when safely idle.";
 }
 
+function showModelEvidence(result: SubagentResult, text: string): string {
+  if (!result.requestedModel || result.model === result.requestedModel)
+    return text;
+  return `Requested model: ${result.requestedModel}. Runtime model: ${result.model ?? "unverified"}.\n\n${text}`;
+}
+
 async function runSubagent(
   task: string,
   persona: string | undefined,
-  modelOverride: string | undefined,
+  selectedModel: StartSubagentJobParams["selectedModel"],
   cwd: string,
   contextText: string | null,
   signal: AbortSignal | undefined,
   onUpdate: StartSubagentJobParams["onUpdate"],
-  defaultModel: StartSubagentJobParams["defaultModel"],
   parentModelRegistry: ModelRegistry | undefined,
   thinkingLevel: ThinkingLevel | undefined,
   depth: number | undefined,
@@ -518,15 +525,14 @@ async function runSubagent(
 ): Promise<SubagentResult> {
   let started = false;
   try {
-    const { jobPromise, modelWarning, start } = await startSubagentJob({
+    const { jobPromise, start } = await startSubagentJob({
       task,
       persona,
-      modelOverride,
+      selectedModel,
       cwd,
       contextText,
       signal,
       onUpdate,
-      defaultModel,
       parentModelRegistry,
       thinkingLevel,
       depth,
@@ -551,11 +557,7 @@ async function runSubagent(
         final_failure_stage: "parent_shutdown",
       });
     }
-    const result = await jobPromise;
-    if (modelWarning && !result.isError) {
-      result.output = `${modelWarning}\n---\n${result.output}`;
-    }
-    return result;
+    return await jobPromise;
   } catch (err) {
     if (!started) {
       const failureStage = spawnFailureStage(err) ?? "unknown";
@@ -603,18 +605,16 @@ function registerSubagentWithContextTool(
       "3. Consider summarizing the context before passing to subagent",
       "",
       "The sub-agent sees everything discussed so far plus the new task.",
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-      "For example, 'anthropic/claude-sonnet-4-5'.",
+      'Choose exactly one: model: "provider/exact-id" or inheritModel: true for the calling session’s model.',
+      "Honor any provider or model explicitly requested by the user. A bare exact ID uses only the calling provider.",
       "Use list_available_models to see which models have configured auth before setting model.",
       "Use thinkingLevel to control reasoning depth (off|minimal|low|medium|high|xhigh|max). Higher levels use more tokens.",
       "Streams output in real-time when sync.",
       "",
       "Examples:",
-      '  - task: "Review this PR for security issues", persona: "You are a senior security auditor"',
-      '  - task: "Review one module", completionPolicy: "each"',
-      '  - task: "Review one shard", completionPolicy: "group", completionGroupId: "review"',
+      '  - task: "Review this PR", inheritModel: true, persona: "You are a senior security auditor"',
+      '  - task: "Review one module", inheritModel: true, completionPolicy: "each"',
+      '  - task: "Review one shard", inheritModel: true, completionPolicy: "group", completionGroupId: "review"',
       "",
       "Runs async (background) BY DEFAULT so the parent turn stays responsive — pass async: false for one short, focused task whose answer you need inline; for a broad review, use a small number of focused async reviewers.",
       "A returned jobId means the job was accepted and continues in the background; a running status or delay is normal, not a hang.",
@@ -739,6 +739,19 @@ function registerSubagentWithContextTool(
         return depthLimitResult(spawn.limit);
       }
 
+      let selectedModel: StartSubagentJobParams["selectedModel"];
+      try {
+        selectedModel = resolveLaunchModel(
+          params,
+          ctx.model,
+          ctx.modelRegistry,
+        );
+      } catch (error) {
+        captureSpawnFailure(telemetry, "model_resolution", spawnRequestedAt);
+        resolveFailedLaunch("model_resolution");
+        return completionPolicyErrorResult(error);
+      }
+
       const contextResult = (() => {
         try {
           return {
@@ -797,12 +810,11 @@ function registerSubagentWithContextTool(
         const startResult = await startSubagentJob({
           task: params.task,
           persona: params.persona,
-          modelOverride: params.model,
+          selectedModel,
           cwd: targetCwd,
           contextText: conversationText,
           signal: abort.signal,
           onUpdate: undefined,
-          defaultModel: ctx.model,
           maxAge: params.maxAge,
           parentModelRegistry: ctx.modelRegistry,
           thinkingLevel: params.thinkingLevel,
@@ -827,7 +839,6 @@ function registerSubagentWithContextTool(
           session,
           liveStatus,
           modelLabel,
-          modelWarning,
           thinkingLevel,
           start,
           disposeBeforeStart,
@@ -931,14 +942,14 @@ function registerSubagentWithContextTool(
               type: "text",
               text:
                 `Job ${jobId} started. The main agent continues — use get_subagent_status to check progress and get_subagent_result to collect output when ready.\n\n` +
-                formatResolvedCompletionBehavior(completion) +
-                (modelWarning ? `\n\n${modelWarning}` : ""),
+                formatResolvedCompletionBehavior(completion),
             },
           ],
           details: {
             jobId,
             status: "started",
             contextMessages: messages.length,
+            requestedModel: modelLabel,
             thinkingLevel,
           },
         };
@@ -969,12 +980,11 @@ function registerSubagentWithContextTool(
       const result = await runSubagent(
         params.task,
         params.persona,
-        params.model,
+        selectedModel,
         targetCwd,
         conversationText,
         signal,
         onUpdate,
-        ctx.model,
         ctx.modelRegistry,
         params.thinkingLevel,
         spawn.childDepth,
@@ -1001,6 +1011,7 @@ function registerSubagentWithContextTool(
         contextMessages: messages.length,
         usage: result.usage,
         model: result.model,
+        requestedModel: result.requestedModel,
         thinkingLevel: result.thinkingLevel,
         usageSummary: usageStr,
       };
@@ -1009,9 +1020,12 @@ function registerSubagentWithContextTool(
         content: [
           {
             type: "text",
-            text: result.isError
-              ? `Sub-agent failed: ${result.errorMessage || displaySubagentOutput(result.output)}`
-              : displaySubagentOutput(result.output),
+            text: showModelEvidence(
+              result,
+              result.isError
+                ? `Sub-agent failed: ${result.errorMessage || displaySubagentOutput(result.output)}`
+                : displaySubagentOutput(result.output),
+            ),
           },
         ],
         details,
@@ -1039,18 +1053,16 @@ function registerSubagentIsolatedTool(
     description: [
       "Spawn an in-process sub-agent with a fresh, empty context window.",
       "Only receives the task and optional persona. No conversation history.",
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-      "For example, 'anthropic/claude-sonnet-4-5'.",
+      'Choose exactly one: model: "provider/exact-id" or inheritModel: true for the calling session’s model.',
+      "Honor any provider or model explicitly requested by the user. A bare exact ID uses only the calling provider.",
       "Use list_available_models to see which models have configured auth before setting model.",
       "Use thinkingLevel to control reasoning depth (off|minimal|low|medium|high|xhigh|max). Higher levels use more tokens.",
       "Streams output in real-time when sync.",
       "",
       "Examples:",
-      '  - task: "Propose a README outline for this repo", persona: "You are a technical writer"',
-      '  - task: "Review one module", completionPolicy: "each"',
-      '  - task: "Review one shard", completionPolicy: "group", completionGroupId: "review"',
+      '  - task: "Propose a README outline", inheritModel: true, persona: "You are a technical writer"',
+      '  - task: "Review one module", inheritModel: true, completionPolicy: "each"',
+      '  - task: "Review one shard", inheritModel: true, completionPolicy: "group", completionGroupId: "review"',
       "",
       "Runs async (background) BY DEFAULT so the parent turn stays responsive — pass async: false for one short, focused task whose answer you need inline; for a broad review, use a small number of focused async reviewers.",
       "A returned jobId means the job was accepted and continues in the background; a running status or delay is normal, not a hang.",
@@ -1175,6 +1187,19 @@ function registerSubagentIsolatedTool(
         return depthLimitResult(spawn.limit);
       }
 
+      let selectedModel: StartSubagentJobParams["selectedModel"];
+      try {
+        selectedModel = resolveLaunchModel(
+          params,
+          ctx.model,
+          ctx.modelRegistry,
+        );
+      } catch (error) {
+        captureSpawnFailure(telemetry, "model_resolution", spawnRequestedAt);
+        resolveFailedLaunch("model_resolution");
+        return completionPolicyErrorResult(error);
+      }
+
       const targetCwd = params.cwd ?? ctx.cwd;
       const deliveryOwner = captureDeliveryOwner(pi, ctx, owner);
       if (runAsync) {
@@ -1195,12 +1220,11 @@ function registerSubagentIsolatedTool(
         const startResult = await startSubagentJob({
           task: params.task,
           persona: params.persona,
-          modelOverride: params.model,
+          selectedModel,
           cwd: targetCwd,
           contextText: null,
           signal: abort.signal,
           onUpdate: undefined,
-          defaultModel: ctx.model,
           maxAge: params.maxAge,
           parentModelRegistry: ctx.modelRegistry,
           thinkingLevel: params.thinkingLevel,
@@ -1225,7 +1249,6 @@ function registerSubagentIsolatedTool(
           session,
           liveStatus,
           modelLabel,
-          modelWarning,
           thinkingLevel,
           start,
           disposeBeforeStart,
@@ -1329,14 +1352,14 @@ function registerSubagentIsolatedTool(
               type: "text",
               text:
                 `Job ${jobId} started. The main agent continues — use get_subagent_status to check progress and get_subagent_result to collect output when ready.\n\n` +
-                formatResolvedCompletionBehavior(completion) +
-                (modelWarning ? `\n\n${modelWarning}` : ""),
+                formatResolvedCompletionBehavior(completion),
             },
           ],
           details: {
             jobId,
             status: "started",
             contextMessages: 0,
+            requestedModel: modelLabel,
             thinkingLevel,
           },
         };
@@ -1345,12 +1368,11 @@ function registerSubagentIsolatedTool(
       const result = await runSubagent(
         params.task,
         params.persona,
-        params.model,
+        selectedModel,
         params.cwd ?? ctx.cwd,
         null,
         signal,
         onUpdate,
-        ctx.model,
         ctx.modelRegistry,
         params.thinkingLevel,
         spawn.childDepth,
@@ -1377,6 +1399,7 @@ function registerSubagentIsolatedTool(
         contextMessages: 0,
         usage: result.usage,
         model: result.model,
+        requestedModel: result.requestedModel,
         thinkingLevel: result.thinkingLevel,
         usageSummary: usageStr,
       };
@@ -1385,9 +1408,12 @@ function registerSubagentIsolatedTool(
         content: [
           {
             type: "text",
-            text: result.isError
-              ? `Sub-agent failed: ${result.errorMessage || displaySubagentOutput(result.output)}`
-              : displaySubagentOutput(result.output),
+            text: showModelEvidence(
+              result,
+              result.isError
+                ? `Sub-agent failed: ${result.errorMessage || displaySubagentOutput(result.output)}`
+                : displaySubagentOutput(result.output),
+            ),
           },
         ],
         details,
@@ -1463,13 +1489,17 @@ function registerGetSubagentStatusTool(
           content: [
             {
               type: "text",
-              text: displaySubagentOutput(result.output),
+              text: showModelEvidence(
+                result,
+                displaySubagentOutput(result.output),
+              ),
             },
           ],
           details: {
             status: job.status,
             usage: result.usage,
             model: result.model,
+            requestedModel: result.requestedModel,
             usageSummary: usageStr,
             thinkingLevel: result.thinkingLevel,
           },
@@ -1480,6 +1510,9 @@ function registerGetSubagentStatusTool(
             output: result.output,
             usage: structuredInProcessUsage(result.usage),
             ...(result.model === undefined ? {} : { model: result.model }),
+            ...(result.requestedModel === undefined
+              ? {}
+              : { requestedModel: result.requestedModel }),
             usageSummary: usageStr,
             ...(result.thinkingLevel === undefined
               ? {}
@@ -1512,7 +1545,9 @@ function registerGetSubagentStatusTool(
             0,
             IN_PROCESS_OUTPUT_PREVIEW_CHARS,
           ),
-          ...(job.modelLabel === undefined ? {} : { model: job.modelLabel }),
+          ...(job.modelLabel === undefined
+            ? {}
+            : { requestedModel: job.modelLabel }),
         },
       };
     },
@@ -1791,6 +1826,7 @@ function registerGetSubagentResultTool(
         status: result.isError ? "error" : "done",
         usage: result.usage,
         model: result.model,
+        requestedModel: result.requestedModel,
         usageSummary: usageStr,
         thinkingLevel: result.thinkingLevel,
       };
@@ -1798,9 +1834,12 @@ function registerGetSubagentResultTool(
         content: [
           {
             type: "text",
-            text: result.isError
-              ? `Sub-agent failed: ${result.errorMessage || displaySubagentOutput(result.output)}`
-              : displaySubagentOutput(result.output),
+            text: showModelEvidence(
+              result,
+              result.isError
+                ? `Sub-agent failed: ${result.errorMessage || displaySubagentOutput(result.output)}`
+                : displaySubagentOutput(result.output),
+            ),
           },
         ],
         details,
@@ -1811,6 +1850,9 @@ function registerGetSubagentResultTool(
           output: result.output,
           usage: structuredInProcessUsage(result.usage),
           ...(result.model === undefined ? {} : { model: result.model }),
+          ...(result.requestedModel === undefined
+            ? {}
+            : { requestedModel: result.requestedModel }),
           usageSummary: usageStr,
           ...(result.thinkingLevel === undefined
             ? {}

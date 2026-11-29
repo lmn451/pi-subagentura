@@ -462,7 +462,7 @@ describe("cancellation snapshots", () => {
       path: "/private/workflow-snapshot.json",
     };
     const promise = runWorkflow(
-      'export const meta = { name: "snapshot", description: "snapshot" }; return await agent("work");',
+      'export const meta = { name: "snapshot", description: "snapshot" }; return await agent("work", { inheritModel: true });',
       {
         signal: controller.signal,
         runAgent: async ({ signal, onCancellationSnapshot }) => {
@@ -510,7 +510,7 @@ describe("cancellation snapshots", () => {
     };
     const state = startWorkflowJob(
       "snapshot-wait",
-      'export const meta = { name: "snapshot-wait", description: "test" }; return await agent("work");',
+      'export const meta = { name: "snapshot-wait", description: "test" }; return await agent("work", { inheritModel: true });',
       {
         runAgent: async ({ signal, onCancellationSnapshot }) => {
           markAgentEntered();

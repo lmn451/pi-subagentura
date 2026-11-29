@@ -74,6 +74,7 @@ const survey = await agent(
     "{ packageJson: { path, exists, parsed: { name, version, description, piExtensions, piSkills } | null }, skillMd: { path, exists } | null, rolePrompts: [{ path, size, role }], extensionFiles: [{ path, size, inferredRole }], agentsFiles: [{ path, size, role }], references: [{ path, size }], readme: { path, exists } | null }",
   ].join("\n"),
   {
+    inheritModel: true,
     schema: {
       type: "object",
       properties: {
@@ -186,6 +187,7 @@ const distilledRaw = await agent(
     'Example return shape: { "distilledJson": "{\\"skillName\\":\\"ralplan\\",\\"slashCommand\\":\\"/ralplan\\",\\"description\\":\\"...\\",\\"rolePrompts\\":[{\\"role\\":\\"planner\\",\\"filename\\":\\"prompts/planner.md\\",\\"sourcePath\\":\\"/Users/.../planner.md\\"}]}" }',
   ].join("\n"),
   {
+    inheritModel: true,
     schema: {
       type: "object",
       properties: {
@@ -260,6 +262,7 @@ const validation = await agent(
     "Return JSON: { valid: boolean, issues: [string], skillDir: string, filesWritten: [string], totalBytes: number }",
   ].join("\n"),
   {
+    inheritModel: true,
     schema: {
       type: "object",
       properties: {

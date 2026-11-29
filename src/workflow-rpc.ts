@@ -1,29 +1,20 @@
 import type { ParsedWorkflowMeta } from "./workflow-script";
 import type { WorkflowAgentOpts } from "./workflow-core";
 
-export interface WorkerAgentOpts {
-  schema?: unknown;
-  label?: string;
-  phase?: string;
-  model?: string;
-  persona?: string;
-  isolation?: WorkflowAgentOpts["isolation"];
-  agentType?: string;
-  thinkingLevel?:
-    | "off"
-    | "minimal"
-    | "low"
-    | "medium"
-    | "high"
-    | "xhigh"
-    | "max";
-}
+export type WorkerAgentOpts = Omit<
+  WorkflowAgentOpts,
+  "model" | "inheritModel"
+> &
+  (
+    | { model: string; inheritModel?: never }
+    | { model?: never; inheritModel: true }
+  );
 
 export type WorkerRpcRequest =
   | {
       id: number;
       method: "agent";
-      payload: { prompt: string; opts?: WorkerAgentOpts };
+      payload: { prompt: string; opts: WorkerAgentOpts };
     }
   | { id: number; method: "loadWorkflow"; payload: string };
 export type WorkerRpcResponse =

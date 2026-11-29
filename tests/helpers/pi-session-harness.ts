@@ -21,13 +21,13 @@ import {
   CHILD_ARTIFACT_BOOTSTRAP_ENV,
   writeChildArtifactBootstrap,
 } from "../../src/child-artifact-ownership";
-function assistant(text: string): AssistantMessage {
+function assistant(text: string, model: string): AssistantMessage {
   return {
     role: "assistant",
     content: [{ type: "text", text }],
     api: "subagentura-faux",
     provider: "subagentura-faux",
-    model: "faux-model",
+    model,
     usage: {
       input: 1,
       output: 1,
@@ -45,6 +45,7 @@ export interface PiSessionHarness {
   session: AgentSession;
   sessionManager: SessionManager;
   contexts: TranscriptContext[];
+  requestedModels: string[];
   thinkingLevels: Array<string | undefined>;
   completeNext(text?: string): void;
   configureTestAuth(): void;
@@ -150,42 +151,44 @@ export async function createPiSessionHarness(
   });
   const contexts: TranscriptContext[] = [];
   const thinkingLevels: Array<string | undefined> = [];
-  const pending: Array<ReturnType<typeof createAssistantMessageEventStream>> =
-    [];
+  const requestedModels: string[] = [];
+  const pending: Array<{
+    stream: ReturnType<typeof createAssistantMessageEventStream>;
+    model: string;
+  }> = [];
   const fauxProvider = {
     api: "subagentura-faux",
     apiKey: options.missingAuth ? `$${missingAuthEnvVar}` : "test",
     baseUrl: "http://127.0.0.1.invalid",
-    models: [
-      {
-        id: "faux-model",
-        name: "Faux Model",
-        api: "subagentura-faux",
-        reasoning: true,
-        input: ["text" as const],
-        cost: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-        },
-        contextWindow: 200_000,
-        maxTokens: 4_096,
+    models: ["faux-model", "namespace/child-model"].map((id) => ({
+      id,
+      name: id,
+      api: "subagentura-faux",
+      reasoning: true,
+      input: ["text" as const],
+      cost: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
       },
-    ],
+      contextWindow: 200_000,
+      maxTokens: 4_096,
+    })),
     streamSimple: (
-      _model: unknown,
+      model: Model<any>,
       context: TranscriptContext,
       requestOptions?: { reasoning?: string },
     ) => {
       contexts.push(context);
+      requestedModels.push(`${model.provider}/${model.id}`);
       thinkingLevels.push(requestOptions?.reasoning);
       const stream = createAssistantMessageEventStream();
       if (options.providerErrorUrl) {
         void fetch(options.providerErrorUrl).then(async (response) => {
           const errorMessage = `HTTP ${response.status}: ${await response.text()}`;
           const message: AssistantMessage = {
-            ...assistant(""),
+            ...assistant("", model.id),
             content: [],
             stopReason: "error",
             errorMessage,
@@ -195,7 +198,7 @@ export async function createPiSessionHarness(
           stream.end(message);
         });
       } else {
-        pending.push(stream);
+        pending.push({ stream, model: model.id });
       }
       return stream;
     },
@@ -291,6 +294,7 @@ export async function createPiSessionHarness(
     session,
     sessionManager,
     contexts,
+    requestedModels,
     thinkingLevels,
     configureTestAuth() {
       sessionRuntime.registerProvider("subagentura-faux", {
@@ -299,9 +303,10 @@ export async function createPiSessionHarness(
       });
     },
     completeNext(text = "ok") {
-      const stream = pending.shift();
-      if (!stream) throw new Error("no pending faux provider response");
-      const message = assistant(text);
+      const request = pending.shift();
+      if (!request) throw new Error("no pending faux provider response");
+      const { stream, model } = request;
+      const message = assistant(text, model);
       const started = { ...message, content: [] };
       const textStarted = {
         ...message,
@@ -329,10 +334,11 @@ export async function createPiSessionHarness(
       stream.end(message);
     },
     failNext(errorMessage = "rate limit, please retry your request") {
-      const stream = pending.shift();
-      if (!stream) throw new Error("no pending faux provider response");
+      const request = pending.shift();
+      if (!request) throw new Error("no pending faux provider response");
+      const { stream, model } = request;
       const message: AssistantMessage = {
-        ...assistant(""),
+        ...assistant("", model),
         content: [],
         stopReason: "error",
         errorMessage,

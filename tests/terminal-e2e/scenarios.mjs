@@ -88,6 +88,24 @@ export const scenarios = {
     child: "[E2E:CHILD_INTERACTIVE]",
     expected: "Interactive sub-agent",
   },
+  "interactive-model-pin-mismatch": {
+    name: "interactive-model-pin-mismatch",
+    marker: "[E2E:INTERACTIVE_MODEL_MISMATCH]",
+    gate: null,
+    prompt:
+      "[E2E:INTERACTIVE_MODEL_MISMATCH] Launch a child whose startup model is substituted.",
+    child: "[E2E:CHILD_INTERACTIVE_MODEL_MISMATCH]",
+    expected: "Parent settled for [E2E:INTERACTIVE_MODEL_MISMATCH].",
+  },
+  "interactive-model-pin": {
+    name: "interactive-model-pin",
+    marker: "[E2E:INTERACTIVE_MODEL_PIN]",
+    gate: "release-interactive-model-pin",
+    prompt:
+      "[E2E:INTERACTIVE_MODEL_PIN] Launch a child with a different pinned model.",
+    child: "[E2E:CHILD_INTERACTIVE_MODEL_PIN]",
+    expected: "Interactive sub-agent",
+  },
   "interactive-error": {
     name: "interactive-error",
     marker: "[E2E:INTERACTIVE_ERROR_PARENT]",

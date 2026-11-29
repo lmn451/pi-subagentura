@@ -43,26 +43,25 @@ describe("workflow RPC narrowing", () => {
     expectTypeOf<WorkerAgentOpts>().toEqualTypeOf<WorkflowAgentOpts>();
   });
 
-  it("accepts only published isolation literals or an omitted option over RPC", () => {
-    type Isolation = NonNullable<WorkflowAgentOptions["isolation"]>;
-    const validOptions = { process: true, "in-process": true } satisfies Record<
-      Isolation,
-      true
-    >;
+  it("requires exactly one explicit model choice over RPC", () => {
     const request = (opts: unknown) => ({
       id: 1,
       method: "agent",
       payload: { prompt: "literal", opts },
     });
-
-    expect(isWorkerParentMessage(request({}))).toBe(true);
-    for (const isolation of Object.keys(validOptions)) {
-      expect(isWorkerParentMessage(request({ isolation }))).toBe(true);
-    }
-    expectTypeOf<"in-proces">().not.toExtend<Isolation>();
-    expect(isWorkerParentMessage(request({ isolation: "in-proces" }))).toBe(
-      false,
+    expect(isWorkerParentMessage(request({ inheritModel: true }))).toBe(true);
+    expect(isWorkerParentMessage(request({ model: "provider/model" }))).toBe(
+      true,
     );
+    for (const opts of [
+      {},
+      { inheritModel: false },
+      { model: "" },
+      { model: "provider/model", inheritModel: true },
+      { model: "provider/model", inheritModel: false },
+    ]) {
+      expect(isWorkerParentMessage(request(opts))).toBe(false);
+    }
   });
 
   it.each([
@@ -115,7 +114,10 @@ describe("workflow RPC narrowing", () => {
       isWorkerParentMessage({
         id: 1,
         method: "agent",
-        payload: { prompt: "literal", opts: { schema: {} } },
+        payload: {
+          prompt: "literal",
+          opts: { schema: {}, inheritModel: true },
+        },
       }),
     ).toBe(true);
     expect(
@@ -128,11 +130,27 @@ describe("workflow RPC narrowing", () => {
 });
 
 describe("published raw workflow worker protocol", () => {
+  it("rejects an omitted model choice inside the VM before RPC dispatch", async () => {
+    await withWorker(async (worker) => {
+      worker.postMessage(
+        init(
+          `try { await agent("missing choice"); return false; } catch { return true; }`,
+        ),
+      );
+      await expect(message(worker)).resolves.toMatchObject({
+        type: "result",
+        value: { result: true },
+      });
+    });
+  });
+
   it("ignores malformed responses and completes a typed RPC", async () => {
     await withWorker(async (worker) => {
       const requestPromise = message(worker);
       worker.postMessage({ type: "init", script: false });
-      worker.postMessage(init("return await agent('literal');"));
+      worker.postMessage(
+        init("return await agent('literal', { inheritModel: true });"),
+      );
       const request = await requestPromise;
       expect(isWorkerParentMessage(request)).toBe(true);
       if (!isWorkerParentMessage(request) || !("method" in request))
@@ -165,7 +183,7 @@ describe("published raw workflow worker protocol", () => {
     await withWorker(async (worker) => {
       const requestPromise = message(worker);
       worker.postMessage(
-        init(`try { await agent('literal'); } catch (error) {
+        init(`try { await agent('literal', { inheritModel: true }); } catch (error) {
         try { error.constructor.constructor('return typeof process')(); return false; }
         catch { return true; }
       }`),
@@ -188,7 +206,9 @@ describe("published raw workflow worker protocol", () => {
   it("preserves RPC failure identity after realm error wrapping", async () => {
     await withWorker(async (worker) => {
       const requestPromise = message(worker);
-      worker.postMessage(init("return await agent('literal');"));
+      worker.postMessage(
+        init("return await agent('literal', { inheritModel: true });"),
+      );
       const request = await requestPromise;
       if (!isWorkerParentMessage(request) || !("method" in request))
         throw new Error("Expected RPC request.");

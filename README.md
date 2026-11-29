@@ -292,8 +292,8 @@ each terminal record becomes immediately eligible, while records that finish
 while the parent is busy coalesce into a safe-idle continuation. Related work
 uses an explicit `completionPolicy: "group"` and caller-declared
 `completionGroupId`; relatedness is never inferred from being launched in the
-same turn or from task text. For cheap fan-out, the guidance suggests
-validating model availability before using optional model overrides.
+same turn or from task text. Every new launch also requires exactly one model
+choice: `model` or `inheritModel: true`; see [child model selection](#child-model-selection).
 
 ### Orchestratorv2 thin-router mode
 
@@ -627,7 +627,7 @@ Parameters:
 
 - `task` — required task for the sub-agent
 - `persona` — optional system-style persona
-- `model` — optional model override like `anthropic/claude-sonnet-4-5`
+- `model` or `inheritModel` — exactly one is required; see [child model selection](#child-model-selection)
 - `cwd` — optional working directory override
 - `async` — run in background; returns a jobId immediately instead of blocking
 - `completionPolicy` — async completion coordination: `"each"` (default) or `"group"`; group errors are eligible before the barrier, while success and cancellation wait for it
@@ -649,7 +649,7 @@ Parameters:
 
 - `task` — required task for the sub-agent
 - `persona` — optional system-style persona
-- `model` — optional model override like `anthropic/claude-sonnet-4-5`
+- `model` or `inheritModel` — exactly one is required; see [child model selection](#child-model-selection)
 - `cwd` — optional working directory override
 - `async` — run in background; returns a jobId immediately instead of blocking
 - `completionPolicy` — async completion coordination: `"each"` (default) or `"group"`; group errors are eligible before the barrier, while success and cancellation wait for it
@@ -664,6 +664,46 @@ Best for:
 - clean-room summaries
 - avoiding context contamination from the parent session
 - background analysis without polluting the main conversation
+
+### Child model selection
+
+Every new child launch through `subagent_interactive`, `subagent_with_context`,
+`subagent_isolated`, or workflow `agent()` must make exactly one choice:
+
+- Set `model` to an exact model ID. A bare ID such as `claude-sonnet-4-5`
+  resolves only against the caller's provider. A qualified ID such as
+  `anthropic/claude-sonnet-4-5` selects that provider and model; the first
+  slash separates provider from model, so slashes in the model ID are kept.
+- Set `inheritModel: true` to use the immediate caller's current
+  provider/model pair. This fails if the caller has no current model; it never
+  falls back to the machine default.
+
+Do not set both fields or omit both. Missing, conflicting, invalid, or unknown
+choices are rejected rather than silently selecting a default. For example:
+
+```js
+subagent_isolated({
+  task: "Review the parser tests",
+  model: "anthropic/claude-sonnet-4-5",
+});
+
+subagent_with_context({
+  task: "Check this conclusion against our discussion",
+  inheritModel: true,
+});
+
+subagent_interactive({
+  task: "Inspect the failing test and report the cause",
+  inheritModel: true,
+  includeContext: false,
+  context: "The failing test is tests/parser.test.ts.",
+});
+```
+
+This applies to launches only. Sending a message to or reusing an existing
+child does not launch a new worker or change that worker's model. A requested
+model is not proof of the model actually used: rely on assistant/provider
+metadata when available, and otherwise report the actual model as unverified.
 
 ### Async Workflow Tools
 
@@ -746,7 +786,7 @@ Parameters:
 - `task` — required initial task
 - `name` — optional display name for the pane/session
 - `persona` — optional system prompt appended to the child session
-- `model` — optional model override
+- `model` or `inheritModel` — exactly one is required; see [child model selection](#child-model-selection)
 - `cwd` — optional working directory
 - `includeContext` — context mode selector: `true` includes the canonical parent session projection (including omission and replacement edits); `false` permits an explicit `context`; omitting both fields keeps the legacy independent mode
 - `context` — optional explicit handoff when `includeContext: false`; capped at 64 KiB and never concatenated with the parent branch

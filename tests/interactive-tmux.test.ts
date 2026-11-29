@@ -220,6 +220,7 @@ describe("interactive-tmux", () => {
       mod.launchInteractiveSubagent({
         name: "Ownerless",
         task: "must not borrow the peer",
+        model: "fixture/child-model",
         cwd: tmp,
       }),
     ).toThrow(/requires a live session scope/);
@@ -254,6 +255,7 @@ describe("interactive-tmux", () => {
     const state = mod.launchInteractiveSubagent({
       name: "Demo",
       task: "Run tests",
+      model: "fixture/child-model",
       persona: "You are a tester",
       cwd: tmp,
       sessionScope: scope,
@@ -278,7 +280,8 @@ describe("interactive-tmux", () => {
     const launchScript = readFileSync(state.launchScriptFile, "utf8");
     expect(launchScript).toContain("trap");
     expect(launchScript).toContain("@pi-exit-code");
-    expect(launchScript).toContain("pi --session");
+    expect(launchScript).toContain("--subagentura-pin-model");
+    expect(launchScript).toContain("--model 'fixture/child-model'");
     // Tightened perms — only the owning user can read the script.
     expect(statSync(state.launchScriptFile).mode & 0o777).toBe(0o700);
 
@@ -400,12 +403,14 @@ describe("interactive-tmux", () => {
         "automatic-mux-selection",
         {
           task: "launch through the selected mux",
+          inheritModel: true,
           mux: "auto",
         },
         undefined,
         undefined,
         {
           cwd: tmp,
+          model: { provider: "fixture", id: "parent-model" },
           ui: { notify: vi.fn(), setStatus: vi.fn() },
           sessionManager: {
             getBranch: vi.fn().mockReturnValue([]),
@@ -465,6 +470,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "Missing cwd",
         task: "should fail before pane creation",
+        model: "fixture/child-model",
         cwd: missingCwd,
       });
     } catch (error) {
@@ -496,6 +502,7 @@ describe("interactive-tmux", () => {
       sessionScope: scope,
       name: "Custom cwd",
       task: "work elsewhere",
+      model: "fixture/child-model",
       cwd: childCwd,
       parentCwd,
       parentSessionId: "parent-session",
@@ -535,6 +542,7 @@ describe("interactive-tmux", () => {
       sessionScope: scope,
       name: "Nested",
       task: "spawn recursively",
+      model: "fixture/child-model",
       cwd: tmp,
       parentSessionId: "owner-session",
       parentCwd: tmp,
@@ -600,6 +608,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "Too deep",
         task: "fail",
+        model: "fixture/child-model",
         cwd: tmp,
         parentSessionId: "owner-session",
         spawnTreeContext: syntheticSpawnTreeContext(tmp, {
@@ -642,6 +651,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "Too many",
         task: "fail",
+        model: "fixture/child-model",
         cwd: tmp,
         parentSessionId: "owner-session",
         spawnTreeContext: syntheticSpawnTreeContext(tmp, { maxNodes: 1 }),
@@ -676,6 +686,7 @@ describe("interactive-tmux", () => {
       sessionScope: scope,
       name: "Revived",
       task: "spawn after the tree filled up with dead nodes",
+      model: "fixture/child-model",
       cwd: tmp,
       parentSessionId: "owner-session",
       parentCwd: tmp,
@@ -714,6 +725,7 @@ describe("interactive-tmux", () => {
       sessionScope: scope,
       name: "Within active cap",
       task: "spawn while a stale ancestor preserves lineage",
+      model: "fixture/child-model",
       cwd: tmp,
       parentSessionId: "owner-session",
       parentCwd: tmp,
@@ -756,6 +768,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "Unknown capacity",
         task: "must remain bounded",
+        model: "fixture/child-model",
         cwd: tmp,
         parentSessionId: "owner-session",
         spawnTreeContext: syntheticSpawnTreeContext(tmp, { maxNodes: 1 }),
@@ -807,6 +820,7 @@ describe("interactive-tmux", () => {
           const state = mod.launchInteractiveSubagent({
             name: `level${depth}`,
             task: "Complete the delegated scope",
+            model: "fixture/child-model",
             cwd: tmp,
             sessionScope: parentScope,
             spawnTreeContext: context,
@@ -855,6 +869,7 @@ describe("interactive-tmux", () => {
           mod.launchInteractiveSubagent({
             name: "over-limit",
             task: "Do not launch",
+            model: "fixture/child-model",
             cwd: tmp,
             spawnTreeContext: context,
             sessionScope: scope,
@@ -893,6 +908,7 @@ describe("interactive-tmux", () => {
       const state = mod.launchInteractiveSubagent({
         name: "ordinary-child",
         task: "Complete the delegated scope",
+        model: "fixture/child-model",
         cwd: tmp,
         spawnTreeContext: context,
         sessionScope: parentScope,
@@ -943,6 +959,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "Too many",
         task: "fail",
+        model: "fixture/child-model",
         cwd: tmp,
         parentSessionId: "owner-session",
         spawnTreeContext: syntheticSpawnTreeContext(tmp, { maxNodes: 4 }),
@@ -975,6 +992,7 @@ describe("interactive-tmux", () => {
       sessionScope: scope,
       name: "Demo",
       task: "Run tests",
+      model: "fixture/child-model",
       cwd: tmp,
       background: false,
     });
@@ -1030,6 +1048,7 @@ describe("interactive-tmux", () => {
       mod.launchInteractiveSubagent({
         name: "Demo",
         task: "Run tests",
+        model: "fixture/child-model",
         cwd: tmp,
         sessionScope: scope,
       }),
@@ -1083,6 +1102,7 @@ describe("interactive-tmux", () => {
       mod.launchInteractiveSubagent({
         name: "Demo",
         task: "Run tests",
+        model: "fixture/child-model",
         cwd: tmp,
         parentSessionId: "parent-session",
         sessionScope: scope,
@@ -1564,6 +1584,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "NoPersona",
         task: "x",
+        model: "fixture/child-model",
         cwd: tmp,
         // Legacy orchestrator lineage alone must not enable V2 guidance.
         spawnTreeContext: syntheticSpawnTreeContext(tmp, {
@@ -1604,6 +1625,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "Orchestrated",
         task: "x",
+        model: "fixture/child-model",
         cwd: tmp,
         requireActivePaneForUserAttention: true,
       });
@@ -1634,6 +1656,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "WithPersona",
         task: "x",
+        model: "fixture/child-model",
         persona: "PERSONA_MARKER",
         cwd: tmp,
       });
@@ -1666,6 +1689,7 @@ describe("interactive-tmux", () => {
           sessionScope: scope,
           name: "BigPersona",
           task: "x",
+          model: "fixture/child-model",
           persona: tooBig,
           cwd: tmp,
         });
@@ -1703,6 +1727,7 @@ describe("interactive-tmux", () => {
         sessionScope: scope,
         name: "Wire",
         task: "x",
+        model: "fixture/child-model",
         cwd: tmp,
       });
 
@@ -1722,6 +1747,7 @@ describe("interactive-tmux", () => {
         sessionFile: "/s.jsonl",
         name: "n",
         promptFile: "/p.md",
+        model: "fixture/child-model",
         cwd: "/tmp/has space",
       });
       expect(cmd).toMatch(/^cd '\/tmp\/has space' &&/);
@@ -1735,6 +1761,7 @@ describe("interactive-tmux", () => {
         sessionFile: "/s.jsonl",
         name: "n",
         promptFile: "/p.md",
+        model: "fixture/child-model",
         cwd: "/c",
       });
       expect(cmd).toContain("--session '/s.jsonl'");
@@ -1743,17 +1770,18 @@ describe("interactive-tmux", () => {
       expect(cmd).toMatch(/'\@\/p\.md'$/);
     });
 
-    it("omits --model when undefined", async () => {
+    it("rejects an omitted model instead of starting Pi", async () => {
       const { buildPiInteractiveCommand } = await importFresh<
         typeof import("../src/interactive-tmux")
       >("../src/interactive-tmux");
-      const cmd = buildPiInteractiveCommand({
-        sessionFile: "/s.jsonl",
-        name: "n",
-        promptFile: "/p.md",
-        cwd: "/c",
-      });
-      expect(cmd).not.toContain("--model");
+      expect(() =>
+        buildPiInteractiveCommand({
+          sessionFile: "/s.jsonl",
+          name: "n",
+          promptFile: "/p.md",
+          cwd: "/c",
+        } as never),
+      ).toThrow(/model is required/);
     });
 
     it("includes --model when set, escaped", async () => {
@@ -1778,6 +1806,7 @@ describe("interactive-tmux", () => {
         sessionFile: "/s.jsonl",
         name: "n",
         promptFile: "/p.md",
+        model: "fixture/child-model",
         cwd: "/c",
         systemPromptFile: "/s.md",
       });

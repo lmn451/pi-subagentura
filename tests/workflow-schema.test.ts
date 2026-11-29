@@ -182,7 +182,7 @@ describe("workflow schema preflight", () => {
     let calls = 0;
     const script = `
       export const meta = { name: "invalid-schema", description: "test" };
-      return await agent("return a value", { schema: ${JSON.stringify(schema)} });
+      return await agent("return a value", { inheritModel: true, schema: ${JSON.stringify(schema)} });
     `;
 
     await expect(
@@ -205,6 +205,7 @@ describe("workflow schema retries", () => {
       const result = await runWorkflow(
         `export const meta = { name: "finite-numbers", description: "test" };
          return await agent("return numeric values", {
+           inheritModel: true,
            isolation: ${JSON.stringify(isolation)},
            schema: {
              type: "object",
@@ -245,6 +246,7 @@ describe("workflow schema retries", () => {
     const script = `
       export const meta = { name: "schema", description: "test" };
       return await agent("return the value", {
+        inheritModel: true,
         isolation: "in-process",
         schema: ${JSON.stringify({
           type: "object",
@@ -273,6 +275,7 @@ describe("workflow schema usage accounting", () => {
     const script = `
       export const meta = { name: "schema-usage", description: "test" };
       return await agent("return the value", {
+        inheritModel: true,
         isolation: "in-process",
         schema: { type: "object", properties: { value: { type: "number" } } },
       });
@@ -316,6 +319,7 @@ it("aggregates all failed schema attempts in result and progress", async () => {
   const script = `
       export const meta = { name: "schema-all-fail", description: "test" };
       return await agent("return the value", {
+        inheritModel: true,
         isolation: "in-process",
         schema: { type: "object", properties: { value: { type: "number" } } },
       });
@@ -374,7 +378,7 @@ describe("schema enum container identity", () => {
   it("retries an object that only resembles an allowed array", async () => {
     let calls = 0;
     const result = await runWorkflow(
-      'export const meta = { name: "enum-retry", description: "test" }; return await agent("return an array", { isolation: "in-process", schema: { enum: [[1]] } });',
+      'export const meta = { name: "enum-retry", description: "test" }; return await agent("return an array", { inheritModel: true, isolation: "in-process", schema: { enum: [[1]] } });',
       {
         runAgent: async () => ok(++calls === 1 ? '{"0":1}' : "[1]"),
       },

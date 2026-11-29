@@ -134,6 +134,7 @@ const prompts = {
 const [correctness, tests, design] = await parallel([
   () =>
     agent(prompts.correctness, {
+      inheritModel: true,
       isolation: "process",
       persona: personas.correctness,
       schema: reviewReportSchema,
@@ -142,6 +143,7 @@ const [correctness, tests, design] = await parallel([
     }),
   () =>
     agent(prompts.tests, {
+      inheritModel: true,
       isolation: "process",
       persona: personas.tests,
       schema: reviewReportSchema,
@@ -150,6 +152,7 @@ const [correctness, tests, design] = await parallel([
     }),
   () =>
     agent(prompts.design, {
+      inheritModel: true,
       isolation: "process",
       persona: personas.design,
       schema: reviewReportSchema,
