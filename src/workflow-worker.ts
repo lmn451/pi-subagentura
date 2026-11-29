@@ -38,7 +38,7 @@ import {
   createSemaphore,
   defaultConcurrency,
   defaultProcessConcurrency,
-  extractJson,
+  parseWorkflowOutput,
   validateSchemaDefinition,
   validateSchema,
   type RunWorkflowOptions,
@@ -80,6 +80,7 @@ import {
   runtimeFailureDedupeKey,
 } from "./telemetry-runtime";
 import { captureTelemetry, type TelemetrySession } from "./telemetry";
+import { parseJsonValue } from "./json-input";
 
 // ── Engine (shared across nested workflows) ──────────────────────────
 
@@ -508,10 +509,10 @@ async function executeScript(
             lastErr = verrs.slice(0, 5).join("; ");
             continue;
           }
-          const raw = extractJson(res.output);
-          if (raw != null) {
+          const decoded = parseWorkflowOutput(res.output);
+          if (decoded !== null) {
             try {
-              const parsed = JSON.parse(raw);
+              const parsed = decoded.value;
               const verrs = validateSchema(parsed, agentOpts.schema);
               if (verrs.length === 0) return { value: parsed, tokensDelta };
               status = "error";
@@ -637,26 +638,35 @@ function runWorkflowWorker(
 
     worker.on("message", (msg: unknown) => {
       if (settled || !isWorkerParentMessage(msg)) return;
-      if ("type" in msg && msg.type === "result") {
-        done(msg.value);
-        return;
-      }
-      if ("type" in msg && msg.type === "error") {
-        const message = String(msg.error ?? "Workflow worker failed.");
-        if (typeof msg.rpcId === "number" && runnerFailures.has(msg.rpcId)) {
-          fail(
-            new WorkerTerminalFailure(message, runnerFailures.get(msg.rpcId)),
-          );
-        } else {
-          fail(new Error(message));
+      if ("type" in msg) {
+        switch (msg.type) {
+          case "result":
+            done(msg.value);
+            return;
+          case "error": {
+            const message = String(msg.error ?? "Workflow worker failed.");
+            if (
+              typeof msg.rpcId === "number" &&
+              runnerFailures.has(msg.rpcId)
+            ) {
+              fail(
+                new WorkerTerminalFailure(
+                  message,
+                  runnerFailures.get(msg.rpcId),
+                ),
+              );
+            } else {
+              fail(new Error(message));
+            }
+            return;
+          }
+          case "progress":
+            emit(msg.payload);
+            return;
+          default:
+            return assertNever(msg);
         }
-        return;
       }
-      if ("type" in msg && msg.type === "progress") {
-        emit(msg.payload);
-        return;
-      }
-      if (!("method" in msg)) return;
       handleWorkerRpc(msg, worker, engine, runAgentCall).catch((err) => {
         if (err instanceof WorkerRpcFailure && err.runnerFailure) {
           runnerFailures.set(msg.id, err.runnerFailure.cause);
@@ -798,7 +808,7 @@ function consumeSessionUsageLine(
   if (!line.trim()) return;
   let entry: unknown;
   try {
-    entry = JSON.parse(line);
+    entry = parseJsonValue(line);
   } catch {
     /* skip malformed lines */
     return;

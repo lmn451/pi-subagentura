@@ -7,6 +7,7 @@
  */
 
 import { execFileSync, spawn, type ExecSyncOptions } from "node:child_process";
+import type { MuxTerminalId } from "./identifier-types";
 
 /** Names of the supported multiplexer backends. Kept narrow on purpose. */
 export type MuxName =
@@ -718,7 +719,7 @@ export function boundCaptureOutput(
   }
   return { output: bounded, truncated };
 }
-export function isHerdrCoreTerminalId(value: unknown): value is string {
+export function isHerdrCoreTerminalId(value: unknown): value is MuxTerminalId {
   return typeof value === "string" && /^t[0-9a-z]{1,32}$/.test(value);
 }
 

@@ -1,5 +1,6 @@
 import type { OutputSnapshotError, SubagentEvent } from "./artifact";
 import type { TelemetryResultReadOutcome } from "./telemetry";
+import { assertNever } from "./assert-never";
 
 export interface SelectedCompletion {
   turnId: string;
@@ -102,10 +103,6 @@ export type OutputReadResult = ArtifactReadResultContext & {
 
 export type ArtifactReadResult = MetadataReadResult | OutputReadResult;
 
-function assertNever(value: never): never {
-  throw new Error(`Unexpected artifact read variant: ${String(value)}`);
-}
-
 function isSettled(event: SubagentEvent): boolean {
   switch (event.type) {
     case "completion":
@@ -127,13 +124,19 @@ export function completionForRead(
     let selected: Extract<SubagentEvent, { type: "completion" }> | undefined;
     let artifactClosed = false;
     for (const event of allEvents) {
-      if (event.type === "process_exited") artifactClosed = true;
-      if (
-        selected === undefined &&
-        event.type === "completion" &&
-        event.turnId === selector.turnId
-      ) {
-        selected = event;
+      switch (event.type) {
+        case "process_exited":
+          artifactClosed = true;
+          break;
+        case "completion":
+          if (selected === undefined && event.turnId === selector.turnId)
+            selected = event;
+          break;
+        case "turn_started":
+        case "tool_activity":
+          break;
+        default:
+          return assertNever(event);
       }
     }
     return {
@@ -156,28 +159,35 @@ export function completionForRead(
   let processExitEvent: SubagentEvent | null = null;
   let artifactClosed = false;
   for (const event of allEvents) {
-    if (event.type === "turn_started") {
-      activeTurnId = event.turnId;
-      activeCompletion = undefined;
-      activeLifecycle = event;
-    } else if (event.type === "process_exited") {
-      processExitEvent = event;
-      artifactClosed = true;
-    } else if (event.type === "completion") {
-      if (activeTurnId === undefined) {
-        unscopedCompletion = event;
-        unscopedLifecycle = event;
-      } else if (event.turnId === activeTurnId) {
-        activeCompletion = event;
+    switch (event.type) {
+      case "turn_started":
+        activeTurnId = event.turnId;
+        activeCompletion = undefined;
         activeLifecycle = event;
-      }
-    } else if (activeTurnId === undefined) {
-      unscopedLifecycle = event;
-    } else if (
-      event.turnId === activeTurnId &&
-      activeCompletion === undefined
-    ) {
-      activeLifecycle = event;
+        break;
+      case "process_exited":
+        processExitEvent = event;
+        artifactClosed = true;
+        break;
+      case "completion":
+        if (activeTurnId === undefined) {
+          unscopedCompletion = event;
+          unscopedLifecycle = event;
+        } else if (event.turnId === activeTurnId) {
+          activeCompletion = event;
+          activeLifecycle = event;
+        }
+        break;
+      case "tool_activity":
+        if (activeTurnId === undefined) unscopedLifecycle = event;
+        else if (
+          event.turnId === activeTurnId &&
+          activeCompletion === undefined
+        )
+          activeLifecycle = event;
+        break;
+      default:
+        return assertNever(event);
     }
   }
   const selected =

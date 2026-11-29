@@ -28,6 +28,7 @@ import {
   type MuxLaunchContext,
 } from "./multiplexer-contracts";
 import { HerdrCoreMultiplexer } from "./multiplexer-herdr-core";
+import { assertNever } from "./assert-never";
 
 export * from "./multiplexer-contracts";
 
@@ -136,11 +137,6 @@ function detachedContext(
       ? { socketName: env.PI_SUBAGENTURA_TMUX_SOCKET }
       : {}),
   };
-}
-
-/** Exhaustiveness checker for the supported resolver preferences. */
-function assertNever(value: never): never {
-  throw new Error(`Unexpected value: ${String(value)}`);
 }
 
 /* ────────────────────────────────────────────────────────────────────────────

@@ -33,6 +33,7 @@ import {
 } from "./telemetry";
 import { asStringIdentifier, type WorkflowId } from "./identifier-types";
 import type { CompletionPolicy } from "./completion-coordinator";
+import { assertNever } from "./assert-never";
 
 // ── Background workflow-job registry ─────────────────────────────────
 export interface WorkflowJobTelemetry {
@@ -590,19 +591,24 @@ export function startWorkflowJob(
       state.snapshot.budgetTotal = p.budgetTotal ?? state.snapshot.budgetTotal;
       state.snapshot.usage = p.usage ? { ...p.usage } : state.snapshot.usage;
       state.snapshot.runningCount = p.runningCount;
-      if (p.kind === "phase" && p.phase) {
-        state.snapshot.currentPhase = p.phase;
-        state.snapshot.phases.push(p.phase);
-        state.snapshot.lastMessage = `◆ phase: ${p.phase}`;
-      } else if (p.kind === "log" && p.message) {
-        state.snapshot.lastMessage = p.message;
-      } else if (p.kind === "agent_start") {
-        state.snapshot.lastMessage = `→ started${formatWorkflowAgentTag(p)}`;
-      } else if (p.kind === "agent_done") {
-        state.snapshot.lastMessage = `→ done${formatWorkflowAgentTag(p)}`;
-      }
-      if (p.kind === "agent_start" || p.kind === "agent_done") {
-        recordWorkflowAgentProgress(state.snapshot, p);
+      switch (p.kind) {
+        case "phase":
+          if (p.phase) {
+            state.snapshot.currentPhase = p.phase;
+            state.snapshot.phases.push(p.phase);
+            state.snapshot.lastMessage = `◆ phase: ${p.phase}`;
+          }
+          break;
+        case "log":
+          if (p.message) state.snapshot.lastMessage = p.message;
+          break;
+        case "agent_start":
+        case "agent_done":
+          state.snapshot.lastMessage = `→ ${p.kind === "agent_start" ? "started" : "done"}${formatWorkflowAgentTag(p)}`;
+          recordWorkflowAgentProgress(state.snapshot, p);
+          break;
+        default:
+          assertNever(p);
       }
       if (typeof p.agentId === "number") {
         if (p.liveUsage) {

@@ -32,6 +32,7 @@ import {
   safeSegment,
   shellEscape,
 } from "./multiplexer-contracts";
+import { parseJsonValue } from "./json-input";
 
 const HERDR_TIMEOUT_MS = 5000;
 const MAX_HERDR_SOCKET_PATH_LENGTH = 4096;
@@ -115,7 +116,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function parseResult(output: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(output);
+  const parsed: unknown = parseJsonValue(output);
   if (!isRecord(parsed) || !isRecord(parsed.result)) {
     throw new Error("Malformed herdr response");
   }
@@ -267,7 +268,7 @@ function parseErrorCode(value: unknown): string | undefined {
   const candidates = [text, ...text.split(/\r?\n/)];
   for (const candidate of candidates) {
     try {
-      const parsed: unknown = JSON.parse(candidate);
+      const parsed: unknown = parseJsonValue(candidate);
       if (
         isRecord(parsed) &&
         isRecord(parsed.error) &&
@@ -345,7 +346,7 @@ function parseSocketResponse(
   output: string,
   expectedId: string,
 ): HerdrSocketResponse {
-  const parsed: unknown = JSON.parse(output);
+  const parsed: unknown = parseJsonValue(output);
   if (
     !isRecord(parsed) ||
     typeof parsed.id !== "string" ||

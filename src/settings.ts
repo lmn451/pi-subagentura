@@ -11,11 +11,13 @@ import {
 } from "@juanibiapina/pi-extension-settings";
 import { debugLog } from "./helpers";
 import { resolveTelemetryTrafficOrigin } from "./telemetry";
+import { parseJsonValue } from "./json-input";
 
 export { TELEMETRY_ORIGIN_ENV } from "./telemetry";
 
 export const MAX_DEPTH_FLAG = "subagentura-max-depth";
 export const SPLIT_FLAG = "split";
+export const RECURSIVE_SPLIT_FLAG = "recursive-split";
 export const HIDE_AGENT_LIST_FLAG = "subagentura-hide-agent-list";
 export const TELEMETRY_FLAG = "subagentura-telemetry";
 export const TELEMETRY_OPT_OUT_FLAG = "no-subagentura-telemetry";
@@ -66,6 +68,12 @@ export function registerExtensionSettings(pi: ExtensionAPI): void {
   pi.registerFlag(SPLIT_FLAG, {
     description:
       "Automatically split broad requests into coordinated parts, with default depth 4 (requires --orchestratorv2)",
+    type: "boolean",
+    default: false,
+  });
+  pi.registerFlag(RECURSIVE_SPLIT_FLAG, {
+    description:
+      "Assess split parts recursively before dispatch (requires --orchestratorv2 --split)",
     type: "boolean",
     default: false,
   });
@@ -142,16 +150,38 @@ export function readExtensionSettings(
   };
 }
 
-export function isOrchestratorSplitEnabled(pi: ExtensionAPI): boolean {
-  const split = readFlag(pi, SPLIT_FLAG);
-  if (split === undefined || split === false) return false;
-  if (split !== true) throw new Error("--split must be a boolean");
+export type OrchestratorSplitMode = "off" | "split" | "recursive";
+
+export function readOrchestratorSplitMode(
+  pi: ExtensionAPI,
+): OrchestratorSplitMode {
+  const split = readBooleanFlag(pi, SPLIT_FLAG);
+  const recursive = readBooleanFlag(pi, RECURSIVE_SPLIT_FLAG);
+  if (recursive && !split) {
+    throw new Error("--recursive-split requires --orchestratorv2 --split");
+  }
+  if (!split) return "off";
   if (
     readFlag(pi, "orchestratorv2") !== true ||
     readFlag(pi, "orchestrator") === true
   ) {
     throw new Error("--split requires --orchestratorv2 without --orchestrator");
   }
+  return recursive ? "recursive" : "split";
+}
+
+export function isOrchestratorSplitEnabled(pi: ExtensionAPI): boolean {
+  return readOrchestratorSplitMode(pi) !== "off";
+}
+
+export function isOrchestratorRecursiveSplitEnabled(pi: ExtensionAPI): boolean {
+  return readOrchestratorSplitMode(pi) === "recursive";
+}
+
+function readBooleanFlag(pi: ExtensionAPI, name: string): boolean {
+  const value = readFlag(pi, name);
+  if (value === undefined || value === false) return false;
+  if (value !== true) throw new Error(`--${name} must be a boolean`);
   return true;
 }
 
@@ -425,7 +455,7 @@ function readSettingsFile(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = parseJsonValue(content);
   } catch {
     reportInvalidPersistedSetting(
       setting,

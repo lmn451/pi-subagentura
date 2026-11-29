@@ -15,6 +15,7 @@ import {
   type PaneLiveness,
   type PaneRef,
 } from "./multiplexer-contracts";
+import { parseJsonValue } from "./json-input";
 
 function paneId(value: string): string {
   if (!/^\d+$/.test(value)) throw new Error("Invalid WezTerm pane id");
@@ -27,7 +28,7 @@ function socketEnv(server: string): NodeJS.ProcessEnv {
 }
 
 function paneRows(output: string): Record<string, unknown>[] {
-  const value: unknown = JSON.parse(output);
+  const value: unknown = parseJsonValue(output);
   if (
     !Array.isArray(value) ||
     value.some(
@@ -170,7 +171,7 @@ export class WezTermMultiplexer implements Multiplexer {
     server?: string,
   ): Promise<PaneActivity> {
     try {
-      const value: unknown = JSON.parse(
+      const value: unknown = parseJsonValue(
         await runAsync(["list-clients", "--format", "json"], server!),
       );
       if (
@@ -234,7 +235,7 @@ export class WezTermMultiplexer implements Multiplexer {
     server?: string,
   ): Promise<boolean | undefined> {
     try {
-      const value: unknown = JSON.parse(
+      const value: unknown = parseJsonValue(
         await runAsync(["list-clients", "--format", "json"], server!),
       );
       return Array.isArray(value) ? value.length > 0 : undefined;

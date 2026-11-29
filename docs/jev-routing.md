@@ -5,6 +5,7 @@ keywords:
     orchestratorv2,
     jev,
     force-jev,
+    recursive-split,
     openai-decisions,
     classifier,
     routing,
@@ -18,9 +19,10 @@ keywords:
 Orchestratorv2 can ask a Pi classifier to advise on the owner of a clear task.
 The extension builds eligible native interactive candidates from the current
 parent session's routing authority and live runtime, then calls Pi's native
-classifier API. The classifier chooses one eligible candidate or `none`; a
-whole-request split assessment also offers `split`. It cannot create, message,
-attach to, or change a child's responsibilities.
+classifier API. An owner assessment offers the eligible candidates and `none`.
+A split assessment also offers `split`: it applies to the whole request in
+either split mode and to individual parts only with `--recursive-split`.
+The classifier cannot create, message, attach to, or change a child's responsibilities.
 
 Jev models such as `~typesafe/jev-latest` use Pi's native System One path.
 `gpt-6-luna` may be used through Pi's native OpenAI Decisions classifier
@@ -62,10 +64,11 @@ not change the parent or worker chat model.
 
 List current native owners first. For a clear implicit owner decision, give
 `resolve_orchestrator_route` a safe `routingDescription` before reusing or
-creating a child, even when there is only one eligible child. Outside a
-whole-request split assessment, a complete registry with no eligible children
-needs no classifier call. Explicit child targets, explicit new-child requests,
-attach/focus, unclear requests, and host-managed routing follow existing policy.
+creating a child, even when there is only one eligible child. An owner-only
+decision needs no classifier request if the registry is complete and no child
+is eligible. A split assessment still needs classification in that case.
+Explicit child targets, explicit new-child requests, attach/focus, unclear
+requests, and host-managed routing follow existing policy.
 
 In forced mode, the advisor stays registered even if Pi cannot use the
 configured classifier. If a decision needs classification and the classifier
@@ -153,10 +156,11 @@ Optional settings are read only from the process environment:
 | `PI_ORCHESTRATOR_ROUTER_MAX_RESPONSE_BYTES`  | `65536`                | Integer `1..262144`                                           |
 | `PI_ORCHESTRATOR_ROUTER_MAX_TASK_BYTES`      | `16384`                | Integer `1..65536`; tool ceiling is `16384` bytes             |
 
-The llama.cpp `llama-cpp-classify` API supports 62 choice labels: **60 children
-plus `split` and `none`** for whole split assessment, or **61 children plus
-`none`** otherwise, including for split parts. Oversized candidate sets are
-rejected, never truncated. No universal 62-option Jev limit is assumed.
+The llama.cpp `llama-cpp-classify` API supports 62 choice labels. A split
+assessment fits **60 children plus `split` and `none`**, including for a
+recursive part. An owner-only assessment fits **61 children plus `none`**,
+including for an ordinary `--split` part. Oversized candidate sets are
+rejected, never truncated. This is not a universal Jev limit.
 
 Request/response bounds cover the extension's serialized classifier context and
 decoded answer, respectively. Pi owns HTTP buffering; the response bound is not
@@ -205,18 +209,31 @@ whole-request match gives one handoff to an authorized owner. On `no_match`,
 apply the owner-selection rule to the whole request: if reliable discovery
 establishes no suitable owner, create one specialist, not a split.
 
-On `split_uncertain`, ask the user whether to split the request. Do not split,
-send, or create a child until the user answers.
+**Ordinary `--split`: one level.** Only `split_needed` starts decomposition.
+For each independent part, call the advisor with `part: true` and that part's
+own safe description. It resolves ownership only; `split` is not a choice.
+A complete registry with no eligible children for the part needs no classifier
+request. On `no_match`, use the same owner-selection rule as for the whole
+request. Do not split the part again.
 
-Only on `split_needed`, separate the distinct authorized parts. Call once per
-part with `part: true` and its own safe `routingDescription`, never the
-combined description. A part offers candidate choices and `none`, not
-`split`. An empty complete eligible registry for a part needs no classifier
-request. Send or assign only the assessed part to its authorized child. Use
-the same owner-selection rule for each part on `no_match`; do not split a
-part again. Do not infer a split or handoff from an error or unavailable
-result. If the whole or a part cannot be safely described, take the no-call
-path below.
+**`--recursive-split`: assess each part for another split.** Launch with
+`pi --orchestratorv2 --split --recursive-split`. Both `--orchestratorv2` and
+`--split` are required. Neither split flag enables Jev. With an applicable
+advisor, assess every part with `part: true`, even with zero eligible children.
+Only `split_needed` leads to another level. The engine permits up to **32
+assessments per user request** across the whole request and all its parts.
+The prompt requires strictly smaller scopes and at most four levels of
+decomposition. Stop at a limit or if the scope does not shrink; do not send
+unassessed or intermediate work. Extra assessments can incur provider charges.
+
+**Ask the right question.** Weak evidence for a split (`split_uncertain`)
+means ask whether to split and wait. An uncertain owner (`no_match` with
+`low_confidence` or `ambiguous`) does not mean the work needs a split. Check
+current authority: reuse an exact authorized owner, ask **which owner** if
+the choice remains unresolved, or create one specialist if complete discovery
+shows no suitable owner. An error or unavailable result authorizes neither a
+split nor a handoff. The advisor never dispatches; the parent sends each
+authorized handoff separately.
 
 For example, suppose the user asks for two read-only reviews and supplies an
 internal compatibility matrix and draft release notes. With
@@ -268,7 +285,7 @@ children with confirmed responsibilities are eligible. Project routing caches
 cannot authorize candidates.
 
 The classifier chooses a request-local candidate token, `none`, or `split`
-when offered during whole split assessment. The host validates the choice,
+when offered for the whole request or a recursive part. The host validates the choice,
 complete probability map, finite values, unit sum, argmax, confidence, and
 separation between the leading options. Scores never expand permissions.
 After advice, the tool rechecks authority, runtime identity, cwd, ownership, and
@@ -361,3 +378,42 @@ Evaluate labeled requests before tuning thresholds, including overlapping
 responsibilities, read-only versus implementation tasks, no suitable child,
 explicit-new/attach requests, and unclear scope. Keep sensitive evaluation tasks
 local unless external processing is separately approved.
+
+### Split wording with no eligible children
+
+From a source checkout with development dependencies and Bun installed, run
+`bun scripts/eval-jev-split.mjs --dry-run fresh` to inspect the synthetic tasks
+and labels without a provider call. To opt in to 24 potentially billable calls,
+set `TYPESAFE_API_KEY` and use `--live fresh`. Use `pilot` instead of `fresh`
+to repeat the initial comparison. Neither run is part of CI or the extension.
+The offline schedule regression test runs with
+`node --test tests/eval-jev-split-schedule.test.mjs`; it checks both datasets,
+the 3:3 first-variant balance in each label group, paired inputs, and the exact
+48-request total. It makes no provider calls.
+
+Each dataset has six single-handoff and six independent-deliverable tasks.
+Both variants use `typesafe/jev-latest`, the same request state and choice labels,
+and the default routing thresholds. The revised procedure keeps each pair
+together and gives each label group three cases with current first, then three
+with comparison first. This schedule change affects only the evaluation script;
+production routing remains unchanged.
+
+The table below reports historical results collected under the previous
+globally alternating order. They are not results of the revised counterbalanced
+procedure and must not be relabeled or treated as a replication. No live run of
+the revised procedure is included here.
+
+Here, abstention means the evidence failed a threshold, not a claim about what
+the parent subsequently did. Errors are counted separately.
+
+| Dataset | Wording                          | Correct single | Correct split | Wrong above threshold | Abstained | Errors |
+| ------- | -------------------------------- | -------------: | ------------: | --------------------: | --------: | -----: |
+| Pilot   | Current                          |              5 |             0 |                     0 |         7 |      0 |
+| Pilot   | Split only                       |              3 |             6 |                     0 |         3 |      0 |
+| Fresh   | Current                          |              5 |             0 |                     0 |         7 |      0 |
+| Fresh   | Refined single-handoff criterion |              1 |             6 |                     0 |         5 |      0 |
+
+The refined prompt recognized all six independent pairs on the fresh set, but
+cleared the thresholds for only one of six single handoffs. Keep production
+wording unchanged. These are small synthetic samples, not accuracy estimates;
+the `jev-latest` alias can also change between runs.
