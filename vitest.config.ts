@@ -16,6 +16,7 @@ export default defineConfig({
     hookTimeout: 30_000,
     sequence: { setupFiles: "list" },
     setupFiles: [
+      "./tests/setup-agent-dir.ts",
       "./tests/setup-telemetry-fetch-sentinel.ts",
       "./tests/setup-lineage-env.ts",
       "./tests/setup-routing-env.ts",
