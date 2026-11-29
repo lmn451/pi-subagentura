@@ -58,6 +58,7 @@ import {
   assertNever,
   MAX_PERSISTED_WORKING_CWD_BYTES,
   newEventId,
+  normalizeTurnId,
   type SubagentEvent,
   type PersistedDeliveryIntent,
   type PersistedLifecycleFold,
@@ -1599,8 +1600,8 @@ function appendCancellation(
   try {
     const active = JSON.parse(
       readFileSync(join(state.artifactDir, "active-turn.json"), "utf8"),
-    ) as { turnId?: string };
-    if (active.turnId) turnId = active.turnId;
+    ) as { turnId?: unknown } | null;
+    turnId = normalizeTurnId(active?.turnId) ?? turnId;
   } catch {
     /* cancellation before the first turn uses the process turn */
   }

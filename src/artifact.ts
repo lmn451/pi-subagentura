@@ -750,6 +750,19 @@ export function readOutputForTurnId(
 
 // ── Reads ───────────────────────────────────────────────────────────
 
+function normalizeId(candidate: unknown, maxLength: number): string | null {
+  return typeof candidate === "string" &&
+    candidate.length > 0 &&
+    candidate.length <= maxLength &&
+    /^[A-Za-z0-9._:-]+$/.test(candidate)
+    ? candidate
+    : null;
+}
+
+export function normalizeTurnId(candidate: unknown): string | null {
+  return normalizeId(candidate, MAX_TURN_ID_LENGTH);
+}
+
 function normalizeEvent(value: unknown): SubagentEvent | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const obj = value as Record<string, unknown>;
@@ -768,15 +781,8 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
     typeof obj.exitCode === "number" && Number.isSafeInteger(obj.exitCode)
       ? obj.exitCode
       : undefined;
-  const normalizeId = (candidate: unknown, maxLength: number): string | null =>
-    typeof candidate === "string" &&
-    candidate.length > 0 &&
-    candidate.length <= maxLength &&
-    /^[A-Za-z0-9._:-]+$/.test(candidate)
-      ? candidate
-      : null;
   const eventId = normalizeId(obj.eventId, MAX_EVENT_ID_LENGTH);
-  const turnId = normalizeId(obj.turnId, MAX_TURN_ID_LENGTH);
+  const turnId = normalizeTurnId(obj.turnId);
   if (!eventId || !turnId) return null;
   const base = { version: 2 as const, eventId, turnId, ts: obj.ts };
   if (obj.type === "turn_started") {
