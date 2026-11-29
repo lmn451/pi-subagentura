@@ -7,11 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `--recursive-split` to `--orchestratorv2 --split` to let the parent
+  split an independent part again before assigning it. Plain `--split` still
+  splits only once. The new flag does not enable classifier calls.
+- Add `scopeCheckChildId` to `resolve_orchestrator_route` so the parent can
+  check whether a handoff fits a named child's responsibility. The check
+  returns `fit`, `mismatch`, or `uncertain`; it does not send the task or
+  change the child's permissions.
+
 ### Fixed
 
 - Scope `new`/`fork` persisted-state retirement to the outgoing parent's exact
   rows under the state lock, preserving peer recovery and the shared routing
   cache.
+- Prefer a complete JSON document over Markdown fences inside its string
+  values when reading workflow agent output. Valid structured results no
+  longer trigger retries just because a field contains a fenced example.
+- Use the process turn when parent cancellation finds a malformed active
+  turn ID, so the artifact reader can still report the cancellation.
 
 ## [4.4.0] - 2026-11-19
 
