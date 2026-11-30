@@ -19,16 +19,16 @@ result. Add `--recursive-split` as well to consider smaller parts at each
 level. Shared host-aware parent prompt guidance applies in ordinary sessions
 and both orchestration modes; see
 [host-aware interactive agent spawning](#host-aware-interactive-agent-spawning).
-The detailed Orca guide is supplied only to matching Orca parent roots, not
-interactive children or unrelated hosts. Compatibility workflow and in-process
-tools remain registered.
+Pi adds the detailed Orca guide only to parent sessions in the matching Orca
+context. It does not add the guide to child sessions or other hosts.
 
 To opt into reusable workflow orchestration, start Pi with the workflow-oriented
 `--orchestrator` mode or explicitly ask for a workflow (for example, with
 `/workflow`). General tasks are not routed to the workflow tool automatically
 when no workflow mode is selected and the user has not asked for one.
 
-See [request flows by mode](FLOWS.md) to compare delegation, split decisions, handoffs, and completion.
+Read the [flow guide](https://github.com/lmn451/pi-subagentura/blob/master/FLOWS.md)
+to compare the modes and run two Pi sessions in one checkout.
 
 ## Demo
 
@@ -303,14 +303,15 @@ Enable the separate prompt-directed thin router with:
 pi --orchestratorv2
 ```
 
-This flag appends `ORCHESTRATOR_V2_SYSTEM_PROMPT.md`; it does not select or
-verify the parent model and does not enforce a host-level tool allowlist. Select
-the intended lightweight model separately, and do not enable
-`--orchestrator` and `--orchestratorv2` together. Normal workflow and in-process
-tools remain registered for compatibility. When no verified host-managed
-surface is selected, Orchestratorv2 directs delegation through native attachable
-specialists using its parent-session authority ledger; the project-local routing
-cache is only an untrusted lookup aid.
+This flag adds `ORCHESTRATOR_V2_SYSTEM_PROMPT.md` to the parent prompt. Select
+the parent model separately. Do not use `--orchestrator` and
+`--orchestratorv2` in the same Pi session.
+
+The prompt tells the parent to use interactive specialists, not workflows or
+in-process sub-agents. The flag does not remove those tools. If no verified
+host-managed surface applies, the parent uses native interactive specialists.
+It uses its own session records to check which children it can use. The project
+routing cache does not give it authority to use a child.
 
 ### Split mode: automatic task decomposition
 
@@ -347,7 +348,6 @@ A weak split recommendation calls for “Should this work be split?” If only
 ownership is uncertain, consult current authority and ask “Which owner?” if
 the choice remains unresolved. The advisor never dispatches work. The parent
 makes each authorized handoff, reads the reports, and combines the results.
-See the [routing decision flow](FLOWS.md).
 
 ### Host-aware interactive agent spawning
 
@@ -801,14 +801,18 @@ Standalone interactive registry state and panes behave across these lifecycle ac
 | **`/new`**                                        | **Deleted***                 | Tracked panes targeted* | ❌ Clean slate                               |
 | **`/fork`**                                       | Kept (owned entries removed) | Tracked panes targeted  | ❌ Fresh fork does not rehydrate prior state |
 
-> **Note:** `/new` deletes the whole state file when no other started session
-> scope remains. `/fork` removes entries owned by the old parent while preserving
-> unrelated entries. Both transitions can only stop panes known to active
-> in-memory registries; children hidden by an unreadable or unsupported state file
-> may remain alive. These are destructive transitions, not recovery steps. If you
-> do `/new` and then `/resume` the old session, its deleted records will not
-> reappear. `/reload` or restarting with the same session can preserve and
-> rehydrate only state supported by the loaded version.
+> **Note:** `/new` can delete the shared state file if the outgoing session is
+> the only active session in that Pi process. A parent in another process does
+> not prevent this deletion. That parent can lose its child list after `/reload`
+> even if its children stay open.
+>
+> `/fork` removes records for the outgoing parent's tracked children. It does
+> not delete the shared state file. `/new` and `/fork` can stop only panes in
+> the active registry. For example, a child can stay open if Pi cannot read
+> its record.
+>
+> Do not use `/new` or `/fork` to recover a child. Use `/reload` or reopen the
+> same saved parent to recover supported records that still exist.
 
 On `/reload` and `/resume`, the `session_start` handler rehydrates
 the in-memory registry, filtering by `parentSessionId` so only subagents
