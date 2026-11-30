@@ -9,8 +9,7 @@
 Give the parent Pi agent one task and let it build the team. pi-subagentura adds
 reusable multi-agent workflows, lightweight background delegation, and real
 child Pi sessions you can watch, attach to, and continue in tmux, Zellij, Herdr,
-Herdr Core, WezTerm, or a verified live Superlogical Rex block. You can also
-select cmux explicitly.
+Herdr Core, WezTerm, cmux, or a verified live Superlogical Rex block.
 
 For routing-first delegation, start Pi with `--orchestratorv2`. The prompt
 guides the parent to route clear work to attachable specialists, ask for
@@ -753,13 +752,13 @@ Parameters:
 - `context` — optional explicit handoff when `includeContext: false`; capped at 64 KiB and never concatenated with the parent branch
 - `routingDescription` — bounded responsibility persisted for top-level Orchestratorv2 routing; required by Orchestratorv2 policy and rejected outside that top-level mode
 - `routingAliases` — optional bounded exact aliases for the responsibility; requires `routingDescription`
-- `mux`: optional backend: `"auto"` (default), `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-core"`, `"rex"`, `"wezterm"`, or `"cmux"`. Auto uses environment markers only as candidate selectors, then checks the live backend and this Pi process's ancestry/TTY to prove pane ownership. Nested muxes select the nearest verified owner, not a fixed Herdr/Rex/Zellij/tmux priority or the currently focused pane. Ambiguous, stale, incomplete, unsupported, or unavailable host evidence fails closed instead of falling through to an unrelated backend. An unverified nearer mux also prevents selecting a verified outer one. With no recognized host context, the existing tmux-then-Zellij detached-session fallback remains. Explicit choice overrides auto detection but retains that backend's launch validation. WezTerm requires `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` from an attached pane and persists the socket for later operations. Rex requires a live Rex block and persists its server endpoint, session ID, and block ID for reload/rehydration. See [Rex multiplexer support](docs/rex-multiplexer.md) for capability limits.
+- `mux`: optional backend: `"auto"` (default), `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-core"`, `"rex"`, `"wezterm"`, or `"cmux"`. Auto uses environment markers only to find candidates, then checks the live backend and this Pi process's ancestry or TTY to prove ownership. It selects the nearest verified owner, not the focused pane. If no supported host is detected, auto uses detached tmux. If ownership is ambiguous or cannot be verified, it does not switch to an unrelated backend or a verified outer mux past an unverified nearer one. An explicit choice overrides auto detection but retains that backend's launch validation. WezTerm requires `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` from an attached pane and persists the socket for later operations. Rex requires a live Rex block and persists its server endpoint, session ID, and block ID for reload/rehydration. See [Rex multiplexer support](docs/rex-multiplexer.md) for capability limits.
 
   **Herdr and Herdr Core use different backends.**
 
   - **Herdr (`herdr`)** uses the `herdr` CLI. Start Pi in a Herdr pane. A child opens in a background tab by default, or to the right of the parent pane with `background: false`.
   - **[Herdr Core](https://github.com/herdrdev/herdr-core) (`herdr-core`)** uses the `hc` CLI. On macOS or Linux, start Pi with `hc run --bg pi`, then `hc attach <id>`. The extension verifies `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` and saves the child terminal ID and socket for reattachment. Each child gets an independent terminal, even with `background: false`. Use the returned `hc attach` command to view it and Ctrl+\ to detach. There is no pane split, native focus, or overlay.
-  - **cmux (`cmux`)** on macOS requires explicit selection and a local v2 Unix socket with caller TTY lookup and terminal paste. cmux must resolve this Pi process's controlling TTY to the workspace and surface named by the `CMUX_*` markers. Markers alone do not grant authority. Background launches create a non-focused surface; `background: false` creates a focused split. Follow-ups, focus, and cancellation target the persisted socket, workspace, and surface. Bounded capture and current-client activity are not supported.
+  - **cmux (`cmux`)** on macOS requires a local v2 Unix socket with caller TTY lookup and terminal paste. Auto and explicit selection both require cmux to resolve this Pi process's controlling TTY to the workspace and surface named by its `CMUX_*` markers. Background launches create a non-focused surface; `background: false` creates a focused split. Follow-ups, focus, and cancellation target the persisted socket, workspace, and surface. Bounded capture and current-client activity are not supported.
 
   Attached Zellij ownership limits are documented in [Rex multiplexer support](docs/rex-multiplexer.md).
 

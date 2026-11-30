@@ -9,6 +9,13 @@ import {
   isHerdrCoreTerminalId,
 } from "./multiplexer-contracts";
 import {
+  CMUX_DISCOVERY_TIMEOUT_MS,
+  cmuxCandidate,
+  verifyCmuxTarget,
+  verifyCmuxTargetAsync,
+  type CmuxTarget,
+} from "./multiplexer-cmux";
+import {
   probeLiveMuxTarget,
   probeLiveMuxTargetAsync,
   type LiveMuxProbe,
@@ -39,6 +46,7 @@ function safeSelector(value: string | undefined): value is string {
 function contextCandidates(env: NodeJS.ProcessEnv): {
   names: string[];
   targets: LiveMuxTarget[];
+  cmux: CmuxTarget | undefined;
 } {
   const names: string[] = [];
   const targets: LiveMuxTarget[] = [];
@@ -133,7 +141,15 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
       });
     }
   }
-  return { names, targets };
+  if (
+    env.CMUX_SOCKET_PATH !== undefined ||
+    env.CMUX_WORKSPACE_ID !== undefined ||
+    env.CMUX_SURFACE_ID !== undefined ||
+    env.TERM_PROGRAM?.trim().toLowerCase() === "cmux"
+  ) {
+    names.push("cmux");
+  }
+  return { names, targets, cmux: cmuxCandidate(env) };
 }
 
 function inspectionScope(targets: LiveMuxTarget[]) {
@@ -142,20 +158,55 @@ function inspectionScope(targets: LiveMuxTarget[]) {
     : "all";
 }
 
+function cmuxMatch(target: CmuxTarget): LiveMuxProbe {
+  // Like a direct WezTerm TTY match, this identifies the immediate terminal.
+  return { kind: "match", target, distance: 0 };
+}
+
+function probeCmux(target: CmuxTarget, context: ProcessContext): LiveMuxProbe {
+  try {
+    verifyCmuxTarget(
+      target,
+      context.processes.get(context.pid)?.tty,
+      CMUX_DISCOVERY_TIMEOUT_MS,
+    );
+    return cmuxMatch(target);
+  } catch {
+    // Socket errors and invalid replies cannot prove ownership.
+    return { kind: "unknown" };
+  }
+}
+
+async function probeCmuxAsync(
+  target: CmuxTarget,
+  context: ProcessContext,
+): Promise<LiveMuxProbe> {
+  try {
+    await verifyCmuxTargetAsync(
+      target,
+      context.processes.get(context.pid)?.tty,
+    );
+    return cmuxMatch(target);
+  } catch {
+    // Advisory probes use the same ownership rule without blocking Pi.
+    return { kind: "unknown" };
+  }
+}
+
 /** Resolve ownership, not focus or an inherited environment-marker priority. */
 export function resolveCurrentMuxContext(
   env: NodeJS.ProcessEnv = process.env,
 ): CurrentMuxContext {
-  const { names, targets } = contextCandidates(env);
+  const { names, targets, cmux } = contextCandidates(env);
   if (names.length === 0) return { kind: "absent" };
   const context = readProcessContext(process.pid, inspectionScope(targets));
   if (!context)
     return unavailableContext(names, "process ancestry unavailable");
-  return selectCurrentMuxContext(
-    names,
-    context,
-    targets.map((target) => probeLiveMuxTarget(target, context, env)),
+  const probes = targets.map((target) =>
+    probeLiveMuxTarget(target, context, env),
   );
+  if (cmux) probes.push(probeCmux(cmux, context));
+  return selectCurrentMuxContext(names, context, probes);
 }
 
 /** Advisory status checks must not block Pi while host commands are pending. */
@@ -163,7 +214,7 @@ export async function resolveCurrentMuxContextAsync(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<CurrentMuxContext> {
   const observation = { ...env };
-  const { names, targets } = contextCandidates(observation);
+  const { names, targets, cmux } = contextCandidates(observation);
   if (names.length === 0) return { kind: "absent" };
   const context = await readProcessContextAsync(
     process.pid,
@@ -171,12 +222,11 @@ export async function resolveCurrentMuxContextAsync(
   );
   if (!context)
     return unavailableContext(names, "process ancestry unavailable");
-  const probes = await Promise.all(
-    targets.map((target) =>
-      probeLiveMuxTargetAsync(target, context, observation),
-    ),
+  const probes = targets.map((target) =>
+    probeLiveMuxTargetAsync(target, context, observation),
   );
-  return selectCurrentMuxContext(names, context, probes);
+  if (cmux) probes.push(probeCmuxAsync(cmux, context));
+  return selectCurrentMuxContext(names, context, await Promise.all(probes));
 }
 
 function unavailableContext(
@@ -200,6 +250,14 @@ function selectCurrentMuxContext(
     .sort((a, b) => a.distance - b.distance);
   const winner = matches[0];
   if (!winner || matches[1]?.distance === winner.distance) return unavailable;
+  // A PID-backed match can be ranked -1 when Pi is the pane root itself.
+  // That cannot break a tie with another direct controlling-TTY claim.
+  if (
+    winner.distance === -1 &&
+    matches.some((match) => match.target.mux === "cmux")
+  ) {
+    return unavailable;
+  }
   // A verified outer pane is not proof of ownership past a nearer mux whose
   // API or inherited pane selector could not be verified.
   const nearest = closestMuxAncestor(context);

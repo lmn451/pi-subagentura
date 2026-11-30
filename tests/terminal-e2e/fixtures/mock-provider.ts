@@ -834,7 +834,6 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       name: "cmux package child",
       task: "[E2E:CHILD_CMUX_PACKAGE] Complete the cmux package fixture.",
       model: "subagentura-e2e/mock",
-      mux: "cmux",
     });
   }
   if (marker === "[E2E:HERDR_CORE_INTERACTIVE]") {

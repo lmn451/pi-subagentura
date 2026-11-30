@@ -383,13 +383,14 @@ export function isTmuxAvailable(): boolean {
 /** Setup hint shown to the user when no mux is available. Mux-agnostic. */
 export function tmuxSetupHint(): string {
   return (
-    "Start pi inside tmux, zellij, Herdr, Herdr Core, or WezTerm, or start it in a verified live Rex block:\n" +
+    "Start Pi inside a supported terminal:\n" +
     "  tmux new -A -s pi 'pi'\n" +
     "  zellij --session pi\n" +
     "  herdr  (then start pi in a Herdr pane)\n" +
     "  hc run --bg pi  (then attach to the Herdr Core terminal)\n" +
     "  WezTerm requires a live WEZTERM_PANE/WEZTERM_UNIX_SOCKET context.\n" +
-    "  Rex requires a live REX_SESSION/REX_BLOCK/REX_SERVER context."
+    "  Rex requires a live REX_SESSION/REX_BLOCK/REX_SERVER context.\n" +
+    "  cmux requires a verified terminal surface and a local v2 socket."
   );
 }
 

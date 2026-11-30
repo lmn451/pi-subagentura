@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CmuxMultiplexer, cmuxLaunchContext } from "../src/multiplexer-cmux";
+import * as cmuxModule from "../src/multiplexer-cmux";
 import {
   cancelInteractiveDescendantByState,
   cancelInteractiveSubagent,
@@ -17,14 +18,51 @@ import {
 } from "../src/interactive-tmux";
 
 import { resolveMux } from "../src/multiplexer";
+import { resolveCurrentMuxContextAsync } from "../src/multiplexer-current-context";
+import type { ProcessIdentity } from "../src/multiplexer-process-context";
 
 const controllingTTY = vi.hoisted(() => ({ value: "ttys172" }));
+const ancestry: ProcessIdentity[] = [];
+const checkTmuxAvailability = vi.fn(() => "");
+const tmuxProbe = vi.fn(() => "");
+vi.mock("../src/multiplexer-process-context", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/multiplexer-process-context")>();
+  const read = () => ({
+    pid: process.pid,
+    ancestors: ancestry,
+    processes: new Map([
+      [
+        process.pid,
+        {
+          pid: process.pid,
+          parentPid: 1,
+          command: "node",
+          tty: controllingTTY.value,
+        },
+      ],
+      ...ancestry.map((entry) => [entry.pid, entry] as const),
+    ]),
+  });
+  return {
+    ...actual,
+    readProcessContext: read,
+    readProcessContextAsync: async () => read(),
+  };
+});
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
     execFileSync: (...args: Parameters<typeof execFileSync>) => {
       if (args[0] === "/bin/ps") return `${controllingTTY.value}\n`;
+      if (args[0] === "tmux") return tmuxProbe();
+      if (
+        args[0] === "/bin/sh" &&
+        String(args[1]).includes("command -v 'tmux'")
+      ) {
+        return checkTmuxAvailability();
+      }
       return Reflect.apply(actual.execFileSync, undefined, args);
     },
   };
@@ -133,10 +171,31 @@ function requests(): Record<string, unknown>[] {
 
 beforeEach(() => {
   controllingTTY.value = "ttys172";
+  ancestry.length = 0;
+  tmuxProbe.mockClear();
+  checkTmuxAvailability.mockClear();
   originalEnv = { ...process.env };
-  delete process.env.CMUX_SOCKET_PATH;
-  delete process.env.CMUX_WORKSPACE_ID;
-  delete process.env.CMUX_SURFACE_ID;
+  for (const key of [
+    "CMUX_SOCKET_PATH",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_SURFACE_ID",
+    "TMUX",
+    "TMUX_PANE",
+    "PI_SUBAGENTURA_TMUX_SOCKET",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "REX_SESSION",
+    "REX_BLOCK",
+    "TERM_PROGRAM",
+  ])
+    delete process.env[key];
 });
 
 afterEach(async () => {
@@ -151,6 +210,92 @@ afterEach(async () => {
 });
 
 describe("cmux local-socket backend", () => {
+  it("uses the proven cmux surface ahead of an installed tmux", async () => {
+    await startSocketServer();
+    const target = {
+      mux: "cmux",
+      paneId: PARENT_SURFACE_ID,
+      session: WORKSPACE_ID,
+      server: socketPath,
+    };
+    expect(resolveMux().context).toEqual({ ...target, kind: "attached" });
+    expect(checkTmuxAvailability).not.toHaveBeenCalled();
+    await expect(resolveCurrentMuxContextAsync()).resolves.toEqual({
+      kind: "ready",
+      target,
+    });
+    expect(
+      requests().filter(({ method }) => method === "system.identify"),
+    ).toEqual([
+      expect.objectContaining({ params: { caller_tty: "ttys172" } }),
+      expect.objectContaining({ params: { caller_tty: "ttys172" } }),
+    ]);
+  });
+
+  it("does not use detached tmux for partial or unverified cmux evidence", async () => {
+    process.env.CMUX_SURFACE_ID = PARENT_SURFACE_ID;
+    expect(() => resolveMux()).toThrow(/cmux context is unavailable/);
+    await startSocketServer();
+    controllingTTY.value = "ttys173";
+    expect(() => resolveMux()).toThrow(/cmux context is unavailable/);
+    await expect(resolveCurrentMuxContextAsync()).resolves.toMatchObject({
+      kind: "unavailable",
+    });
+    expect(checkTmuxAvailability).not.toHaveBeenCalled();
+  });
+
+  it("rejects conflicting current owners and does not bypass a nearer unverified mux", () => {
+    using proof = vi.spyOn(cmuxModule, "verifyCmuxTarget").mockReturnValue();
+    Object.assign(process.env, {
+      CMUX_SOCKET_PATH: "/tmp/test-cmux.sock",
+      CMUX_WORKSPACE_ID: WORKSPACE_ID,
+      CMUX_SURFACE_ID: PARENT_SURFACE_ID,
+      TMUX: "/tmp/tmux-test.sock,1,0",
+      TMUX_PANE: "%4",
+    });
+    ancestry.push({ pid: 101, parentPid: 1, command: "bash", tty: "ttys172" });
+    tmuxProbe.mockReturnValueOnce("%4\t101\t/dev/ttys172\n");
+    expect(() => resolveMux()).toThrow(/ownership not verified/);
+    tmuxProbe.mockReturnValueOnce(`%4\t${process.pid}\t/dev/ttys172\n`);
+    expect(() => resolveMux()).toThrow(/ownership not verified/);
+    ancestry.unshift({
+      pid: 102,
+      parentPid: 101,
+      command: "tmux",
+      tty: "ttys172",
+    });
+    expect(() => resolveMux()).toThrow(/ownership not verified/);
+    expect(proof).toHaveBeenCalledTimes(3);
+    expect(checkTmuxAvailability).not.toHaveBeenCalled();
+  });
+
+  it("honors a proven tmux pane when inherited cmux selectors do not match the TTY", async () => {
+    await startSocketServer();
+    controllingTTY.value = "ttys173";
+    Object.assign(process.env, {
+      TMUX: "/tmp/tmux-test.sock,1,0",
+      TMUX_PANE: "%4",
+    });
+    ancestry.push({ pid: 101, parentPid: 1, command: "bash", tty: "ttys173" });
+    tmuxProbe.mockReturnValueOnce("%4\t101\t/dev/ttys173\n");
+    expect(resolveMux().context).toMatchObject({
+      kind: "attached",
+      mux: "tmux",
+      paneId: "%4",
+    });
+    expect(checkTmuxAvailability).not.toHaveBeenCalled();
+  });
+
+  it("honors an explicit mux and uses detached tmux when there is no host evidence", async () => {
+    expect(resolveMux().context).toEqual({ kind: "detached", mux: "tmux" });
+    await startSocketServer();
+    expect(resolveMux({ preference: "tmux" }).context).toEqual({
+      kind: "detached",
+      mux: "tmux",
+    });
+    expect(existsSync(requestLog)).toBe(false);
+  });
+
   it("requires cmux to bind the local controlling TTY to the marked surface", async () => {
     await startSocketServer();
     expect(cmuxLaunchContext()).toEqual({
@@ -190,9 +335,7 @@ describe("cmux local-socket backend", () => {
     await startSocketServer();
     controllingTTY.value = "??";
     expect(() => cmuxLaunchContext()).toThrow(/could not verify/);
-    expect(
-      requests().some((request) => request.method === "system.identify"),
-    ).toBe(false);
+    expect(existsSync(requestLog)).toBe(false);
   });
 
   it("fails closed when required socket methods are not advertised", async () => {

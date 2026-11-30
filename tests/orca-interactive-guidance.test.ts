@@ -50,6 +50,9 @@ const hostEnvironmentVariables = [
   "TMUX",
   "ZELLIJ_SESSION_NAME",
   "HERDR_ENV",
+  "CMUX_SOCKET_PATH",
+  "CMUX_WORKSPACE_ID",
+  "CMUX_SURFACE_ID",
 ] as const;
 type PromptHostEnvironment = Partial<
   Record<(typeof hostEnvironmentVariables)[number], string>
@@ -154,6 +157,11 @@ afterEach(() => {
 // The emitted system prompt is an intentional interface, not proof of model
 // behavior.
 describe("interactive prompt assembly contract", () => {
+  it("keeps host-specific instructions out of the generic V2 prompt", () => {
+    expect(v2PromptAsset).not.toMatch(/\borca\b|ORCA_/i);
+    expect(v2PromptAsset).toContain("verified current terminal");
+  });
+
   const promptCases = [
     {
       name: "normal parent",
@@ -176,6 +184,18 @@ describe("interactive prompt assembly contract", () => {
       flag: "orchestratorv2",
       modeAssets: [v2PromptAsset],
       hostEnv: {},
+      hostAssets: [],
+    },
+    {
+      name: "cmux V2 parent with no host-specific preflight",
+      child: false,
+      flag: "orchestratorv2",
+      modeAssets: [v2PromptAsset],
+      hostEnv: {
+        CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+        CMUX_WORKSPACE_ID: "01234567-89ab-cdef-0123-456789abcdef",
+        CMUX_SURFACE_ID: "fedcba98-7654-3210-fedc-ba9876543210",
+      },
       hostAssets: [],
     },
     {

@@ -28,6 +28,9 @@ const muxEnvironmentKeys = [
   "WEZTERM_PANE",
   "WEZTERM_UNIX_SOCKET",
   "TERM_PROGRAM",
+  "CMUX_SOCKET_PATH",
+  "CMUX_WORKSPACE_ID",
+  "CMUX_SURFACE_ID",
 ] as const;
 const inheritedMuxEnvironment = Object.fromEntries(
   muxEnvironmentKeys.map((key) => [key, process.env[key]]),
@@ -284,11 +287,7 @@ describe("getMux relaxed-spawn resolution", () => {
     expect(mux.name).toBe("tmux");
   });
 
-  it("getMux auto returns ZellijMultiplexer when only the zellij binary exists (relaxed-spawn fallback)", async () => {
-    // Regression for the auto-resolution asymmetry: with no env vars set and
-    // only zellij on PATH, auto must fall back to zellij (its isAvailable is
-    // now binary-only). Previously it threw because zellij.isAvailable()
-    // required ZELLIJ === "0".
+  it("does not choose detached Zellij as an automatic fallback when tmux is missing", async () => {
     vi.doMock(
       "node:child_process",
       () =>
@@ -309,8 +308,10 @@ describe("getMux relaxed-spawn resolution", () => {
       );
     __resetMuxInstances();
 
-    const mux = getMux({ preference: "auto" });
-    expect(mux.name).toBe("zellij");
+    expect(() => getMux({ preference: "auto" })).toThrow(
+      "No multiplexer available",
+    );
+    expect(getMux({ preference: "zellij" }).name).toBe("zellij");
   });
 
   it("getMux throws NoMultiplexerAvailableError when neither binary exists", async () => {

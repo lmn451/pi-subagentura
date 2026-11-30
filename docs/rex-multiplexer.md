@@ -35,7 +35,7 @@ recognized host hint: without a verifiable Rex context, auto selection fails
 closed instead of silently choosing an unrelated backend. An explicit Rex
 choice outside a verified live Rex context also fails clearly; the backend does
 not create an unrelated default Rex session. With no recognized host context,
-the existing relaxed tmux-then-Zellij fallback remains unchanged.
+auto uses detached tmux when tmux is available.
 
 Rex block IDs, session IDs, and the canonical server endpoint are persisted on
 interactive state and lineage records. Every later focus, send, capture, liveness,

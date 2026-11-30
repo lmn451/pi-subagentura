@@ -12,6 +12,7 @@ import {
   type CapturePaneResult,
   type Multiplexer,
   type MuxLaunchContext,
+  type MuxTarget,
   type PaneActivity,
   type PaneLiveness,
   type PaneRef,
@@ -19,6 +20,7 @@ import {
 import { parseJsonRecord } from "./json-input";
 
 const SOCKET_TIMEOUT_MS = 5_000;
+export const CMUX_DISCOVERY_TIMEOUT_MS = 1_500;
 const RESPONSE_MAX_BYTES = 1024 * 1024;
 const REQUIRED_METHODS = [
   "system.capabilities",
@@ -71,12 +73,13 @@ function cmuxRequest(
   path: string,
   method: string,
   params: Record<string, unknown> = {},
+  timeout = SOCKET_TIMEOUT_MS,
 ): Record<string, unknown> {
   const id = randomUUID();
   const input = `${JSON.stringify({ id, method, params })}\n`;
   const output = execFileSync(process.execPath, ["-e", SOCKET_CLIENT, path], {
     encoding: "utf8",
-    timeout: SOCKET_TIMEOUT_MS,
+    timeout,
     maxBuffer: RESPONSE_MAX_BYTES,
     input,
     stdio: ["pipe", "pipe", "pipe"],
@@ -87,7 +90,8 @@ function cmuxRequest(
 async function cmuxRequestAsync(
   path: string,
   method: string,
-  params: Record<string, unknown>,
+  params: Record<string, unknown> = {},
+  timeout = SOCKET_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
   const id = randomUUID();
   const input = `${JSON.stringify({ id, method, params })}\n`;
@@ -95,7 +99,7 @@ async function cmuxRequestAsync(
     const socket = createConnection({ path });
     const deadline = setTimeout(
       () => socket.destroy(new Error("cmux socket request timed out")),
-      SOCKET_TIMEOUT_MS,
+      timeout,
     );
     const chunks: Buffer[] = [];
     let size = 0;
@@ -139,15 +143,16 @@ function parseResponse(
   return response.result;
 }
 
-function advertisedCapabilities(path: string): boolean {
-  const result = cmuxRequest(path, "system.capabilities");
+function requireCapabilities(result: Record<string, unknown>): void {
   const methods = result.methods;
-  return (
-    result.protocol === "cmux-socket" &&
-    result.version === 2 &&
-    Array.isArray(methods) &&
-    REQUIRED_METHODS.every((method) => methods.includes(method))
-  );
+  if (
+    result.protocol !== "cmux-socket" ||
+    result.version !== 2 ||
+    !Array.isArray(methods) ||
+    !REQUIRED_METHODS.every((method) => methods.includes(method))
+  ) {
+    throw new Error("cmux socket API v2 lacks required sub-agent capabilities");
+  }
 }
 
 function controllingTTY(): string | undefined {
@@ -162,40 +167,41 @@ function controllingTTY(): string | undefined {
         stdio: ["ignore", "pipe", "pipe"],
       },
     ).trim();
-    return /^(?:\/dev\/)?(?:tty[A-Za-z0-9]+|pts\/\d+)$/.test(tty)
-      ? tty
-      : undefined;
+    return tty;
   } catch {
     // No reliable local terminal observation.
     return undefined;
   }
 }
 
-/** CMUX_* values nominate a target; verify it using the process's OS TTY. */
-export function cmuxLaunchContext(
-  env: NodeJS.ProcessEnv = process.env,
-): MuxLaunchContext {
-  const server = cmuxSocketPath(env.CMUX_SOCKET_PATH);
-  const surfaceId = env.CMUX_SURFACE_ID;
-  const workspaceId = env.CMUX_WORKSPACE_ID;
-  if (!isCmuxId(surfaceId) || !isCmuxId(workspaceId)) {
-    throw new Error("cmux did not provide a complete surface context");
+export type CmuxTarget = Extract<MuxTarget, { mux: "cmux" }>;
+
+export function cmuxCandidate(env: NodeJS.ProcessEnv): CmuxTarget | undefined {
+  const {
+    CMUX_SOCKET_PATH: server,
+    CMUX_WORKSPACE_ID: session,
+    CMUX_SURFACE_ID: paneId,
+  } = env;
+  if (isMuxSocketPath(server) && isCmuxId(session) && isCmuxId(paneId)) {
+    return { mux: "cmux", server, session, paneId };
   }
-  if (!advertisedCapabilities(server)) {
-    throw new Error("cmux socket API v2 lacks required sub-agent capabilities");
+}
+
+function identifyParams(tty: string | undefined): { caller_tty: string } {
+  if (!tty || !/^(?:\/dev\/)?(?:tty[A-Za-z0-9]+|pts\/\d+)$/.test(tty)) {
+    throw new Error(
+      "cmux could not verify this process belongs to its marked surface",
+    );
   }
-  const tty = controllingTTY();
-  // Do not send marker-based claims: cmux resolves caller_tty independently
-  // against its local terminal surfaces, not its env-attributed process tree.
-  const caller =
-    tty &&
-    cmuxRequest(server, "system.identify", {
-      caller_tty: tty,
-    }).caller;
+  // cmux resolves caller_tty independently of its env-attributed process tree.
+  return { caller_tty: tty };
+}
+
+function requireCaller(caller: unknown, target: CmuxTarget): void {
   if (
     !record(caller) ||
-    !sameUUID(caller.surface_id, surfaceId) ||
-    !sameUUID(caller.workspace_id, workspaceId) ||
+    !sameUUID(caller.surface_id, target.paneId) ||
+    !sameUUID(caller.workspace_id, target.session) ||
     caller.surface_type !== "terminal" ||
     !isCmuxId(caller.pane_id)
   ) {
@@ -203,13 +209,47 @@ export function cmuxLaunchContext(
       "cmux could not verify this process belongs to its marked surface",
     );
   }
-  return {
-    kind: "attached",
-    mux: "cmux",
-    paneId: surfaceId,
-    session: workspaceId,
-    server,
-  };
+}
+
+/** Markers nominate a surface; the caller's OS TTY proves local ownership. */
+export function verifyCmuxTarget(
+  target: CmuxTarget,
+  tty: string | undefined,
+  timeout = SOCKET_TIMEOUT_MS,
+): void {
+  const params = identifyParams(tty);
+  const server = cmuxSocketPath(target.server);
+  requireCapabilities(cmuxRequest(server, "system.capabilities", {}, timeout));
+  requireCaller(
+    cmuxRequest(server, "system.identify", params, timeout).caller,
+    target,
+  );
+}
+
+export async function verifyCmuxTargetAsync(
+  target: CmuxTarget,
+  tty: string | undefined,
+): Promise<void> {
+  const params = identifyParams(tty);
+  const server = target.server;
+  const timeout = CMUX_DISCOVERY_TIMEOUT_MS;
+  requireCapabilities(
+    await cmuxRequestAsync(server, "system.capabilities", {}, timeout),
+  );
+  requireCaller(
+    (await cmuxRequestAsync(server, "system.identify", params, timeout)).caller,
+    target,
+  );
+}
+
+export function cmuxLaunchContext(
+  env: NodeJS.ProcessEnv = process.env,
+): MuxLaunchContext {
+  const target = cmuxCandidate(env);
+  if (!target)
+    throw new Error("cmux did not provide a complete surface context");
+  verifyCmuxTarget(target, controllingTTY());
+  return { ...target, kind: "attached" };
 }
 
 function sameUUID(value: unknown, id: string): boolean {
