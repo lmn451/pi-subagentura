@@ -201,7 +201,7 @@ The extension registers these public tools for parent agents.
 | `get_current_pane_activity`             | Check current pane activity when the mux can verify user focus          |
 | `list_orchestrator_agents`              | List bounded Orchestratorv2 routing metadata and runtime pointers       |
 | `update_orchestrator_agent_description` | Update a child's confirmed routing description and aliases              |
-| `subagent_interactive`                  | Launch an attachable Pi session in tmux, Zellij, Herdr, WezTerm, or Rex |
+| `subagent_interactive`                  | Launch an attachable Pi child in the verified terminal, including cmux. |
 | `get_interactive_subagent_status`       | Inspect attachable child sessions                                       |
 | `cancel_interactive_subagent`           | Kill an attachable child pane                                           |
 | `send_interactive_subagent_message`     | Send a follow-up while preserving child context                         |
@@ -241,7 +241,7 @@ sub-agent extensions as of July 2026, based on their published documentation.
 
 | Extension                                                                                | Strongest fit                                                        | Pros                                                                                                                                                                                                                                                                                               | Cons / tradeoffs                                                                                                                                                                                                                                                                                                 |
 | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **pi-subagentura**                                                                       | Work you may want to watch, attach to, or continue interactively     | Combines lightweight in-process jobs with real child Pi sessions; recursive supervisor with focus, bounded capture, and subtree cancellation; tmux/Zellij/Herdr/WezTerm/Rex attach; mid-session follow-ups; durable per-turn artifacts; parent restart/reload rehydration; bounded workflow runner | Interactive mode requires tmux, Zellij, Herdr, an attached WezTerm pane, or a verified Rex block and starts another process; in-process jobs and workflows do not survive parent-session replacement; workflow JavaScript is trusted code, not a security sandbox; smaller community than the alternatives below |
+| **pi-subagentura**                                                                       | Work you may want to watch, attach to, or continue interactively     | Combines lightweight in-process jobs with real child Pi sessions; recursive supervisor with focus, bounded capture, and subtree cancellation; attach in tmux/Zellij/Herdr/Herdr Core/WezTerm/Rex/cmux; follow-ups; durable per-turn artifacts; reload/restart rehydration; bounded workflow runner | Interactive mode uses a verified terminal or detached tmux when no current host is recognized. It starts a separate process; in-process jobs and workflows do not survive parent-session replacement; workflow JavaScript is trusted code, not a security sandbox; smaller community than the alternatives below |
 | [`@adamjen/pi-interactive-subagents`](https://github.com/HazAT/pi-interactive-subagents) | Fully asynchronous, multiplexer-native agent workflows               | Dedicated panes in cmux, tmux, Zellij, or WezTerm; live status widget; interruption and session resume; custom agents; child-to-parent help requests; bundled `/plan` and `/iterate` workflows                                                                                                     | Child-process/multiplexer-only design with no lightweight in-process path; its help-request flow exits and later resumes the child; no documented immutable per-turn output and durable delivery-receipt protocol comparable to pi-subagentura's                                                                 |
 | [`pi-subagents`](https://github.com/nicobailon/pi-subagents)                             | Feature-rich orchestration and automated multi-step coding workflows | Large built-in agent/workflow set; foreground and background runs; chains, parallel groups, worktrees, lifecycle artifacts, fleet UI, watchdog review, supervisor messaging, and nested delegation                                                                                                 | Much larger configuration and tool surface; more concepts to learn; does not provide an attachable terminal session—the fleet view is an inspector inside Pi                                                                                                                                                     |
 | [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents)                   | Claude Code-style sub-agents inside Pi                               | Polished live widget and FleetView; foreground/background execution; steering and resume; custom agent definitions; worktree isolation; scheduling; model/tool/extension controls                                                                                                                  | Broad feature/configuration surface; UI and control stay inside the parent Pi experience rather than exposing a normal attachable child terminal; persistent sessions/artifacts are optional rather than the default source of truth                                                                             |
@@ -723,11 +723,10 @@ Remove all completed and failed subagent jobs from the registry. Running and can
 
 Observability and attachability are the primary design goals of interactive
 sub-agents—not debugging afterthoughts. Each child is a separate Pi process in a
-tmux, Zellij, Herdr, or WezTerm pane, a Herdr Core terminal, or a verified Rex block:
-watch it live, focus it from the current mux, attach from another terminal, or send
-follow-ups through the parent while preserving child context. Without a verified
-Rex context, a plain terminal can use the existing tmux or Zellij detached-session
-paths. The pane is the live view; durable artifacts are the source of truth.
+tmux, Zellij, Herdr, WezTerm, or cmux pane, a Herdr Core terminal, or a verified
+Rex block. You can watch it live, attach to it, or send follow-ups through the
+parent without losing the child's context. The pane is the live view; durable
+artifacts are the source of truth.
 
 #### `subagent_interactive`
 
@@ -752,7 +751,7 @@ Parameters:
 - `context` — optional explicit handoff when `includeContext: false`; capped at 64 KiB and never concatenated with the parent branch
 - `routingDescription` — bounded responsibility persisted for top-level Orchestratorv2 routing; required by Orchestratorv2 policy and rejected outside that top-level mode
 - `routingAliases` — optional bounded exact aliases for the responsibility; requires `routingDescription`
-- `mux`: optional backend: `"auto"` (default), `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-core"`, `"rex"`, `"wezterm"`, or `"cmux"`. Auto uses environment markers only to find candidates, then checks the live backend and this Pi process's ancestry or TTY to prove ownership. It selects the nearest verified owner, not the focused pane. If no supported host is detected, auto uses detached tmux. If ownership is ambiguous or cannot be verified, it does not switch to an unrelated backend or a verified outer mux past an unverified nearer one. An explicit choice overrides auto detection but retains that backend's launch validation. WezTerm requires `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` from an attached pane and persists the socket for later operations. Rex requires a live Rex block and persists its server endpoint, session ID, and block ID for reload/rehydration. See [Rex multiplexer support](docs/rex-multiplexer.md) for capability limits.
+- `mux`: optional backend: `"auto"` (default), `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-core"`, `"rex"`, `"wezterm"`, or `"cmux"`. In `auto` mode, environment markers identify candidates. Pi checks the live backend and this process's ancestry or controlling TTY to verify ownership. It uses the nearest verified terminal, not the focused tab. Detached tmux is the fallback only when there is no recognized host evidence. A conflict or unverified ownership blocks the launch. Auto does not switch to an unrelated backend or skip an unverified nearer mux for a verified outer one. An explicit choice overrides auto detection but retains that backend's launch checks. WezTerm requires `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` from an attached pane and persists the socket for later operations. Rex requires a live Rex block and persists its server endpoint, session ID, and block ID for reload/rehydration. See [Rex multiplexer support](docs/rex-multiplexer.md) for capability limits.
 
   **Herdr and Herdr Core use different backends.**
 
@@ -765,6 +764,12 @@ Parameters:
 - `background` — defaults to `true`. On backends that support pane splits, use `false` to open a visible pane beside the parent instead of a background window or tab. Herdr Core opens an independent terminal with either value. Use the returned `attach` command to view it.
 - `completionPolicy` — `"each"` (default) or `"group"`; group errors are eligible before the named barrier, while success and cancellation wait for it
 - `completionGroupId` — caller-declared named group ID required with `completionPolicy: "group"`; safe 1–128 character ID shared by related agents (max 32 members per group, 512 groups per parent session)
+
+**Example inside cmux.** In the parent Pi, ask: “Start an interactive child to
+review the diff against `master`. Report findings only.” Leave `mux` unset. If
+Pi can verify the caller's surface, the child opens in the same cmux workspace,
+even when tmux is installed. To require cmux explicitly, add `mux: "cmux"`;
+the same ownership check still applies.
 
 The spawn result describes the selected coordinated behavior.
 
