@@ -23,6 +23,8 @@ import {
   responsiveFlowColumnWidths,
   responsiveFlowMinimumWidth,
 } from "./rendering";
+import { parseJsonRecord } from "./json-input";
+import { assertNever } from "./assert-never";
 
 export const INTERACTIVE_SUPERVISOR_SHORTCUT = "ctrl+alt+a";
 const DEFAULT_REFRESH_INTERVAL_MS = 1_000;
@@ -433,17 +435,24 @@ export class InteractiveSupervisorComponent {
   }
 
   private cancelItem(item: AsyncSupervisorItem): void {
-    let cancelled = false;
-    let label = "subagent";
-    if (item.kind === "in-process") {
-      cancelled = this.opts.cancelInProcess?.(item.job) ?? false;
-      label = item.job.id;
-    } else if (item.kind === "workflow") {
-      cancelled = this.opts.cancelWorkflow?.(item.job) ?? false;
-      label = item.job.name;
-    } else {
-      cancelled = Boolean(this.opts.cancel?.(item.state.id));
-      label = item.state.name;
+    let cancelled: boolean;
+    let label: string;
+    switch (item.kind) {
+      case "in-process":
+        cancelled = this.opts.cancelInProcess?.(item.job) ?? false;
+        label = item.job.id;
+        break;
+      case "workflow":
+        cancelled = this.opts.cancelWorkflow?.(item.job) ?? false;
+        label = item.job.name;
+        break;
+      case undefined:
+      case "interactive":
+        cancelled = Boolean(this.opts.cancel?.(item.state.id));
+        label = item.state.name;
+        break;
+      default:
+        return assertNever(item);
     }
     this.opts.notify?.(
       cancelled ? `Cancelled ${label}.` : `${label} is no longer running.`,
@@ -745,16 +754,31 @@ function finiteOrZero(value: number): number {
 }
 
 function supervisorItemKey(item: AsyncSupervisorItem): string {
-  if (item.kind === "in-process") return `in-process:${item.job.id}`;
-  if (item.kind === "workflow") return `workflow:${item.job.id}`;
-  return `interactive:${item.state.id}`;
+  switch (item.kind) {
+    case "in-process":
+    case "workflow":
+      return `${item.kind}:${item.job.id}`;
+    case undefined:
+    case "interactive":
+      return `interactive:${item.state.id}`;
+    default:
+      return assertNever(item);
+  }
 }
 
 function interactiveState(
   item: AsyncSupervisorItem,
 ): InteractiveSubagentState | undefined {
-  if (item.kind === "in-process" || item.kind === "workflow") return undefined;
-  return item.state;
+  switch (item.kind) {
+    case "in-process":
+    case "workflow":
+      return undefined;
+    case undefined:
+    case "interactive":
+      return item.state;
+    default:
+      return assertNever(item);
+  }
 }
 
 // Non-actionable items are filtered out of `items()` entirely (see
@@ -764,40 +788,54 @@ function interactiveState(
 // hiding is the intended design and the README documents it.
 function supervisorItemIsActive(item: AsyncSupervisorItem): boolean {
   if (!item.actionable) return false;
-  if (item.kind === "in-process") return item.job.status === "running";
-  if (item.kind === "workflow") return item.job.status === "running";
-  return (
-    item.state.status === "running" ||
-    item.state.status === "idle" ||
-    item.state.status === "unknown"
-  );
+  switch (item.kind) {
+    case "in-process":
+    case "workflow":
+      return item.job.status === "running";
+    case undefined:
+    case "interactive":
+      return (
+        item.state.status === "running" ||
+        item.state.status === "idle" ||
+        item.state.status === "unknown"
+      );
+    default:
+      return assertNever(item);
+  }
 }
 
 function formatAsyncSupervisorSummary(
   item: AsyncSupervisorItem,
   now: number,
 ): string {
-  if (item.kind === "in-process") {
-    const job = item.job;
-    const elapsed = formatElapsed(Math.max(0, now - job.startedAt));
-    const activity = job.liveStatus.activeTool
-      ? `tool: ${job.liveStatus.activeTool.name}`
-      : `turn ${job.liveStatus.turn}`;
-    return `[in-process] ${statusIcon(job.status)} ${job.status} ${job.id} · ${elapsed} · ${activity}`;
+  switch (item.kind) {
+    case "in-process": {
+      const job = item.job;
+      const elapsed = formatElapsed(Math.max(0, now - job.startedAt));
+      const activity = job.liveStatus.activeTool
+        ? `tool: ${job.liveStatus.activeTool.name}`
+        : `turn ${job.liveStatus.turn}`;
+      return `[in-process] ${statusIcon(job.status)} ${job.status} ${job.id} · ${elapsed} · ${activity}`;
+    }
+    case "workflow": {
+      const job = item.job;
+      const elapsed = formatElapsed(Math.max(0, now - job.startedAt));
+      const phase = job.snapshot.currentPhase
+        ? ` · phase: ${job.snapshot.currentPhase}`
+        : "";
+      // A blocking sync workflow is holding the parent turn open — worth telling
+      // apart from a background one before the user reaches for the cancel key.
+      const label = job.executionMode === "sync" ? "workflow:sync" : "workflow";
+      return `[${label}] ${statusIcon(job.status)} ${job.status} ${job.name} (${job.id}) · ${elapsed} · ${job.snapshot.agentsSpawned} agents · ${job.snapshot.runningCount ?? 0} running${phase}`;
+    }
+    case undefined:
+    case "interactive": {
+      const source = item.origin?.source ?? "registry";
+      return `[${source}] ${formatSupervisorSummary(item.state, now)}`;
+    }
+    default:
+      return assertNever(item);
   }
-  if (item.kind === "workflow") {
-    const job = item.job;
-    const elapsed = formatElapsed(Math.max(0, now - job.startedAt));
-    const phase = job.snapshot.currentPhase
-      ? ` · phase: ${job.snapshot.currentPhase}`
-      : "";
-    // A blocking sync workflow is holding the parent turn open — worth telling
-    // apart from a background one before the user reaches for the cancel key.
-    const label = job.executionMode === "sync" ? "workflow:sync" : "workflow";
-    return `[${label}] ${statusIcon(job.status)} ${job.status} ${job.name} (${job.id}) · ${elapsed} · ${job.snapshot.agentsSpawned} agents · ${job.snapshot.runningCount ?? 0} running${phase}`;
-  }
-  const source = item.origin?.source ?? "registry";
-  return `[${source}] ${formatSupervisorSummary(item.state, now)}`;
 }
 
 function formatAsyncDetails(
@@ -805,13 +843,17 @@ function formatAsyncDetails(
   width: number,
   artifact: SupervisorArtifactDetails | undefined,
 ): string[] {
-  if (item.kind === "in-process") {
-    return formatInProcessDetails(item.job, width);
+  switch (item.kind) {
+    case "in-process":
+      return formatInProcessDetails(item.job, width);
+    case "workflow":
+      return formatWorkflowDetails(item.job, width);
+    case undefined:
+    case "interactive":
+      return formatInteractiveDetails(item, width, artifact);
+    default:
+      return assertNever(item);
   }
-  if (item.kind === "workflow") {
-    return formatWorkflowDetails(item.job, width);
-  }
-  return formatInteractiveDetails(item, width, artifact);
 }
 
 function formatInProcessDetails(job: JobState, width: number): string[] {
@@ -916,25 +958,28 @@ function formatInteractiveOrigin(item: InteractiveSupervisorItem): string {
 }
 
 function focusReturnHint(state: InteractiveSubagentState): string {
-  if (state.mux === "tmux") {
-    return state.windowName
-      ? "tmux prefix + l (last window)"
-      : "tmux prefix + ; (last pane)";
+  switch (state.mux) {
+    case "tmux":
+      return state.windowName
+        ? "tmux prefix + l (last window)"
+        : "tmux prefix + ; (last pane)";
+    case "herdr":
+      return "Herdr native pane focus; use the terminal attach command above";
+    case "herdr-core":
+      return "Ctrl+\\ to detach from the Herdr Core terminal";
+    case "rex":
+      return "Rex block focus; use the terminal focus command above";
+    case "cmux":
+      return "cmux surface focus; use the terminal focus command above";
+    case "wezterm":
+      return "WezTerm pane focus; use the terminal focus command above";
+    case "zellij":
+      return state.windowName
+        ? "Ctrl+t, then Tab (last tab)"
+        : "Ctrl+p, then p (previous pane)";
+    default:
+      return assertNever(state.mux);
   }
-  if (state.mux === "herdr") {
-    return "Herdr native pane focus; use the terminal attach command above";
-  }
-  if (state.mux === "herdr-core")
-    return "Ctrl+\\ to detach from the Herdr Core terminal";
-  if (state.mux === "rex") {
-    return "Rex block focus; use the terminal focus command above";
-  }
-  if (state.mux === "wezterm") {
-    return "WezTerm pane focus; use the terminal focus command above";
-  }
-  return state.windowName
-    ? "Ctrl+t, then Tab (last tab)"
-    : "Ctrl+p, then p (previous pane)";
 }
 
 async function readArtifactDetails(
@@ -1017,8 +1062,8 @@ function summarizeRecentEvents(content: string): string {
   const summaries: string[] = [];
   for (const line of content.trim().split("\n")) {
     try {
-      const event = JSON.parse(line) as Record<string, unknown>;
-      if (typeof event.type !== "string") continue;
+      const event = parseJsonRecord(line);
+      if (typeof event?.type !== "string") continue;
       const detail =
         typeof event.outcome === "string"
           ? event.outcome

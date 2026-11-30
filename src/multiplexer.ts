@@ -11,8 +11,7 @@
  *   2. Live process/pane ownership, independent of inherited marker order.
  *      A recognized but unverified context fails closed rather than falling
  *      through to an unrelated installed backend.
- *   3. When no host context is present, fall back to installed tmux then
- *      Zellij for backward compatibility.
+ *   3. When no host context is present, use tmux for a detached launch.
  *   4. Throw with a setup hint pointing at the supported backends.
  */
 import { TmuxMultiplexer } from "./multiplexer-tmux";
@@ -28,6 +27,8 @@ import {
   type MuxLaunchContext,
 } from "./multiplexer-contracts";
 import { HerdrCoreMultiplexer } from "./multiplexer-herdr-core";
+import { CmuxMultiplexer, cmuxLaunchContext } from "./multiplexer-cmux";
+import { assertNever } from "./assert-never";
 
 export * from "./multiplexer-contracts";
 
@@ -50,20 +51,14 @@ export function resolveMux(opts: GetMuxOptions = {}): ResolvedMux {
       adapter = getMux({ preference: current.target.mux });
       context = { ...current.target, kind: "attached" };
     } else {
-      const tmux = getMux({ preference: "tmux" });
-      const zellij = getMux({ preference: "zellij" });
-      adapter = tmux.isAvailable()
-        ? tmux
-        : zellij.isAvailable()
-          ? zellij
-          : (() => {
-              throw new NoMultiplexerAvailableError();
-            })();
-      context = detachedContext(adapter.name, env);
+      adapter = detachedTmuxFallback();
+      context = detachedContext("tmux", env);
     }
   } else {
     adapter = getMux({ preference });
-    if (adapter.name === "rex") {
+    if (adapter.name === "cmux") {
+      context = cmuxLaunchContext(env);
+    } else if (adapter.name === "rex") {
       const probe = (adapter as RexMultiplexer).probeContext(env);
       if (probe.kind !== "ready")
         throw new MultiplexerContextUnavailableError(
@@ -138,11 +133,6 @@ function detachedContext(
   };
 }
 
-/** Exhaustiveness checker for the supported resolver preferences. */
-function assertNever(value: never): never {
-  throw new Error(`Unexpected value: ${String(value)}`);
-}
-
 /* ────────────────────────────────────────────────────────────────────────────
  * Resolver
  * ──────────────────────────────────────────────────────────────────────────── */
@@ -150,7 +140,7 @@ function assertNever(value: never): never {
 export interface GetMuxOptions {
   /**
    * Explicit backend choice. `'auto'` (the default) verifies current pane
-   * ownership, then falls back only when no host context is present.
+   * ownership, then falls back to tmux only when no host context is present.
    */
   preference?: MuxName | "auto";
 }
@@ -158,8 +148,8 @@ export interface GetMuxOptions {
 export class NoMultiplexerAvailableError extends Error {
   constructor() {
     super(
-      "No multiplexer available. Start pi inside tmux, Zellij, Herdr, Herdr Core, WezTerm, or Rex, " +
-        "for example: tmux new -A -s pi 'pi'  —  or install one and ensure its server is running.",
+      "No multiplexer available. Start Pi in tmux, Zellij, Herdr, Herdr Core, WezTerm, Rex, or cmux, " +
+        "or install tmux for detached launches.",
     );
     this.name = "NoMultiplexerAvailableError";
   }
@@ -170,6 +160,12 @@ export class MultiplexerContextUnavailableError extends Error {
     super(message);
     this.name = "MultiplexerContextUnavailableError";
   }
+}
+
+function detachedTmuxFallback(): Multiplexer {
+  const tmux = getMux({ preference: "tmux" });
+  if (!tmux.isAvailable()) throw new NoMultiplexerAvailableError();
+  return tmux;
 }
 
 /**
@@ -187,12 +183,7 @@ function resolveAutoMux(): Multiplexer {
   if (context.kind === "ready") {
     return getMux({ preference: context.target.mux });
   }
-  const tmux = getOrCreate("tmux", () => new TmuxMultiplexer());
-  const zellij = getOrCreate("zellij", () => new ZellijMultiplexer());
-
-  if (tmux.isAvailable()) return tmux;
-  if (zellij.isAvailable()) return zellij;
-  throw new NoMultiplexerAvailableError();
+  return detachedTmuxFallback();
 }
 
 export function getMux(opts: GetMuxOptions = {}): Multiplexer {
@@ -212,6 +203,8 @@ export function getMux(opts: GetMuxOptions = {}): Multiplexer {
       return getOrCreate("herdr-core", () => new HerdrCoreMultiplexer());
     case "wezterm":
       return getOrCreate("wezterm", () => new WezTermMultiplexer());
+    case "cmux":
+      return getOrCreate("cmux", () => new CmuxMultiplexer());
     default:
       return assertNever(preference);
   }

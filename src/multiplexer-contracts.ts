@@ -7,6 +7,7 @@
  */
 
 import { execFileSync, spawn, type ExecSyncOptions } from "node:child_process";
+import type { MuxTerminalId } from "./identifier-types";
 
 /** Names of the supported multiplexer backends. Kept narrow on purpose. */
 export type MuxName =
@@ -15,7 +16,8 @@ export type MuxName =
   | "herdr"
   | "herdr-core"
   | "rex"
-  | "wezterm";
+  | "wezterm"
+  | "cmux";
 export function isTmuxSocketLabel(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -69,6 +71,12 @@ export type MuxTarget =
       readonly paneId: string;
       readonly server: string;
       readonly session?: never;
+    }
+  | {
+      readonly mux: "cmux";
+      readonly paneId: string;
+      readonly session: string;
+      readonly server: string;
     };
 export type MuxLaunchContext =
   | (MuxTarget & { readonly kind: "attached" })
@@ -115,12 +123,21 @@ export function validateMuxLaunchContext(
             : context.mux === "zellij"
               ? /^\d+$/.test(context.paneId) &&
                 isZellijSessionName(context.session)
-              : /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(context.paneId) &&
-                isMuxSocketPath(context.session);
+              : context.mux === "cmux"
+                ? isCmuxId(context.paneId) &&
+                  isCmuxId(context.session) &&
+                  isMuxSocketPath(context.server)
+                : /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(context.paneId) &&
+                  isMuxSocketPath(context.session);
   if (!valid) throw new Error("Invalid multiplexer launch context");
 }
-const REX_UUID_PATTERN =
+
+const MUX_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isCmuxId(value: unknown): value is string {
+  return typeof value === "string" && MUX_UUID_PATTERN.test(value);
+}
 export function isZellijSessionName(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -135,7 +152,7 @@ export function isRexSessionId(value: unknown): value is string {
   return (
     typeof value === "string" &&
     /^session:/.test(value) &&
-    REX_UUID_PATTERN.test(value.slice(8))
+    MUX_UUID_PATTERN.test(value.slice(8))
   );
 }
 
@@ -143,7 +160,7 @@ export function isRexBlockId(value: unknown): value is string {
   return (
     typeof value === "string" &&
     /^block:/.test(value) &&
-    REX_UUID_PATTERN.test(value.slice(6))
+    MUX_UUID_PATTERN.test(value.slice(6))
   );
 }
 
@@ -180,6 +197,9 @@ export interface PaneRef {
   /** Stable server endpoint, required by server-scoped backends such as Rex. */
   readonly server?: string;
 }
+
+/** The backend may have allocated a pane, but its identity was not confirmed. */
+export class UnconfirmedPaneAllocationError extends Error {}
 
 /**
  * Optional transport features supported by a multiplexer backend.
@@ -260,6 +280,11 @@ export const MUX_CAPABILITIES: Readonly<
     boundedCapture: true,
     nativeOverlay: false,
   },
+  cmux: {
+    structuredFocus: true,
+    boundedCapture: false,
+    nativeOverlay: false,
+  },
 } as const;
 
 /** Read the verified capability set for a backend name. */
@@ -322,6 +347,7 @@ export interface Multiplexer {
    *                           window/tab. Backends are free to ignore this
    *                           and generate their own (zellij requires unique
    *                           tab names per session).
+   * The returned reference, or resolved promise, must identify a verified pane.
    * @returns paneId           String id usable in subsequent `sendKeys` /
    *                           `getPaneLiveness` / `killPane` calls. The string
    *                           format is backend-specific (tmux uses `%N`,
@@ -348,13 +374,7 @@ export interface Multiplexer {
     windowName?: string;
     /** Unique id (8 hex) for naming the new session when parent is not in a mux. */
     id?: string;
-  }): {
-    paneId: string;
-    muxTerminalId?: string;
-    windowName?: string;
-    session?: string;
-    server?: string;
-  };
+  }): PaneRef | Promise<PaneRef>;
 
   /**
    * Probe whether the pane is still known to the backend.
@@ -426,13 +446,17 @@ export interface Multiplexer {
   sendEnter?(paneId: string, session?: string, server?: string): void;
 
   /**
-   * Kill the pane. MUST be best-effort: no throw on already-dead panes.
+   * Kill the pane. Do not throw when the pane is already known to be dead.
+   * An adapter may report an unconfirmed or rejected stop by throwing.
    * Used by the cancel path and the orphan-pane guard.
    *
    * @param session  The session returned by `createPane` (zellij needs it;
    *                 tmux ignores it).
    */
   killPane(paneId: string, session?: string, server?: string): void;
+
+  /** `killPane` throws unless the backend accepts the stop or the pane is gone. */
+  readonly confirmsPaneStop?: true;
 
   /** Focus the referenced pane or its containing window/tab. */
   focusPane(ref: PaneRef): Promise<void>;
@@ -718,7 +742,7 @@ export function boundCaptureOutput(
   }
   return { output: bounded, truncated };
 }
-export function isHerdrCoreTerminalId(value: unknown): value is string {
+export function isHerdrCoreTerminalId(value: unknown): value is MuxTerminalId {
   return typeof value === "string" && /^t[0-9a-z]{1,32}$/.test(value);
 }
 

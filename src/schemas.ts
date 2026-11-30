@@ -207,10 +207,11 @@ const InteractiveSpawnFields = Type.Object({
         Type.Literal("rex"),
         Type.Literal("wezterm"),
         Type.Literal("herdr-core"),
+        Type.Literal("cmux"),
       ],
       {
         description:
-          'Which multiplexer backend to use. "auto" (default) verifies live pane ownership using process ancestry and terminal evidence, not fixed environment-marker priority. Conflicting or unverified host context fails closed. With no host context, tmux then Zellij remain the relaxed-spawn choices. Rex requires a live local REX_SESSION/REX_BLOCK/REX_SERVER context. An explicit value forces that backend.',
+          'Which multiplexer backend to use. Omit for "auto": Pi verifies the current pane, terminal, or block through live process ancestry or TTY evidence. Conflicting or unverified host context fails closed. Detached tmux is the fallback only when no host context is recognized. An explicit value overrides auto detection but retains that backend’s launch requirements.',
       },
     ),
   ),

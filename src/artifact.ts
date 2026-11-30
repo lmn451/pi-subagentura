@@ -37,6 +37,7 @@ import isPathInside from "is-path-inside";
 import { debugLog } from "./helpers";
 import type { MuxName } from "./multiplexer";
 import {
+  isCmuxId,
   isMuxSocketPath,
   isRexBlockId,
   isRexServerAddress,
@@ -50,6 +51,9 @@ import {
   type TelemetryMux,
   type TelemetryTrafficOrigin,
 } from "./telemetry";
+import { parseJsonRecord, parseJsonValue } from "./json-input";
+import { assertNever } from "./assert-never";
+export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
 export const CURRENT_STATE_SCHEMA_VERSION = 2;
@@ -224,11 +228,6 @@ export type TurnTerminalEvent = Extract<SubagentEvent, { type: "completion" }>;
 export type CompletionEvent = TurnTerminalEvent;
 
 // ── Exhaustive event classification helpers ────────────────────────
-
-/** Exhaustiveness checker for discriminated unions. */
-export function assertNever(value: never): never {
-  throw new Error(`Unexpected value: ${String(value)}`);
-}
 
 /** Workflow waits for authoritative turn completions, not process exit. */
 export function isTurnTerminal(
@@ -750,6 +749,19 @@ export function readOutputForTurnId(
 
 // ── Reads ───────────────────────────────────────────────────────────
 
+function normalizeId(candidate: unknown, maxLength: number): string | null {
+  return typeof candidate === "string" &&
+    candidate.length > 0 &&
+    candidate.length <= maxLength &&
+    /^[A-Za-z0-9._:-]+$/.test(candidate)
+    ? candidate
+    : null;
+}
+
+export function normalizeTurnId(candidate: unknown): string | null {
+  return normalizeId(candidate, MAX_TURN_ID_LENGTH);
+}
+
 function normalizeEvent(value: unknown): SubagentEvent | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const obj = value as Record<string, unknown>;
@@ -768,15 +780,8 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
     typeof obj.exitCode === "number" && Number.isSafeInteger(obj.exitCode)
       ? obj.exitCode
       : undefined;
-  const normalizeId = (candidate: unknown, maxLength: number): string | null =>
-    typeof candidate === "string" &&
-    candidate.length > 0 &&
-    candidate.length <= maxLength &&
-    /^[A-Za-z0-9._:-]+$/.test(candidate)
-      ? candidate
-      : null;
   const eventId = normalizeId(obj.eventId, MAX_EVENT_ID_LENGTH);
-  const turnId = normalizeId(obj.turnId, MAX_TURN_ID_LENGTH);
+  const turnId = normalizeTurnId(obj.turnId);
   if (!eventId || !turnId) return null;
   const base = { version: 2 as const, eventId, turnId, ts: obj.ts };
   if (obj.type === "turn_started") {
@@ -1098,7 +1103,7 @@ export function readEventBatch(
     const raw = content.subarray(start, newline).toString("utf8");
     let normalized: SubagentEvent | null = null;
     try {
-      normalized = normalizeEvent(JSON.parse(raw));
+      normalized = normalizeEvent(parseJsonValue(raw));
     } catch {
       normalized = null;
     }
@@ -1738,7 +1743,7 @@ function loadInteractiveStatesResult(cwd: string): StateLoadResult {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(read.content);
+    parsed = parseJsonValue(read.content);
   } catch {
     return { kind: "invalid", reason: "malformed" };
   }
@@ -1849,6 +1854,23 @@ function normalizePersistedMuxIdentity(
         paneId,
         muxServer: raw.muxServer,
       };
+    case "cmux": {
+      const session = raw.muxSession;
+      if (
+        !isCmuxId(paneId) ||
+        !isCmuxId(session) ||
+        !isMuxSocketPath(raw.muxServer)
+      ) {
+        return null;
+      }
+      return {
+        ...optional,
+        mux: "cmux",
+        paneId,
+        muxSession: session,
+        muxServer: raw.muxServer,
+      };
+    }
     case "zellij":
     case "herdr":
     case "wezterm": {
@@ -2155,14 +2177,16 @@ function normalizeV2StatePayload(
         rawEntryTelemetry?.mux === "herdr" ||
         rawEntryTelemetry?.mux === "rex" ||
         rawEntryTelemetry?.mux === "wezterm" ||
-        rawEntryTelemetry?.mux === "herdr-core"
+        rawEntryTelemetry?.mux === "herdr-core" ||
+        rawEntryTelemetry?.mux === "cmux"
           ? rawEntryTelemetry.mux
           : entry.mux === "tmux" ||
               entry.mux === "zellij" ||
               entry.mux === "herdr" ||
               entry.mux === "rex" ||
               entry.mux === "wezterm" ||
-              entry.mux === "herdr-core"
+              entry.mux === "herdr-core" ||
+              entry.mux === "cmux"
             ? entry.mux
             : "none";
       const entryTelemetry: PersistedInteractiveTelemetry | undefined =
@@ -2370,9 +2394,8 @@ type StateLockOwner = { pid: number; token: string };
 
 function readStateLockOwner(lock: string): StateLockOwner | undefined {
   try {
-    const parsed = JSON.parse(
-      readFileSync(lock, "utf8"),
-    ) as Partial<StateLockOwner>;
+    const parsed = parseJsonRecord(readFileSync(lock, "utf8"));
+    if (!parsed) return undefined;
     const pid = parsed.pid;
     const token = parsed.token;
     if (
@@ -2557,7 +2580,7 @@ export function hasPersistedTelemetryField(cwd: string): boolean {
   if (read.kind !== "ok") return false;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(read.content);
+    parsed = parseJsonValue(read.content);
   } catch {
     return false;
   }

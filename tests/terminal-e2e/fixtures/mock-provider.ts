@@ -18,6 +18,8 @@ export const E2E_MODEL = "mock";
 export const E2E_API = "subagentura-e2e";
 const FIXED_TIMESTAMP = 1_700_000_000_000;
 const GATE_TIMEOUT_MS = 30_000;
+const CMUX_FOLLOWUP =
+  "Please answer this follow-up on two lines:\n[E2E:CHILD_CMUX_PACKAGE_FOLLOWUP]";
 
 type Stage = "initial" | "toolIssued" | "gated" | "complete" | "failed";
 type State = { stage: Stage; requestSeq: number; toolCallId?: string };
@@ -171,12 +173,16 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CHILD_INTERACTIVE_READ_FOLLOWUP]",
   "[E2E:INTERACTIVE]",
   "[E2E:HERDR_CORE_INTERACTIVE]",
+  "[E2E:CMUX_INTERACTIVE]",
+  "[E2E:CMUX_INTERACTIVE_FOLLOWUP_PARENT]",
   "[E2E:INTERACTIVE_FOLLOWUP_PARENT]",
   "[E2E:INTERACTIVE_CANCEL_PARENT]",
   "[E2E:INTERACTIVE_ERROR_PARENT]",
   "[E2E:CANCEL]",
   "[E2E:ERROR]",
   "[E2E:CHILD_SMOKE]",
+  "[E2E:CHILD_CMUX_PACKAGE]",
+  "[E2E:CHILD_CMUX_PACKAGE_FOLLOWUP]",
   "[E2E:CHILD_SYNC_CONTEXT]",
   "[E2E:CHILD_SYNC_ISOLATED]",
   "[E2E:CHILD_ASYNC_ISOLATED]",
@@ -511,9 +517,23 @@ async function runRequest(
   }
 
   if (isChild) {
-    const isInteractive = marker.includes("CHILD_INTERACTIVE");
+    const isCmuxPackage = marker.startsWith("[E2E:CHILD_CMUX_PACKAGE");
+    const isInteractive = marker.includes("CHILD_INTERACTIVE") || isCmuxPackage;
     const interactiveTurn = marker.includes("FOLLOWUP") ? "2" : "1";
     if (isInteractive && state.stage === "initial") {
+      if (isCmuxPackage && interactiveTurn === "2") {
+        const latest = context.messages.at(-1);
+        const text =
+          latest?.role === "user" &&
+          (typeof latest.content === "string"
+            ? latest.content
+            : latest.content.find((part) => part.type === "text")?.text);
+        if (!text || !text.startsWith(CMUX_FOLLOWUP)) {
+          throw new Error(
+            "cmux follow-up did not arrive as one multiline prompt",
+          );
+        }
+      }
       const call = toolCall(
         `e2e-interactive-write-${interactiveTurn}`,
         "write",
@@ -543,6 +563,14 @@ async function runRequest(
         const gate = `${gateForMarker(marker)}-before-done`;
         diagnostic({ marker, requestSeq, afterStage: "staging", gate });
         await waitForGate(gate, options?.signal);
+      }
+      if (isCmuxPackage) {
+        const final = message([
+          { type: "text", text: `Child result for ${marker}.` },
+        ]);
+        states.set(marker, { stage: "complete", requestSeq });
+        emit(stream, textEvents(final), final);
+        return;
       }
       const call = toolCall(`e2e-interactive-done-${interactiveTurn}`, "bash", {
         command: `node ${shellQuote(join(artifactDir(), "cli.mjs"))} done 0`,
@@ -751,6 +779,13 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       workflowId: resultId(context, "workflow", /\bwf_[a-f0-9]{10}\b/),
     });
   }
+  if (marker === "[E2E:CMUX_INTERACTIVE_FOLLOWUP_PARENT]") {
+    return toolCall(
+      "e2e-cmux-followup-parent-1",
+      "send_interactive_subagent_message",
+      { id: interactiveResultId(context), message: CMUX_FOLLOWUP },
+    );
+  }
   if (marker.includes("INTERACTIVE_FOLLOWUP_PARENT")) {
     return toolCall(
       "e2e-interactive-followup-parent-1",
@@ -792,6 +827,13 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       task: "[E2E:CHILD_PROVIDER_ERROR] Fail the provider fixture.",
       model: "subagentura-e2e/mock",
       background: true,
+    });
+  }
+  if (marker === "[E2E:CMUX_INTERACTIVE]") {
+    return toolCall("e2e-cmux-interactive-1", "subagent_interactive", {
+      name: "cmux package child",
+      task: "[E2E:CHILD_CMUX_PACKAGE] Complete the cmux package fixture.",
+      model: "subagentura-e2e/mock",
     });
   }
   if (marker === "[E2E:HERDR_CORE_INTERACTIVE]") {

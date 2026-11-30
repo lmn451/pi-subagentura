@@ -50,6 +50,7 @@ import {
   shellEscape,
   spawnNativeViewer,
 } from "./multiplexer-contracts";
+import { parseJsonValue, parseJsonRecord } from "./json-input";
 
 /**
  * Normalize a zellij pane id to the bare-integer string form used by
@@ -80,7 +81,7 @@ function isNonNegativeInteger(value: unknown): boolean {
 }
 
 function parsePaneListing(output: string): ZellijPaneRow[] {
-  const parsed: unknown = JSON.parse(output);
+  const parsed: unknown = parseJsonValue(output);
   if (!Array.isArray(parsed)) {
     throw new Error("Malformed zellij pane listing");
   }
@@ -123,7 +124,7 @@ interface ZellijTabRow {
 }
 
 function parseTabListing(output: string): ZellijTabRow[] {
-  const parsed: unknown = JSON.parse(output);
+  const parsed: unknown = parseJsonValue(output);
   if (!Array.isArray(parsed)) {
     throw new Error("Malformed zellij tab listing");
   }
@@ -257,15 +258,7 @@ export class ZellijMultiplexer implements Multiplexer {
     ZellijPaneListingProbe
   >();
 
-  /**
-   * True iff `zellij` is on PATH. Binary-only — symmetric with
-   * `TmuxMultiplexer.isAvailable()`. The "am I inside a zellij session"
-   * heuristic (`ZELLIJ` / `ZELLIJ_SESSION_NAME`) lives in `getMux()`'s
-   * auto-resolution, NOT here, so the relaxed-spawn fallback in `getMux()`
-   * can select zellij from a plain terminal (it creates a detached session
-   * in `createPane`). Previously this also required `ZELLIJ === "0"`, which
-   * made zellij unreachable via `preference: "auto"` outside a session.
-   */
+  /** Binary availability only; auto selection requires verified pane ownership. */
   isAvailable(): boolean {
     return commandExists("zellij");
   }
@@ -453,8 +446,8 @@ export class ZellijMultiplexer implements Multiplexer {
       { encoding: "utf8", timeout: 3000 },
     );
     try {
-      const parsed = JSON.parse(output) as { position?: unknown };
-      if (typeof parsed.position === "number") return parsed.position;
+      const parsed = parseJsonRecord(output);
+      if (typeof parsed?.position === "number") return parsed.position;
     } catch {
       // Not JSON (older zellij, or the "no active tab" text response).
     }

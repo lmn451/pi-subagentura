@@ -10,8 +10,14 @@ import {
   type JobState,
   type StartSubagentJobResult,
 } from "./helpers";
-import { launchInteractiveSubagent } from "./interactive-tmux";
-import { MultiplexerContextUnavailableError } from "./multiplexer";
+import {
+  launchInteractiveSubagent,
+  type InteractiveSubagentState,
+} from "./interactive-tmux";
+import {
+  MultiplexerContextUnavailableError,
+  UnconfirmedPaneAllocationError,
+} from "./multiplexer";
 import {
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
   MAX_ITEMS_PER_CALL,
@@ -71,7 +77,7 @@ import {
   type SessionOwnerToken,
   type SessionScope,
 } from "./session-scope";
-import { attachAsyncJobSettlement } from "./tools/in-process";
+import { attachAsyncJobSettlement } from "./job-settlement";
 import { registerToolWithDefaultGuidance } from "./tool-guidance";
 import { registerCommandWithTelemetry } from "./telemetry-operations";
 import {
@@ -96,6 +102,7 @@ import {
   type TelemetrySpawnFailureStage,
 } from "./telemetry";
 import { createLaunchResolutionReporter } from "./telemetry-launch";
+import { parseJsonValue } from "./json-input";
 
 const WORKFLOW_SESSION_SCOPE_MESSAGE =
   "Workflow jobs are scoped to the current parent session and do not survive reload/resume/new/quit.";
@@ -410,9 +417,10 @@ export function registerWorkflowTool(
       };
 
       if (tryProcess) {
-        let state: ReturnType<typeof launchInteractiveSubagent> | undefined;
+        let state: InteractiveSubagentState | undefined;
         try {
-          state = launchInteractiveSubagent({
+          state = await launchInteractiveSubagent({
+            signal,
             name: (label || "wf-agent").slice(0, 40),
             task: prompt,
             persona,
@@ -439,7 +447,17 @@ export function registerWorkflowTool(
           initialFailure ??= {
             stage: spawnFailureStage(err) ?? "unknown",
           };
-          if (err instanceof MultiplexerContextUnavailableError) {
+          if (
+            signal?.aborted ||
+            (supervisorOwner && !isSessionOwnerLive(supervisorOwner))
+          ) {
+            resolveFailedLaunch("cancelled");
+            throw err;
+          }
+          if (
+            err instanceof MultiplexerContextUnavailableError ||
+            err instanceof UnconfirmedPaneAllocationError
+          ) {
             resolveFailedLaunch("rejected");
             throw err;
           }
@@ -1989,7 +2007,7 @@ export function registerWorkflowTool(
 
   function parseArgsJson(raw: string): unknown {
     try {
-      return JSON.parse(raw);
+      return parseJsonValue(raw);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`Workflow args must be valid JSON: ${msg}`);

@@ -235,7 +235,7 @@ it.each(["tmux", "zellij"] as const)(
 
 it.each(["/verified # socket ", "/verified socket"])(
   "persists actual socket %s and routes later compatibility operations",
-  (server) => {
+  async (server) => {
     discover.mockReturnValue({
       kind: "ready",
       target: {
@@ -258,7 +258,7 @@ it.each(["/verified # socket ", "/verified socket"])(
         return "";
       throw new Error(`unexpected boundary ${command} ${args}`);
     });
-    const created = resolved.adapter.createPane({
+    const created = await resolved.adapter.createPane({
       name: "child",
       cwd: "/mock",
       background: true,
@@ -285,7 +285,7 @@ it.each(["/verified # socket ", "/verified socket"])(
   },
 );
 
-it("reuses detached sessions across fresh resolved adapters", () => {
+it("reuses detached sessions across fresh resolved adapters", async () => {
   discover.mockReturnValue({ kind: "absent" });
   vi.stubEnv("PI_SUBAGENTURA_TMUX_SOCKET", "");
   exec.mockImplementation((command, args) => {
@@ -310,15 +310,15 @@ it("reuses detached sessions across fresh resolved adapters", () => {
       background: true,
       context: resolved.context,
     });
-  expect(create(first, "first").session).toBe("pi-subagent-first");
-  expect(create(second, "second").session).toBe("pi-subagent-first");
+  expect((await create(first, "first")).session).toBe("pi-subagent-first");
+  expect((await create(second, "second")).session).toBe("pi-subagent-first");
   expect(
     exec.mock.calls.filter(([, args]) => args.includes("new-session")),
   ).toHaveLength(1);
 });
 
 it.each([true, false])(
-  "preserves detached tmux then Zellij fallback (tmux=%s)",
+  "uses only detached tmux when there is no current host (tmux available: %s)",
   (tmuxAvailable) => {
     discover.mockReturnValue({ kind: "absent" });
     exec.mockImplementation((command, args) => {
@@ -327,10 +327,14 @@ it.each([true, false])(
         throw new Error("missing tmux");
       return "";
     });
-    expect(resolveMux().context).toMatchObject({
-      kind: "detached",
-      mux: tmuxAvailable ? "tmux" : "zellij",
-    });
+    if (tmuxAvailable) {
+      expect(resolveMux().context).toMatchObject({
+        kind: "detached",
+        mux: "tmux",
+      });
+    } else {
+      expect(() => resolveMux()).toThrow("No multiplexer available");
+    }
   },
 );
 

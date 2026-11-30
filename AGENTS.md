@@ -6,10 +6,10 @@ A public [Pi](https://pi.dev) extension that adds in-process and attachable sub-
 
 - **npm package** `pi-subagentura` — published via OIDC trusted publishing on push of a `v*` tag.
 - **Pi extension** — single entry point: `./src/subagent.ts` (declared in `package.json#pi.extensions`).
-- **TypeScript, ESM, strict mode**, `target: ESNext`, Node ≥ 22.23.2, Pi SDK ≥ 1.2.0 (development pin 1.4.0). CI verifies the minimum Node runtime and both the minimum and latest published Pi SDKs.
+- **TypeScript, ESM, strict mode**, `target: ESNext`, Node ≥ 22.23.2, Pi SDK ≥ 1.2.0 (development pin 1.5.0). CI verifies the minimum Node runtime and both the minimum and latest published Pi SDKs.
 - **Runtime deps** are `@juanibiapina/pi-extension-settings`, `acorn`, and `is-path-inside`. Pi SDKs are peer dependencies.
 - **Tests** are Vitest suites under `tests/` as `*.test.ts`; the npm scripts define the unit, property, multiplexer, Pi-session, and terminal subsets.
-- **CI** is a single GitHub Actions workflow: typecheck → tests → published-tarball smoke → pack dry-run.
+- **CI** has a minimum-Node job and a Pi SDK version matrix. See `.github/workflows/ci.yml` for the checks that run for each event and matrix entry.
 
 ## Build / test / verify
 
@@ -64,7 +64,7 @@ The table below is abbreviated; see [architecture.md §13](./architecture.md#13-
 - **Follow existing project style.** This codebase uses 2-space indents, double quotes, semicolons, trailing commas, and ~80-char lines (matches the `.oxfmtrc.json` configuration). Don't reformat unrelated code.
 - **Functions under ~50 lines** is the soft guideline; the per-tool blocks in `src/tools/in-process.ts` and `src/tools/interactive.ts`, and the per-test `it()` blocks run longer when they need to.
 - **Comments only for non-obvious logic** — protocol invariants, the "why" of a guard, the "what this is NOT" of a deliberate limitation. No restating the code.
-- **Declare all variables BEFORE conditional blocks that may return early.** `const`/`let` are hoisted into the TDZ; `if (cond) { return ... }` references before declaration throw at runtime. TypeScript's `no-use-before-define` (strict mode) catches this.
+- **Initialize each variable before a code path reads it.** An unrelated early return does not require an earlier declaration.
 - **Errors must be explicit.** No silent `catch {}`. If you must swallow, comment why. `try { ... } catch { /* reason */ }` is the pattern.
 - **Runtime logging uses `debugLog`.** Do not call the host `console.*` methods from published runtime source; route diagnostics through `debugLog` from `src/helpers.ts` so logging stays opt-in and cannot corrupt the Pi TUI. The workflow sandbox's injected `console` API is allowed only when its methods route through the workflow logger.
 - **Never hardcode secrets, API keys, or tokens.** This package is published publicly; anything sensitive goes through the Pi SDK's auth path.
@@ -141,7 +141,7 @@ The runtime validation in the workflow tool (`validateSchema`, `extractJson`) is
 
 ### The `workflow` VM is a determinism aid, not a security boundary
 
-`runInNewContext` is not an escape-proof jail. The workflow VM uses null-prototype sandboxes, guarded `Date`/`Math`, and disabled string/wasm code generation to block known accidental escapes (including constructor-chain `Function` calls), but workflow scripts are still trusted agent-authored code. Do not expose workflow execution to arbitrary user-supplied JavaScript without adding real process-level isolation and a security review.
+`src/workflow-worker-thread.mjs` creates the workflow VM with string and Wasm code generation disabled. These controls support deterministic execution; they do not isolate untrusted code. Run only trusted scripts. Support for untrusted scripts requires process-level isolation and a security review.
 
 ### Coordinated completion is two-channel
 
@@ -185,12 +185,10 @@ IDs. A source satisfies a group once; later turns are independent `each` records
 ### Background workflows are parent-session scoped
 
 Background workflow jobs and in-process async sub-agent jobs do **not** survive
-parent session replacement. On every `session_shutdown` reason (`reload`,
-`resume`, `quit`, `new`, and similar), `src/session-handlers.ts` suppresses late
-workflow completion hooks, aborts running workflow workers, and clears
-`workflowJobRegistry`. Suppression must happen **before** abort/clear so a promise
-that settles during shutdown cannot notify the next parent session through the
-global Pi reference.
+parent session replacement. On shutdown, suppress completion notifications for
+the outgoing owner before cancelling its running workflows and removing its
+registry entries. A late completion must not notify the next session. Leave
+other owners’ jobs intact.
 
 This intentionally differs from interactive sub-agents: their mux processes and
 artifact-backed state can survive reload/resume/quit and be rehydrated. Do not
@@ -214,7 +212,7 @@ groups before polling.
 - **Spawn** — write the state file BEFORE registering the child in its owning
   `SessionScope.interactiveStates` map.
   A crash between the two is recoverable on next reload.
-  A crash before the write leaves no zombie.
+  The mux creates the pane before the state write. A process crash in that interval can leave a live pane with no recovery record.
 - **Poll enqueue** — persist the delivery intent before advancing the artifact
   byte cursor. A crash may duplicate dispatch, but cannot silently drop it.
 
@@ -299,6 +297,8 @@ When Pi exposes the repository's `pi-subagentura-debug` skill, explicitly load i
 
 - **Read before write.** This codebase has lots of small invariants that aren't documented anywhere except inline. Open the file you'll change before you start.
 - **Minimal changes.** Don't refactor unrelated code, don't rename for taste, don't reformat the file you're in. One concern per commit.
+- **Handle closed alternatives exhaustively.** When behavior depends on a parsed discriminated union, switch on its tag and use `default: return assertNever(value)` from `src/assert-never.ts`. Do not cast to `never`. Keep guards for independent conditions and keep safe fallback behavior for unknown inputs, external events, and partial observers.
+- **Parse external input at the boundary.** Treat decoded JSON as unknown. Return typed domain values from parsers; use the existing identifier brands only after validation. Represent related fields with discriminated unions when their combinations matter. Recheck live state and authority at the time of an action.
 - **Verify after every change.** `npm test` and `npm run typecheck` are fast. Run them. If your change is in a hot path (`subagent.ts`), also exercise the relevant test file in isolation.
 - **Write the regression test first** for any bug fix. Watch it fail on the unfixed code, then fix, then watch it pass. No "I'll add the test later."
 - **When spawning sub-agents to review your work**, give them the exact diff/commit, a focused angle, and ask for a written report. Don't ask them to fix anything — they will, and you'll have a fight.
@@ -306,9 +306,9 @@ When Pi exposes the repository's `pi-subagentura-debug` skill, explicitly load i
 ## Safety
 
 - **The published package is public.** Anything in `src/` is published to npm. No secrets, no personal data, no localhost URLs, no debug paths.
-- **User input is from an LLM.** Treat all tool params as adversarial: the parent agent that calls `subagent_with_context` is the trusted caller, but the _content_ of `task`, `persona`, and the `args` of `workflow` are model-generated. Validate, bound, and quote carefully. The `MAX_TOTAL_AGENTS` and `MAX_ITEMS_PER_CALL` caps in `workflow.ts` are the shape of "bounded resource use" this codebase expects.
-- **The `vm` sandbox in `workflow.ts` is not a security boundary.** It's a determinism aid. Do not extend it to less-trusted authors without first adding `codeGeneration: { strings: false }` and a thorough review.
-- **No `require`/`process` from inside the workflow sandbox** — that's the one Node-injection we genuinely do block, because `vm.runInNewContext` doesn't pass the `node` global into the sandbox by default. If you ever need to add a Node-side helper for the script, expose it as an injected global, not as a require.
+- **User input is from an LLM.** Treat all tool params as adversarial: the parent agent that calls `subagent_with_context` is the trusted caller, but the _content_ of `task`, `persona`, and the `args` of `workflow` are model-generated. Validate, bound, and quote carefully. The `MAX_TOTAL_AGENTS` and `MAX_ITEMS_PER_CALL` caps in `src/workflow-core.ts` are the shape of "bounded resource use" this codebase expects.
+- **Run only trusted workflow scripts.** See [the workflow VM limits](#the-workflow-vm-is-a-determinism-aid-not-a-security-boundary).
+- **Do not expose `require` or `process` to workflow scripts.** If a script needs a host operation, provide a specific helper instead of general Node access.
 
 ## File map at a glance
 

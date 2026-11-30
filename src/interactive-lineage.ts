@@ -13,12 +13,14 @@ import {
 } from "node:fs";
 import path from "node:path";
 import {
+  isCmuxId,
   isRexBlockId,
   isRexServerAddress,
   isMuxSocketPath,
   isRexSessionId,
   isHerdrCoreTerminalId,
 } from "./multiplexer-contracts";
+import { parseJsonValue } from "./json-input";
 
 export const LINEAGE_SCHEMA_VERSION = 1;
 export const DEFAULT_MAX_MANIFEST_BYTES = 16 * 1024;
@@ -422,7 +424,7 @@ export async function readLineageManifest(
     filePath,
     effectiveBounds.maxManifestBytes,
   );
-  const parsed = JSON.parse(data) as unknown;
+  const parsed = parseJsonValue(data) as unknown;
   return validateLineageManifest(parsed, effectiveBounds);
 }
 
@@ -467,7 +469,7 @@ export async function projectLineageStore(
         break;
       }
       const manifest = validateLineageManifest(
-        JSON.parse(data),
+        parseJsonValue(data),
         effectiveBounds,
       );
       if (manifest.rootHash !== rootHash) {
@@ -545,7 +547,10 @@ export async function projectLineageStore(
         });
         break;
       }
-      const parent = validateLineageManifest(JSON.parse(data), effectiveBounds);
+      const parent = validateLineageManifest(
+        parseJsonValue(data),
+        effectiveBounds,
+      );
       if (parent.agentId !== parentId || parent.rootHash !== rootHash) {
         issues.push({
           kind: "malformed",
@@ -694,7 +699,7 @@ export function pruneTerminalLineageNodesSync(
       entries.push({
         path: manifestPath,
         manifest: validateLineageManifest(
-          JSON.parse(readFileSync(manifestPath, "utf8")),
+          parseJsonValue(readFileSync(manifestPath, "utf8")),
           effectiveBounds,
         ),
       });
@@ -786,7 +791,8 @@ export async function projectManifests(
       manifest.pane.backend !== "herdr" &&
       manifest.pane.backend !== "rex" &&
       manifest.pane.backend !== "wezterm" &&
-      manifest.pane.backend !== "herdr-core"
+      manifest.pane.backend !== "herdr-core" &&
+      manifest.pane.backend !== "cmux"
     ) {
       issues.push({
         kind: "malformed",
@@ -1358,6 +1364,14 @@ function validatePaneRef(
     (!isHerdrCoreTerminalId(paneId) || !isMuxSocketPath(muxServer.muxServer))
   ) {
     throw new Error("Herdr Core terminal identity is incomplete or malformed");
+  }
+  if (
+    backend === "cmux" &&
+    (!isCmuxId(paneId) ||
+      !isCmuxId(muxSession.muxSession) ||
+      !isMuxSocketPath(muxServer.muxServer))
+  ) {
+    throw new Error("cmux surface identity is incomplete or malformed");
   }
   if (
     backend === "rex" &&

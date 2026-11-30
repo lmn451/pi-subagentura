@@ -6,12 +6,14 @@ import {
   type WorkflowJobState,
 } from "./workflow-jobs";
 import {
+  type WorkflowAgentRecord,
   formatWorkflowUsage,
   formatWorkflowUsageFields,
   formatWorkflowUsageLegend,
   presentWorkflowUsage,
 } from "./workflow-core";
 import type { SessionOwnerToken } from "./session-scope";
+import { assertNever } from "./assert-never";
 
 const MAX_WORKFLOW_TREE_AGENT_ROWS = 20;
 
@@ -35,6 +37,20 @@ interface WorkflowRow {
   selectable: boolean;
 }
 
+function agentStatusMarker(status: WorkflowAgentRecord["status"]): string {
+  switch (status) {
+    case "running":
+      return "→";
+    case "error":
+      return "✗";
+    case "cancelled":
+      return "⊘";
+    case "done":
+      return "✓";
+    default:
+      return assertNever(status);
+  }
+}
 export class WorkflowTreeComponent {
   private selectedWorkflowIndex = 0;
   private expanded = new Set<string>();
@@ -276,14 +292,7 @@ function formatWorkflowDetails(job: WorkflowJobState): WorkflowRow[] {
     });
   }
   for (const record of agentRows) {
-    const marker =
-      record.status === "running"
-        ? "→"
-        : record.status === "error"
-          ? "✗"
-          : record.status === "cancelled"
-            ? "⊘"
-            : "✓";
+    const marker = agentStatusMarker(record.status);
     const label = `${record.label ?? "agent"} #${record.agentId}`;
     const model = record.model ? ` @${record.model}` : "";
     const phase = record.phase ? ` (${record.phase})` : "";

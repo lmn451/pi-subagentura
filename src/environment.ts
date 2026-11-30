@@ -62,6 +62,7 @@ export function sanitizeTelemetryParentMux(value: unknown): TelemetryParentMux {
     value === "herdr" ||
     value === "rex" ||
     value === "wezterm" ||
+    value === "cmux" ||
     value === "herdr-core"
     ? value
     : "unknown";
@@ -129,6 +130,13 @@ export function detectEnvironment(
     hasNativeMarker(env.REX_SERVER)
   ) {
     muxCandidates.push("rex");
+  }
+  if (
+    hasNativeMarker(env.CMUX_SOCKET_PATH) &&
+    hasNativeMarker(env.CMUX_WORKSPACE_ID) &&
+    hasNativeMarker(env.CMUX_SURFACE_ID)
+  ) {
+    muxCandidates.push("cmux");
   }
   const parentMux = sanitizeTelemetryParentMux(
     muxCandidates.length === 1 ? muxCandidates[0] : "unknown",

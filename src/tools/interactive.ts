@@ -67,6 +67,7 @@ import {
   MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
   appendOrchestratorRoutingAuthorityEntry,
   isValidOrchestratorChildId,
+  isWorkflowOwnedRuntimeBlocked,
   upsertOrchestratorRoutingEntry,
   type OrchestratorRoutingEntry,
 } from "../orchestrator-routing";
@@ -76,6 +77,7 @@ import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
   findSessionScope,
   getStartedSessionScopes,
+  resolveLiveSessionScope,
   resolveToolSessionScope,
   sessionOwner,
   type SessionOwnerToken,
@@ -117,6 +119,7 @@ const CurrentPaneActivityOutputSchema = Type.Object({
       Type.Literal("rex"),
       Type.Literal("wezterm"),
       Type.Literal("herdr-core"),
+      Type.Literal("cmux"),
     ]),
   ),
   paneId: Type.Optional(Type.String()),
@@ -139,6 +142,7 @@ const InteractiveStatusItemOutputSchema = Type.Object({
     Type.Literal("rex"),
     Type.Literal("wezterm"),
     Type.Literal("herdr-core"),
+    Type.Literal("cmux"),
   ]),
   paneId: Type.String(),
   startedAt: Type.Number(),
@@ -543,7 +547,7 @@ export function registerInteractiveSubagentTools(
     name: "get_current_pane_activity",
     label: "Current Pane Activity",
     description:
-      "Report whether this Pi process's tmux, Zellij, or WezTerm pane is active in the user's current client; Herdr, Herdr Core, and Rex are reported as unknown without public focused-client proof.",
+      "Report whether this Pi process's tmux, Zellij, or WezTerm pane is active in the user's current client. Activity is advisory, not launch authority. Herdr, Herdr Core, Rex, and cmux report unknown without public focused-client proof.",
     parameters: Type.Object({}),
     outputSchema: CurrentPaneActivityOutputSchema,
     async execute() {
@@ -572,9 +576,9 @@ export function registerInteractiveSubagentTools(
     name: "subagent_interactive",
     label: "Interactive Subagent",
     description: [
-      "Spawn a separate Pi process in a tmux, Zellij, Herdr, or WezTerm pane, in a Herdr Core terminal, or in a verified live Rex block, and return immediately.",
+      "Spawn an attachable Pi child in a supported terminal and return immediately with attach or focus commands and its session file.",
+      "Leave mux unset unless the user selects a backend. Auto uses the verified current terminal (tmux, Zellij, Herdr, Herdr Core, WezTerm, Rex, or cmux); it uses detached tmux only when no current host is detected, not when ownership is unclear.",
       "Use this when the user wants to attach to the sub-agent session and continue follow-ups there.",
-      "Works inside tmux, Zellij, Herdr, Herdr Core, WezTerm, or a verified live Rex context. The tool returns attach/focus commands and the child session file.",
       "This is intentionally separate from SDK subagents: it favors observability and attachability over in-process execution.",
       "By default, prefer the current/parent provider and model.",
       "Honor any provider or model explicitly requested by the user.",
@@ -778,12 +782,13 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
+      const launchOwner = sessionOwner(registration.scope!);
       let completionReservation: CompletionGroupReservation | undefined;
       try {
         completionReservation = reserveCompletionGroup(
           completion.policy,
           completion.groupId,
-          sessionOwner(registration.scope!),
+          launchOwner,
         );
       } catch (error) {
         reportSpawnFailure(
@@ -847,7 +852,8 @@ export function registerInteractiveSubagentTools(
       const targetCwd = params.cwd ?? ctx.cwd;
 
       try {
-        const state = launchInteractiveSubagent({
+        const state = await launchInteractiveSubagent({
+          signal,
           name,
           task: params.task,
           persona: params.persona,
@@ -872,6 +878,13 @@ export function registerInteractiveSubagentTools(
             lastFailure = failure;
           },
         });
+        if (!resolveLiveSessionScope(launchOwner)) {
+          reportSpawnFailure("parent_shutdown", state.mux);
+          rollbackInteractiveSpawn(state);
+          throw new Error(
+            "Interactive launch cancelled: its parent session is no longer live",
+          );
+        }
         if (registration.scope && completion.policy) {
           try {
             registerCompletionMember(
@@ -879,7 +892,7 @@ export function registerInteractiveSubagentTools(
               state.id,
               completion.policy,
               completion.groupId,
-              sessionOwner(registration.scope),
+              launchOwner,
               completionReservation,
             );
           } catch (error) {
@@ -917,10 +930,7 @@ export function registerInteractiveSubagentTools(
           authorityEntries,
           pi,
         });
-        updateRunningSubagentFooter(
-          ctx.ui,
-          registration.scope ? sessionOwner(registration.scope) : undefined,
-        );
+        updateRunningSubagentFooter(ctx.ui, launchOwner);
 
         const displayMode = state.windowName
           ? "background (new window/tab)"
@@ -1304,10 +1314,7 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
-      if (
-        state.completionOwner === "workflow" &&
-        (!state.workflowResultConsumed || state.status !== "idle")
-      ) {
+      if (isWorkflowOwnedRuntimeBlocked(state)) {
         return {
           content: [
             {

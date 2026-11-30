@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { parseJsonValue } from "./json-input";
 
 export const CHILD_ARTIFACT_BOOTSTRAP_ENV = "PI_SUBAGENTURA_ARTIFACT_BOOTSTRAP";
 
@@ -66,7 +67,7 @@ function readBoundedJson(descriptor: number): unknown {
   if (offset > MAX_BOOTSTRAP_BYTES) {
     throw new Error("Child artifact bootstrap is too large");
   }
-  return JSON.parse(buffer.subarray(0, offset).toString("utf8"));
+  return parseJsonValue(buffer.subarray(0, offset).toString("utf8"));
 }
 
 function validateEnvelope(value: unknown): string {

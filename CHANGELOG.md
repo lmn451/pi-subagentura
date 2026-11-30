@@ -7,12 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.5.0] - 2026-11-27
+## [4.5.0] - 2026-11-30
 
 ### Added
 
 - Add `--force-jev` to require configured native classifier advice for implicit
-  OrchestratorV2 routing, and assess the whole request before splitting work.
+  OrchestratorV2 routing. With `--split`, assess the whole request before
+  splitting work.
+- Add `--recursive-split` to `--orchestratorv2 --split` to let the parent
+  split an independent part again before assigning it. Plain `--split` still
+  splits only once. The new flag does not enable classifier calls.
+- Add `scopeCheckChildId` to `resolve_orchestrator_route` so the parent can
+  check whether a handoff fits a named child's responsibility. The check
+  returns `fit`, `mismatch`, or `uncertain`; it does not send the task or
+  change the child's permissions.
+- Support interactive Pi children in cmux through its local socket. Auto and
+  explicit selection both require cmux to verify the caller's controlling TTY.
+- Add an [online guide](https://github.com/lmn451/pi-subagentura/blob/master/FLOWS.md)
+  for running two independent Pi sessions in one checkout.
+
+### Changed
+
+- In split mode, pass a short, sanitized `routingDescription` to
+  `resolve_orchestrator_route` instead of the legacy `task` field. Keep the
+  full task and work material in the handoff to the child.
+- Use telemetry schema v10 for cmux values in `mux`, `requested_mux`, and
+  `parent_mux`. `terminal_program` remains based on its existing `TERM_PROGRAM`
+  allowlist (`cmux` advertises `ghostty`).
+- Use the verified current terminal for new native delegates and reserve
+  detached tmux for sessions with no recognized host context. Keep host-specific
+  instructions out of the generic OrchestratorV2 prompt.
 
 ### Fixed
 
@@ -22,7 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   artifact files without requiring a turn ID.
 - Enforce workflow input and output contracts and report missing or corrupt
   output snapshots.
+- Prefer a complete JSON document over Markdown fences inside its string
+  values when reading workflow agent output. Valid structured results no
+  longer trigger retries just because a field contains a fenced example.
 - Open artifact state and output files without waiting for FIFO writers.
+- Use the process turn when parent cancellation finds a malformed active
+  turn ID, so the artifact reader can still report the cancellation.
+- Limit macOS process inspection for Herdr Core to the caller's ancestry
+  when verifying terminal ownership (#281).
+- Create a cmux child only once and briefly recheck the same workspace for
+  its exact surface when it is not immediately visible (#299).
 
 ## [4.4.0] - 2026-11-19
 

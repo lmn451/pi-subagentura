@@ -246,6 +246,7 @@ function muxNameForManifest(manifest: LineageManifest): MuxName | undefined {
   if (manifest.pane.backend === "rex") return "rex";
   if (manifest.pane.backend === "wezterm") return "wezterm";
   if (manifest.pane.backend === "herdr-core") return "herdr-core";
+  if (manifest.pane.backend === "cmux") return "cmux";
   return undefined;
 }
 
@@ -360,7 +361,8 @@ async function loadSupervisorProjection(
       manifest.pane.backend !== "herdr" &&
       manifest.pane.backend !== "rex" &&
       manifest.pane.backend !== "wezterm" &&
-      manifest.pane.backend !== "herdr-core"
+      manifest.pane.backend !== "herdr-core" &&
+      manifest.pane.backend !== "cmux"
     ) {
       paneLivenessById.set(manifest.agentId, "unknown");
       return false;
