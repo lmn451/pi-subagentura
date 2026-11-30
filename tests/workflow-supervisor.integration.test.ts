@@ -894,64 +894,87 @@ describe("workflow supervisor integration", () => {
     }
   });
 
-  it("rejects an unverified mux context without an in-process retry", async () => {
-    const payloads = captureTelemetryPayloads();
-    // Use the same cached multiplexer module instance as workflow-tool.
-    const { MultiplexerContextUnavailableError } =
-      await import("../src/multiplexer");
-    const { context } = liveSessionContext({ id: 15, sessionId: "session-a" });
-    context.telemetry = createTelemetrySession(true);
-    const ownershipMessage = "Rex pane context could not be verified";
-    mockLaunch.mockImplementationOnce(
-      (
-        params: Parameters<typeof InteractiveTmux.launchInteractiveSubagent>[0],
-      ) => {
-        params.onSpawnFailure?.({
-          stage: "mux_resolution",
-          operation: "mux_resolution",
-        });
-        throw new MultiplexerContextUnavailableError(ownershipMessage);
-      },
-    );
-    const { pi, findTool } = makePi();
-    registerWorkflowTool(pi as never, context);
+  it.each([
+    [
+      "unverified mux context",
+      "mux_resolution",
+      "Rex pane context could not be verified",
+    ],
+    [
+      "unconfirmed cmux allocation",
+      "pane_launch",
+      "cmux did not verify the created child surface",
+    ],
+  ] as const)(
+    "rejects %s without an in-process retry",
+    async (_scenario, stage, message) => {
+      const payloads = captureTelemetryPayloads();
+      // Use the same cached multiplexer module instance as workflow-tool.
+      const {
+        MultiplexerContextUnavailableError,
+        UnconfirmedPaneAllocationError,
+      } = await import("../src/multiplexer");
+      const { context } = liveSessionContext({
+        id: 15,
+        sessionId: "session-a",
+      });
+      context.telemetry = createTelemetrySession(true);
+      mockLaunch.mockImplementationOnce(
+        (
+          params: Parameters<
+            typeof InteractiveTmux.launchInteractiveSubagent
+          >[0],
+        ) => {
+          params.onSpawnFailure?.({
+            stage,
+            operation: stage,
+            ...(stage === "pane_launch" ? { mux: "cmux" } : {}),
+          });
+          throw stage === "pane_launch"
+            ? new UnconfirmedPaneAllocationError(message)
+            : new MultiplexerContextUnavailableError(message);
+        },
+      );
+      const { pi, findTool } = makePi();
+      registerWorkflowTool(pi as never, context);
 
-    const result = await findTool().execute(
-      "call-unverified-mux",
-      {
-        script:
-          `export const meta = { name: "unverified-mux", description: "d" };\n` +
-          `let message; ` +
-          `try { await agent("inspect"); } catch (error) { ` +
-          `message = error instanceof Error ? error.message : String(error); } ` +
-          `return message;`,
-        async: false,
-      },
-      undefined,
-      vi.fn(),
-      { cwd: "/tmp", modelRegistry: {} },
-    );
+      const result = await findTool().execute(
+        "call-unverified-mux",
+        {
+          script:
+            `export const meta = { name: "unverified-mux", description: "d" };\n` +
+            `let message; ` +
+            `try { await agent("inspect"); } catch (error) { ` +
+            `message = error instanceof Error ? error.message : String(error); } ` +
+            `return message;`,
+          async: false,
+        },
+        undefined,
+        vi.fn(),
+        { cwd: "/tmp", modelRegistry: {} },
+      );
 
-    expect(result.details).toMatchObject({ status: "done", errorCount: 1 });
-    expect(result.content[0]?.text).toContain(ownershipMessage);
-    expect(mockLaunch).toHaveBeenCalledOnce();
-    expect(mockStartSubagentJob).not.toHaveBeenCalled();
-    expect(context.inProcessJobs.size).toBe(0);
+      expect(result.details).toMatchObject({ status: "done", errorCount: 1 });
+      expect(result.content[0]?.text).toContain(message);
+      expect(mockLaunch).toHaveBeenCalledOnce();
+      expect(mockStartSubagentJob).not.toHaveBeenCalled();
+      expect(context.inProcessJobs.size).toBe(0);
 
-    const resolutions = payloads.filter(
-      (payload) => payload.event === "pi_subagentura_agent_launch_resolved",
-    );
-    expect(resolutions).toHaveLength(1);
-    expect(resolutions[0]?.properties).toMatchObject({
-      outcome: "rejected",
-      requested_execution: "interactive",
-      requested_mux: "auto",
-      fallback_attempted: false,
-      initial_failure_stage: "mux_resolution",
-      initial_failure_operation: "mux_resolution",
-    });
-    expect(resolutions[0]?.properties).not.toHaveProperty("execution");
-  });
+      const resolutions = payloads.filter(
+        (payload) => payload.event === "pi_subagentura_agent_launch_resolved",
+      );
+      expect(resolutions).toHaveLength(1);
+      expect(resolutions[0]?.properties).toMatchObject({
+        outcome: "rejected",
+        requested_execution: "interactive",
+        requested_mux: "auto",
+        fallback_attempted: false,
+        initial_failure_stage: stage,
+        initial_failure_operation: stage,
+      });
+      expect(resolutions[0]?.properties).not.toHaveProperty("execution");
+    },
+  );
 
   it.each(["model_resolution", "session_creation"] as const)(
     "emits one in-process failure when %s preparation rejects",

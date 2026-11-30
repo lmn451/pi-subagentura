@@ -57,7 +57,7 @@ function temporaryRoot(): string {
 
 it.each(["removed", "shutdown", "registered", "stale-token"] as const)(
   "rejects a %s explicit launch owner before creating a pane",
-  (reason) => {
+  async (reason) => {
     const cwd = temporaryRoot();
     const scope = createTestSessionScope();
     const originalOwner = sessionOwner(scope);
@@ -73,7 +73,7 @@ it.each(["removed", "shutdown", "registered", "stale-token"] as const)(
       scope.generation++;
     }
 
-    expect(() =>
+    await expect(
       launchInteractiveSubagent({
         name: "late caller",
         task: "ownership probe",
@@ -81,7 +81,7 @@ it.each(["removed", "shutdown", "registered", "stale-token"] as const)(
         sessionScope: scope,
         supervisorOwner: reason === "stale-token" ? originalOwner : undefined,
       }),
-    ).toThrow(/live session scope/);
+    ).rejects.toThrow(/live session scope/);
     expect(mux.createPane).not.toHaveBeenCalled();
     expect(scope.interactiveStates.size).toBe(0);
   },

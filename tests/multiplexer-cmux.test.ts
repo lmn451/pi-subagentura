@@ -8,18 +8,21 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CmuxMultiplexer, cmuxLaunchContext } from "../src/multiplexer-cmux";
 import * as cmuxModule from "../src/multiplexer-cmux";
 import {
   cancelInteractiveDescendantByState,
   cancelInteractiveSubagent,
+  launchInteractiveSubagent,
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
 
 import { resolveMux } from "../src/multiplexer";
 import { resolveCurrentMuxContextAsync } from "../src/multiplexer-current-context";
 import type { ProcessIdentity } from "../src/multiplexer-process-context";
+import { createTestSessionScope } from "./session-scope-fixture";
 
 const controllingTTY = vi.hoisted(() => ({ value: "ttys172" }));
 const ancestry: ProcessIdentity[] = [];
@@ -129,7 +132,13 @@ function baseFixture(methods = SOCKET_METHODS) {
 
 async function startSocketServer(
   methods = SOCKET_METHODS,
-  options: { rejectClose?: boolean; surfaceListDelayMs?: number } = {},
+  options: {
+    rejectClose?: boolean;
+    surfaceListDelayMs?: number;
+    hideChildForLists?: number;
+    createdSurfaceListDelayMs?: number;
+    createdSurfaceListFault?: "type" | "workspace" | "malformed" | "rpc";
+  } = {},
 ): Promise<void> {
   rootDir = mkdtempSync(join(tmpdir(), "pi-cmux-'"));
   socketPath = join(rootDir, "cmux.sock");
@@ -356,7 +365,7 @@ describe("cmux local-socket backend", () => {
       await startSocketServer();
       const mux = new CmuxMultiplexer();
       const context = cmuxLaunchContext();
-      const child = mux.createPane({
+      const child = await mux.createPane({
         context,
         name: "cmux worker\n",
         cwd: "/tmp/project",
@@ -380,10 +389,163 @@ describe("cmux local-socket backend", () => {
     },
   );
 
+  it.each([true, false])(
+    "rechecks the same workspace without reallocating a child (background=%s)",
+    async (background) => {
+      await startSocketServer(SOCKET_METHODS, { hideChildForLists: 2 });
+      const mux = new CmuxMultiplexer();
+      const child = await mux.createPane({
+        context: cmuxLaunchContext(),
+        name: "child",
+        cwd: rootDir,
+        background,
+      });
+      expect(child).toEqual({
+        paneId: CHILD_SURFACE_ID,
+        session: WORKSPACE_ID,
+        server: socketPath,
+      });
+      expect(
+        requests()
+          .slice(4)
+          .map(({ method, params }) => [method, params]),
+      ).toMatchObject([
+        ["surface.list", { workspace_id: WORKSPACE_ID }],
+        [
+          background ? "surface.create" : "surface.split",
+          { workspace_id: WORKSPACE_ID },
+        ],
+        ...Array.from({ length: 3 }, () => [
+          "surface.list",
+          { workspace_id: WORKSPACE_ID },
+        ]),
+      ]);
+      expect(checkTmuxAvailability).not.toHaveBeenCalled();
+      expect(tmuxProbe).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      "missing",
+      { hideChildForLists: Number.MAX_SAFE_INTEGER },
+      /did not verify the created child surface/,
+    ],
+    [
+      "type",
+      { createdSurfaceListFault: "type" },
+      /invalid created child surface/,
+    ],
+    [
+      "workspace",
+      { createdSurfaceListFault: "workspace" },
+      /invalid workspace surface list/,
+    ],
+    [
+      "malformed",
+      { createdSurfaceListFault: "malformed" },
+      /invalid workspace surface list/,
+    ],
+    ["rpc", { createdSurfaceListFault: "rpc" }, /surface.list failed/],
+  ] as const)(
+    "does not submit or close an unverified child (%s)",
+    async (scenario, options, error) => {
+      await startSocketServer(SOCKET_METHODS, options);
+      process.env.PI_CODING_AGENT_SESSION_DIR = rootDir;
+      const scope = createTestSessionScope();
+      await expect(
+        launchInteractiveSubagent({
+          name: "child",
+          task: "test",
+          cwd: rootDir,
+          muxPreference: "cmux",
+          parentSessionId: "test-parent",
+          sessionScope: scope,
+        }),
+      ).rejects.toThrow(error);
+      const methods = requests().map(({ method }) => method);
+      expect(
+        methods.filter(
+          (method) => method === "surface.create" || method === "surface.split",
+        ),
+      ).toEqual(["surface.create"]);
+      const postCreate = methods.slice(methods.indexOf("surface.create") + 1);
+      expect(postCreate.every((method) => method === "surface.list")).toBe(
+        true,
+      );
+      if (scenario === "missing") expect(postCreate.length).toBeGreaterThan(1);
+      else expect(postCreate).toHaveLength(1);
+      expect(existsSync(join(rootDir, ".pi/subagentura-state.json"))).toBe(
+        false,
+      );
+      expect(scope.interactiveStates.size).toBe(0);
+      expect(tmuxProbe).not.toHaveBeenCalled();
+      expect(checkTmuxAvailability).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the parent responsive and bounds a stalled verification read", async () => {
+    await startSocketServer(SOCKET_METHODS, {
+      hideChildForLists: 1,
+      createdSurfaceListDelayMs: 1_500,
+    });
+    const mux = new CmuxMultiplexer();
+    const creation = mux.createPane({
+      context: cmuxLaunchContext(),
+      name: "child",
+      cwd: rootDir,
+      background: true,
+    });
+    const started = performance.now();
+    const rejected = expect(creation).rejects.toThrow(
+      /cmux socket request timed out/,
+    );
+    await expect(
+      Promise.race([rejected, delay(5, "parent timer")]),
+    ).resolves.toBe("parent timer");
+    await rejected;
+    expect(performance.now() - started).toBeLessThan(1_000);
+    const methods = requests().map(({ method }) => method);
+    expect(methods.slice(methods.indexOf("surface.create"))).toEqual([
+      "surface.create",
+      "surface.list",
+      "surface.list",
+    ]);
+  });
+
+  it("does not launch when the parent's generation changes during verification", async () => {
+    await startSocketServer(SOCKET_METHODS, { hideChildForLists: 1 });
+    process.env.PI_CODING_AGENT_SESSION_DIR = rootDir;
+    const scope = createTestSessionScope();
+    const creation = launchInteractiveSubagent({
+      name: "child",
+      task: "test",
+      cwd: rootDir,
+      muxPreference: "cmux",
+      parentSessionId: "test-parent",
+      sessionScope: scope,
+    });
+    scope.generation++;
+    await expect(creation).rejects.toThrow(/parent session is no longer live/);
+    const mutations = requests().filter(
+      ({ method }) =>
+        method === "surface.close" ||
+        method === "terminal.paste" ||
+        method === "surface.send_key",
+    );
+    expect(mutations).toMatchObject([
+      {
+        method: "surface.close",
+        params: { surface_id: CHILD_SURFACE_ID, workspace_id: WORKSPACE_ID },
+      },
+    ]);
+    expect(scope.interactiveStates.size).toBe(0);
+  });
+
   it("targets persisted workspace and exact surface for input, focus, and close", async () => {
     await startSocketServer();
     const mux = new CmuxMultiplexer();
-    mux.createPane({
+    await mux.createPane({
       context: cmuxLaunchContext(),
       name: "child",
       cwd: "/tmp/project",
@@ -429,7 +591,7 @@ describe("cmux local-socket backend", () => {
   it("surfaces a close rejection for an exact listed child", async () => {
     await startSocketServer(SOCKET_METHODS, { rejectClose: true });
     const mux = new CmuxMultiplexer();
-    mux.createPane({
+    await mux.createPane({
       context: cmuxLaunchContext(),
       name: "child",
       cwd: "/tmp/project",
@@ -448,7 +610,7 @@ describe("cmux local-socket backend", () => {
     async (kind) => {
       await startSocketServer(SOCKET_METHODS, { rejectClose: true });
       const mux = new CmuxMultiplexer();
-      mux.createPane({
+      await mux.createPane({
         context: cmuxLaunchContext(),
         name: "child",
         cwd: rootDir,

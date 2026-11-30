@@ -75,7 +75,7 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
       });
       const mux = getMux({ preference: "herdr-core" });
       expect(mux.isAvailable()).toBe(true);
-      const pane = mux.createPane({
+      const pane = await mux.createPane({
         name: "test pane",
         cwd: dir,
         background: false,

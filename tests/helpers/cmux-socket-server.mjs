@@ -119,6 +119,39 @@ function resultForCaller(params) {
   };
 }
 
+let createdSurfaceLists = 0;
+
+async function listSurfaces() {
+  const result = { workspace_id: fixture.workspaceId, surfaces };
+  if (!surfaces.some(({ id }) => id === fixture.childSurfaceId)) return result;
+  createdSurfaceLists++;
+  if (createdSurfaceLists <= (fixture.hideChildForLists ?? 0)) {
+    return {
+      ...result,
+      surfaces: surfaces.filter(({ id }) => id !== fixture.childSurfaceId),
+    };
+  }
+  if (fixture.createdSurfaceListDelayMs)
+    await delay(fixture.createdSurfaceListDelayMs);
+  switch (fixture.createdSurfaceListFault) {
+    case "type":
+      return {
+        ...result,
+        surfaces: surfaces.map((row) =>
+          row.id === fixture.childSurfaceId ? { ...row, type: "browser" } : row,
+        ),
+      };
+    case "workspace":
+      return { ...result, workspace_id: fixture.childSurfaceId };
+    case "malformed":
+      return { ...result, surfaces: [...surfaces, { id: "invalid" }] };
+    case "rpc":
+      throw new Error("surface list rejected");
+    default:
+      return result;
+  }
+}
+
 function allocateSurface(params) {
   const surface = {
     id: fixture.childSurfaceId,
@@ -176,7 +209,7 @@ async function handle({ method, params }) {
       if (params.workspace_id !== fixture.workspaceId)
         throw new Error("workspace not found");
       if (fixture.surfaceListDelayMs) await delay(fixture.surfaceListDelayMs);
-      return { workspace_id: fixture.workspaceId, surfaces };
+      return listSurfaces();
     case "surface.create":
     case "surface.split":
       return allocateSurface(params);

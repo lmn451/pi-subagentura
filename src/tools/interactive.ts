@@ -77,6 +77,7 @@ import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
   findSessionScope,
   getStartedSessionScopes,
+  resolveLiveSessionScope,
   resolveToolSessionScope,
   sessionOwner,
   type SessionOwnerToken,
@@ -781,12 +782,13 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
+      const launchOwner = sessionOwner(registration.scope!);
       let completionReservation: CompletionGroupReservation | undefined;
       try {
         completionReservation = reserveCompletionGroup(
           completion.policy,
           completion.groupId,
-          sessionOwner(registration.scope!),
+          launchOwner,
         );
       } catch (error) {
         reportSpawnFailure(
@@ -850,7 +852,8 @@ export function registerInteractiveSubagentTools(
       const targetCwd = params.cwd ?? ctx.cwd;
 
       try {
-        const state = launchInteractiveSubagent({
+        const state = await launchInteractiveSubagent({
+          signal,
           name,
           task: params.task,
           persona: params.persona,
@@ -875,6 +878,13 @@ export function registerInteractiveSubagentTools(
             lastFailure = failure;
           },
         });
+        if (!resolveLiveSessionScope(launchOwner)) {
+          reportSpawnFailure("parent_shutdown", state.mux);
+          rollbackInteractiveSpawn(state);
+          throw new Error(
+            "Interactive launch cancelled: its parent session is no longer live",
+          );
+        }
         if (registration.scope && completion.policy) {
           try {
             registerCompletionMember(
@@ -882,7 +892,7 @@ export function registerInteractiveSubagentTools(
               state.id,
               completion.policy,
               completion.groupId,
-              sessionOwner(registration.scope),
+              launchOwner,
               completionReservation,
             );
           } catch (error) {
@@ -920,10 +930,7 @@ export function registerInteractiveSubagentTools(
           authorityEntries,
           pi,
         });
-        updateRunningSubagentFooter(
-          ctx.ui,
-          registration.scope ? sessionOwner(registration.scope) : undefined,
-        );
+        updateRunningSubagentFooter(ctx.ui, launchOwner);
 
         const displayMode = state.windowName
           ? "background (new window/tab)"

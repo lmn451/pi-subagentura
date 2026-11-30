@@ -10,8 +10,14 @@ import {
   type JobState,
   type StartSubagentJobResult,
 } from "./helpers";
-import { launchInteractiveSubagent } from "./interactive-tmux";
-import { MultiplexerContextUnavailableError } from "./multiplexer";
+import {
+  launchInteractiveSubagent,
+  type InteractiveSubagentState,
+} from "./interactive-tmux";
+import {
+  MultiplexerContextUnavailableError,
+  UnconfirmedPaneAllocationError,
+} from "./multiplexer";
 import {
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
   MAX_ITEMS_PER_CALL,
@@ -411,9 +417,10 @@ export function registerWorkflowTool(
       };
 
       if (tryProcess) {
-        let state: ReturnType<typeof launchInteractiveSubagent> | undefined;
+        let state: InteractiveSubagentState | undefined;
         try {
-          state = launchInteractiveSubagent({
+          state = await launchInteractiveSubagent({
+            signal,
             name: (label || "wf-agent").slice(0, 40),
             task: prompt,
             persona,
@@ -440,7 +447,17 @@ export function registerWorkflowTool(
           initialFailure ??= {
             stage: spawnFailureStage(err) ?? "unknown",
           };
-          if (err instanceof MultiplexerContextUnavailableError) {
+          if (
+            signal?.aborted ||
+            (supervisorOwner && !isSessionOwnerLive(supervisorOwner))
+          ) {
+            resolveFailedLaunch("cancelled");
+            throw err;
+          }
+          if (
+            err instanceof MultiplexerContextUnavailableError ||
+            err instanceof UnconfirmedPaneAllocationError
+          ) {
             resolveFailedLaunch("rejected");
             throw err;
           }
