@@ -124,19 +124,20 @@ export function validateMuxLaunchContext(
               ? /^\d+$/.test(context.paneId) &&
                 isZellijSessionName(context.session)
               : context.mux === "cmux"
-                ? /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-                    context.paneId,
-                  ) &&
-                  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-                    context.session,
-                  ) &&
+                ? isCmuxId(context.paneId) &&
+                  isCmuxId(context.session) &&
                   isMuxSocketPath(context.server)
                 : /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(context.paneId) &&
                   isMuxSocketPath(context.session);
   if (!valid) throw new Error("Invalid multiplexer launch context");
 }
-const REX_UUID_PATTERN =
+
+const MUX_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isCmuxId(value: unknown): value is string {
+  return typeof value === "string" && MUX_UUID_PATTERN.test(value);
+}
 export function isZellijSessionName(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -151,7 +152,7 @@ export function isRexSessionId(value: unknown): value is string {
   return (
     typeof value === "string" &&
     /^session:/.test(value) &&
-    REX_UUID_PATTERN.test(value.slice(8))
+    MUX_UUID_PATTERN.test(value.slice(8))
   );
 }
 
@@ -159,7 +160,7 @@ export function isRexBlockId(value: unknown): value is string {
   return (
     typeof value === "string" &&
     /^block:/.test(value) &&
-    REX_UUID_PATTERN.test(value.slice(6))
+    MUX_UUID_PATTERN.test(value.slice(6))
   );
 }
 
@@ -447,13 +448,17 @@ export interface Multiplexer {
   sendEnter?(paneId: string, session?: string, server?: string): void;
 
   /**
-   * Kill the pane. MUST be best-effort: no throw on already-dead panes.
+   * Kill the pane. Do not throw when the pane is already known to be dead.
+   * An adapter may report an unconfirmed or rejected stop by throwing.
    * Used by the cancel path and the orphan-pane guard.
    *
    * @param session  The session returned by `createPane` (zellij needs it;
    *                 tmux ignores it).
    */
   killPane(paneId: string, session?: string, server?: string): void;
+
+  /** `killPane` throws unless the backend accepts the stop or the pane is gone. */
+  readonly confirmsPaneStop?: true;
 
   /** Focus the referenced pane or its containing window/tab. */
   focusPane(ref: PaneRef): Promise<void>;

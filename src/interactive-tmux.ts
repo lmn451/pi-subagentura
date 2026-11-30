@@ -1078,7 +1078,11 @@ export function launchInteractiveSubagent(params: {
           /* preserve the lineage error */
         }
       }
-      mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      try {
+        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      } catch {
+        /* best effort — preserve the lineage error */
+      }
       throw err;
     }
   }
@@ -1564,36 +1568,60 @@ export function cancelInteractiveSubagent(
   });
   state.cancellationSnapshot = snapshot;
 
-  // 1. Drop a `.cancelled` flag file in the artifact dir. The wrapper's EXIT trap
-  //    checks for this before writing the `done` event; if present, it writes
-  //    `cancelled` instead so the artifact log is self-describing.
+  cancelInteractivePane(state, { origin: source });
+  return state;
+}
+
+function cancelInteractivePane(
+  state: InteractiveSubagentState,
+  context: ParentCancellationContext,
+): void {
+  const marker = join(state.artifactDir, ".cancelled");
+  const mux = getMuxForState(state);
+  const { paneId, muxSession, muxServer } = state;
+  const serverArgs = muxServerArgs(muxServer);
+  const stop = () => {
+    if (mux.getPaneLiveness(paneId, muxSession, ...serverArgs) !== "dead") {
+      mux.killPane(paneId, muxSession, ...serverArgs);
+    }
+  };
+  let createdMarker = false;
+  // The wrapper must see the marker if it exits as the pane is being closed.
   try {
-    writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
+    writeFileSync(marker, "", {
+      mode: 0o600,
+      flag: mux.confirmsPaneStop ? "wx" : "w",
+    });
+    createdMarker = true;
   } catch {
-    /* best effort — dir may not exist yet if the launch script is still warming up */
+    // The artifact directory may be unavailable, or already marked.
+  }
+  if (mux.confirmsPaneStop) {
+    try {
+      stop();
+    } catch (error) {
+      if (createdMarker) {
+        try {
+          rmSync(marker, { force: true });
+        } catch (cleanupError) {
+          throw new AggregateError(
+            [error, cleanupError],
+            "Pane close and cancellation rollback failed",
+            { cause: error },
+          );
+        }
+      }
+      throw error;
+    }
   }
   retireLineageBootstraps(state.artifactDir);
   try {
-    appendCancellation(state, { origin: source });
+    appendCancellation(state, context);
   } finally {
-    // A failed artifact write must not prevent the requested stop.
     state.status = "cancelled";
-    const mux = getMuxForState(state);
-    if (
-      mux.getPaneLiveness(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      ) !== "dead"
-    ) {
-      mux.killPane(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      );
-    }
+    // Keep the durable intent before teardown on best-effort backends.
+    if (!mux.confirmsPaneStop) stop();
   }
-  return state;
 }
 
 function appendCancellation(
@@ -1652,31 +1680,7 @@ export function cancelInteractiveDescendantByState(
     source: "cancel_interactive_subagent",
     cancellationOrigin: "supervisor_descendant",
   });
-  try {
-    writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
-  } catch {
-    /* best effort; the owner will reconcile the durable pane state */
-  }
-  retireLineageBootstraps(state.artifactDir);
-  try {
-    appendCancellation(state, { origin: "supervisor_descendant" });
-  } finally {
-    state.status = "cancelled";
-    const mux = getMuxForState(state);
-    if (
-      mux.getPaneLiveness(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      ) !== "dead"
-    ) {
-      mux.killPane(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      );
-    }
-  }
+  cancelInteractivePane(state, { origin: "supervisor_descendant" });
   return state;
 }
 

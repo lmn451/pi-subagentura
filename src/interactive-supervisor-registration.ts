@@ -537,13 +537,6 @@ export function registerInteractiveSupervisor(
         focus: focusInteractiveSubagent,
         hasAttachedClient: interactiveSubagentHasAttachedClient,
         view: async (state) => {
-          if (!getMux({ preference: state.mux }).capabilities.boundedCapture) {
-            ctx.ui.notify(
-              `${state.mux} does not provide verified bounded terminal capture.`,
-              "info",
-            );
-            return;
-          }
           const capture = await captureInteractiveSubagent(state, {
             maxBytes: SUPERVISOR_CAPTURE_MAX_BYTES,
             maxLines: SUPERVISOR_CAPTURE_MAX_LINES,
@@ -557,13 +550,6 @@ export function registerInteractiveSupervisor(
           );
         },
         nativeView: async (state) => {
-          if (!getMux({ preference: state.mux }).capabilities.nativeOverlay) {
-            ctx.ui.notify(
-              `${state.mux} does not provide a native viewer.`,
-              "info",
-            );
-            return;
-          }
           const capture = await captureInteractiveSubagent(state, {
             maxBytes: SUPERVISOR_CAPTURE_MAX_BYTES,
             maxLines: SUPERVISOR_CAPTURE_MAX_LINES,

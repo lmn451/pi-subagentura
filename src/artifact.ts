@@ -37,6 +37,7 @@ import isPathInside from "is-path-inside";
 import { debugLog } from "./helpers";
 import type { MuxName } from "./multiplexer";
 import {
+  isCmuxId,
   isMuxSocketPath,
   isRexBlockId,
   isRexServerAddress,
@@ -1854,13 +1855,10 @@ function normalizePersistedMuxIdentity(
         muxServer: raw.muxServer,
       };
     case "cmux": {
-      const uuid =
-        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const session = raw.muxSession;
       if (
-        !uuid.test(paneId) ||
-        typeof session !== "string" ||
-        !uuid.test(session) ||
+        !isCmuxId(paneId) ||
+        !isCmuxId(session) ||
         !isMuxSocketPath(raw.muxServer)
       ) {
         return null;

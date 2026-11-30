@@ -92,15 +92,14 @@ shell startup files or installed tools.
 ./node_modules/.bin/vitest run tests/herdr-core-launch-path.test.ts
 ```
 
-## cmux socket contract and tarball first turn
+## cmux socket contract and tarball lifecycle
 
-Run `npm run test:cmux` for the controlled cmux socket contract tests and the
-production `npm pack` consumer test. The consumer installs the tarball, loads its
-registered tool in a fresh Pi agent directory, launches a real child Pi with a
-mock provider, and checks that the same turn records a successful completion
-and the expected response in the child's persisted session. A controlled Unix
-socket fixture supplies `system.top` process ownership and exact surface APIs;
-it is not evidence of compatibility with a live cmux app.
+Run `npm run test:cmux` for the controlled socket tests and the `npm pack`
+consumer test. The consumer loads the installed package in a fresh Pi agent
+directory and uses its registered tools to launch a real child Pi with a mock
+provider. It checks the first turn and a multiline follow-up in the child's
+persisted session and completion artifacts. The fixture supplies TTY-based
+`system.identify` replies and the surface API; it does not test a live cmux app.
 
 Before release, also run the live test in a disposable cmux instance on macOS
 with telemetry/provider credentials disabled. Verify background creation and

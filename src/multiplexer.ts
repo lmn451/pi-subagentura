@@ -158,7 +158,7 @@ export class NoMultiplexerAvailableError extends Error {
   constructor() {
     super(
       "No multiplexer available. Start pi inside tmux, Zellij, Herdr, Herdr Core, WezTerm, or Rex, " +
-        "or choose cmux explicitly from a verified cmux terminal; for example: tmux new -A -s pi 'pi'.",
+        "for example: tmux new -A -s pi 'pi'  —  or install one and ensure its server is running.",
     );
     this.name = "NoMultiplexerAvailableError";
   }

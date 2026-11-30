@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import {
+  isCmuxId,
   isRexBlockId,
   isRexServerAddress,
   isMuxSocketPath,
@@ -1366,12 +1367,8 @@ function validatePaneRef(
   }
   if (
     backend === "cmux" &&
-    (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-      paneId,
-    ) ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-        muxSession.muxSession ?? "",
-      ) ||
+    (!isCmuxId(paneId) ||
+      !isCmuxId(muxSession.muxSession) ||
       !isMuxSocketPath(muxServer.muxServer))
   ) {
     throw new Error("cmux surface identity is incomplete or malformed");

@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
+import { createConnection } from "node:net";
 import {
+  isCmuxId,
   isMuxSocketPath,
   MUX_CAPABILITIES,
   shellEscape,
   validateMuxLaunchContext,
-  safeSegment,
   type CapturePaneOptions,
   type CapturePaneResult,
   type Multiplexer,
@@ -18,32 +19,34 @@ import {
 import { parseJsonRecord } from "./json-input";
 
 const SOCKET_TIMEOUT_MS = 5_000;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RESPONSE_MAX_BYTES = 1024 * 1024;
 const REQUIRED_METHODS = [
   "system.capabilities",
-  "system.top",
+  "system.identify",
   "surface.create",
   "surface.split",
   "surface.list",
   "surface.close",
   "surface.focus",
-  "surface.send_text",
+  "terminal.paste",
   "surface.send_key",
 ];
 const SOCKET_CLIENT = `
 const net = require("node:net");
-let input = "";
-process.stdin.on("data", (chunk) => { input += chunk.toString("utf8"); });
+const chunks = [];
+process.stdin.on("data", (chunk) => chunks.push(chunk));
 process.stdin.on("end", () => {
-  let data = "";
+  let bytes = 0;
+  const response = [];
   const socket = net.createConnection({ path: process.argv[1] });
-  socket.setTimeout(4500, () => socket.destroy(new Error("timeout")));
-  socket.on("connect", () => socket.write(input));
+  socket.on("connect", () => socket.write(Buffer.concat(chunks)));
   socket.on("data", (chunk) => {
-    data += chunk.toString("utf8");
-    if (data.length > 1048576) { socket.destroy(new Error("response too large")); return; }
-    const end = data.indexOf("\\n");
-    if (end >= 0) { process.stdout.write(data.slice(0, end)); socket.destroy(); }
+    const end = chunk.indexOf(10);
+    const part = end < 0 ? chunk : chunk.subarray(0, end);
+    bytes += part.length;
+    if (bytes > ${RESPONSE_MAX_BYTES}) { socket.destroy(new Error("response too large")); return; }
+    response.push(part);
+    if (end >= 0) { process.stdout.write(Buffer.concat(response)); socket.destroy(); }
   });
   socket.on("error", (error) => { process.stderr.write(error.message); process.exitCode = 1; });
 });
@@ -53,8 +56,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function cmuxSocketPath(value: unknown = process.env.CMUX_SOCKET_PATH): string {
-  const path = value ?? "/tmp/cmux.sock";
+function cmuxSocketPath(path: unknown): string {
   if (
     !isMuxSocketPath(path) ||
     !statSync(path, { throwIfNoEntry: false })?.isSocket()
@@ -75,10 +77,57 @@ function cmuxRequest(
   const output = execFileSync(process.execPath, ["-e", SOCKET_CLIENT, path], {
     encoding: "utf8",
     timeout: SOCKET_TIMEOUT_MS,
-    maxBuffer: 1024 * 1024,
+    maxBuffer: RESPONSE_MAX_BYTES,
     input,
     stdio: ["pipe", "pipe", "pipe"],
   });
+  return parseResponse(output, id, method);
+}
+
+async function cmuxRequestAsync(
+  path: string,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const id = randomUUID();
+  const input = `${JSON.stringify({ id, method, params })}\n`;
+  const output = await new Promise<string>((resolve, reject) => {
+    const socket = createConnection({ path });
+    const deadline = setTimeout(
+      () => socket.destroy(new Error("cmux socket request timed out")),
+      SOCKET_TIMEOUT_MS,
+    );
+    const chunks: Buffer[] = [];
+    let size = 0;
+    socket.once("connect", () => socket.write(input));
+    socket.once("error", reject);
+    socket.once("close", () => {
+      clearTimeout(deadline);
+      reject(new Error("cmux socket closed without a complete response"));
+    });
+    socket.on("data", (chunk: Buffer) => {
+      const end = chunk.indexOf(10);
+      const part = end < 0 ? chunk : chunk.subarray(0, end);
+      size += part.length;
+      if (size > RESPONSE_MAX_BYTES) {
+        socket.destroy(new Error("cmux socket response too large"));
+        return;
+      }
+      chunks.push(part);
+      if (end >= 0) {
+        resolve(Buffer.concat(chunks).toString("utf8"));
+        socket.destroy();
+      }
+    });
+  });
+  return parseResponse(output, id, method);
+}
+
+function parseResponse(
+  output: string,
+  id: string,
+  method: string,
+): Record<string, unknown> {
   const response = parseJsonRecord(output);
   if (response?.id !== id || response.ok !== true || !record(response.result)) {
     const message =
@@ -101,90 +150,54 @@ function advertisedCapabilities(path: string): boolean {
   );
 }
 
-function processTreeContains(value: unknown, pid: number): boolean {
-  if (Array.isArray(value))
-    return value.some((item) => processTreeContains(item, pid));
-  if (!record(value)) return false;
-  if (value.pid === pid) return true;
-  return Object.values(value).some((child) => processTreeContains(child, pid));
-}
-
-function findOwnedSurface(
-  value: unknown,
-  surfaceId: string,
-  workspaceId: string,
-  pid: number,
-  insideWorkspace = false,
-): Record<string, unknown> | undefined {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = findOwnedSurface(
-        item,
-        surfaceId,
-        workspaceId,
-        pid,
-        insideWorkspace,
-      );
-      if (found) return found;
-    }
+function controllingTTY(): string | undefined {
+  try {
+    const tty = execFileSync(
+      "/bin/ps",
+      ["-p", String(process.pid), "-o", "tty="],
+      {
+        encoding: "utf8",
+        timeout: 1_500,
+        maxBuffer: 4096,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    ).trim();
+    return /^(?:\/dev\/)?(?:tty[A-Za-z0-9]+|pts\/\d+)$/.test(tty)
+      ? tty
+      : undefined;
+  } catch {
+    // No reliable local terminal observation.
     return undefined;
   }
-  if (!record(value)) return undefined;
-  const workspaceNode =
-    value.id === workspaceId &&
-    (Array.isArray(value.panes) || Array.isArray(value.surfaces));
-  const isInWorkspace =
-    insideWorkspace || value.workspace_id === workspaceId || workspaceNode;
-  const surfaceMatches =
-    value.surface_id === surfaceId || value.id === surfaceId;
-  if (
-    surfaceMatches &&
-    isInWorkspace &&
-    processTreeContains(value.processes, pid)
-  ) {
-    return value;
-  }
-  for (const child of Object.values(value)) {
-    const found = findOwnedSurface(
-      child,
-      surfaceId,
-      workspaceId,
-      pid,
-      isInWorkspace,
-    );
-    if (found) return found;
-  }
-  return undefined;
 }
 
-/** CMUX_* values only nominate a target; system.top must bind this PID to it. */
+/** CMUX_* values nominate a target; verify it using the process's OS TTY. */
 export function cmuxLaunchContext(
   env: NodeJS.ProcessEnv = process.env,
-  pid = process.pid,
 ): MuxLaunchContext {
   const server = cmuxSocketPath(env.CMUX_SOCKET_PATH);
   const surfaceId = env.CMUX_SURFACE_ID;
   const workspaceId = env.CMUX_WORKSPACE_ID;
-  if (
-    typeof surfaceId !== "string" ||
-    !UUID.test(surfaceId) ||
-    typeof workspaceId !== "string" ||
-    !UUID.test(workspaceId)
-  ) {
+  if (!isCmuxId(surfaceId) || !isCmuxId(workspaceId)) {
     throw new Error("cmux did not provide a complete surface context");
   }
   if (!advertisedCapabilities(server)) {
     throw new Error("cmux socket API v2 lacks required sub-agent capabilities");
   }
-  const topology = cmuxRequest(server, "system.top", {
-    workspace_id: workspaceId,
-    include_processes: true,
-  });
-  const surface = findOwnedSurface(topology, surfaceId, workspaceId, pid);
+  const tty = controllingTTY();
+  // Do not send marker-based claims: cmux resolves caller_tty independently
+  // against its local terminal surfaces, not its env-attributed process tree.
+  const caller =
+    tty &&
+    cmuxRequest(server, "system.identify", {
+      caller_tty: tty,
+    }).caller;
   if (
-    !surface ||
-    typeof surface.pane_id !== "string" ||
-    !UUID.test(surface.pane_id)
+    !record(caller) ||
+    !sameUUID(caller.surface_id, surfaceId) ||
+    !sameUUID(caller.workspace_id, workspaceId) ||
+    caller.surface_type !== "terminal" ||
+    !isCmuxId(caller.pane_id)
   ) {
     throw new Error(
       "cmux could not verify this process belongs to its marked surface",
@@ -199,45 +212,44 @@ export function cmuxLaunchContext(
   };
 }
 
-function isSurfaceId(value: unknown): value is string {
-  return typeof value === "string" && UUID.test(value);
-}
-
-function isWorkspaceId(value: unknown): value is string {
-  return typeof value === "string" && UUID.test(value);
+function sameUUID(value: unknown, id: string): boolean {
+  return isCmuxId(value) && value.toLowerCase() === id.toLowerCase();
 }
 
 function listedSurfaces(
-  path: string,
+  result: Record<string, unknown>,
   workspaceId: string,
 ): Record<string, unknown>[] {
-  const result = cmuxRequest(path, "surface.list", {
-    workspace_id: workspaceId,
-  });
-  if (!Array.isArray(result.surfaces) || !result.surfaces.every(record)) {
-    throw new Error("cmux returned an invalid surface list");
+  const surfaces: unknown = result.surfaces;
+  if (
+    !sameUUID(result.workspace_id, workspaceId) ||
+    !Array.isArray(surfaces) ||
+    !surfaces.every(
+      (row) => record(row) && isCmuxId(row.id) && typeof row.type === "string",
+    )
+  ) {
+    throw new Error("cmux returned an invalid workspace surface list");
   }
-  return result.surfaces;
+  return surfaces;
 }
 
-function containsSurface(value: unknown, surfaceId: string): boolean {
-  if (Array.isArray(value)) {
-    return value.some((item) => containsSurface(item, surfaceId));
-  }
-  if (!record(value)) return false;
-  if (value.surface_id === surfaceId) return true;
-  if (
-    value.id === surfaceId &&
-    (value.type === "terminal" || value.type === "browser")
-  ) {
-    return true;
-  }
-  return Object.values(value).some((item) => containsSurface(item, surfaceId));
+function listSurfaces(path: string, workspaceId: string) {
+  return listedSurfaces(
+    cmuxRequest(path, "surface.list", { workspace_id: workspaceId }),
+    workspaceId,
+  );
+}
+
+function terminalSurface(surfaces: Record<string, unknown>[], paneId: string) {
+  return surfaces.find(
+    (surface) => sameUUID(surface.id, paneId) && surface.type === "terminal",
+  );
 }
 
 export class CmuxMultiplexer implements Multiplexer {
   readonly name = "cmux" as const;
   readonly capabilities = MUX_CAPABILITIES[this.name];
+  readonly confirmsPaneStop = true;
 
   isAvailable(): boolean {
     try {
@@ -248,42 +260,24 @@ export class CmuxMultiplexer implements Multiplexer {
   }
 
   createPane(opts: Parameters<Multiplexer["createPane"]>[0]) {
-    const { context, name, cwd, background } = opts;
+    const { context, cwd, background } = opts;
     validateMuxLaunchContext(this.name, context);
-    if (
-      context?.kind !== "attached" ||
-      context.mux !== this.name ||
-      !isWorkspaceId(context.session) ||
-      !isSurfaceId(context.paneId)
-    ) {
+    if (context?.kind !== "attached" || context.mux !== this.name) {
       throw new Error(
         "Start Pi inside a verified cmux terminal to use this backend",
       );
     }
-    const server = cmuxSocketPath(context.server);
-    const current = cmuxLaunchContext({
+    const { server } = context;
+    cmuxLaunchContext({
       CMUX_SOCKET_PATH: server,
       CMUX_WORKSPACE_ID: context.session,
       CMUX_SURFACE_ID: context.paneId,
     });
-    if (
-      current.kind !== "attached" ||
-      current.session !== context.session ||
-      current.paneId !== context.paneId
-    ) {
-      throw new Error("cmux caller identity changed before surface creation");
-    }
-    const parent = listedSurfaces(server, context.session).find(
-      (surface) => surface.id === context.paneId,
-    );
-    if (
-      !parent ||
-      typeof parent.pane_id !== "string" ||
-      !UUID.test(parent.pane_id)
-    ) {
+    const existing = listSurfaces(server, context.session);
+    const parent = terminalSurface(existing, context.paneId);
+    if (!parent || !isCmuxId(parent.pane_id)) {
       throw new Error("cmux did not confirm the caller surface's pane");
     }
-    const surfaceName = safeSegment(name).slice(0, 80);
     const method = background ? "surface.create" : "surface.split";
     const params = background
       ? {
@@ -292,7 +286,6 @@ export class CmuxMultiplexer implements Multiplexer {
           type: "terminal",
           focus: false,
           working_directory: cwd,
-          name: surfaceName,
         }
       : {
           workspace_id: context.session,
@@ -300,31 +293,24 @@ export class CmuxMultiplexer implements Multiplexer {
           direction: "right",
           focus: true,
           working_directory: cwd,
-          name: surfaceName,
         };
     const created = cmuxRequest(server, method, params);
-    const childId = created.surface_id ?? created.id;
+    const childId = created.surface_id;
     if (
-      !isSurfaceId(childId) ||
-      (created.workspace_id !== undefined &&
-        created.workspace_id !== context.session)
+      !isCmuxId(childId) ||
+      !sameUUID(created.workspace_id, context.session) ||
+      existing.some((surface) => sameUUID(surface.id, childId))
     ) {
       throw new Error(
         "cmux did not return a new surface in the requested workspace",
       );
     }
-    const surfaces = listedSurfaces(server, context.session);
-    const verifiedChild = surfaces.find((surface) => surface.id === childId);
-    if (
-      !verifiedChild ||
-      (verifiedChild.pane_id !== undefined &&
-        !UUID.test(String(verifiedChild.pane_id)))
-    ) {
+    const surfaces = listSurfaces(server, context.session);
+    if (!terminalSurface(surfaces, childId)) {
       throw new Error("cmux did not verify the created child surface");
     }
     return {
       paneId: childId,
-      windowName: surfaceName,
       session: context.session,
       server,
     };
@@ -335,20 +321,10 @@ export class CmuxMultiplexer implements Multiplexer {
     session?: string,
     server?: string,
   ): PaneLiveness {
-    if (!isSurfaceId(paneId) || !isWorkspaceId(session)) return "unknown";
+    if (!isCmuxId(paneId) || !isCmuxId(session)) return "unknown";
     try {
-      const path = cmuxSocketPath(server);
-      if (
-        listedSurfaces(path, session).some((surface) => surface.id === paneId)
-      ) {
-        return "unknown";
-      }
-      const topology = cmuxRequest(path, "system.top", {
-        all_windows: true,
-        include_processes: false,
-      });
-      if (!Array.isArray(topology.windows)) return "unknown";
-      return containsSurface(topology.windows, paneId) ? "unknown" : "dead";
+      const surfaces = listSurfaces(cmuxSocketPath(server), session);
+      return terminalSurface(surfaces, paneId) ? "alive" : "dead";
     } catch {
       return "unknown";
     }
@@ -359,7 +335,19 @@ export class CmuxMultiplexer implements Multiplexer {
     session?: string,
     server?: string,
   ): Promise<PaneLiveness> {
-    return this.getPaneLiveness(paneId, session, server);
+    if (!isCmuxId(paneId) || !isCmuxId(session) || !isMuxSocketPath(server)) {
+      return "unknown";
+    }
+    try {
+      const result = await cmuxRequestAsync(server, "surface.list", {
+        workspace_id: session,
+      });
+      return terminalSurface(listedSurfaces(result, session), paneId)
+        ? "alive"
+        : "dead";
+    } catch {
+      return "unknown";
+    }
   }
 
   async getPaneActivityAsync(): Promise<PaneActivity> {
@@ -373,10 +361,12 @@ export class CmuxMultiplexer implements Multiplexer {
     server?: string,
   ): void {
     this.requireListedSurface(paneId, session, server);
-    cmuxRequest(cmuxSocketPath(server), "surface.send_text", {
+    if (text.length === 0) return;
+    cmuxRequest(cmuxSocketPath(server), "terminal.paste", {
       workspace_id: session,
       surface_id: paneId,
       text,
+      submit_key: "none",
     });
   }
 
@@ -390,14 +380,27 @@ export class CmuxMultiplexer implements Multiplexer {
   }
 
   killPane(paneId: string, session?: string, server?: string): void {
+    if (!isCmuxId(paneId) || !isCmuxId(session)) {
+      throw new Error("Invalid cmux surface identity");
+    }
+    const path = cmuxSocketPath(server);
+    if (!terminalSurface(listSurfaces(path, session), paneId)) return;
     try {
-      this.requireListedSurface(paneId, session, server);
-      cmuxRequest(cmuxSocketPath(server), "surface.close", {
+      const result = cmuxRequest(path, "surface.close", {
         workspace_id: session,
         surface_id: paneId,
+        force: true,
       });
-    } catch {
-      // Closing is best-effort and never falls back to the focused surface.
+      if (
+        !sameUUID(result.surface_id, paneId) ||
+        !sameUUID(result.workspace_id, session)
+      ) {
+        throw new Error("cmux did not confirm the closed child surface");
+      }
+    } catch (error) {
+      // Tolerate races with an independently closed surface, not a close
+      // rejection that leaves the target live (or its status unproven).
+      if (this.getPaneLiveness(paneId, session, server) !== "dead") throw error;
     }
   }
 
@@ -431,14 +434,10 @@ export class CmuxMultiplexer implements Multiplexer {
     session?: string;
     server?: string;
   }) {
-    if (
-      !isSurfaceId(paneId) ||
-      !isWorkspaceId(session) ||
-      !isMuxSocketPath(server)
-    ) {
+    if (!isCmuxId(paneId) || !isCmuxId(session) || !isMuxSocketPath(server)) {
       throw new Error("Invalid cmux surface identity");
     }
-    const command = `cmux focus-panel --workspace ${shellEscape(session)} --panel ${shellEscape(paneId)}`;
+    const command = `cmux --socket ${shellEscape(server)} focus-panel --workspace ${shellEscape(session)} --panel ${shellEscape(paneId)}`;
     return { attachCommand: command, focusCommand: command };
   }
 
@@ -448,11 +447,9 @@ export class CmuxMultiplexer implements Multiplexer {
     server?: string,
   ): void {
     if (
-      !isSurfaceId(paneId) ||
-      !isWorkspaceId(session) ||
-      !listedSurfaces(cmuxSocketPath(server), session).some(
-        (surface) => surface.id === paneId,
-      )
+      !isCmuxId(paneId) ||
+      !isCmuxId(session) ||
+      !terminalSurface(listSurfaces(cmuxSocketPath(server), session), paneId)
     ) {
       throw new Error(
         "cmux child surface is unavailable or could not be verified",
