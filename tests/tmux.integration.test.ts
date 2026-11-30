@@ -170,7 +170,7 @@ test("launches an interactive subagent in an isolated tmux session", async () =>
   const cwd = mkdtempSync(join(tempRoot, "workspace-"));
 
   const scope = createTestSessionScope();
-  const state = launchInteractiveSubagent({
+  const state = await launchInteractiveSubagent({
     name: "CI tmux child",
     task: "do fake work",
     cwd,
@@ -267,7 +267,7 @@ test("sends a follow-up message into the same tmux pane", async () => {
   const cwd = mkdtempSync(join(tempRoot, "workspace-"));
 
   const scope = createTestSessionScope();
-  const state = launchInteractiveSubagent({
+  const state = await launchInteractiveSubagent({
     name: "Followup child",
     task: "initial",
     cwd,
@@ -295,7 +295,7 @@ test("sends a follow-up message into the same tmux pane", async () => {
 
 test("focuses a background child window through structured pane metadata", async () => {
   const scope = createTestSessionScope();
-  const first = launchInteractiveSubagent({
+  const first = await launchInteractiveSubagent({
     name: "Focus first",
     task: "wait",
     cwd: mkdtempSync(join(tempRoot, "focus-first-")),
@@ -303,7 +303,7 @@ test("focuses a background child window through structured pane metadata", async
     background: true,
     sessionScope: scope,
   });
-  const second = launchInteractiveSubagent({
+  const second = await launchInteractiveSubagent({
     name: "Focus second",
     task: "wait",
     cwd: mkdtempSync(join(tempRoot, "focus-second-")),
@@ -338,7 +338,7 @@ test("focuses a background child window through structured pane metadata", async
 
 test("captures live pane output with byte and line bounds", async () => {
   const scope = createTestSessionScope();
-  const state = launchInteractiveSubagent({
+  const state = await launchInteractiveSubagent({
     name: "Capture child",
     task: "emit terminal output",
     cwd: mkdtempSync(join(tempRoot, "capture-workspace-")),
@@ -372,7 +372,7 @@ test("cancel writes the cancellation marker and kills the tmux pane", async () =
   const cwd = mkdtempSync(join(tempRoot, "workspace-"));
 
   const scope = createTestSessionScope();
-  const state = launchInteractiveSubagent({
+  const state = await launchInteractiveSubagent({
     name: "Cancel child",
     task: "long work",
     cwd,
@@ -598,7 +598,7 @@ test("launches and projects a recursive child hierarchy across cwd values", asyn
   );
 
   const scope = createTestSessionScope();
-  const child = launchInteractiveSubagent({
+  const child = await launchInteractiveSubagent({
     name: "Recursive child",
     task: "spawn a nested child",
     cwd: childCwd,
@@ -613,7 +613,7 @@ test("launches and projects a recursive child hierarchy across cwd values", asyn
     child.id,
     child.artifactDir,
   );
-  const grandchild = launchInteractiveSubagent({
+  const grandchild = await launchInteractiveSubagent({
     name: "Recursive grandchild",
     task: "nested fake work",
     cwd: grandchildCwd,

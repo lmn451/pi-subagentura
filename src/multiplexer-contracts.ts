@@ -198,6 +198,9 @@ export interface PaneRef {
   readonly server?: string;
 }
 
+/** The backend may have allocated a pane, but its identity was not confirmed. */
+export class UnconfirmedPaneAllocationError extends Error {}
+
 /**
  * Optional transport features supported by a multiplexer backend.
  *
@@ -344,6 +347,7 @@ export interface Multiplexer {
    *                           window/tab. Backends are free to ignore this
    *                           and generate their own (zellij requires unique
    *                           tab names per session).
+   * The returned reference, or resolved promise, must identify a verified pane.
    * @returns paneId           String id usable in subsequent `sendKeys` /
    *                           `getPaneLiveness` / `killPane` calls. The string
    *                           format is backend-specific (tmux uses `%N`,
@@ -370,13 +374,7 @@ export interface Multiplexer {
     windowName?: string;
     /** Unique id (8 hex) for naming the new session when parent is not in a mux. */
     id?: string;
-  }): {
-    paneId: string;
-    muxTerminalId?: string;
-    windowName?: string;
-    session?: string;
-    server?: string;
-  };
+  }): PaneRef | Promise<PaneRef>;
 
   /**
    * Probe whether the pane is still known to the backend.

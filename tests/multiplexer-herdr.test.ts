@@ -363,7 +363,7 @@ describe("multiplexer-herdr", () => {
       >("../src/interactive-tmux");
 
       const scope = createTestSessionScope();
-      const state = launchInteractiveSubagent({
+      const state = await launchInteractiveSubagent({
         name: "persisted",
         task: "keep a stable attach target",
         cwd,
@@ -408,7 +408,7 @@ describe("multiplexer-herdr", () => {
         "../src/interactive-tmux",
       );
       const scope = createTestSessionScope();
-      const state = mod.launchInteractiveSubagent({
+      const state = await mod.launchInteractiveSubagent({
         name: "rehydrate",
         task: "keep a stable attach target",
         cwd,

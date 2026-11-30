@@ -21,9 +21,7 @@
  * selected only from a verified live Rex block and persists the server/session
  * identity used for later operations.
  *
- * The exports kept here are the public surface consumed by `subagent.ts`
- * and the test suite. Their signatures are preserved verbatim so the rest
- * of the codebase compiles unchanged.
+ * The exports are consumed by the interactive and workflow tools and tests.
  */
 
 import {
@@ -613,7 +611,7 @@ export function captureInteractiveSubagentCreatedTelemetry(
   });
 }
 
-export function launchInteractiveSubagent(params: {
+export async function launchInteractiveSubagent(params: {
   name: string;
   task: string;
   persona?: string;
@@ -669,7 +667,8 @@ export function launchInteractiveSubagent(params: {
   }) => void;
   /** Caller-observed attempt start; direct callers default to launcher entry. */
   spawnRequestedAt?: number;
-}): InteractiveSubagentState {
+  signal?: AbortSignal;
+}): Promise<InteractiveSubagentState> {
   const completionPolicy = params.completionPolicy ?? "each";
   const spawnStartedAt = params.spawnRequestedAt ?? Date.now();
   let spawnFailureReported = false;
@@ -803,6 +802,7 @@ export function launchInteractiveSubagent(params: {
       "interactive sub-agent spawn requires a live session scope",
     );
   }
+  const liveOwner = sessionOwner(liveScope);
   if (rootId && nextDepth > effectiveMaxDepth) {
     reportSpawnFailure("depth_limit");
     throw new Error(
@@ -826,7 +826,8 @@ export function launchInteractiveSubagent(params: {
     );
     throw error;
   }
-  if (lineageStore) {
+  const ensureLineageCapacity = () => {
+    if (!lineageStore) return;
     let activeCount = existsSync(lineageStore.nodesDir)
       ? countLineageManifestsSync(lineageStore.nodesDir)
       : 0;
@@ -845,7 +846,8 @@ export function launchInteractiveSubagent(params: {
         `interactive sub-agent tree reached max nodes ${maxNodes} (${activeCount} nodes are active or have unknown liveness)`,
       );
     }
-  }
+  };
+  ensureLineageCapacity();
   const prompt = buildInteractivePrompt({
     task: params.task,
     contextText: params.contextText,
@@ -974,8 +976,9 @@ export function launchInteractiveSubagent(params: {
   let windowName: string | undefined;
   let muxSession: string | undefined;
   let muxServer: string | undefined;
+  let waitedForAllocation = false;
   try {
-    const created = mux.createPane({
+    const allocation = mux.createPane({
       name: params.name,
       cwd,
       background,
@@ -983,6 +986,9 @@ export function launchInteractiveSubagent(params: {
       windowName: safeSegment(params.name),
       id,
     });
+    waitedForAllocation = allocation instanceof Promise;
+    const created =
+      allocation instanceof Promise ? await allocation : allocation;
     paneId = created.paneId;
     muxTerminalId = created.muxTerminalId;
     windowName = created.windowName;
@@ -995,6 +1001,28 @@ export function launchInteractiveSubagent(params: {
   if (typeof paneId !== "string" || paneId.length === 0) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     throw new Error("multiplexer returned an invalid pane id");
+  }
+  if (waitedForAllocation) {
+    try {
+      if (resolveLiveSessionScope(liveOwner) !== liveScope) {
+        reportSpawnFailure("parent_shutdown", mux.name);
+        throw new Error(
+          "Interactive launch cancelled: its parent session is no longer live",
+        );
+      }
+      if (params.signal?.aborted) {
+        reportSpawnFailure("pane_launch", mux.name, "pane_launch");
+        throw new Error("Interactive launch cancelled");
+      }
+      ensureLineageCapacity();
+    } catch (error) {
+      try {
+        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      } catch {
+        /* Best effort for a verified pane. Preserve the admission error. */
+      }
+      throw error;
+    }
   }
   let persistedState = false;
   let lineageManifestPath: string | undefined;
