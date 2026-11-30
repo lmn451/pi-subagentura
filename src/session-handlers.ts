@@ -9,9 +9,10 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+  deleteInteractiveStatesFile,
   hasPersistedTelemetryField,
   loadInteractiveStates,
-  removeInteractiveStatesForParent,
+  removeInteractiveState,
   updateInteractiveStates,
   updatePersistedTelemetrySession,
 } from "./artifact";
@@ -43,7 +44,10 @@ import {
   type ParsedSpawnTreeContext,
 } from "./spawn-tree-context";
 import { rehydrateInteractiveSubagents } from "./rehydrate";
-import { loadOrchestratorRoutingMetadata } from "./orchestrator-routing";
+import {
+  deleteOrchestratorRoutingFile,
+  loadOrchestratorRoutingMetadata,
+} from "./orchestrator-routing";
 import {
   cancelInteractiveSubagentByState,
   removeInteractiveSubagentState,
@@ -359,24 +363,19 @@ function cleanupScopeGeneration(
   lifecycleOrigin: "session_start" | "session_shutdown",
   ctx?: ExtensionContext,
 ): void {
-  const sessionId = sessionIdForScope(
-    scope,
-    lifecycleOrigin === "session_shutdown" ? ctx?.sessionManager : undefined,
-  );
+  const sessionId = sessionIdForScope(scope, ctx?.sessionManager);
   const reason = `${lifecycleOrigin} (${event?.reason ?? "unknown"})`;
   snapshotOwnedJobs(scope, sessionId, ctx?.cwd, reason);
-  const destroysStandalonePanes =
-    event?.reason === "new" || event?.reason === "fork";
-  const persistedStateCwds =
-    destroysStandalonePanes && sessionId ? new Set<string>() : undefined;
-  if (scope.cwd) persistedStateCwds?.add(scope.cwd);
   cleanupWorkflowJobsForOwner(
     owner,
-    destroysStandalonePanes ? "fresh_session" : "session_shutdown",
+    event?.reason === "new" || event?.reason === "fork"
+      ? "fresh_session"
+      : "session_shutdown",
   );
 
+  const destroysStandalonePanes =
+    event?.reason === "new" || event?.reason === "fork";
   for (const state of [...scope.interactiveStates.values()]) {
-    persistedStateCwds?.add(state.cwd);
     const destroysPane =
       destroysStandalonePanes || isInMemoryWorkflowPane(state);
     const cancelsActivePane =
@@ -406,15 +405,11 @@ function cleanupScopeGeneration(
         });
       }
     }
-  }
-  if (sessionId && persistedStateCwds) {
-    for (const cwd of persistedStateCwds) {
+    if (event?.reason === "new" || event?.reason === "fork") {
       try {
-        removeInteractiveStatesForParent(cwd, sessionId);
-      } catch (error) {
-        debugLog("warn", "interactive_lifecycle_state_retirement_failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
+        removeInteractiveState(state.cwd, state.id);
+      } catch {
+        /* preserve peer entries even when one stale row cannot be removed */
       }
     }
   }
@@ -767,6 +762,15 @@ export function registerSessionHandlers(
         /* defensive */
       }
       globalState.__piSubagenturaInteractivePollerHandle = undefined;
+    }
+
+    if (event?.reason === "new" && ctx?.cwd) {
+      try {
+        deleteInteractiveStatesFile(ctx.cwd);
+        deleteOrchestratorRoutingFile(ctx.cwd);
+      } catch {
+        /* best effort */
+      }
     }
   });
 
