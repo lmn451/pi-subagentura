@@ -584,19 +584,20 @@ socket selection.
 In `auto` mode, current process-environment markers provide bounded candidate
 selectors only. The activation-time prompt/telemetry snapshot is not native mux
 authority. `multiplexer-current-context.ts` combines bounded live backend
-queries from `multiplexer-live-probes.ts` with the process ancestry/TTY snapshot
-from `multiplexer-process-context.ts`. A live pane must be tied to this Pi
-process; reachable servers, inherited markers, and current UI focus are not
-ownership proof. The nearest verified owner wins in nested muxes. Ties, missing
+queries with the process ancestry/TTY snapshot from
+`multiplexer-process-context.ts`. cmux verifies the exact socket, workspace, and
+surface with `system.identify` on Pi's controlling TTY. Reachable servers,
+inherited markers, and current UI focus are not ownership proof. The nearest
+verified owner wins in nested muxes. Ties, missing
 evidence, stale selectors, and an unverified nearer mux fail closed instead of
 selecting an unrelated backend or a verified outer mux. Rex and Herdr are
 distinct process ancestor classifications.
 
 Explicit backend preferences override auto detection but retain backend-specific
 launch validation. Only when no recognized host context is present does auto
-retain the available-tmux-before-Zellij detached fallback. Current-pane activity
-uses the same ownership resolution and remains `unknown` without sufficient
-proof. This runtime routing is independent of measurement-only parent-mux
+use detached tmux. Current-pane activity uses the same ownership resolution,
+but verified ownership does not prove that a user is looking at the pane.
+This runtime routing is independent of measurement-only parent-mux
 telemetry, which still observes environment markers conservatively.
 
 Herdr requires Pi to run inside a Herdr-managed pane and persists the exact
@@ -605,7 +606,7 @@ pane and persists its Unix socket path for later operations and rehydration;
 pane operations stay pinned to that socket. Rex requires a validated live
 Rex block and persists its canonical server endpoint, session, and block IDs.
 Detached tmux children use a dedicated session and later windows.
-Detached Zellij children use a background session/tab because detached splits do not materialize reliably.
+Explicit detached Zellij children use a background session/tab because detached splits do not materialize reliably.
 All backends establish a stable identity and route every later operation through
 it; Zellij normalizes its pane ID, tmux validates and preserves its canonical
 pane ID, and Herdr retains its terminal/pane identity.

@@ -17,7 +17,7 @@ import { parseJsonRecord } from "./json-input";
 import { assertNever } from "./assert-never";
 
 export const TELEMETRY_ENDPOINT = "https://us.i.posthog.com/i/v0/e/";
-export const TELEMETRY_SCHEMA_VERSION = 9;
+export const TELEMETRY_SCHEMA_VERSION = 10;
 const TELEMETRY_PROJECT_TOKEN =
   "phc_B4H7xPiFbwPJmKbdeQtk7FeP3PnQF5AMpQJXCgGYeqFR";
 const TELEMETRY_TIMEOUT_MS = 1_500;
@@ -36,7 +36,8 @@ export type TelemetryMux =
   | "herdr"
   | "rex"
   | "herdr-core"
-  | "wezterm";
+  | "wezterm"
+  | "cmux";
 export type TelemetryTrafficOrigin =
   | "usage"
   | "development"
@@ -57,7 +58,8 @@ export type TelemetryRequestedMux =
   | "tmux"
   | "zellij"
   | "herdr"
-  | "rex";
+  | "rex"
+  | "cmux";
 export type TelemetrySpawnFailureMux = TelemetryMux | "unknown";
 export type TelemetryInvocationSource =
   | "with_context"
@@ -674,6 +676,7 @@ const TELEMETRY_MUXES: readonly TelemetrySpawnFailureMux[] = [
   "rex",
   "herdr-core",
   "wezterm",
+  "cmux",
 ];
 const TELEMETRY_REQUESTED_MUXES: readonly TelemetryRequestedMux[] = [
   "none",
@@ -684,6 +687,7 @@ const TELEMETRY_REQUESTED_MUXES: readonly TelemetryRequestedMux[] = [
   "rex",
   "herdr-core",
   "wezterm",
+  "cmux",
 ];
 const TELEMETRY_INVOCATION_SOURCES: readonly TelemetryInvocationSource[] = [
   "with_context",
@@ -1394,4 +1398,5 @@ export type TelemetryParentMux =
   | "rex"
   | "herdr-core"
   | "wezterm"
+  | "cmux"
   | "unknown";

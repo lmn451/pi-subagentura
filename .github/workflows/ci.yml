@@ -127,6 +127,9 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
+      - name: Test cmux socket backend and tarball first turn
+        run: npm run test:cmux
+
       # Coverage runs the same unit/property/Pi-session set on the pinned SDK.
       # The latest SDK leg runs that set normally, preserving SDK compatibility
       # without executing either set twice on the same leg.

@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import {
+  isCmuxId,
   isRexBlockId,
   isRexServerAddress,
   isMuxSocketPath,
@@ -790,7 +791,8 @@ export async function projectManifests(
       manifest.pane.backend !== "herdr" &&
       manifest.pane.backend !== "rex" &&
       manifest.pane.backend !== "wezterm" &&
-      manifest.pane.backend !== "herdr-core"
+      manifest.pane.backend !== "herdr-core" &&
+      manifest.pane.backend !== "cmux"
     ) {
       issues.push({
         kind: "malformed",
@@ -1362,6 +1364,14 @@ function validatePaneRef(
     (!isHerdrCoreTerminalId(paneId) || !isMuxSocketPath(muxServer.muxServer))
   ) {
     throw new Error("Herdr Core terminal identity is incomplete or malformed");
+  }
+  if (
+    backend === "cmux" &&
+    (!isCmuxId(paneId) ||
+      !isCmuxId(muxSession.muxSession) ||
+      !isMuxSocketPath(muxServer.muxServer))
+  ) {
+    throw new Error("cmux surface identity is incomplete or malformed");
   }
   if (
     backend === "rex" &&

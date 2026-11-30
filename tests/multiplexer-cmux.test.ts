@@ -1,0 +1,559 @@
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CmuxMultiplexer, cmuxLaunchContext } from "../src/multiplexer-cmux";
+import * as cmuxModule from "../src/multiplexer-cmux";
+import {
+  cancelInteractiveDescendantByState,
+  cancelInteractiveSubagent,
+  type InteractiveSubagentState,
+} from "../src/interactive-tmux";
+
+import { resolveMux } from "../src/multiplexer";
+import { resolveCurrentMuxContextAsync } from "../src/multiplexer-current-context";
+import type { ProcessIdentity } from "../src/multiplexer-process-context";
+
+const controllingTTY = vi.hoisted(() => ({ value: "ttys172" }));
+const ancestry: ProcessIdentity[] = [];
+const checkTmuxAvailability = vi.fn(() => "");
+const tmuxProbe = vi.fn(() => "");
+vi.mock("../src/multiplexer-process-context", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/multiplexer-process-context")>();
+  const read = () => ({
+    pid: process.pid,
+    ancestors: ancestry,
+    processes: new Map([
+      [
+        process.pid,
+        {
+          pid: process.pid,
+          parentPid: 1,
+          command: "node",
+          tty: controllingTTY.value,
+        },
+      ],
+      ...ancestry.map((entry) => [entry.pid, entry] as const),
+    ]),
+  });
+  return {
+    ...actual,
+    readProcessContext: read,
+    readProcessContextAsync: async () => read(),
+  };
+});
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    execFileSync: (...args: Parameters<typeof execFileSync>) => {
+      if (args[0] === "/bin/ps") return `${controllingTTY.value}\n`;
+      if (args[0] === "tmux") return tmuxProbe();
+      if (
+        args[0] === "/bin/sh" &&
+        String(args[1]).includes("command -v 'tmux'")
+      ) {
+        return checkTmuxAvailability();
+      }
+      return Reflect.apply(actual.execFileSync, undefined, args);
+    },
+  };
+});
+
+const SOCKET_METHODS = [
+  "system.capabilities",
+  "system.identify",
+  "system.top",
+  "surface.create",
+  "surface.split",
+  "surface.list",
+  "surface.close",
+  "surface.focus",
+  "surface.send_text",
+  "surface.send_key",
+  "terminal.paste",
+];
+const WORKSPACE_ID = "01234567-89ab-cdef-0123-456789abcdef";
+const PARENT_SURFACE_ID = "fedcba98-7654-3210-fedc-ba9876543210";
+const PARENT_PANE_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const CHILD_SURFACE_ID = "11111111-2222-4333-8444-555555555555";
+const CHILD_PANE_ID = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+let originalEnv: NodeJS.ProcessEnv;
+let rootDir: string;
+let socketServer: ChildProcess | undefined;
+let socketPath: string;
+let requestLog: string;
+
+function baseFixture(methods = SOCKET_METHODS) {
+  return {
+    workspaceId: WORKSPACE_ID,
+    surfaceId: PARENT_SURFACE_ID,
+    paneId: PARENT_PANE_ID,
+    childSurfaceId: CHILD_SURFACE_ID,
+    childPaneId: CHILD_PANE_ID,
+    parentTTY: "ttys172",
+    methods,
+    top: {
+      windows: [
+        {
+          workspaces: [
+            {
+              id: WORKSPACE_ID,
+              panes: [
+                {
+                  id: PARENT_PANE_ID,
+                  surfaces: [
+                    {
+                      id: PARENT_SURFACE_ID,
+                      pane_id: PARENT_PANE_ID,
+                      processes: [{ pid: process.pid, ppid: 1, children: [] }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+async function startSocketServer(
+  methods = SOCKET_METHODS,
+  options: { rejectClose?: boolean; surfaceListDelayMs?: number } = {},
+): Promise<void> {
+  rootDir = mkdtempSync(join(tmpdir(), "pi-cmux-'"));
+  socketPath = join(rootDir, "cmux.sock");
+  requestLog = join(rootDir, "requests.ndjson");
+  const helperPath = join(
+    import.meta.dirname,
+    "helpers/cmux-socket-server.mjs",
+  );
+  const fixture = { ...baseFixture(methods), ...options };
+  socketServer = spawn(
+    process.execPath,
+    [helperPath, socketPath, requestLog, JSON.stringify(fixture)],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  await new Promise<void>((resolve, reject) => {
+    let output = "";
+    socketServer?.stdout?.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+      if (output.includes("ready\n")) resolve();
+    });
+    socketServer?.once("error", reject);
+    socketServer?.once("exit", (code) => {
+      if (code !== null && code !== 0)
+        reject(new Error(`cmux fixture exited ${code}`));
+    });
+  });
+  process.env.CMUX_SOCKET_PATH = socketPath;
+  process.env.CMUX_WORKSPACE_ID = WORKSPACE_ID;
+  process.env.CMUX_SURFACE_ID = PARENT_SURFACE_ID;
+}
+
+function requests(): Record<string, unknown>[] {
+  return readFileSync(requestLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+beforeEach(() => {
+  controllingTTY.value = "ttys172";
+  ancestry.length = 0;
+  tmuxProbe.mockClear();
+  checkTmuxAvailability.mockClear();
+  originalEnv = { ...process.env };
+  for (const key of [
+    "CMUX_SOCKET_PATH",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_SURFACE_ID",
+    "TMUX",
+    "TMUX_PANE",
+    "PI_SUBAGENTURA_TMUX_SOCKET",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "REX_SESSION",
+    "REX_BLOCK",
+    "TERM_PROGRAM",
+  ])
+    delete process.env[key];
+});
+
+afterEach(async () => {
+  process.env = originalEnv;
+  if (socketServer && socketServer.exitCode === null) {
+    const child = socketServer;
+    child.kill("SIGTERM");
+    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  }
+  socketServer = undefined;
+  if (rootDir) rmSync(rootDir, { recursive: true, force: true });
+});
+
+describe("cmux local-socket backend", () => {
+  it("uses the proven cmux surface ahead of an installed tmux", async () => {
+    await startSocketServer();
+    const target = {
+      mux: "cmux",
+      paneId: PARENT_SURFACE_ID,
+      session: WORKSPACE_ID,
+      server: socketPath,
+    };
+    expect(resolveMux().context).toEqual({ ...target, kind: "attached" });
+    expect(checkTmuxAvailability).not.toHaveBeenCalled();
+    await expect(resolveCurrentMuxContextAsync()).resolves.toEqual({
+      kind: "ready",
+      target,
+    });
+    expect(
+      requests().filter(({ method }) => method === "system.identify"),
+    ).toEqual([
+      expect.objectContaining({ params: { caller_tty: "ttys172" } }),
+      expect.objectContaining({ params: { caller_tty: "ttys172" } }),
+    ]);
+  });
+
+  it("does not use detached tmux for partial or unverified cmux evidence", async () => {
+    process.env.CMUX_SURFACE_ID = PARENT_SURFACE_ID;
+    expect(() => resolveMux()).toThrow(/cmux context is unavailable/);
+    await startSocketServer();
+    controllingTTY.value = "ttys173";
+    expect(() => resolveMux()).toThrow(/cmux context is unavailable/);
+    await expect(resolveCurrentMuxContextAsync()).resolves.toMatchObject({
+      kind: "unavailable",
+    });
+    expect(checkTmuxAvailability).not.toHaveBeenCalled();
+  });
+
+  it("rejects conflicting current owners and does not bypass a nearer unverified mux", () => {
+    using proof = vi.spyOn(cmuxModule, "verifyCmuxTarget").mockReturnValue();
+    Object.assign(process.env, {
+      CMUX_SOCKET_PATH: "/tmp/test-cmux.sock",
+      CMUX_WORKSPACE_ID: WORKSPACE_ID,
+      CMUX_SURFACE_ID: PARENT_SURFACE_ID,
+      TMUX: "/tmp/tmux-test.sock,1,0",
+      TMUX_PANE: "%4",
+    });
+    ancestry.push({ pid: 101, parentPid: 1, command: "bash", tty: "ttys172" });
+    tmuxProbe.mockReturnValueOnce("%4\t101\t/dev/ttys172\n");
+    expect(() => resolveMux()).toThrow(/ownership not verified/);
+    tmuxProbe.mockReturnValueOnce(`%4\t${process.pid}\t/dev/ttys172\n`);
+    expect(() => resolveMux()).toThrow(/ownership not verified/);
+    ancestry.unshift({
+      pid: 102,
+      parentPid: 101,
+      command: "tmux",
+      tty: "ttys172",
+    });
+    expect(() => resolveMux()).toThrow(/ownership not verified/);
+    expect(proof).toHaveBeenCalledTimes(3);
+    expect(checkTmuxAvailability).not.toHaveBeenCalled();
+  });
+
+  it("honors a proven tmux pane when inherited cmux selectors do not match the TTY", async () => {
+    await startSocketServer();
+    controllingTTY.value = "ttys173";
+    Object.assign(process.env, {
+      TMUX: "/tmp/tmux-test.sock,1,0",
+      TMUX_PANE: "%4",
+    });
+    ancestry.push({ pid: 101, parentPid: 1, command: "bash", tty: "ttys173" });
+    tmuxProbe.mockReturnValueOnce("%4\t101\t/dev/ttys173\n");
+    expect(resolveMux().context).toMatchObject({
+      kind: "attached",
+      mux: "tmux",
+      paneId: "%4",
+    });
+    expect(checkTmuxAvailability).not.toHaveBeenCalled();
+  });
+
+  it("honors an explicit mux and uses detached tmux when there is no host evidence", async () => {
+    expect(resolveMux().context).toEqual({ kind: "detached", mux: "tmux" });
+    await startSocketServer();
+    expect(resolveMux({ preference: "tmux" }).context).toEqual({
+      kind: "detached",
+      mux: "tmux",
+    });
+    expect(existsSync(requestLog)).toBe(false);
+  });
+
+  it("requires cmux to bind the local controlling TTY to the marked surface", async () => {
+    await startSocketServer();
+    expect(cmuxLaunchContext()).toEqual({
+      kind: "attached",
+      mux: "cmux",
+      paneId: PARENT_SURFACE_ID,
+      session: WORKSPACE_ID,
+      server: socketPath,
+    });
+    const resolved = resolveMux({ preference: "cmux" });
+    expect(resolved.adapter.name).toBe("cmux");
+    expect(resolved.context).toMatchObject({
+      kind: "attached",
+      mux: "cmux",
+      paneId: PARENT_SURFACE_ID,
+      session: WORKSPACE_ID,
+      server: socketPath,
+    });
+    expect(
+      requests().filter((request) => request.method === "system.identify"),
+    ).toEqual([
+      expect.objectContaining({ params: { caller_tty: "ttys172" } }),
+      expect.objectContaining({ params: { caller_tty: "ttys172" } }),
+    ]);
+  });
+
+  it("rejects an env-attributed PID whose local TTY belongs to another terminal", async () => {
+    await startSocketServer();
+    controllingTTY.value = "ttys173";
+    expect(() => cmuxLaunchContext()).toThrow(/could not verify/);
+    expect(
+      requests().some((request) => request.method === "surface.create"),
+    ).toBe(false);
+  });
+
+  it("rejects an unavailable controlling TTY", async () => {
+    await startSocketServer();
+    controllingTTY.value = "??";
+    expect(() => cmuxLaunchContext()).toThrow(/could not verify/);
+    expect(existsSync(requestLog)).toBe(false);
+  });
+
+  it("fails closed when required socket methods are not advertised", async () => {
+    await startSocketServer(
+      SOCKET_METHODS.filter((method) => method !== "surface.close"),
+    );
+    expect(() => cmuxLaunchContext()).toThrow(
+      "lacks required sub-agent capabilities",
+    );
+    expect(requests().map((request) => request.method)).toEqual([
+      "system.capabilities",
+    ]);
+  });
+
+  it.each([true, false])(
+    "creates an exact-target surface with background=%s",
+    async (background) => {
+      await startSocketServer();
+      const mux = new CmuxMultiplexer();
+      const context = cmuxLaunchContext();
+      const child = mux.createPane({
+        context,
+        name: "cmux worker\n",
+        cwd: "/tmp/project",
+        background,
+      });
+      expect(child).toEqual({
+        paneId: CHILD_SURFACE_ID,
+        session: WORKSPACE_ID,
+        server: socketPath,
+      });
+      const method = background ? "surface.create" : "surface.split";
+      const request = requests().find((request) => request.method === method);
+      expect(request?.params).toMatchObject({
+        workspace_id: WORKSPACE_ID,
+        working_directory: "/tmp/project",
+        ...(background
+          ? { pane_id: PARENT_PANE_ID, type: "terminal", focus: false }
+          : { surface_id: PARENT_SURFACE_ID, direction: "right", focus: true }),
+      });
+      expect(request?.params).not.toHaveProperty("initial_input");
+    },
+  );
+
+  it("targets persisted workspace and exact surface for input, focus, and close", async () => {
+    await startSocketServer();
+    const mux = new CmuxMultiplexer();
+    mux.createPane({
+      context: cmuxLaunchContext(),
+      name: "child",
+      cwd: "/tmp/project",
+      background: true,
+    });
+    mux.sendKeys(CHILD_SURFACE_ID, "first\nsecond", WORKSPACE_ID, socketPath);
+    mux.sendEnter(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+    await mux.focusPane({
+      paneId: CHILD_SURFACE_ID,
+      session: WORKSPACE_ID,
+      server: socketPath,
+    });
+    expect(
+      mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
+    ).toBe("alive");
+    mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+    expect(
+      mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
+    ).toBe("dead");
+    mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+
+    const mutations = requests().filter((request) =>
+      [
+        "terminal.paste",
+        "surface.send_key",
+        "surface.focus",
+        "surface.close",
+      ].includes(String(request.method)),
+    );
+    expect(mutations).toHaveLength(4);
+    for (const request of mutations) {
+      expect(request.params).toMatchObject({
+        workspace_id: WORKSPACE_ID,
+        surface_id: CHILD_SURFACE_ID,
+      });
+    }
+    expect(mutations[0]?.params).toMatchObject({
+      text: "first\nsecond",
+      submit_key: "none",
+    });
+    expect(mutations[3]?.params).toMatchObject({ force: true });
+  });
+  it("surfaces a close rejection for an exact listed child", async () => {
+    await startSocketServer(SOCKET_METHODS, { rejectClose: true });
+    const mux = new CmuxMultiplexer();
+    mux.createPane({
+      context: cmuxLaunchContext(),
+      name: "child",
+      cwd: "/tmp/project",
+      background: true,
+    });
+    expect(() =>
+      mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
+    ).toThrow(/surface.close failed/);
+    expect(
+      mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
+    ).toBe("alive");
+  });
+
+  it.each(["direct", "descendant"])(
+    "does not record a rejected %s close as cancelled",
+    async (kind) => {
+      await startSocketServer(SOCKET_METHODS, { rejectClose: true });
+      const mux = new CmuxMultiplexer();
+      mux.createPane({
+        context: cmuxLaunchContext(),
+        name: "child",
+        cwd: rootDir,
+        background: true,
+      });
+      const state: InteractiveSubagentState = {
+        id: "0123456789abcdef",
+        name: "child",
+        task: "test",
+        mux: "cmux",
+        paneId: CHILD_SURFACE_ID,
+        muxSession: WORKSPACE_ID,
+        muxServer: socketPath,
+        cwd: rootDir,
+        sessionFile: join(rootDir, "child.jsonl"),
+        artifactDir: rootDir,
+        launchScriptFile: "",
+        attachCommand: "",
+        selectPaneCommand: "",
+        status: "running",
+        startedAt: Date.now(),
+      };
+      expect(() =>
+        kind === "direct"
+          ? cancelInteractiveSubagent(
+              state.id,
+              "cancel_interactive_subagent",
+              state,
+            )
+          : cancelInteractiveDescendantByState(state),
+      ).toThrow(/surface.close failed/);
+      expect(state.status).toBe("running");
+      expect(existsSync(join(rootDir, ".cancelled"))).toBe(false);
+      expect(existsSync(join(rootDir, "events.ndjson"))).toBe(false);
+    },
+  );
+
+  it("allows a parent timer to run while the delayed pane listing is pending", async () => {
+    await startSocketServer(SOCKET_METHODS, { surfaceListDelayMs: 200 });
+    const mux = new CmuxMultiplexer();
+    const probe = mux.getPaneLivenessAsync(
+      PARENT_SURFACE_ID,
+      WORKSPACE_ID,
+      socketPath,
+    );
+    const timer = new Promise<string>((resolve) =>
+      setTimeout(() => resolve("timer"), 0),
+    );
+    await expect(Promise.race([probe, timer])).resolves.toBe("timer");
+    await expect(probe).resolves.toBe("alive");
+  });
+
+  it("builds focus and attach commands that override the shell's cmux socket", async () => {
+    await startSocketServer();
+    const mux = new CmuxMultiplexer();
+    writeFileSync(join(rootDir, "cmux"), '#!/bin/sh\nprintf "%s\\n" "$@"\n', {
+      mode: 0o700,
+    });
+    const commands = mux.buildAttachCommands({
+      paneId: CHILD_SURFACE_ID,
+      session: WORKSPACE_ID,
+      server: socketPath,
+    });
+    for (const command of [commands.attachCommand, commands.focusCommand]) {
+      const args = execFileSync("/bin/sh", ["-c", command], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          CMUX_SOCKET_PATH: "/tmp/unrelated.sock",
+          PATH: rootDir,
+        },
+      })
+        .trimEnd()
+        .split("\n");
+      expect(args).toEqual([
+        "--socket",
+        socketPath,
+        "focus-panel",
+        "--workspace",
+        WORKSPACE_ID,
+        "--panel",
+        CHILD_SURFACE_ID,
+      ]);
+    }
+  });
+
+  it("leaves unverified activity and capture unsupported", async () => {
+    const mux = new CmuxMultiplexer();
+    expect(mux.capabilities).toMatchObject({
+      structuredFocus: true,
+      boundedCapture: false,
+      nativeOverlay: false,
+    });
+    await expect(mux.getPaneActivityAsync()).resolves.toBe("unknown");
+    await expect(
+      mux.capturePane(
+        {
+          paneId: CHILD_SURFACE_ID,
+          session: WORKSPACE_ID,
+          server: "/tmp/cmux.sock",
+        },
+        { maxBytes: 128, maxLines: 4 },
+      ),
+    ).rejects.toThrow(
+      "does not advertise a verified bounded terminal capture operation",
+    );
+  });
+});

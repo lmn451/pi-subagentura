@@ -383,13 +383,14 @@ export function isTmuxAvailable(): boolean {
 /** Setup hint shown to the user when no mux is available. Mux-agnostic. */
 export function tmuxSetupHint(): string {
   return (
-    "Start pi inside tmux, zellij, Herdr, Herdr Core, or WezTerm, or start it in a verified live Rex block:\n" +
+    "Start Pi inside a supported terminal:\n" +
     "  tmux new -A -s pi 'pi'\n" +
     "  zellij --session pi\n" +
     "  herdr  (then start pi in a Herdr pane)\n" +
     "  hc run --bg pi  (then attach to the Herdr Core terminal)\n" +
     "  WezTerm requires a live WEZTERM_PANE/WEZTERM_UNIX_SOCKET context.\n" +
-    "  Rex requires a live REX_SESSION/REX_BLOCK/REX_SERVER context."
+    "  Rex requires a live REX_SESSION/REX_BLOCK/REX_SERVER context.\n" +
+    "  cmux requires a verified terminal surface and a local v2 socket."
   );
 }
 
@@ -1078,7 +1079,11 @@ export function launchInteractiveSubagent(params: {
           /* preserve the lineage error */
         }
       }
-      mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      try {
+        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      } catch {
+        /* best effort — preserve the lineage error */
+      }
       throw err;
     }
   }
@@ -1164,9 +1169,10 @@ export function launchInteractiveSubagent(params: {
   try {
     writeLaunchScript(paths.launchScriptFile, command, paths.artifactDir, {
       PI_SUBAGENTURA_MUX: mux.name,
-      // Core terminals may start with a restricted PATH. Preserve only the
-      // parent's executable search path for this local wrapper, not its full env.
-      ...(mux.name === "herdr-core" && process.env.PATH !== undefined
+      // Independent app terminals may not load the parent's shell startup files.
+      // Preserve the parent's executable search path for this local wrapper.
+      ...((mux.name === "herdr-core" || mux.name === "cmux") &&
+      process.env.PATH !== undefined
         ? { PATH: process.env.PATH }
         : {}),
       [CHILD_ARTIFACT_BOOTSTRAP_ENV]: childArtifactBootstrapPath,
@@ -1182,9 +1188,9 @@ export function launchInteractiveSubagent(params: {
   }
   try {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
-    // Core already requires /bin/bash to create its terminal. Use that same
-    // interpreter before the wrapper restores the parent PATH.
-    const bash = mux.name === "herdr-core" ? "/bin/bash" : "bash";
+    // These app terminals do not source the parent's shell startup files.
+    const bash =
+      mux.name === "herdr-core" || mux.name === "cmux" ? "/bin/bash" : "bash";
     submitMuxCommand(
       mux,
       paneId,
@@ -1426,7 +1432,8 @@ export function getLineagePaneLiveness(
     backend !== "herdr" &&
     backend !== "rex" &&
     backend !== "wezterm" &&
-    backend !== "herdr-core"
+    backend !== "herdr-core" &&
+    backend !== "cmux"
   ) {
     return "unknown";
   }
@@ -1562,36 +1569,60 @@ export function cancelInteractiveSubagent(
   });
   state.cancellationSnapshot = snapshot;
 
-  // 1. Drop a `.cancelled` flag file in the artifact dir. The wrapper's EXIT trap
-  //    checks for this before writing the `done` event; if present, it writes
-  //    `cancelled` instead so the artifact log is self-describing.
+  cancelInteractivePane(state, { origin: source });
+  return state;
+}
+
+function cancelInteractivePane(
+  state: InteractiveSubagentState,
+  context: ParentCancellationContext,
+): void {
+  const marker = join(state.artifactDir, ".cancelled");
+  const mux = getMuxForState(state);
+  const { paneId, muxSession, muxServer } = state;
+  const serverArgs = muxServerArgs(muxServer);
+  const stop = () => {
+    if (mux.getPaneLiveness(paneId, muxSession, ...serverArgs) !== "dead") {
+      mux.killPane(paneId, muxSession, ...serverArgs);
+    }
+  };
+  let createdMarker = false;
+  // The wrapper must see the marker if it exits as the pane is being closed.
   try {
-    writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
+    writeFileSync(marker, "", {
+      mode: 0o600,
+      flag: mux.confirmsPaneStop ? "wx" : "w",
+    });
+    createdMarker = true;
   } catch {
-    /* best effort — dir may not exist yet if the launch script is still warming up */
+    // The artifact directory may be unavailable, or already marked.
+  }
+  if (mux.confirmsPaneStop) {
+    try {
+      stop();
+    } catch (error) {
+      if (createdMarker) {
+        try {
+          rmSync(marker, { force: true });
+        } catch (cleanupError) {
+          throw new AggregateError(
+            [error, cleanupError],
+            "Pane close and cancellation rollback failed",
+            { cause: error },
+          );
+        }
+      }
+      throw error;
+    }
   }
   retireLineageBootstraps(state.artifactDir);
   try {
-    appendCancellation(state, { origin: source });
+    appendCancellation(state, context);
   } finally {
-    // A failed artifact write must not prevent the requested stop.
     state.status = "cancelled";
-    const mux = getMuxForState(state);
-    if (
-      mux.getPaneLiveness(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      ) !== "dead"
-    ) {
-      mux.killPane(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      );
-    }
+    // Keep the durable intent before teardown on best-effort backends.
+    if (!mux.confirmsPaneStop) stop();
   }
-  return state;
 }
 
 function appendCancellation(
@@ -1650,31 +1681,7 @@ export function cancelInteractiveDescendantByState(
     source: "cancel_interactive_subagent",
     cancellationOrigin: "supervisor_descendant",
   });
-  try {
-    writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
-  } catch {
-    /* best effort; the owner will reconcile the durable pane state */
-  }
-  retireLineageBootstraps(state.artifactDir);
-  try {
-    appendCancellation(state, { origin: "supervisor_descendant" });
-  } finally {
-    state.status = "cancelled";
-    const mux = getMuxForState(state);
-    if (
-      mux.getPaneLiveness(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      ) !== "dead"
-    ) {
-      mux.killPane(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      );
-    }
-  }
+  cancelInteractivePane(state, { origin: "supervisor_descendant" });
   return state;
 }
 

@@ -1326,15 +1326,21 @@ describe("persisted interactive state helpers", () => {
     expect(loadInteractiveStates(root)).toBeNull();
   });
   it.each([
-    ["wezterm", "7"],
-    ["herdr-core", "t7"],
+    ["wezterm", "7", undefined],
+    ["herdr-core", "t7", undefined],
+    [
+      "cmux",
+      "11111111-2222-4333-8444-555555555555",
+      "01234567-89ab-cdef-0123-456789abcdef",
+    ],
   ] as const)(
     "round-trips a %s pane only with its owning socket",
-    (mux, paneId) => {
+    (mux, paneId, muxSession) => {
       const state: InteractiveSubagentPersistedStateV2 = {
         ...SAMPLE,
         mux,
         paneId,
+        ...(muxSession ? { muxSession } : {}),
         muxServer: `/tmp/${mux}.sock`,
       };
       saveInteractiveStates(root, {

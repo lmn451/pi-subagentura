@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns `fit`, `mismatch`, or `uncertain`; it does not send the task or
   change the child's permissions.
 
+- Support interactive Pi children in cmux through its local socket. Auto and
+  explicit selection both require cmux to verify the caller's controlling TTY.
+
+### Changed
+
+- Use telemetry schema v10 for cmux values in `mux`, `requested_mux`, and
+  `parent_mux`. `terminal_program` remains based on its existing `TERM_PROGRAM`
+  allowlist (`cmux` advertises `ghostty`).
+- Use the verified current terminal for new native delegates and reserve
+  detached tmux for sessions with no recognized host context. Keep host-specific
+  instructions out of the generic Orchestratorv2 prompt.
+
 ### Fixed
 
 - Prefer a complete JSON document over Markdown fences inside its string

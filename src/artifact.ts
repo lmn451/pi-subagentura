@@ -37,6 +37,7 @@ import isPathInside from "is-path-inside";
 import { debugLog } from "./helpers";
 import type { MuxName } from "./multiplexer";
 import {
+  isCmuxId,
   isMuxSocketPath,
   isRexBlockId,
   isRexServerAddress,
@@ -1853,6 +1854,23 @@ function normalizePersistedMuxIdentity(
         paneId,
         muxServer: raw.muxServer,
       };
+    case "cmux": {
+      const session = raw.muxSession;
+      if (
+        !isCmuxId(paneId) ||
+        !isCmuxId(session) ||
+        !isMuxSocketPath(raw.muxServer)
+      ) {
+        return null;
+      }
+      return {
+        ...optional,
+        mux: "cmux",
+        paneId,
+        muxSession: session,
+        muxServer: raw.muxServer,
+      };
+    }
     case "zellij":
     case "herdr":
     case "wezterm": {
@@ -2159,14 +2177,16 @@ function normalizeV2StatePayload(
         rawEntryTelemetry?.mux === "herdr" ||
         rawEntryTelemetry?.mux === "rex" ||
         rawEntryTelemetry?.mux === "wezterm" ||
-        rawEntryTelemetry?.mux === "herdr-core"
+        rawEntryTelemetry?.mux === "herdr-core" ||
+        rawEntryTelemetry?.mux === "cmux"
           ? rawEntryTelemetry.mux
           : entry.mux === "tmux" ||
               entry.mux === "zellij" ||
               entry.mux === "herdr" ||
               entry.mux === "rex" ||
               entry.mux === "wezterm" ||
-              entry.mux === "herdr-core"
+              entry.mux === "herdr-core" ||
+              entry.mux === "cmux"
             ? entry.mux
             : "none";
       const entryTelemetry: PersistedInteractiveTelemetry | undefined =

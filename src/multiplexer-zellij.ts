@@ -258,15 +258,7 @@ export class ZellijMultiplexer implements Multiplexer {
     ZellijPaneListingProbe
   >();
 
-  /**
-   * True iff `zellij` is on PATH. Binary-only — symmetric with
-   * `TmuxMultiplexer.isAvailable()`. The "am I inside a zellij session"
-   * heuristic (`ZELLIJ` / `ZELLIJ_SESSION_NAME`) lives in `getMux()`'s
-   * auto-resolution, NOT here, so the relaxed-spawn fallback in `getMux()`
-   * can select zellij from a plain terminal (it creates a detached session
-   * in `createPane`). Previously this also required `ZELLIJ === "0"`, which
-   * made zellij unreachable via `preference: "auto"` outside a session.
-   */
+  /** Binary availability only; auto selection requires verified pane ownership. */
   isAvailable(): boolean {
     return commandExists("zellij");
   }
