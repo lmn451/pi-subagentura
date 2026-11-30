@@ -765,6 +765,7 @@ describe("MUX_CAPABILITIES", () => {
         "../src/multiplexer",
       );
     expect(Object.keys(MUX_CAPABILITIES).sort()).toEqual([
+      "cmux",
       "herdr",
       "herdr-core",
       "rex",
@@ -777,6 +778,7 @@ describe("MUX_CAPABILITIES", () => {
     expect(muxCapabilities("herdr")).toBe(MUX_CAPABILITIES.herdr);
     expect(muxCapabilities("rex")).toBe(MUX_CAPABILITIES.rex);
     expect(muxCapabilities("wezterm")).toBe(MUX_CAPABILITIES.wezterm);
+    expect(muxCapabilities("cmux")).toBe(MUX_CAPABILITIES.cmux);
   });
 
   it("is the single source of truth both backends expose", async () => {

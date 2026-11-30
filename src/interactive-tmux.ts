@@ -1164,9 +1164,10 @@ export function launchInteractiveSubagent(params: {
   try {
     writeLaunchScript(paths.launchScriptFile, command, paths.artifactDir, {
       PI_SUBAGENTURA_MUX: mux.name,
-      // Core terminals may start with a restricted PATH. Preserve only the
-      // parent's executable search path for this local wrapper, not its full env.
-      ...(mux.name === "herdr-core" && process.env.PATH !== undefined
+      // Independent app terminals may not load the parent's shell startup files.
+      // Preserve the parent's executable search path for this local wrapper.
+      ...((mux.name === "herdr-core" || mux.name === "cmux") &&
+      process.env.PATH !== undefined
         ? { PATH: process.env.PATH }
         : {}),
       [CHILD_ARTIFACT_BOOTSTRAP_ENV]: childArtifactBootstrapPath,
@@ -1182,9 +1183,9 @@ export function launchInteractiveSubagent(params: {
   }
   try {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
-    // Core already requires /bin/bash to create its terminal. Use that same
-    // interpreter before the wrapper restores the parent PATH.
-    const bash = mux.name === "herdr-core" ? "/bin/bash" : "bash";
+    // These app terminals do not source the parent's shell startup files.
+    const bash =
+      mux.name === "herdr-core" || mux.name === "cmux" ? "/bin/bash" : "bash";
     submitMuxCommand(
       mux,
       paneId,
@@ -1426,7 +1427,8 @@ export function getLineagePaneLiveness(
     backend !== "herdr" &&
     backend !== "rex" &&
     backend !== "wezterm" &&
-    backend !== "herdr-core"
+    backend !== "herdr-core" &&
+    backend !== "cmux"
   ) {
     return "unknown";
   }

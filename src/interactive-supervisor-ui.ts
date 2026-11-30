@@ -969,6 +969,8 @@ function focusReturnHint(state: InteractiveSubagentState): string {
       return "Ctrl+\\ to detach from the Herdr Core terminal";
     case "rex":
       return "Rex block focus; use the terminal focus command above";
+    case "cmux":
+      return "cmux surface focus; use the terminal focus command above";
     case "wezterm":
       return "WezTerm pane focus; use the terminal focus command above";
     case "zellij":

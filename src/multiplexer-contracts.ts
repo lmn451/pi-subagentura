@@ -16,7 +16,8 @@ export type MuxName =
   | "herdr"
   | "herdr-core"
   | "rex"
-  | "wezterm";
+  | "wezterm"
+  | "cmux";
 export function isTmuxSocketLabel(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -70,6 +71,12 @@ export type MuxTarget =
       readonly paneId: string;
       readonly server: string;
       readonly session?: never;
+    }
+  | {
+      readonly mux: "cmux";
+      readonly paneId: string;
+      readonly session: string;
+      readonly server: string;
     };
 export type MuxLaunchContext =
   | (MuxTarget & { readonly kind: "attached" })
@@ -116,8 +123,16 @@ export function validateMuxLaunchContext(
             : context.mux === "zellij"
               ? /^\d+$/.test(context.paneId) &&
                 isZellijSessionName(context.session)
-              : /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(context.paneId) &&
-                isMuxSocketPath(context.session);
+              : context.mux === "cmux"
+                ? /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+                    context.paneId,
+                  ) &&
+                  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+                    context.session,
+                  ) &&
+                  isMuxSocketPath(context.server)
+                : /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(context.paneId) &&
+                  isMuxSocketPath(context.session);
   if (!valid) throw new Error("Invalid multiplexer launch context");
 }
 const REX_UUID_PATTERN =
@@ -259,6 +274,11 @@ export const MUX_CAPABILITIES: Readonly<
   wezterm: {
     structuredFocus: true,
     boundedCapture: true,
+    nativeOverlay: false,
+  },
+  cmux: {
+    structuredFocus: true,
+    boundedCapture: false,
     nativeOverlay: false,
   },
 } as const;

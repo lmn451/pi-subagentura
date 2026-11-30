@@ -171,12 +171,14 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CHILD_INTERACTIVE_READ_FOLLOWUP]",
   "[E2E:INTERACTIVE]",
   "[E2E:HERDR_CORE_INTERACTIVE]",
+  "[E2E:CMUX_INTERACTIVE]",
   "[E2E:INTERACTIVE_FOLLOWUP_PARENT]",
   "[E2E:INTERACTIVE_CANCEL_PARENT]",
   "[E2E:INTERACTIVE_ERROR_PARENT]",
   "[E2E:CANCEL]",
   "[E2E:ERROR]",
   "[E2E:CHILD_SMOKE]",
+  "[E2E:CHILD_CMUX_PACKAGE]",
   "[E2E:CHILD_SYNC_CONTEXT]",
   "[E2E:CHILD_SYNC_ISOLATED]",
   "[E2E:CHILD_ASYNC_ISOLATED]",
@@ -511,7 +513,9 @@ async function runRequest(
   }
 
   if (isChild) {
-    const isInteractive = marker.includes("CHILD_INTERACTIVE");
+    const isInteractive =
+      marker.includes("CHILD_INTERACTIVE") ||
+      marker === "[E2E:CHILD_CMUX_PACKAGE]";
     const interactiveTurn = marker.includes("FOLLOWUP") ? "2" : "1";
     if (isInteractive && state.stage === "initial") {
       const call = toolCall(
@@ -543,6 +547,14 @@ async function runRequest(
         const gate = `${gateForMarker(marker)}-before-done`;
         diagnostic({ marker, requestSeq, afterStage: "staging", gate });
         await waitForGate(gate, options?.signal);
+      }
+      if (marker === "[E2E:CHILD_CMUX_PACKAGE]") {
+        const final = message([
+          { type: "text", text: "Child result for [E2E:CHILD_CMUX_PACKAGE]." },
+        ]);
+        states.set(marker, { stage: "complete", requestSeq });
+        emit(stream, textEvents(final), final);
+        return;
       }
       const call = toolCall(`e2e-interactive-done-${interactiveTurn}`, "bash", {
         command: `node ${shellQuote(join(artifactDir(), "cli.mjs"))} done 0`,
@@ -792,6 +804,14 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       task: "[E2E:CHILD_PROVIDER_ERROR] Fail the provider fixture.",
       model: "subagentura-e2e/mock",
       background: true,
+    });
+  }
+  if (marker === "[E2E:CMUX_INTERACTIVE]") {
+    return toolCall("e2e-cmux-interactive-1", "subagent_interactive", {
+      name: "cmux package child",
+      task: "[E2E:CHILD_CMUX_PACKAGE] Complete the cmux package fixture.",
+      model: "subagentura-e2e/mock",
+      mux: "cmux",
     });
   }
   if (marker === "[E2E:HERDR_CORE_INTERACTIVE]") {

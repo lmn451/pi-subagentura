@@ -1853,6 +1853,26 @@ function normalizePersistedMuxIdentity(
         paneId,
         muxServer: raw.muxServer,
       };
+    case "cmux": {
+      const uuid =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const session = raw.muxSession;
+      if (
+        !uuid.test(paneId) ||
+        typeof session !== "string" ||
+        !uuid.test(session) ||
+        !isMuxSocketPath(raw.muxServer)
+      ) {
+        return null;
+      }
+      return {
+        ...optional,
+        mux: "cmux",
+        paneId,
+        muxSession: session,
+        muxServer: raw.muxServer,
+      };
+    }
     case "zellij":
     case "herdr":
     case "wezterm": {
@@ -2159,14 +2179,16 @@ function normalizeV2StatePayload(
         rawEntryTelemetry?.mux === "herdr" ||
         rawEntryTelemetry?.mux === "rex" ||
         rawEntryTelemetry?.mux === "wezterm" ||
-        rawEntryTelemetry?.mux === "herdr-core"
+        rawEntryTelemetry?.mux === "herdr-core" ||
+        rawEntryTelemetry?.mux === "cmux"
           ? rawEntryTelemetry.mux
           : entry.mux === "tmux" ||
               entry.mux === "zellij" ||
               entry.mux === "herdr" ||
               entry.mux === "rex" ||
               entry.mux === "wezterm" ||
-              entry.mux === "herdr-core"
+              entry.mux === "herdr-core" ||
+              entry.mux === "cmux"
             ? entry.mux
             : "none";
       const entryTelemetry: PersistedInteractiveTelemetry | undefined =

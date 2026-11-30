@@ -28,6 +28,7 @@ import {
   type MuxLaunchContext,
 } from "./multiplexer-contracts";
 import { HerdrCoreMultiplexer } from "./multiplexer-herdr-core";
+import { CmuxMultiplexer, cmuxLaunchContext } from "./multiplexer-cmux";
 import { assertNever } from "./assert-never";
 
 export * from "./multiplexer-contracts";
@@ -64,7 +65,9 @@ export function resolveMux(opts: GetMuxOptions = {}): ResolvedMux {
     }
   } else {
     adapter = getMux({ preference });
-    if (adapter.name === "rex") {
+    if (adapter.name === "cmux") {
+      context = cmuxLaunchContext(env);
+    } else if (adapter.name === "rex") {
       const probe = (adapter as RexMultiplexer).probeContext(env);
       if (probe.kind !== "ready")
         throw new MultiplexerContextUnavailableError(
@@ -155,7 +158,7 @@ export class NoMultiplexerAvailableError extends Error {
   constructor() {
     super(
       "No multiplexer available. Start pi inside tmux, Zellij, Herdr, Herdr Core, WezTerm, or Rex, " +
-        "for example: tmux new -A -s pi 'pi'  —  or install one and ensure its server is running.",
+        "or choose cmux explicitly from a verified cmux terminal; for example: tmux new -A -s pi 'pi'.",
     );
     this.name = "NoMultiplexerAvailableError";
   }
@@ -208,6 +211,8 @@ export function getMux(opts: GetMuxOptions = {}): Multiplexer {
       return getOrCreate("herdr-core", () => new HerdrCoreMultiplexer());
     case "wezterm":
       return getOrCreate("wezterm", () => new WezTermMultiplexer());
+    case "cmux":
+      return getOrCreate("cmux", () => new CmuxMultiplexer());
     default:
       return assertNever(preference);
   }

@@ -207,6 +207,7 @@ const InteractiveSpawnFields = Type.Object({
         Type.Literal("rex"),
         Type.Literal("wezterm"),
         Type.Literal("herdr-core"),
+        Type.Literal("cmux"),
       ],
       {
         description:

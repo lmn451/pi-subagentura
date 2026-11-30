@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns `fit`, `mismatch`, or `uncertain`; it does not send the task or
   change the child's permissions.
 
+- Add explicit cmux support through its local socket. Auto-selection remains
+  unchanged; cmux selection requires process-to-surface verification.
+
+### Changed
+
+- Use telemetry schema v10 for cmux values in `mux`, `requested_mux`, and
+  `parent_mux`. `terminal_program` remains based on its existing `TERM_PROGRAM`
+  allowlist (`cmux` advertises `ghostty`).
+
 ### Fixed
 
 - Scope `new`/`fork` persisted-state retirement to the outgoing parent's exact

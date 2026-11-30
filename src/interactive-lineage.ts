@@ -790,7 +790,8 @@ export async function projectManifests(
       manifest.pane.backend !== "herdr" &&
       manifest.pane.backend !== "rex" &&
       manifest.pane.backend !== "wezterm" &&
-      manifest.pane.backend !== "herdr-core"
+      manifest.pane.backend !== "herdr-core" &&
+      manifest.pane.backend !== "cmux"
     ) {
       issues.push({
         kind: "malformed",
@@ -1362,6 +1363,18 @@ function validatePaneRef(
     (!isHerdrCoreTerminalId(paneId) || !isMuxSocketPath(muxServer.muxServer))
   ) {
     throw new Error("Herdr Core terminal identity is incomplete or malformed");
+  }
+  if (
+    backend === "cmux" &&
+    (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      paneId,
+    ) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        muxSession.muxSession ?? "",
+      ) ||
+      !isMuxSocketPath(muxServer.muxServer))
+  ) {
+    throw new Error("cmux surface identity is incomplete or malformed");
   }
   if (
     backend === "rex" &&

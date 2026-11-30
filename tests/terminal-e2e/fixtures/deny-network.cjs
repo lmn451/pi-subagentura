@@ -17,9 +17,8 @@ const LOOPBACK =
   /^(?:localhost|127(?:\.\d+){3}|\[?::1\]?|0\.0\.0\.0)$|^(?:https?:\/\/)?(?:localhost|127(?:\.\d+){3}|\[::1\])(?::|\/|$)/i;
 
 /**
- * A UNIX-socket or loopback attempt is not egress. Both are still denied — this
- * suite has no reason to open either — but they are labelled so a future
- * IPC-over-socket failure cannot be misreported as "network denial was invoked".
+ * The cmux package E2E may opt into its single fixture-owned Unix socket.
+ * Loopback and every other socket remain denied so no network path is hidden.
  */
 function scopeOfHost(host) {
   return LOOPBACK.test(String(host)) ? "local" : "egress";
@@ -183,10 +182,31 @@ function deny(kind, args) {
 // applied to the process under test. Without it an empty log is ambiguous.
 record({ kind: "armed" });
 
+function allowCmuxSocket(moduleName, args) {
+  if (
+    process.env.SUBAGENTURA_E2E_ALLOW_CMUX_SOCKET !== "1" ||
+    !moduleName.startsWith("node:net")
+  ) {
+    return false;
+  }
+  const normalizedArgs = Array.isArray(args[0]) ? args[0] : args;
+  const options = normalizeNetOptions(normalizedArgs);
+  return (
+    typeof options.path === "string" &&
+    options.path === process.env.CMUX_SOCKET_PATH
+  );
+}
+
 function patchMethods(target, moduleName, names) {
   for (const name of names) {
     if (typeof target?.[name] !== "function") continue;
-    target[name] = (...args) => deny(`${moduleName}.${name}`, args);
+    const original = target[name];
+    target[name] = function (...args) {
+      if (allowCmuxSocket(moduleName, args)) {
+        return original.apply(this, args);
+      }
+      return deny(`${moduleName}.${name}`, args);
+    };
   }
 }
 

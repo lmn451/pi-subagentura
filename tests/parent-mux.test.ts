@@ -14,6 +14,14 @@ describe("parent multiplexer environment observation", () => {
     [{ HERDR_ENV: "1" }, "herdr"],
     [
       {
+        CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+        CMUX_WORKSPACE_ID: "01234567-89ab-cdef-0123-456789abcdef",
+        CMUX_SURFACE_ID: "fedcba98-7654-3210-fedc-ba9876543210",
+      },
+      "cmux",
+    ],
+    [
+      {
         REX_SESSION: "session:01234567-89ab-cdef-0123-456789abcdef",
         REX_BLOCK: "block:01234567-89ab-cdef-0123-456789abcdef",
         REX_SERVER: "unix:///tmp/rex.sock",
@@ -33,6 +41,23 @@ describe("parent multiplexer environment observation", () => {
     [{ TMUX: "   " }, "unknown"],
     [{ TMUX: "bad\nvalue" }, "unknown"],
     [{ ZELLIJ_SESSION_NAME: "x".repeat(4097) }, "unknown"],
+    [{ CMUX_SOCKET_PATH: "/tmp/cmux.sock" }, "unknown"],
+    [
+      {
+        CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+        CMUX_WORKSPACE_ID: "01234567-89ab-cdef-0123-456789abcdef",
+      },
+      "unknown",
+    ],
+    [
+      {
+        CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+        CMUX_WORKSPACE_ID: "01234567-89ab-cdef-0123-456789abcdef",
+        CMUX_SURFACE_ID: "fedcba98-7654-3210-fedc-ba9876543210",
+        TMUX: "nested",
+      },
+      "unknown",
+    ],
     [{ TMUX: "socket", ZELLIJ_SESSION_NAME: "name" }, "unknown"],
     [{ TMUX: "socket", HERDR_ENV: "1" }, "unknown"],
     [
@@ -49,9 +74,33 @@ describe("parent multiplexer environment observation", () => {
       { TMUX: "socket", ZELLIJ_SESSION_NAME: "name", HERDR_ENV: "1" },
       "unknown",
     ],
+    [
+      {
+        CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+        CMUX_WORKSPACE_ID: "01234567-89ab-cdef-0123-456789abcdef",
+        CMUX_SURFACE_ID: "fedcba98-7654-3210-fedc-ba9876543210",
+        HERDR_ENV: "1",
+      },
+      "unknown",
+    ],
   ] as const)("classifies case %# as %s", (env, expected) => {
     const input = Object.freeze({ ...env });
     expect(detectEnvironment(input).parentMux).toBe(expected);
+  });
+  it("keeps cmux terminal attribution on the existing TERM_PROGRAM allowlist", () => {
+    const cmuxMarkers = {
+      CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+      CMUX_WORKSPACE_ID: "01234567-89ab-cdef-0123-456789abcdef",
+      CMUX_SURFACE_ID: "fedcba98-7654-3210-fedc-ba9876543210",
+    };
+    expect(
+      detectEnvironment({ ...cmuxMarkers, TERM_PROGRAM: "ghostty" })
+        .terminalProgram,
+    ).toBe("ghostty");
+    expect(
+      detectEnvironment({ ...cmuxMarkers, TERM_PROGRAM: "cmux" })
+        .terminalProgram,
+    ).toBe("unknown");
   });
   it("only emits closed labels on root starts", () => {
     const session = createTelemetrySession(true);

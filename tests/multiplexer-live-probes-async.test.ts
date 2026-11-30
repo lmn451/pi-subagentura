@@ -73,6 +73,8 @@ function output(mux: LiveMuxTarget["mux"]): string {
       return JSON.stringify({ address: "t4", state: "live", pid: 90 });
     case "wezterm":
       return JSON.stringify([{ pane_id: 4, tty_name: "/dev/pts/1" }]);
+    case "cmux":
+      return "{}";
   }
 }
 beforeEach(() => {
