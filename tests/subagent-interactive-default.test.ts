@@ -69,6 +69,7 @@ const savedTmux = process.env.TMUX;
 function mockCtx() {
   return {
     cwd: "/tmp",
+    model: { provider: "fixture", id: "parent-model" },
     ui: { notify: vi.fn(), setStatus: vi.fn() },
     sessionManager: {
       getBranch: vi.fn().mockReturnValue([]),
@@ -270,19 +271,57 @@ describe("subagent_interactive tool lifecycle", () => {
     );
   });
 
-  it("describes provider-aware model selection", () => {
+  it("describes optional provider-aware model selection", () => {
     const tool = getInteractiveToolDef(api);
-    const modelDescription = tool.parameters.properties.model.description;
-    const rules = [
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-    ];
+    const { model, inheritModel } = tool.parameters.properties;
+    expect(tool.description).toMatch(/omit both/i);
+    expect(model.description).toMatch(/explicit model choice/i);
+    expect(inheritModel.description).toMatch(/calling session/i);
+  });
 
-    for (const rule of rules) {
-      expect(tool.description).toContain(rule);
-      expect(modelDescription).toContain(rule);
+  it("launches without a model request when both options are omitted", async () => {
+    const tool = getInteractiveToolDef(api);
+    const result = await tool.execute(
+      "default-model",
+      { task: "use the child Pi default" },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    expect(result.details.status).toBe("started");
+    expect(mockLaunchInteractiveSubagent.mock.calls[0]?.[0]).not.toHaveProperty(
+      "model",
+    );
+    expect(result.details).not.toHaveProperty("requestedModel");
+  });
+
+  it("rejects invalid or unresolved models before calling the launcher", async () => {
+    const tool = getInteractiveToolDef(api);
+    const ctx = { ...mockCtx(), modelRegistry: { find: () => undefined } };
+    for (const choice of [
+      { model: "" },
+      { inheritModel: false },
+      { model: "fixture/parent-model", inheritModel: true },
+      { model: "fixture/unknown-model" },
+    ]) {
+      const result = await tool.execute(
+        "invalid-model",
+        { task: "no launch", ...choice },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(result.details.status).toBe("invalid_model");
     }
+    const result = await tool.execute(
+      "missing-caller-model",
+      { task: "no launch", inheritModel: true },
+      undefined,
+      undefined,
+      { ...ctx, model: undefined },
+    );
+    expect(result.details.status).toBe("invalid_model");
+    expect(mockLaunchInteractiveSubagent).not.toHaveBeenCalled();
   });
 
   afterEach(() => {
@@ -304,7 +343,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     const insideResult = await toolDef.execute(
       "call-inside-tmux",
-      { task: "research X" },
+      { task: "research X", inheritModel: true },
       undefined,
       undefined,
       mockCtx(),
@@ -318,7 +357,7 @@ describe("subagent_interactive tool lifecycle", () => {
     delete process.env.TMUX;
     const outsideResult = await toolDef.execute(
       "call-outside-tmux",
-      { task: "research X" },
+      { task: "research X", inheritModel: true },
       undefined,
       undefined,
       mockCtx(),
@@ -338,7 +377,7 @@ describe("subagent_interactive tool lifecycle", () => {
     mockLaunchInteractiveSubagent.mockReturnValueOnce(zellijState);
     const zellijResult = await toolDef.execute(
       "call-zellij",
-      { task: "research X" },
+      { task: "research X", inheritModel: true },
       undefined,
       undefined,
       mockCtx(),
@@ -363,7 +402,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
       const result = await toolDef.execute(
         "call-scope-less-coordination",
-        { task: "must not launch", ...controls },
+        { task: "must not launch", inheritModel: true, ...controls },
         undefined,
         undefined,
         mockCtx(),
@@ -383,7 +422,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     const result = await toolDef.execute(
       "call-1",
-      { task: "research X" },
+      { task: "research X", inheritModel: true },
       undefined,
       undefined,
       mockCtx(),
@@ -414,6 +453,7 @@ describe("subagent_interactive tool lifecycle", () => {
       "call-explicit-context",
       {
         task: "research X",
+        inheritModel: true,
         includeContext: false,
         context: "EXPLICIT-CONTEXT-MARKER",
       },
@@ -440,6 +480,7 @@ describe("subagent_interactive tool lifecycle", () => {
       "call-parent-context",
       {
         task: "research X",
+        inheritModel: true,
         includeContext: true,
         context: "EXPLICIT-CONTEXT-MUST-NOT-BE-CONCATENATED",
       },
@@ -474,7 +515,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     await toolDef.execute(
       "call-replaced-parent-context",
-      { task: "research X", includeContext: true },
+      { task: "research X", inheritModel: true, includeContext: true },
       undefined,
       undefined,
       ctx,
@@ -501,7 +542,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     await toolDef.execute(
       "call-omitted-parent-context",
-      { task: "research X", includeContext: true },
+      { task: "research X", inheritModel: true, includeContext: true },
       undefined,
       undefined,
       ctx,
@@ -536,6 +577,7 @@ describe("subagent_interactive tool lifecycle", () => {
       "call-routing-metadata",
       {
         task: "research X",
+        inheritModel: true,
         routingDescription: entry.description,
         routingAliases: entry.aliases,
       },
@@ -573,6 +615,7 @@ describe("subagent_interactive tool lifecycle", () => {
       "call-routing-spawn-failure",
       {
         task: "research X",
+        inheritModel: true,
         routingDescription: entry.description,
         routingAliases: entry.aliases,
       },
@@ -600,6 +643,7 @@ describe("subagent_interactive tool lifecycle", () => {
       "call-v2-routing-required",
       {
         task: "review shard",
+        inheritModel: true,
         completionPolicy: "group",
         completionGroupId: "routing-required",
       },
@@ -624,7 +668,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     const aliasesOnly = await toolDef.execute(
       "call-routing-aliases-only",
-      { task: "research X", routingAliases: ["api"] },
+      { task: "research X", inheritModel: true, routingAliases: ["api"] },
       undefined,
       undefined,
       mockCtx(),
@@ -637,7 +681,11 @@ describe("subagent_interactive tool lifecycle", () => {
     const oversizedDescription = "😀".repeat(2048);
     const oversized = await toolDef.execute(
       "call-routing-oversized",
-      { task: "research X", routingDescription: oversizedDescription },
+      {
+        task: "research X",
+        inheritModel: true,
+        routingDescription: oversizedDescription,
+      },
       undefined,
       undefined,
       mockCtx(),
@@ -664,7 +712,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     const result = await getInteractiveToolDef(api).execute(
       "cancelled-direct-launch",
-      { task: "cancel before launch" },
+      { task: "cancel before launch", inheritModel: true },
       controller.signal,
       undefined,
       mockCtx(),
@@ -712,6 +760,7 @@ describe("subagent_interactive tool lifecycle", () => {
       "call-routing-warning",
       {
         task: "research X",
+        inheritModel: true,
         routingDescription: "Own the API migration",
         routingAliases: ["api"],
       },
@@ -780,7 +829,7 @@ describe("subagent_interactive tool lifecycle", () => {
     try {
       await getInteractiveToolDef(api).execute(
         "call-spawn-clock",
-        { task: "review context", includeContext: true },
+        { task: "review context", inheritModel: true, includeContext: true },
         undefined,
         undefined,
         mockCtx(),
@@ -800,6 +849,7 @@ describe("subagent_interactive tool lifecycle", () => {
       "call-group",
       {
         task: "review shard",
+        inheritModel: true,
         completionPolicy: "group",
         completionGroupId: "review",
       },
@@ -833,6 +883,7 @@ describe("subagent_interactive tool lifecycle", () => {
       "call-group-overflow",
       {
         task: "review shard",
+        inheritModel: true,
         completionPolicy: "group",
         completionGroupId: "overflow",
       },
@@ -860,7 +911,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     await toolDef.execute(
       "call-footer-launch",
-      { task: "research X" },
+      { task: "research X", inheritModel: true },
       undefined,
       undefined,
       ctx,
@@ -890,6 +941,7 @@ describe("subagent_interactive tool lifecycle", () => {
         `call-footer-${flag}`,
         {
           task: "research X",
+          inheritModel: true,
           ...(flag === "orchestratorv2"
             ? { routingDescription: "research specialist" }
             : {}),
@@ -930,7 +982,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     await toolDef.execute(
       "call-footer-scoped",
-      { task: "research X" },
+      { task: "research X", inheritModel: true },
       undefined,
       undefined,
       ctx,
@@ -959,7 +1011,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     const result = await toolDef.execute(
       "call-footer-stale",
-      { task: "research X" },
+      { task: "research X", inheritModel: true },
       undefined,
       undefined,
       ctx,
@@ -976,7 +1028,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
     const result = await toolDef.execute(
       "call-no-lineage",
-      { task: "spawn recursively" },
+      { task: "spawn recursively", inheritModel: true },
       undefined,
       undefined,
       mockCtx(),

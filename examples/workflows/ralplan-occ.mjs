@@ -35,6 +35,20 @@ function parseWorkflowArgs(raw) {
 
 const workflowArgs = parseWorkflowArgs(args);
 
+function modelOptions(key) {
+  if (!Object.hasOwn(workflowArgs, key)) return {};
+  const model = workflowArgs[key];
+  if (typeof model !== "string" || model.trim() === "") {
+    throw new Error(
+      "Architect and Critic model overrides must be non-empty strings.",
+    );
+  }
+  return { model };
+}
+
+const architectModelOptions = modelOptions("architectModel");
+const criticModelOptions = modelOptions("criticModel");
+
 const PLANNER_PERSONA = `---
 name: planner
 description: Strategic planning consultant with interview workflow (Opus)
@@ -949,16 +963,11 @@ for (let iteration = 1; iteration <= maxIter; iteration++) {
 
   phase("Round " + iteration + " - Architect");
   const architectOptions = {
+    ...architectModelOptions,
     schema: ARCHITECT_SCHEMA,
     phase: "Round " + iteration + " - Architect",
     label: "architect",
   };
-  if (
-    typeof workflowArgs.architectModel === "string" &&
-    workflowArgs.architectModel
-  ) {
-    architectOptions.model = workflowArgs.architectModel;
-  }
   const archOut = await agent(
     buildArchitectPrompt(lastDraft, mode),
     architectOptions,
@@ -1011,16 +1020,11 @@ for (let iteration = 1; iteration <= maxIter; iteration++) {
 
   phase("Round " + iteration + " - Critic");
   const criticOptions = {
+    ...criticModelOptions,
     schema: CRITIC_SCHEMA,
     phase: "Round " + iteration + " - Critic",
     label: "critic",
   };
-  if (
-    typeof workflowArgs.criticModel === "string" &&
-    workflowArgs.criticModel
-  ) {
-    criticOptions.model = workflowArgs.criticModel;
-  }
   const critOut = await agent(
     buildCriticPrompt(lastDraft, lastArchitect, mode),
     criticOptions,

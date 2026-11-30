@@ -81,18 +81,21 @@ export type SubagentDetails =
       status: "started";
       jobId: string;
       contextMessages: number;
+      requestedModel?: string;
       thinkingLevel?: ThinkingLevel;
     }
   | {
       status: "running";
       subagentStatus: SubagentLiveStatus;
       model?: string;
+      requestedModel?: string;
       thinkingLevel?: ThinkingLevel;
     }
   | {
       status: "done" | "error";
       usage: Usage;
       model?: string;
+      requestedModel?: string;
       usageSummary?: string;
       thinkingLevel?: ThinkingLevel;
       contextMessages?: number;

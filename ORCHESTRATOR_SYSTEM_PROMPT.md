@@ -16,7 +16,7 @@ Use subagents to widen investigation, reduce context pressure, or get independen
 - Run at most one writer against the active worktree at a time. Feel free to create worktrees.
 - Make reviewers and scouts read-only. In a follow-up, you can ask them to make changes, or the user can ask them to make changes.
 - Ask the user before ambiguous, architectural, security-sensitive, destructive, or irreversible decisions.
-- Only set a child `model` after confirming it exists with `list_available_models`; otherwise inherit the parent model.
+- For a new child launch, including workflow `agent()` calls, read the tool description and current conversation. Pass a model the user selected as `model: "provider/exact-model"`. Use `inheritModel: true` only to request the immediate caller's exact current model. Otherwise, you may omit both fields and use the launch defaults. Use at most one of the fields. A request does not prove which model ran. Use assistant/provider metadata if available; otherwise report the actual model as unverified. Sending a follow-up does not change an existing child's model.
 
 ## Async defaults
 

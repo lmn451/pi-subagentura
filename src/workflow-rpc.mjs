@@ -14,17 +14,28 @@ function nonnegative(value) {
 export function isWorkflowAgentIsolation(value) {
   return value === "process" || value === "in-process";
 }
+/** @param {unknown} model @param {unknown} inheritModel */
+export function isWorkflowModelChoice(model, inheritModel) {
+  if (model !== undefined) {
+    return (
+      typeof model === "string" &&
+      model.trim() !== "" &&
+      inheritModel === undefined
+    );
+  }
+  return inheritModel === undefined || inheritModel === true;
+}
 /** @param {unknown} value */
 function options(value) {
-  if (value === undefined) return true;
-  if (!record(value)) return false;
+  if (!record(value) || !isWorkflowModelChoice(value.model, value.inheritModel))
+    return false;
   if (
     value.isolation !== undefined &&
     !isWorkflowAgentIsolation(value.isolation)
   ) {
     return false;
   }
-  const strings = ["label", "phase", "model", "persona", "agentType"];
+  const strings = ["label", "phase", "persona", "agentType"];
   if (
     !strings.every(
       (key) => value[key] === undefined || typeof value[key] === "string",

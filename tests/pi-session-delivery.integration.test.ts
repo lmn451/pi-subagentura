@@ -25,11 +25,16 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { ModelRegistry, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  ModelRegistry,
+  ModelRuntime,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import {
   registerInProcessJob,
   removeInProcessJob,
@@ -40,6 +45,8 @@ import {
 import { sessionLedgerPath } from "../src/completion-ledger";
 import { registerInProcessSubagentTools } from "../src/tools/in-process";
 import { createTestSessionScope } from "./session-scope-fixture";
+import { SCHEMA_RETRIES } from "../src/workflow-core";
+import { registerWorkflowTool } from "../src/workflow-tool";
 
 import {
   clearCompletionCoordinator,
@@ -54,6 +61,7 @@ const harnesses: PiSessionHarness[] = [];
 const artifactRoots: string[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const harness of harnesses.splice(0)) harness.dispose();
   for (const root of artifactRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
@@ -505,13 +513,19 @@ describe("coordinated completion delivery", () => {
 
 describe("child protocol lifecycle integration", () => {
   it.each([
-    ["subagent_with_context", false],
-    ["subagent_with_context", true],
-    ["subagent_isolated", false],
-    ["subagent_isolated", true],
+    ["subagent_with_context", false, "explicit"],
+    ["subagent_with_context", true, "inherit"],
+    ["subagent_with_context", false, "omitted"],
+    ["subagent_with_context", true, "omitted"],
+    ["subagent_isolated", false, "inherit"],
+    ["subagent_isolated", true, "explicit"],
+    ["subagent_isolated", false, "omitted"],
+    ["subagent_isolated", true, "omitted"],
+    ["subagent_with_context", true, "sdk-default"],
+    ["subagent_isolated", false, "sdk-default"],
   ] as const)(
-    "%s applies an explicit thinking level on the %s path using a real child session",
-    async (toolName, runAsync) => {
+    "%s selects the model and thinking level (async=%s, choice=%s)",
+    async (toolName, runAsync, choiceMode) => {
       const { harness } = await setupCoordinatorHarness();
       const api = {
         registerTool: vi.fn(),
@@ -536,7 +550,7 @@ describe("child protocol lifecycle integration", () => {
       harness.completeNext("parent ready");
       await parentTurn;
 
-      await withIsolatedPiRuntime(async ({ cwd }) => {
+      await withIsolatedPiRuntime(async ({ agentDir, cwd }) => {
         const context = {
           cwd,
           model: harness.session.model,
@@ -545,17 +559,78 @@ describe("child protocol lifecycle integration", () => {
           ui: harness.session.extensionRunner.getUIContext(),
         };
         const priorChildRequests = harness.contexts.length;
+        for (const choice of [
+          { model: "" },
+          { inheritModel: false },
+          { model: "subagentura-faux/faux-model", inheritModel: true },
+          { model: "subagentura-faux/unknown" },
+        ]) {
+          const rejected = await spawn.execute(
+            "invalid-choice",
+            { task: "Never launch this child.", async: runAsync, ...choice },
+            undefined,
+            undefined,
+            context as never,
+          );
+          expect(rejected.details).toMatchObject({ status: "error" });
+          expect(rejected.content[0]?.text).toMatch(/model/i);
+          expect(harness.contexts).toHaveLength(priorChildRequests);
+        }
+        const noCallerModel = await spawn.execute(
+          "no-caller-model",
+          {
+            task: "Never launch this child.",
+            async: runAsync,
+            inheritModel: true,
+          },
+          undefined,
+          undefined,
+          { ...context, model: undefined } as never,
+        );
+        expect(noCallerModel.details).toMatchObject({ status: "error" });
+        expect(noCallerModel.content[0]?.text).toContain(
+          "calling session has no model",
+        );
+        expect(harness.contexts).toHaveLength(priorChildRequests);
+
+        const parentModel = "subagentura-faux/faux-model";
+        const overrideModel = "subagentura-faux/namespace/child-model";
+        const sdkDefault = choiceMode === "sdk-default";
+        const expectedModel =
+          choiceMode === "explicit" || sdkDefault ? overrideModel : parentModel;
+        const requestedModel =
+          choiceMode === "omitted" || sdkDefault ? undefined : expectedModel;
+        if (sdkDefault) {
+          writeFileSync(
+            join(agentDir, "settings.json"),
+            JSON.stringify({
+              defaultProvider: "subagentura-faux",
+              defaultModel: "namespace/child-model",
+            }),
+          );
+          vi.spyOn(ModelRuntime, "create").mockResolvedValueOnce(
+            harness.session.modelRuntime,
+          );
+        }
+        expect(harness.requestedModels[0]).toBe(parentModel);
         const launchedPromise = spawn.execute(
           `thinking-${toolName}-${runAsync}`,
           {
             task: "Return the child provider response.",
             async: runAsync,
             thinkingLevel: "high",
-            model: "subagentura-faux/faux-model",
+            ...(choiceMode === "explicit"
+              ? { model: overrideModel }
+              : choiceMode === "inherit"
+                ? { inheritModel: true }
+                : {}),
           },
           undefined,
           undefined,
-          context as never,
+          {
+            ...context,
+            model: sdkDefault ? undefined : context.model,
+          } as never,
         );
 
         const childExecution = async () => {
@@ -581,7 +656,9 @@ describe("child protocol lifecycle integration", () => {
           expect(result.details).toMatchObject({
             status: "done",
             thinkingLevel: "high",
+            model: expectedModel,
           });
+          expect(result.details?.requestedModel).toBe(requestedModel);
           expect(result.content[0]?.text).toContain(
             "child completed at high thinking level",
           );
@@ -591,7 +668,9 @@ describe("child protocol lifecycle integration", () => {
           expect(launched.details).toMatchObject({
             status: "done",
             thinkingLevel: "high",
+            model: expectedModel,
           });
+          expect(launched.details?.requestedModel).toBe(requestedModel);
           expect(launched.content[0]?.text).toContain(
             "child completed at high thinking level",
           );
@@ -600,9 +679,96 @@ describe("child protocol lifecycle integration", () => {
           "Return the child provider response.",
         );
         expect(harness.thinkingLevels.at(-1)).toBe("high");
+        expect(harness.requestedModels).toEqual([parentModel, expectedModel]);
       });
     },
   );
+
+  it("preserves the selected workflow model through actual provider retries", async () => {
+    const { harness } = await setupCoordinatorHarness();
+    const api = {
+      registerTool: vi.fn(),
+      sendMessage: vi.fn(),
+      sendUserMessage: vi.fn(),
+    };
+    const scope = createTestSessionScope({ pi: api as never });
+    scope.sessionManager = harness.sessionManager;
+    scope.ui = harness.session.extensionRunner.getUIContext();
+    scope.isParentIdle = () => !harness.session.isStreaming;
+    registerWorkflowTool(api as never, scope);
+    const run = api.registerTool.mock.calls
+      .map(([tool]) => tool)
+      .find((tool) => tool.name === "workflow");
+    const parentModel = "subagentura-faux/faux-model";
+    const childModel = "subagentura-faux/namespace/child-model";
+    await withIsolatedPiRuntime(async ({ cwd }) => {
+      const result = run.execute(
+        "workflow-model-retries",
+        {
+          async: false,
+          script: `
+            export const meta = { name: "model-retries", description: "Verify exact model through retries" };
+            await agent("Return a valid structured result.", {
+              model: ${JSON.stringify(childModel)},
+              isolation: "in-process",
+              schema: { type: "object" },
+            });
+            await agent("Use the caller model with an explicit pin.", {
+              inheritModel: true,
+              isolation: "in-process",
+            });
+            return await agent("Use the legacy default.", {
+              label: "legacy in-process agent",
+              isolation: "in-process",
+            });`,
+        },
+        undefined,
+        undefined,
+        {
+          cwd,
+          model: harness.session.model,
+          modelRegistry: new ModelRegistry(harness.session.modelRuntime),
+          sessionManager: harness.sessionManager,
+          ui: harness.session.extensionRunner.getUIContext(),
+        },
+      );
+      const earlyResult = result.then((settled: { content: unknown }) => {
+        if (harness.requestedModels.length < SCHEMA_RETRIES + 2)
+          throw new Error(
+            `Workflow stopped early: ${JSON.stringify(settled.content)}`,
+          );
+      });
+      for (let i = 0; i < SCHEMA_RETRIES; i++) {
+        await Promise.race([
+          earlyResult,
+          vi.waitFor(() => expect(harness.requestedModels).toHaveLength(i + 1)),
+        ]);
+        harness.completeNext("No structured output tool call.");
+      }
+      for (const [index, response] of [
+        "Inherited workflow result.",
+        "Omitted-model workflow result.",
+      ].entries()) {
+        await Promise.race([
+          earlyResult,
+          vi.waitFor(() =>
+            expect(harness.requestedModels).toHaveLength(
+              SCHEMA_RETRIES + index + 1,
+            ),
+          ),
+        ]);
+        harness.completeNext(response);
+      }
+      expect(harness.requestedModels).toEqual([
+        ...Array<string>(SCHEMA_RETRIES).fill(childModel),
+        parentModel,
+        parentModel,
+      ]);
+      expect((await result).content[0].text).toContain(
+        "Omitted-model workflow result.",
+      );
+    });
+  });
 
   it("copies a registered provider into a child ModelRuntime", async () => {
     const { harness, scope } = await setupCoordinatorHarness();
@@ -610,12 +776,11 @@ describe("child protocol lifecycle integration", () => {
       const prepared = await startSubagentJob({
         task: "child provider request",
         persona: undefined,
-        modelOverride: "subagentura-faux/faux-model",
+        selectedModel: harness.session.model!,
         cwd,
         contextText: "inherited-parent-context",
         signal: undefined,
         onUpdate: undefined,
-        defaultModel: harness.session.model,
         parentModelRegistry: new ModelRegistry(harness.session.modelRuntime),
         owner: sessionOwner(scope),
       });
@@ -640,12 +805,11 @@ describe("child protocol lifecycle integration", () => {
         startSubagentJob({
           task,
           persona: undefined,
-          modelOverride: "subagentura-faux/faux-model",
+          selectedModel: harness.session.model!,
           cwd,
           contextText: null,
           signal: undefined,
           onUpdate: undefined,
-          defaultModel: harness.session.model,
           parentModelRegistry: new ModelRegistry(harness.session.modelRuntime),
           owner: sessionOwner(scope),
         });

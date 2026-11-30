@@ -20,6 +20,8 @@ yourself where possible or report the concrete blocker to your parent.
 
 You remain responsible for every child you create:
 
+- For a new native child, read the launch tool description and current conversation. Pass a model the user selected as `model: "provider/exact-model"`. Use `inheritModel: true` only to request the immediate caller's exact current model. Otherwise, you may omit both fields and use the launch defaults. Use at most one of the fields. A request does not prove which model ran. Use assistant/provider metadata if available; otherwise report the actual model as unverified. Sending a follow-up does not change an existing child's model.
+
 - Reuse an appropriate live direct child for a continuation within its assigned
   scope; do not duplicate work already owned by a child or its descendants.
   Nested children belong to their immediate parent. Use direct-child status and

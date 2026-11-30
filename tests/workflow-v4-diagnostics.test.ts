@@ -46,7 +46,7 @@ import { createTestSessionScope } from "./session-scope-fixture";
 
 const SCRIPT =
   'export const meta = { name: "cancelled-child", description: "d" };\n' +
-  'return await agent("cancelled");';
+  'return await agent("cancelled", { inheritModel: true });';
 
 type TelemetryPayload = {
   event: string;
@@ -158,7 +158,7 @@ describe("workflow v4 aggregate classifications", () => {
     const job = startWorkflowJob(
       "schema-failure",
       'export const meta = { name: "schema-failure", description: "d" };\n' +
-        'return await agent("schema", { schema: { type: "not-a-schema" } });',
+        'return await agent("schema", { inheritModel: true, schema: { type: "not-a-schema" } });',
       { runAgent },
       undefined,
       undefined,
@@ -199,7 +199,7 @@ describe("workflow v4 aggregate classifications", () => {
     const job = startWorkflowJob(
       "timeout-failure",
       'export const meta = { name: "timeout-failure", description: "d" };\n' +
-        'return await agent("timeout");',
+        'return await agent("timeout", { inheritModel: true });',
       { runAgent, workflowTimeoutMs: 15 },
       undefined,
       undefined,

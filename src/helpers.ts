@@ -8,12 +8,8 @@
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
-import {
-  getBuiltinModel,
-  getBuiltinProviders,
-  type BuiltinProvider,
-} from "@earendil-works/pi-ai/providers/all";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { assistantModelIdentity, formatModelIdentity } from "./launch-model";
 
 import type {
   AgentToolResult,
@@ -211,6 +207,7 @@ export type SubagentResult =
       output: string;
       usage: Usage;
       model?: string;
+      requestedModel?: string;
       thinkingLevel?: ThinkingLevel;
       /** Set when the sub-agent was aborted before producing a final answer. */
       cancelled?: boolean;
@@ -220,7 +217,8 @@ export type SubagentResult =
       isError: true;
       output: string;
       usage: Usage;
-      model?: undefined;
+      model?: string;
+      requestedModel?: string;
       thinkingLevel?: ThinkingLevel;
       /** Never set on the error branch; present so the union can be probed. */
       cancelled?: undefined;
@@ -724,56 +722,6 @@ export function generateJobId(): InProcessJobId {
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-/**
- * Resolve a model from a string identifier and an optional default.
- *
- * The caller (LLM agent) is responsible for providing the correct model id.
- * This function does NOT guess — it only does exact lookups:
- *   1. undefined → defaultModel
- *   2. Use parent modelRegistry (has extension-added models like minimax)
- *   3. "provider/id" format → exact lookup in the built-in catalog
- *   4. Bare id → exact scan across built-in providers
- *   5. Falls back to defaultModel when nothing matches
- */
-export function resolveModel(
-  modelId: string | undefined,
-  defaultModel: Model<Api> | undefined,
-  parentModelRegistry?: ModelRegistry,
-): Model<Api> | undefined {
-  if (!modelId) return defaultModel;
-
-  // Only exact matching — no fuzzy/substring guessing.
-  // The AI should call list_available_models and pick from the list.
-  if (parentModelRegistry) {
-    if (modelId.includes("/")) {
-      const [provider, id] = modelId.split("/", 2);
-      const exact = parentModelRegistry.find(provider, id);
-      if (exact) return exact;
-    } else {
-      // Bare id — search all models in parent registry
-      for (const m of parentModelRegistry.getAll()) {
-        if (m.id === modelId) return m;
-      }
-    }
-  }
-
-  // Fall back to the generated built-in catalog (built-in models only)
-  if (modelId.includes("/")) {
-    const [provider, id] = modelId.split("/", 2);
-    return (
-      getBuiltinModel(provider as BuiltinProvider, id as never) ?? defaultModel
-    );
-  }
-
-  // Bare id — exact match across all providers
-  for (const provider of getBuiltinProviders()) {
-    const found = getBuiltinModel(provider, modelId as never);
-    if (found) return found;
-  }
-
-  return defaultModel;
-}
-
 function copyProviderConfig(
   modelRuntime: ModelRuntime,
   parentModelRegistry: ModelRegistry | undefined,
@@ -811,14 +759,14 @@ export function formatUsage(u: Usage, model?: string): string {
 
 export function buildLiveUpdate(
   status: SubagentLiveStatus,
-  model?: string,
+  requestedModel?: string,
 ): AgentToolResult<Extract<SubagentDetails, { status: "running" }>> {
   return {
     content: [{ type: "text", text: status.output }],
     details: {
       status: "running",
       subagentStatus: status,
-      model,
+      requestedModel,
       thinkingLevel: status.thinkingLevel,
     },
   };
@@ -829,16 +777,17 @@ export function buildLiveUpdate(
 export interface StartSubagentJobParams {
   task: string;
   persona: string | undefined;
-  modelOverride: string | undefined;
+  selectedModel?: Model<Api>;
+  /** Canonical identity only when the caller opted into exact model selection. */
+  requestedModel?: string;
   cwd: string;
   contextText: string | null;
   signal: AbortSignal | undefined;
   onUpdate:
     | AgentToolUpdateCallback<Extract<SubagentDetails, { status: "running" }>>
     | undefined;
-  defaultModel: Model<Api> | undefined;
   maxAge?: number;
-  /** Parent session's model registry for resolving extension-added models (e.g. minimax) */
+  /** Parent registry used to copy extension-added provider configuration. */
   parentModelRegistry?: ModelRegistry;
   /** Optional JSON Schema delivered via a workflow structured-output tool in in-process mode. */
   workflowStructuredOutputSchema?: unknown;
@@ -873,8 +822,6 @@ export interface StartSubagentJobResult {
   modelLabel?: string;
   /** Effective session level after model-capability clamping. */
   thinkingLevel?: ThinkingLevel;
-  /** Warning when modelOverride was specified but not found — lists available models */
-  modelWarning?: string;
 }
 
 /**
@@ -892,12 +839,12 @@ export async function startSubagentJob(
   const {
     task,
     persona,
-    modelOverride,
+    selectedModel: targetModel,
+    requestedModel: modelLabel,
     cwd,
     contextText,
     signal,
     onUpdate,
-    defaultModel,
     parentModelRegistry,
     workflowStructuredOutputSchema,
     onCancellationSnapshot,
@@ -913,6 +860,9 @@ export async function startSubagentJob(
   if (!resolveLiveSessionScope(owner)) {
     throw new Error("A live session owner is required to start a sub-agent.");
   }
+  const selectedModelLabel = targetModel
+    ? formatModelIdentity(targetModel)
+    : undefined;
 
   // Enforce the cap within this exact scope; peer sessions never evict each other.
   while (inProcessJobsForOwner(owner).size >= MAX_REGISTRY_SIZE) {
@@ -938,15 +888,7 @@ export async function startSubagentJob(
     );
   }
 
-  // Resolve model: exact match only, fallback to default
-  // Uses parent's modelRegistry to find extension-added models (e.g. minimax)
-  let targetModel: Model<Api> | undefined;
   try {
-    targetModel = resolveModel(
-      modelOverride,
-      defaultModel,
-      parentModelRegistry,
-    );
     if (targetModel) {
       copyProviderConfig(
         sessionRuntime,
@@ -956,26 +898,6 @@ export async function startSubagentJob(
     }
   } catch (error) {
     throw annotateSpawnFailure(error, "model_resolution");
-  }
-  const modelLabel = targetModel
-    ? `${targetModel.provider}/${targetModel.id}`
-    : undefined;
-
-  // Build model warning when override was specified (helps AI discover valid models)
-  let modelWarning: string | undefined;
-  if (modelOverride && parentModelRegistry) {
-    try {
-      const available = parentModelRegistry.getAvailable();
-      const modelList = available
-        .map((m) => `  ${m.provider}/${m.id}${m.name ? ` (${m.name})` : ""}`)
-        .join("\n");
-      modelWarning =
-        `Requested model "${modelOverride}" resolved to ${modelLabel ?? "none"}. ` +
-        `Available models:\n${modelList || "  (none)"}\n` +
-        `Use list_available_models to discover more.`;
-    } catch (error) {
-      throw annotateSpawnFailure(error, "model_resolution");
-    }
   }
 
   let handleAbort: (() => void) | undefined;
@@ -1028,7 +950,7 @@ export async function startSubagentJob(
   // Create session
   debugLog("info", "session_creating", {
     jobId,
-    model: modelLabel ?? "default",
+    model: selectedModelLabel,
     cwd,
   });
   const {
@@ -1055,6 +977,20 @@ export async function startSubagentJob(
     ).session;
   } catch (error) {
     throw annotateSpawnFailure(error, "session_creation");
+  }
+  if (
+    modelLabel !== undefined &&
+    targetModel &&
+    (session.model?.provider !== targetModel.provider ||
+      session.model.id !== targetModel.id)
+  ) {
+    session.dispose();
+    throw annotateSpawnFailure(
+      new Error(
+        `The child session did not select the requested model ${modelLabel}.`,
+      ),
+      "model_resolution",
+    );
   }
   const effectiveThinkingLevel =
     thinkingLevel === undefined ? undefined : session.thinkingLevel;
@@ -1088,7 +1024,7 @@ export async function startSubagentJob(
             jobId,
             session,
             cwd,
-            model: modelLabel,
+            model: selectedModelLabel,
             activeTool: liveStatus.activeTool,
             partialOutput: liveStatus.output,
             source: info.source,
@@ -1248,7 +1184,7 @@ export async function startSubagentJob(
       execution: "in-process" as const,
       mux: "none" as const,
       invocation_source: telemetry?.invocationSource ?? ("isolated" as const),
-      model: modelLabel,
+      model: selectedModelLabel,
       async: telemetry?.async ?? false,
       depth: telemetryDepth(telemetry?.depth),
       depth_bucket: telemetryDepthBucket(telemetry?.depth),
@@ -1314,9 +1250,6 @@ export async function startSubagentJob(
             cost: 0,
             turns: 0,
           },
-          model: session.model
-            ? `${session.model.provider}/${session.model.id}`
-            : undefined,
           thinkingLevel: effectiveThinkingLevel,
         };
         return result;
@@ -1343,9 +1276,6 @@ export async function startSubagentJob(
           cancelled: true,
           output: `Sub-agent cancelled before completion${info.reason ? `: ${info.reason}` : ""}.`,
           usage: currentSessionUsage(),
-          model: session.model
-            ? `${session.model.provider}/${session.model.id}`
-            : undefined,
           thinkingLevel: effectiveThinkingLevel,
         };
         return result;
@@ -1399,9 +1329,6 @@ export async function startSubagentJob(
           isError: false,
           output: finalOutput,
           usage,
-          model: session.model
-            ? `${session.model.provider}/${session.model.id}`
-            : undefined,
           thinkingLevel: effectiveThinkingLevel,
         });
       }
@@ -1422,9 +1349,6 @@ export async function startSubagentJob(
         result = attachWorkflowStructuredOutput({
           output: `Sub-agent cancelled before completion${info.reason ? `: ${info.reason}` : ""}.`,
           usage: currentSessionUsage(),
-          model: session.model
-            ? `${session.model.provider}/${session.model.id}`
-            : undefined,
           thinkingLevel: effectiveThinkingLevel,
           isError: false,
           cancelled: true,
@@ -1440,6 +1364,15 @@ export async function startSubagentJob(
         });
       }
     } finally {
+      if (modelLabel !== undefined) result.requestedModel = modelLabel;
+      const messages = session.agent.state.messages;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const model = assistantModelIdentity(messages[i]);
+        if (model) {
+          result.model = model;
+          break;
+        }
+      }
       if (started) {
         const status: TelemetryAgentStatus = result.cancelled
           ? "cancelled"
@@ -1474,7 +1407,7 @@ export async function startSubagentJob(
             mux: "none",
             unit: "job",
             invocation_source: telemetry?.invocationSource ?? "isolated",
-            model: modelLabel,
+            model: selectedModelLabel,
             async: telemetry?.async ?? false,
             depth: telemetryDepth(telemetry?.depth),
             depth_bucket: telemetryDepthBucket(telemetry?.depth),
@@ -1528,6 +1461,5 @@ export async function startSubagentJob(
     disposeBeforeStart: disposePreparedSession,
     modelLabel,
     thinkingLevel: effectiveThinkingLevel,
-    modelWarning,
   };
 }

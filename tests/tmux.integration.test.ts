@@ -173,6 +173,7 @@ test("launches an interactive subagent in an isolated tmux session", async () =>
   const state = launchInteractiveSubagent({
     name: "CI tmux child",
     task: "do fake work",
+    model: "fixture/child-model",
     cwd,
     muxPreference: "tmux",
     background: true,
@@ -270,6 +271,7 @@ test("sends a follow-up message into the same tmux pane", async () => {
   const state = launchInteractiveSubagent({
     name: "Followup child",
     task: "initial",
+    model: "fixture/child-model",
     cwd,
     muxPreference: "tmux",
     background: true,
@@ -298,6 +300,7 @@ test("focuses a background child window through structured pane metadata", async
   const first = launchInteractiveSubagent({
     name: "Focus first",
     task: "wait",
+    model: "fixture/child-model",
     cwd: mkdtempSync(join(tempRoot, "focus-first-")),
     muxPreference: "tmux",
     background: true,
@@ -306,6 +309,7 @@ test("focuses a background child window through structured pane metadata", async
   const second = launchInteractiveSubagent({
     name: "Focus second",
     task: "wait",
+    model: "fixture/child-model",
     cwd: mkdtempSync(join(tempRoot, "focus-second-")),
     muxPreference: "tmux",
     background: true,
@@ -341,6 +345,7 @@ test("captures live pane output with byte and line bounds", async () => {
   const state = launchInteractiveSubagent({
     name: "Capture child",
     task: "emit terminal output",
+    model: "fixture/child-model",
     cwd: mkdtempSync(join(tempRoot, "capture-workspace-")),
     muxPreference: "tmux",
     background: true,
@@ -375,6 +380,7 @@ test("cancel writes the cancellation marker and kills the tmux pane", async () =
   const state = launchInteractiveSubagent({
     name: "Cancel child",
     task: "long work",
+    model: "fixture/child-model",
     cwd,
     muxPreference: "tmux",
     background: true,
@@ -601,6 +607,7 @@ test("launches and projects a recursive child hierarchy across cwd values", asyn
   const child = launchInteractiveSubagent({
     name: "Recursive child",
     task: "spawn a nested child",
+    model: "fixture/child-model",
     cwd: childCwd,
     parentSessionId: "root-owner",
     muxPreference: "tmux",
@@ -616,6 +623,7 @@ test("launches and projects a recursive child hierarchy across cwd values", asyn
   const grandchild = launchInteractiveSubagent({
     name: "Recursive grandchild",
     task: "nested fake work",
+    model: "fixture/child-model",
     cwd: grandchildCwd,
     parentSessionId: "child-owner",
     muxPreference: "tmux",

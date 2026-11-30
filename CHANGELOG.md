@@ -37,6 +37,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use the process turn when parent cancellation finds a malformed active
   turn ID, so the artifact reader can still report the cancellation.
 
+### Changed
+
+- Add opt-in `inheritModel: true` for exact inheritance from the immediate
+  caller. Do not combine it with `model`. Omitting both fields preserves
+  existing launch defaults.
+- Report an explicit model request separately from the model verified at
+  runtime. Leave the actual model unverified when runtime evidence is absent.
+- **Compatibility:** Reject invalid or unknown explicit model overrides instead
+  of selecting a default. Bare IDs resolve only against the caller's provider.
+  Use a qualified ID to select a different provider. The first slash separates
+  provider from model; later slashes stay in the model ID.
+  See [child model selection](README.md#child-model-selection).
+
 ## [4.4.0] - 2026-11-19
 
 ### Added

@@ -366,6 +366,7 @@ describe("multiplexer-herdr", () => {
       const state = launchInteractiveSubagent({
         name: "persisted",
         task: "keep a stable attach target",
+        model: "fixture/child-model",
         cwd,
         parentCwd: cwd,
         parentSessionId: "parent",
@@ -411,6 +412,7 @@ describe("multiplexer-herdr", () => {
       const state = mod.launchInteractiveSubagent({
         name: "rehydrate",
         task: "keep a stable attach target",
+        model: "fixture/child-model",
         cwd,
         parentCwd: cwd,
         parentSessionId: "parent",

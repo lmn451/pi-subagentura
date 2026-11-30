@@ -40,6 +40,7 @@ describe("buildPiInteractiveCommand thinkingLevel", () => {
       sessionFile: "/tmp/test-session.jsonl",
       name: "test-agent",
       promptFile: "/tmp/prompt.md",
+      model: "provider/exact-model",
       cwd: "/tmp",
       thinkingLevel: "high",
     });
@@ -51,6 +52,7 @@ describe("buildPiInteractiveCommand thinkingLevel", () => {
       sessionFile: "/tmp/test-session.jsonl",
       name: "test-agent",
       promptFile: "/tmp/prompt.md",
+      model: "provider/exact-model",
       cwd: "/tmp",
     });
     expect(command).not.toContain("--thinking");
@@ -61,6 +63,7 @@ describe("buildPiInteractiveCommand thinkingLevel", () => {
       sessionFile: "/tmp/test-session.jsonl",
       name: "test-agent",
       promptFile: "/tmp/prompt.md",
+      model: "provider/exact-model",
       cwd: "/tmp",
       thinkingLevel: "" as any,
     });
@@ -74,6 +77,7 @@ describe("buildPiInteractiveCommand thinkingLevel", () => {
         sessionFile: "/tmp/test-session.jsonl",
         name: "test-agent",
         promptFile: "/tmp/prompt.md",
+        model: "provider/exact-model",
         cwd: "/tmp",
         thinkingLevel: level,
       });
@@ -86,6 +90,7 @@ describe("buildPiInteractiveCommand thinkingLevel", () => {
       sessionFile: "/tmp/test-session.jsonl",
       name: "test-agent",
       promptFile: "/tmp/prompt.md",
+      model: "provider/exact-model",
       cwd: "/tmp",
       thinkingLevel: "low",
     });
@@ -166,7 +171,7 @@ describe("workflow agent thinkingLevel propagation", () => {
       };
 
     const meta = `export const meta = { name: "test", description: "test workflow" };`;
-    const body = `return await agent("hello", { thinkingLevel: "high" });`;
+    const body = `return await agent("hello", { inheritModel: true, thinkingLevel: "high" });`;
 
     await runWorkflow(meta + "\n" + body, { runAgent: mockRunner });
 
@@ -197,7 +202,7 @@ describe("workflow agent thinkingLevel propagation", () => {
       };
 
     const meta = `export const meta = { name: "test", description: "test workflow" };`;
-    const body = `return await agent("hello");`;
+    const body = `return await agent("hello", { inheritModel: true });`;
 
     await runWorkflow(meta + "\n" + body, { runAgent: mockRunner });
 
@@ -229,7 +234,7 @@ describe("workflow agent thinkingLevel propagation", () => {
         };
 
       const meta = `export const meta = { name: "test", description: "test workflow" };`;
-      const body = `return await agent("hello", { thinkingLevel: "${level}" });`;
+      const body = `return await agent("hello", { inheritModel: true, thinkingLevel: "${level}" });`;
 
       await runWorkflow(meta + "\n" + body, { runAgent: mockRunner });
 

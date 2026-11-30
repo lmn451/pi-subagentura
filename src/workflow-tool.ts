@@ -11,6 +11,8 @@ import {
   type StartSubagentJobResult,
 } from "./helpers";
 import { launchInteractiveSubagent } from "./interactive-tmux";
+import { formatModelIdentity, resolveLaunchModel } from "./launch-model";
+import { readChildModelEvidence } from "./child-protocol";
 import { MultiplexerContextUnavailableError } from "./multiplexer";
 import {
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
@@ -329,10 +331,13 @@ export function registerWorkflowTool(
      */
     spawn: SpawnDepthDecision,
   ): WorkflowAgentRunner {
+    const callerModel = ctx.model;
+    const modelRegistry = ctx.modelRegistry;
     return async ({
       prompt,
       persona,
       model,
+      inheritModel,
       signal,
       isolation,
       label,
@@ -342,6 +347,14 @@ export function registerWorkflowTool(
       onCancellationSnapshot,
     }) => {
       const launchRequestedAt = Date.now();
+      const selectedModel = resolveLaunchModel(
+        { model, inheritModel },
+        callerModel,
+        modelRegistry,
+      );
+      const requestedModel = selectedModel
+        ? formatModelIdentity(selectedModel)
+        : undefined;
       const tryProcess = isolation !== "in-process";
       const childScope = resolveLiveSessionScope(supervisorOwner);
       const childOwner = supervisorOwner;
@@ -417,7 +430,7 @@ export function registerWorkflowTool(
             name: (label || "wf-agent").slice(0, 40),
             task: prompt,
             persona,
-            model,
+            ...(requestedModel === undefined ? {} : { model: requestedModel }),
             cwd: ctx.cwd,
             contextText: null,
             background: true,
@@ -467,6 +480,14 @@ export function registerWorkflowTool(
             childTelemetry,
           );
           state.workflowResultConsumed = true;
+          const evidence = readChildModelEvidence(state.artifactDir);
+          if (requestedModel === undefined) delete result.requestedModel;
+          else result.requestedModel = requestedModel;
+          if (evidence.status !== "unverified" && evidence.actual) {
+            result.model = formatModelIdentity(evidence.actual);
+          } else {
+            delete result.model;
+          }
           return result;
         }
       }
@@ -512,7 +533,9 @@ export function registerWorkflowTool(
         prepared = await startSubagentJob({
           task: prompt,
           persona,
-          modelOverride: model,
+          selectedModel: selectedModel ?? callerModel,
+          ...(requestedModel === undefined ? {} : { requestedModel }),
+          parentModelRegistry: modelRegistry,
           cwd: ctx.cwd,
           contextText: null,
           signal: abort.signal,
@@ -531,8 +554,6 @@ export function registerWorkflowTool(
               if (preview) maybeEmitUpdate(`💭 ${preview}`, liveUsage);
             } else if (liveUsage) maybeEmitUpdate("↻ usage", liveUsage);
           },
-          defaultModel: ctx.model,
-          parentModelRegistry: ctx.modelRegistry,
           onCancellationSnapshot,
           cancellationSource: "workflow",
           thinkingLevel,
@@ -772,22 +793,21 @@ export function registerWorkflowTool(
       "Script shape:",
       "  export const meta = { name: 'my-flow', description: '...', phases: [{ title: 'Scan' }] };",
       "  phase('Scan');",
-      "  const out = await parallel([() => agent('task A'), () => agent('task B')]);",
+      "  const out = await parallel([() => agent('task A'), () => agent('task B', { label: 'review' })]);",
       "  return out;",
       "",
       "Injected helpers/globals:",
-      "  agent(prompt, opts?)   -> spawn one isolated sub-agent. opts: { schema?, label?, phase?,",
-      "                            model?, persona?, isolation?, agentType? (compatibility no-op), thinkingLevel? (off|minimal|low|medium|high|xhigh|max) }. Without schema returns the final text;",
+      "  agent(prompt, options?) -> spawn one isolated sub-agent. Options: model?, inheritModel?, schema?, label?, phase?, persona?, isolation?, agentType? (compatibility no-op), thinkingLevel? (off|minimal|low|medium|high|xhigh|max). Without schema returns the final text;",
       "                            with schema returns a value validated against the supported JSON Schema",
       "                            subset (type, enum, required/properties, additionalProperties, items,",
       "                            minItems, maxItems), or null after retries. Returns null on error",
       "                            (filter with Boolean).",
       "                            Defaults to attachable multiplexer process isolation;",
       "                            falls back to in-process if no multiplexer is available.",
-      "Model selection: By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-      "For example, 'anthropic/claude-sonnet-4-5'.",
+      "Model selection is optional. If omitted, process launches use Pi CLI defaults; in-process launches and permitted fallbacks use the caller model, or the SDK default if the caller has none.",
+      "Set model for a model the user explicitly chose; otherwise you may omit both.",
+      "Set only one of model or inheritModel: true. Use inheritModel: true to inherit this workflow caller's exact provider and model; no substitution occurs.",
+      "For an explicit model, use 'provider/model-id'; bare names use the caller's provider. Invalid or unavailable models fail before launch.",
       "  parallel(thunks)       -> run `() => Promise` thunks concurrently (barrier); failures -> null.",
       "  pipeline(items, ...st) -> stream each item through stages, no barrier between stages.",
       "  workflow(name, args?)  -> run a saved workflow inline (one level deep).",
@@ -811,9 +831,9 @@ export function registerWorkflowTool(
       "Call phase(title) at real work-group transitions. Agent phase defaults to the current phase; an explicit agent phase overrides it.",
       "parallel() takes thunks such as `() => agent(...)`; pipeline() streams each item through every stage independently, with no barrier between stages.",
       "Give agent calls unique short labels, include enough task context and relevant paths, and treat failed agents or stages as null.",
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
+      "Set model for a model the user explicitly chose; otherwise you may omit both.",
+      "Omit both model and inheritModel for runner defaults: Pi CLI for process launches, caller model or SDK default for in-process launches and permitted fallbacks.",
+      "To select a model explicitly, set either model: '<provider>/<id>' or inheritModel: true, not both. inheritModel: true uses the exact workflow caller model; invalid or unavailable choices fail before launch.",
       "Use only the documented plain JSON Schema subset for schema outputs; in-process agents use native structured output while process agents use validated textual JSON fallback.",
       "Filter or handle null results, then use a final synthesis agent when the workflow needs one coherent answer.",
     ],

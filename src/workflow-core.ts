@@ -261,11 +261,10 @@ export function formatWorkflowUsageLegend(ascii = false): string {
 // ── Public types ─────────────────────────────────────────────────────
 
 /** Options accepted by the injected `agent()` helper. */
-export interface WorkflowAgentOpts {
+export type WorkflowAgentOpts = {
   schema?: unknown;
   label?: string;
   phase?: string;
-  model?: string;
   persona?: string;
   /** Defaults to "process" (attachable multiplexer); use "in-process" to opt out. */
   isolation?: "process" | "in-process";
@@ -273,7 +272,11 @@ export interface WorkflowAgentOpts {
   agentType?: string;
   /** Thinking/reasoning level for the sub-agent. Clamped to model capabilities. */
   thinkingLevel?: ThinkingLevel;
-}
+} & (
+  | { model: string; inheritModel?: never }
+  | { model?: never; inheritModel: true }
+  | { model?: never; inheritModel?: never }
+);
 export type WorkflowAgentProgress =
   | {
       kind: "phase";
@@ -299,6 +302,7 @@ export type WorkflowAgentRunner = (req: {
   prompt: string;
   persona?: string;
   model?: string;
+  inheritModel?: true;
   signal?: AbortSignal;
   isolation?: string;
   label?: string;
@@ -341,6 +345,7 @@ export type WorkflowProgress =
       liveUsage?: WorkflowUsage;
       runningCount: number;
       model?: string;
+      requestedModel?: string;
     }
   | {
       kind: "log";
@@ -358,6 +363,7 @@ export type WorkflowProgress =
       liveUsage?: WorkflowUsage;
       runningCount: number;
       model?: string;
+      requestedModel?: string;
     }
   | {
       kind: "agent_start";
@@ -375,6 +381,7 @@ export type WorkflowProgress =
       liveUsage?: WorkflowUsage;
       runningCount: number;
       model?: string;
+      requestedModel?: string;
     }
   | {
       kind: "agent_done";
@@ -393,6 +400,7 @@ export type WorkflowProgress =
       liveUsage?: WorkflowUsage;
       runningCount: number;
       model?: string;
+      requestedModel?: string;
       /** Usage attributed to this agent attempt, when available. */
       agentUsage?: WorkflowUsage;
     };
@@ -402,6 +410,7 @@ export interface WorkflowAgentRecord {
   phase?: string;
   label?: string;
   model?: string;
+  requestedModel?: string;
   status: "running" | "done" | "error" | "cancelled";
   /** Usage attributed to this attempt; absent when the runner produced none. */
   usage?: WorkflowUsage;

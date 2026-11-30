@@ -6,6 +6,10 @@ import type {
 export function isWorkflowAgentIsolation(
   value: unknown,
 ): value is NonNullable<WorkerAgentOpts["isolation"]>;
+export function isWorkflowModelChoice(
+  model: unknown,
+  inheritModel: unknown,
+): boolean;
 export function isParentWorkerMessage(
   value: unknown,
 ): value is ParentWorkerMessage;

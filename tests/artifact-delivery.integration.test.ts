@@ -909,12 +909,11 @@ describe("protocol-v2 artifact delivery", () => {
       const prepared = await startSubagentJob({
         task: "exercise child native provider authentication",
         persona: undefined,
-        modelOverride: undefined,
+        selectedModel: native.model,
         cwd,
         contextText: null,
         signal: undefined,
         onUpdate: undefined,
-        defaultModel: native.model,
         parentModelRegistry: new ModelRegistry(harness.session.modelRuntime),
         owner: sessionOwner(scope),
       });

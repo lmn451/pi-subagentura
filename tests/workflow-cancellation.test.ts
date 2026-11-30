@@ -17,7 +17,7 @@ import { createTestSessionScope } from "./session-scope-fixture";
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
 const SCRIPT =
   'export const meta = { name: "cancel-race", description: "d" };\n' +
-  'return await agent("in flight");';
+  'return await agent("in flight", { inheritModel: true });';
 
 let jobs: WorkflowJobState[] = [];
 let scope: SessionScope;
@@ -124,7 +124,7 @@ describe("cancelled workflow snapshot normalization", () => {
       const job = startWorkflowJob(
         "cancel-child",
         'export const meta = { name: "cancel-child", description: "d" };\n' +
-          `return await agent("task", { isolation: "in-process"${withSchema ? ', schema: { type: "object" }' : ""} });`,
+          `return await agent("task", { inheritModel: true, isolation: "in-process"${withSchema ? ', schema: { type: "object" }' : ""} });`,
         { runAgent },
         undefined,
         undefined,

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 
 const { mockCreateModelRuntime, mockCreateAgentSession } = vi.hoisted(() => ({
   mockCreateModelRuntime: vi.fn(),
@@ -34,10 +35,12 @@ import {
   retireTelemetrySession,
 } from "../src/telemetry";
 
+const selectedModel = getBuiltinModels("anthropic")[0];
+
 function createSession(thinkingLevel: string) {
   return {
     thinkingLevel,
-    model: undefined,
+    model: selectedModel,
     subscribe: vi.fn(() => () => undefined),
     prompt: vi.fn(async () => undefined),
     agent: { state: { messages: [], errorMessage: null } },
@@ -58,12 +61,12 @@ function params(
   return {
     task: "test task",
     persona: undefined,
-    modelOverride: undefined,
+    selectedModel,
+    requestedModel: `${selectedModel.provider}/${selectedModel.id}`,
     cwd: "/tmp",
     contextText: null,
     signal: undefined,
     onUpdate: undefined,
-    defaultModel: undefined,
     owner: sessionOwner(testScope),
     ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
   };
@@ -118,6 +121,17 @@ describe("startSubagentJob effective thinking level", () => {
     expect(mockCreateAgentSession).not.toHaveBeenCalled();
   });
 
+  it("fails closed if the child SDK selects a different model", async () => {
+    const session = createSession("low");
+    session.model = { ...selectedModel, id: "different" };
+    mockCreateAgentSession.mockResolvedValue({ session });
+    await expect(startSubagentJob(params())).rejects.toThrow(
+      /did not select the requested model/,
+    );
+    expect(session.prompt).not.toHaveBeenCalled();
+    expect(session.dispose).toHaveBeenCalledOnce();
+  });
+
   it("does not start a prepared prompt after its owner generation retires", async () => {
     const session = createSession("low");
     mockCreateAgentSession.mockResolvedValue({ session });
@@ -161,6 +175,10 @@ describe("startSubagentJob effective thinking level", () => {
     expect(started.thinkingLevel).toBe("low");
     expect(started.liveStatus.thinkingLevel).toBe("low");
     expect(result.thinkingLevel).toBe("low");
+    expect(result.requestedModel).toBe(
+      `${selectedModel.provider}/${selectedModel.id}`,
+    );
+    expect(result.model).toBeUndefined();
   });
 
   it("records one created agent and one delegated task per started job", async () => {
@@ -555,7 +573,7 @@ describe("startSubagentJob effective thinking level", () => {
     };
     const session = {
       thinkingLevel: "medium",
-      model: undefined,
+      model: selectedModel,
       subscribe: vi.fn((listener: (event: TestSessionEvent) => void) => {
         subscriber = listener;
         return () => undefined;
@@ -638,7 +656,7 @@ describe("startSubagentJob effective thinking level", () => {
     };
     const session = {
       thinkingLevel: "medium",
-      model: undefined,
+      model: selectedModel,
       subscribe: vi.fn((listener: (event: TestSessionEvent) => void) => {
         subscriber = listener;
         return () => undefined;
@@ -718,7 +736,7 @@ describe("startSubagentJob effective thinking level", () => {
       const controller = new AbortController();
       const session = {
         thinkingLevel: "medium",
-        model: undefined,
+        model: selectedModel,
         subscribe: vi.fn((listener: (event: TestSessionEvent) => void) => {
           subscriber = listener;
           return () => undefined;

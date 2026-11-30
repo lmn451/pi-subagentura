@@ -1154,16 +1154,22 @@ describe("schema enforcement", () => {
     expect(runAgent).toHaveBeenCalledTimes(1);
   });
 
-  it("retries on invalid output then succeeds", async () => {
+  it("keeps the explicit model choice unchanged across schema retries", async () => {
     let call = 0;
-    const runAgent: WorkflowAgentRunner = async () => {
+    const choices: Array<{ model?: string; inheritModel?: true }> = [];
+    const runAgent: WorkflowAgentRunner = async ({ model, inheritModel }) => {
       call++;
+      choices.push({ model, inheritModel });
       return call === 1 ? ok('{"n": "not-a-number"}') : ok('{"n": 5}');
     };
-    const body = `return await agent("give n", { schema: ${JSON.stringify(schema)} });`;
+    const body = `return await agent("give n", { model: "provider/exact", schema: ${JSON.stringify(schema)} });`;
     const r = await runWorkflow(meta + body, { runAgent });
     expect(r.result).toEqual({ n: 5 });
     expect(call).toBe(2);
+    expect(choices).toEqual([
+      { model: "provider/exact", inheritModel: undefined },
+      { model: "provider/exact", inheritModel: undefined },
+    ]);
   });
 
   it("uses in-process structured output capture instead of parsing text", async () => {
@@ -1408,6 +1414,37 @@ describe("workflow() composition", () => {
 });
 
 describe("saved workflows", () => {
+  it("runs a saved legacy script without changing either agent call", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wf-saved-default-model-"));
+    try {
+      const script =
+        'export const meta = { name: "legacy", description: "d" };\n' +
+        'await agent("first"); return await agent("second", { label: "review" });';
+      saveWorkflowScript("legacy", script, dir);
+      const runAgent = vi.fn<WorkflowAgentRunner>(async ({ prompt }) =>
+        ok(prompt),
+      );
+      const loaded = loadWorkflowScript("legacy", dir);
+      expect(loaded).toBe(script);
+      if (loaded === null) throw new Error("Expected saved workflow.");
+      const result = await runWorkflow(loaded, { runAgent });
+      expect(result.result).toBe("second");
+      expect(runAgent).toHaveBeenCalledTimes(2);
+      expect(
+        runAgent.mock.calls.map(([{ model, inheritModel, label }]) => [
+          model,
+          inheritModel,
+          label,
+        ]),
+      ).toEqual([
+        [undefined, undefined, undefined],
+        [undefined, undefined, "review"],
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("saves, loads, and lists a workflow by name", () => {
     const dir = mkdtempSync(join(tmpdir(), "wf-saved-"));
     const script = `export const meta = { name: "greet", description: "say hi" };\nreturn "hi";`;
@@ -1656,7 +1693,7 @@ describe("background workflow jobs", () => {
     expect(job.snapshot.agentRecords?.[0]?.model).toBe("runner/reported-model");
   });
 
-  it("uses the requested model when the runner reports no final model", async () => {
+  it("reports requested model separately when actual model evidence is absent", async () => {
     const progress: WorkflowProgress[] = [];
     const job = startWorkflowJob(
       "requested-model-fallback",
@@ -1673,10 +1710,13 @@ describe("background workflow jobs", () => {
 
     await job.promise;
 
-    expect(progress.find((event) => event.kind === "agent_done")?.model).toBe(
+    const completed = progress.find((event) => event.kind === "agent_done");
+    expect(completed?.model).toBeUndefined();
+    expect(completed?.requestedModel).toBe("requested/model");
+    expect(job.snapshot.agentRecords?.[0]?.model).toBeUndefined();
+    expect(job.snapshot.agentRecords?.[0]?.requestedModel).toBe(
       "requested/model",
     );
-    expect(job.snapshot.agentRecords?.[0]?.model).toBe("requested/model");
   });
 
   it("calls the completion hook after all agents finish", async () => {
@@ -2672,14 +2712,14 @@ describe("renderProgress", () => {
     const p: WorkflowProgress = {
       kind: "agent_start",
       label: "scout",
-      model: "gpt-4",
+      requestedModel: "provider/gpt-4",
       agentsSpawned: 1,
       errorCount: 0,
       tokensSpent: 0,
       runningCount: 1,
     };
     const result = renderProgress(p);
-    expect(result).toContain("→ started scout @gpt-4");
+    expect(result).toContain("→ started scout (requested @provider/gpt-4)");
   });
 
   it("formats an agent_done update without label or model", () => {
@@ -2915,7 +2955,7 @@ describe("registerWorkflowTool", () => {
     };
     registerWorkflowTool(pi as any, workflowScope);
     const wf = tools.find((t) => t.name === "workflow")!;
-    expect(wf.description).toContain("agent(prompt, opts?)");
+    expect(wf.description).toContain("agent(prompt, options?)");
     expect(wf.description).toContain("workflow(name, args?)");
     expect(wf.description).toContain("immutable parent working directory");
     expect(wf.promptSnippet).toContain("decomposable multi-agent work");
@@ -2931,15 +2971,14 @@ describe("registerWorkflowTool", () => {
     expect(guidance).toContain("plain JSON Schema");
     expect(guidance).toContain("null results");
     expect(guidance).toContain("final synthesis");
-    const modelRules = [
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-    ];
-    for (const rule of modelRules) {
-      expect(wf.description).toContain(rule);
-      expect(guidance).toContain(rule);
-    }
+    const useExplicitUserChoice =
+      "Set model for a model the user explicitly chose; otherwise you may omit both.";
+    expect(wf.description).toContain(useExplicitUserChoice);
+    expect(guidance).toContain(useExplicitUserChoice);
+    expect(wf.description).toContain("Model selection is optional");
+    expect(wf.description).toContain("exact provider and model");
+    expect(guidance).toContain("Omit both model and inheritModel");
+    expect(guidance).toContain("exact workflow caller model");
     expect(wf.parameters).toBeDefined();
     expect(wf.parameters.properties).toBeDefined();
     expect(Object.keys(wf.parameters.properties)).toContain("script");

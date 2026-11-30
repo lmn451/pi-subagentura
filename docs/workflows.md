@@ -1,6 +1,17 @@
 ---
 title: "Workflows"
-keywords: [workflow, subagent, ralplan, planner, architect, critic, consensus]
+keywords:
+  [
+    workflow,
+    subagent,
+    model-selection,
+    inheritance,
+    ralplan,
+    planner,
+    architect,
+    critic,
+    consensus,
+  ]
 ---
 
 # Workflows
@@ -51,6 +62,24 @@ current phase unless `phase` is set explicitly. With `schema`, use the plain
 supported JSON Schema subset. In-process agents use native structured output;
 process agents use textual JSON extraction and validation as a fallback. Both
 reject non-finite numbers in structured results, including nested values.
+
+For a new `agent()` launch, pass the user's model choice as
+`model: "provider/exact-model"`, or set `inheritModel: true` to use the immediate
+caller's exact current provider/model pair. If there is no caller model,
+explicit inheritance fails. Use at most one field. Invalid values and unknown
+explicit IDs are rejected. A bare ID resolves only against the caller's provider.
+The first slash separates provider from model; any other slashes are part of
+the model ID.
+
+If both fields are omitted, process-backed agents let child Pi startup and
+configuration select the model. In-process agents, including permitted
+fallbacks, use the caller's current model or let the Pi SDK select its default
+when the caller has no model.
+
+An explicit choice can be reported as `requestedModel`. This is not evidence of
+the model actually used. Use assistant/provider metadata to verify the actual
+model; without that evidence the actual model is unverified. These options
+apply to launches, not to messages sent to an existing agent.
 
 ## Inventory
 
@@ -359,7 +388,11 @@ Use `isolation: "in-process"` only when the workflow explicitly wants the older
 in-process behavior:
 
 ```js
-await agent(prompt, { isolation: "in-process", label: "quick-check" });
+await agent(prompt, {
+  inheritModel: true,
+  isolation: "in-process",
+  label: "quick-check",
+});
 ```
 
 Only `"process"` and `"in-process"` are valid explicit isolation values.

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   existsSync,
   mkdirSync,
@@ -85,7 +85,13 @@ describe("bundled workflow examples", () => {
         maxIterations: 1,
         artifactsDir,
       };
-      const runner: WorkflowAgentRunner = async ({ label }) => {
+      const runner: WorkflowAgentRunner = async ({
+        label,
+        model,
+        inheritModel,
+      }) => {
+        expect(model).toBeUndefined();
+        expect(inheritModel).toBeUndefined();
         if (label === "planner-1") {
           return json({
             verdict: "DRAFT_READY",
@@ -134,9 +140,14 @@ describe("bundled workflow examples", () => {
     },
   );
 
-  it.each(["object", "JSON string"])(
-    "ralplan-occ consumes %s args and routes reviewer models",
-    async (argsKind) => {
+  it.each([
+    ["object", true],
+    ["JSON string", true],
+    ["object", false],
+    ["JSON string", false],
+  ])(
+    "ralplan-occ consumes %s args (overrides supplied: %s)",
+    async (argsKind, hasOverrides) => {
       const root = tempDir("ralplan-occ-");
       const args = {
         idea: "force: review src/auth.ts and produce a migration plan",
@@ -145,12 +156,18 @@ describe("bundled workflow examples", () => {
         artifactsDir: join(root, "plans"),
         draftsDir: join(root, "drafts"),
         planName: "auth-review",
-        architectModel: "test/architect",
-        criticModel: "test/critic",
+        ...(hasOverrides
+          ? { architectModel: "test/architect", criticModel: "test/critic" }
+          : {}),
         executeOnConsensus: true,
       };
       const models = new Map<string, string | undefined>();
-      const runner: WorkflowAgentRunner = async ({ label, model }) => {
+      const runner: WorkflowAgentRunner = async ({
+        label,
+        model,
+        inheritModel,
+      }) => {
+        expect(inheritModel).toBeUndefined();
         models.set(label ?? "", model);
         if (label === "planner") {
           return json({
@@ -198,8 +215,29 @@ describe("bundled workflow examples", () => {
         pending_approval: true,
         execution_halted: true,
       });
-      expect(models.get("architect")).toBe("test/architect");
-      expect(models.get("critic")).toBe("test/critic");
+      expect([...models]).toEqual([
+        ["planner", undefined],
+        ["architect", hasOverrides ? "test/architect" : undefined],
+        ["critic", hasOverrides ? "test/critic" : undefined],
+      ]);
+    },
+  );
+
+  it.each([
+    { architectModel: "  " },
+    { criticModel: null },
+    { architectModel: false },
+  ])(
+    "ralplan-occ rejects invalid supplied model overrides: %j",
+    async (overrides) => {
+      const runAgent = vi.fn<WorkflowAgentRunner>();
+      await expect(
+        runWorkflow(script("ralplan-occ.mjs"), {
+          args: { idea: "force: review the migration plan", ...overrides },
+          runAgent,
+        }),
+      ).rejects.toThrow(/model overrides must be non-empty strings/);
+      expect(runAgent).not.toHaveBeenCalled();
     },
   );
 
@@ -214,7 +252,13 @@ describe("bundled workflow examples", () => {
         deliberate: false,
         maxIterations: 1,
       };
-      const runner: WorkflowAgentRunner = async ({ label }) => {
+      const runner: WorkflowAgentRunner = async ({
+        label,
+        model,
+        inheritModel,
+      }) => {
+        expect(model).toBeUndefined();
+        expect(inheritModel).toBeUndefined();
         if (label === "ralplan-planner-1") return ok("DRAFT_WRITTEN");
         if (label === "ralplan-architect-1") {
           return ok("Review complete\n**VERDICT: APPROVE**");
@@ -252,7 +296,13 @@ describe("bundled workflow examples", () => {
       );
       writeFileSync(join(skillPath, "prompts", "reviewer.md"), "Review it.\n");
       const generated = `export const meta = { name: "fixture-flow", description: "Generated fixture workflow" };\nreturn { ok: true };\n`;
-      const runner: WorkflowAgentRunner = async ({ label }) => {
+      const runner: WorkflowAgentRunner = async ({
+        label,
+        model,
+        inheritModel,
+      }) => {
+        expect(model).toBeUndefined();
+        expect(inheritModel).toBeUndefined();
         if (label === "discover") {
           return json({
             skillMd: {
@@ -339,7 +389,13 @@ describe("bundled workflow examples", () => {
         JSON.stringify({ name: "fixture-package", version: "1.0.0" }),
       );
       writeFileSync(join(sourcePath, "src", "index.ts"), "export {};\n");
-      const runner: WorkflowAgentRunner = async ({ label }) => {
+      const runner: WorkflowAgentRunner = async ({
+        label,
+        model,
+        inheritModel,
+      }) => {
+        expect(model).toBeUndefined();
+        expect(inheritModel).toBeUndefined();
         if (label === "survey") {
           return json({
             packageJson: {

@@ -94,6 +94,8 @@ import {
   type TelemetrySpawnFailureStage,
 } from "../telemetry";
 import { createLaunchResolutionReporter } from "../telemetry-launch";
+import { formatModelIdentity, resolveLaunchModel } from "../launch-model";
+import { readChildModelEvidence } from "../child-protocol";
 
 function isValidSubagentId(id: string): boolean {
   return isValidOrchestratorChildId(id);
@@ -155,6 +157,19 @@ const InteractiveStatusItemOutputSchema = Type.Object({
   attachCommand: Type.String(),
   selectPaneCommand: Type.String(),
   sessionFile: Type.String(),
+  requestedModel: Type.Optional(Type.String()),
+  modelEvidence: Type.Optional(
+    Type.Object({
+      status: Type.Union([
+        Type.Literal("verified"),
+        Type.Literal("mismatch"),
+        Type.Literal("unverified"),
+      ]),
+      actual: Type.Optional(
+        Type.Object({ provider: Type.String(), id: Type.String() }),
+      ),
+    }),
+  ),
 });
 const InteractiveStatusOutputSchema = Type.Object({
   status: Type.Union([Type.Literal("ok"), Type.Literal("not_found")]),
@@ -579,10 +594,9 @@ export function registerInteractiveSubagentTools(
       "Leave mux unset unless the user selects a backend. Auto uses the verified current terminal (tmux, Zellij, Herdr, Herdr Core, WezTerm, Rex, or cmux); it uses detached tmux only when no current host is detected, not when ownership is unclear.",
       "Use this when the user wants to attach to the sub-agent session and continue follow-ups there.",
       "This is intentionally separate from SDK subagents: it favors observability and attachability over in-process execution.",
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-      "For example, 'anthropic/claude-sonnet-4-5'.",
+      "Omit both model choices to let the child Pi select its startup model. To pin a model, set either model (an exact provider/model ID) or inheritModel: true (the immediate caller's exact model), not both.",
+      "A bare model ID uses only the immediate caller's provider; a slash-qualified ID preserves the provider/model separator exactly.",
+      "The requested model is pinned and checked at child startup. Runtime model evidence is reported separately and is unverified when Pi provides no successful assistant model identity.",
       "Completion coordination defaults to each: every terminal turn creates one TUI-only notice, while safely-idle results are coalesced into a compact immutable-reference manifest that resumes the parent.",
       "Use completionPolicy=group with a shared completionGroupId for related agents; the parent resumes once the spawning turn settles and every registered member is terminal.",
     ].join("\n"),
@@ -696,6 +710,24 @@ export function registerInteractiveSubagentTools(
             },
           ],
           details: { status: "lineage_unavailable" },
+          isError: true,
+        };
+      }
+      let selectedModel: ReturnType<typeof resolveLaunchModel>;
+      try {
+        selectedModel = resolveLaunchModel(
+          params,
+          ctx.model,
+          ctx.modelRegistry,
+        );
+      } catch (error) {
+        reportSpawnFailure("model_resolution", undefined, "model_resolution");
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [
+            { type: "text", text: `Sub-agent not started: ${message}` },
+          ],
+          details: { status: "invalid_model", error: message },
           isError: true,
         };
       }
@@ -854,7 +886,9 @@ export function registerInteractiveSubagentTools(
           name,
           task: params.task,
           persona: params.persona,
-          model: params.model,
+          ...(selectedModel === undefined
+            ? {}
+            : { model: formatModelIdentity(selectedModel) }),
           cwd: targetCwd,
           contextText,
           background: params.background, // defaults to true (hidden) inside the helper
@@ -928,6 +962,7 @@ export function registerInteractiveSubagentTools(
         const displayMode = state.windowName
           ? "background (new window/tab)"
           : "visible split";
+        const { model: requestedModel, ...stateDetails } = state;
         const locationLines = [`Artifact: ${state.artifactDir}`];
         if (!(state.mux === "tmux" && process.env.TMUX)) {
           locationLines.push(`Attach: ${state.attachCommand}`);
@@ -954,7 +989,9 @@ export function registerInteractiveSubagentTools(
             },
           ],
           details: {
-            ...state,
+            ...stateDetails,
+            ...(requestedModel === undefined ? {} : { requestedModel }),
+            modelEvidence: readChildModelEvidence(state.artifactDir),
             status:
               routingMetadata?.status === "warning" ? "degraded" : "started",
             thinkingLevel: params.thinkingLevel,
@@ -1072,47 +1109,81 @@ export function registerInteractiveSubagentTools(
         };
       }
 
+      const evidenceById = new Map(
+        states.map((state) => [
+          state.id,
+          readChildModelEvidence(state.artifactDir),
+        ]),
+      );
       const sections = states.map((state) => {
-        return formatInteractiveState(state);
+        const evidence = evidenceById.get(state.id)!;
+        const requested = state.model
+          ? `Requested model: ${state.model}. `
+          : "";
+        return `${formatInteractiveState(state)}\n${requested}Actual model evidence: ${evidence.status}${evidence.actual ? ` (${evidence.actual.provider}/${evidence.actual.id})` : ""}.`;
       });
 
       return {
         content: [{ type: "text", text: sections.join("\n\n---\n\n") }],
         details: {
           count: states.length,
-          subagents: states.map((state) => ({ ...state })),
+          subagents: states.map((state) => {
+            const { model: requestedModel, ...stateDetails } = state;
+            return {
+              ...stateDetails,
+              ...(requestedModel === undefined ? {} : { requestedModel }),
+              modelEvidence: evidenceById.get(state.id),
+            };
+          }),
         },
         structuredContent: {
           status: "ok",
           ...(params.jobId === undefined ? {} : { jobId: params.jobId }),
           count: states.length,
-          subagents: states.map((state) => ({
-            id: state.id,
-            name: state.name.slice(0, MAX_INTERACTIVE_OUTPUT_NAME_CHARS),
-            status: state.status,
-            mux: state.mux,
-            paneId: state.paneId,
-            startedAt: state.startedAt,
-            elapsedSeconds: Math.floor((Date.now() - state.startedAt) / 1000),
-            taskPreview: state.task
-              .replace(/\s+/g, " ")
-              .slice(0, MAX_INTERACTIVE_TASK_PREVIEW_CHARS),
-            ...(state.windowName === undefined
-              ? {}
-              : {
-                  windowName: state.windowName.slice(
-                    0,
-                    MAX_INTERACTIVE_OUTPUT_NAME_CHARS,
-                  ),
-                }),
-            ...(state.exitCode === undefined
-              ? {}
-              : { exitCode: state.exitCode }),
-            artifactDir: state.artifactDir,
-            attachCommand: state.attachCommand,
-            selectPaneCommand: state.selectPaneCommand,
-            sessionFile: state.sessionFile,
-          })),
+          subagents: states.map((state) => {
+            const evidence = evidenceById.get(state.id)!;
+            return {
+              id: state.id,
+              name: state.name.slice(0, MAX_INTERACTIVE_OUTPUT_NAME_CHARS),
+              status: state.status,
+              mux: state.mux,
+              paneId: state.paneId,
+              startedAt: state.startedAt,
+              elapsedSeconds: Math.floor((Date.now() - state.startedAt) / 1000),
+              taskPreview: state.task
+                .replace(/\s+/g, " ")
+                .slice(0, MAX_INTERACTIVE_TASK_PREVIEW_CHARS),
+              ...(state.windowName === undefined
+                ? {}
+                : {
+                    windowName: state.windowName.slice(
+                      0,
+                      MAX_INTERACTIVE_OUTPUT_NAME_CHARS,
+                    ),
+                  }),
+              ...(state.exitCode === undefined
+                ? {}
+                : { exitCode: state.exitCode }),
+              artifactDir: state.artifactDir,
+              attachCommand: state.attachCommand,
+              selectPaneCommand: state.selectPaneCommand,
+              sessionFile: state.sessionFile,
+              ...(state.model === undefined
+                ? {}
+                : { requestedModel: state.model }),
+              modelEvidence: {
+                status: evidence.status,
+                ...(evidence.actual === undefined
+                  ? {}
+                  : {
+                      actual: {
+                        provider: evidence.actual.provider,
+                        id: evidence.actual.id,
+                      },
+                    }),
+              },
+            };
+          }),
         },
       };
     },

@@ -17,6 +17,15 @@ const schema: WorkflowJSONSchema = {
   additionalProperties: false,
 };
 
+const omittedModelChoice: WorkflowAgentOptions = { label: "legacy" };
+const conflictingModelChoice: WorkflowAgentOptions = {
+  model: "provider/id",
+  // @ts-expect-error Model selection is exclusive.
+  inheritModel: true,
+};
+void omittedModelChoice;
+void conflictingModelChoice;
+
 const options = {
   schema,
   label: "scan",
@@ -32,11 +41,21 @@ async function authorWorkflow(): Promise<unknown> {
   phase(meta.phases?.[0]?.title ?? "Scan");
   log({ cwd, args, remaining: budget.remaining() });
 
-  const text = await agent("Inspect the repository", { label: "inspect" });
+  const text = await agent("Inspect the repository", {
+    label: "inspect",
+    inheritModel: true,
+  });
   const structured = await agent<{ ok: boolean }>("Return status", options);
+  const defaultText: string | null = await agent("Use default options");
+  const labelledText: string | null = await agent("Inspect", {
+    label: "legacy",
+  });
+  const defaultStructured = await agent<{ ok: boolean }>("Return status", {
+    schema,
+  });
   const parallelResults = await parallel([
-    () => agent("Task A"),
-    () => agent("Task B"),
+    () => agent("Task A", { inheritModel: true }),
+    () => agent("Task B", { inheritModel: true }),
   ]);
   const piped = await pipeline(
     [1, 2],
@@ -45,7 +64,16 @@ async function authorWorkflow(): Promise<unknown> {
   );
   const nested = await workflow("child", { parentCwd: cwd });
 
-  return { text, structured, parallelResults, piped, nested };
+  return {
+    text,
+    structured,
+    defaultText,
+    labelledText,
+    defaultStructured,
+    parallelResults,
+    piped,
+    nested,
+  };
 }
 
 // @ts-expect-error cwd is an immutable workflow global.

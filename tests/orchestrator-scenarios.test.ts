@@ -105,6 +105,7 @@ function mockApi(orchestratorv2 = false) {
 function mockContext(root: string, branch: unknown[] = []) {
   return {
     cwd: root,
+    model: { provider: "test", id: "parent-model" },
     ui: {
       notify: vi.fn(),
       setStatus: vi.fn(),
@@ -238,6 +239,7 @@ async function spawnAgentsAB(environment: ScenarioEnvironment): Promise<void> {
     {
       name: "Agent A",
       task: "Own the API migration",
+      inheritModel: true,
       routingDescription: "Own API migration and compatibility",
       routingAliases: ["api", "migration"],
     },
@@ -248,6 +250,7 @@ async function spawnAgentsAB(environment: ScenarioEnvironment): Promise<void> {
     {
       name: "Agent B",
       task: "Own release verification",
+      inheritModel: true,
       routingDescription: "Own release verification and packaging",
       routingAliases: ["release", "packaging"],
     },
@@ -423,6 +426,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       {
         name: "Capacity-blocked child",
         task: "Own work after routing capacity is exhausted",
+        inheritModel: true,
         routingDescription: "Own post-capacity work",
         routingAliases: ["capacity-blocked"],
       },
@@ -566,6 +570,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
         {
           name: "api-specialist",
           task: "Own API migration",
+          inheritModel: true,
           routingDescription: "Own API migration",
         },
         toolCtx,
@@ -683,6 +688,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       {
         name: "api-specialist",
         task: "Own API migration",
+        inheritModel: true,
         routingDescription: "Own API migration",
       },
       ctx,
@@ -718,6 +724,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       {
         name: "release-specialist",
         task: "Explicitly start a new release specialist",
+        inheritModel: true,
         routingDescription: "Own release verification",
       },
       toolCtx,
@@ -768,6 +775,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       {
         name: "audit-tmux-agent-scope",
         task: "Inventory current tmux and Zellij agent scope read-only",
+        inheritModel: true,
         routingDescription:
           "Read-only audit and status inventory for current agent and multiplexer scope",
         routingAliases: ["tmux", "zellij", "session scope"],
@@ -820,6 +828,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       {
         name: "Agent A",
         task: "Inspect the API migration",
+        inheritModel: true,
         routingDescription: "Own API migration and compatibility",
         routingAliases: ["api"],
         completionPolicy: "each",
@@ -900,6 +909,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       {
         name: "Agent C",
         task: "Investigate the approved downstream compatibility concern",
+        inheritModel: true,
         routingDescription: "Own the separate downstream compatibility review",
         routingAliases: ["compatibility", "downstream"],
       },
@@ -1015,13 +1025,18 @@ describe("Orchestratorv2 thin-router scenarios", () => {
     const environment = setupScenario();
     const spawn = registeredTool(environment.api, "subagent_interactive");
     const compiled = Schema.Compile(spawn.parameters);
-    const legacyParams = { task: "Independent legacy task" };
+    const legacyParams = {
+      task: "Independent legacy task",
+      inheritModel: true,
+    };
     const parentParams = {
       task: "Parent branch task",
+      inheritModel: true,
       includeContext: true as const,
     };
     const explicitParams = {
       task: "Explicit context task",
+      inheritModel: true,
       includeContext: false as const,
       context: "EXPLICIT-HANDOFF-CONTEXT",
     };
@@ -1089,7 +1104,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
 
     const result = await executeTool(
       spawn,
-      { task: "Unroutable specialist task" },
+      { task: "Unroutable specialist task", inheritModel: true },
       environment.ctx,
     );
 
@@ -1107,6 +1122,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       registeredTool(legacy.api, "subagent_interactive"),
       {
         task: "Legacy task",
+        inheritModel: true,
         routingDescription: "Must not enter the V2 overlay",
       },
       legacy.ctx,
@@ -1117,6 +1133,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       registeredTool(nested.api, "subagent_interactive"),
       {
         task: "Nested task",
+        inheritModel: true,
         routingDescription: "Must remain owned by the immediate child",
       },
       nested.ctx,
@@ -1137,6 +1154,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
       spawn,
       {
         task: "Bounded handoff",
+        inheritModel: true,
         includeContext: false,
         context: "💥".repeat(20_000),
       },

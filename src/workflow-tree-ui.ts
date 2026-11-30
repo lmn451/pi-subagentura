@@ -295,13 +295,16 @@ function formatWorkflowDetails(job: WorkflowJobState): WorkflowRow[] {
     const marker = agentStatusMarker(record.status);
     const label = `${record.label ?? "agent"} #${record.agentId}`;
     const model = record.model ? ` @${record.model}` : "";
+    const requested = record.requestedModel
+      ? ` (requested @${record.requestedModel})`
+      : "";
     const phase = record.phase ? ` (${record.phase})` : "";
     const recordUsage = presentWorkflowUsage(record.usage);
     rows.push({
       job,
       depth: 1,
       selectable: false,
-      text: `${marker} ${record.status} ${label}${model}${phase}${
+      text: `${marker} ${record.status} ${label}${model}${requested}${phase}${
         recordUsage
           ? ` — ${formatWorkflowUsage(recordUsage, { ascii: true })}`
           : ""

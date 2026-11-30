@@ -25,12 +25,15 @@ export function renderProgress(p: WorkflowProgress): string {
     case "log":
       return `${head}\n  ${p.message}`;
     case "agent_start": {
-      const tag = p.model ? ` @${p.model}` : "";
+      const tag = p.requestedModel ? ` (requested @${p.requestedModel})` : "";
       return `${head}\n  → started${p.label ? ` ${p.label}` : ""}${tag}`;
     }
     case "agent_done": {
-      const tag = p.model ? ` @${p.model}` : "";
-      return `${head}\n  → done${p.label ? ` ${p.label}` : ""}${tag}`;
+      const actual = p.model ? ` @${p.model}` : "";
+      const requested = p.requestedModel
+        ? ` (requested @${p.requestedModel})`
+        : "";
+      return `${head}\n  → done${p.label ? ` ${p.label}` : ""}${actual}${requested}`;
     }
     default:
       return assertNever(p);

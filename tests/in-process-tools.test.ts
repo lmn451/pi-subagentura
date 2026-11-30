@@ -122,7 +122,7 @@ function mockCtx(overrides: Record<string, any> = {}) {
       buildSessionProjection: vi.fn().mockReturnValue({ messages: [] }),
       getSessionId: vi.fn().mockReturnValue("test-session"),
     },
-    model: undefined,
+    model: { provider: "test", id: "model" },
     modelRegistry: {
       getAvailable: vi.fn().mockReturnValue([]),
       getAll: vi.fn().mockReturnValue([]),
@@ -312,7 +312,7 @@ describe("peer session scope isolation", () => {
     const spawnA = getToolDef(a.api, "subagent_isolated");
     const result = await spawnA.execute(
       "spawn-a",
-      { task: "owned by A" },
+      { task: "owned by A", inheritModel: true },
       undefined,
       undefined,
       mockCtx({
@@ -364,7 +364,7 @@ describe("peer session scope isolation", () => {
 
     const spawn = await getToolDef(api, "subagent_isolated").execute(
       "ownerless-spawn",
-      { task: "must not spawn" },
+      { task: "must not spawn", inheritModel: true },
       undefined,
       undefined,
       mockCtx(),
@@ -485,21 +485,26 @@ describe("peer session scope isolation", () => {
 });
 
 describe("model selection guidance", () => {
-  const rules = [
-    "By default, prefer the current/parent provider and model.",
-    "Honor any provider or model explicitly requested by the user.",
-    "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-  ];
-
   it.each(["subagent_with_context", "subagent_isolated"])(
-    "%s describes provider-aware model selection",
+    "%s describes defaults and validates supplied model choices",
     (name) => {
       const tool = getToolDef(setupExtension(), name);
-      const modelDescription = tool.parameters.properties.model.description;
-
-      for (const rule of rules) {
-        expect(tool.description).toContain(rule);
-        expect(modelDescription).toContain(rule);
+      const { model, inheritModel } = tool.parameters.properties;
+      expect(tool.description).toContain("you may omit both options");
+      expect(tool.description).toContain("only the calling provider");
+      expect(model.description).toContain("explicit model choice");
+      expect(inheritModel.description).toContain("pins the calling session");
+      for (const [choice, valid] of [
+        [{}, true],
+        [{ inheritModel: true }, true],
+        [{ inheritModel: false }, false],
+        [{ model: "provider/id" }, true],
+        [{ model: "provider/id", inheritModel: true }, false],
+        [{ model: "" }, false],
+      ] as const) {
+        expect(Value.Check(tool.parameters, { task: "test", ...choice })).toBe(
+          valid,
+        );
       }
     },
   );
@@ -577,7 +582,7 @@ describe("subagent_with_context tool", () => {
     const ctx = mockCtx();
     const result = await toolDef.execute(
       "call-1",
-      { task: "do something", async: false },
+      { task: "do something", inheritModel: true, async: false },
       undefined,
       undefined,
       ctx,
@@ -601,7 +606,7 @@ describe("subagent_with_context tool", () => {
     const scopedTool = getToolDef(scoped.api, "subagent_with_context");
     const result = await scopedTool.execute(
       "no-history-rejection",
-      { task: "do something", async: false },
+      { task: "do something", inheritModel: true, async: false },
       undefined,
       undefined,
       mockCtx(),
@@ -659,7 +664,7 @@ describe("subagent_with_context tool", () => {
 
     const result = await toolDef.execute(
       "omitted-context",
-      { task: "do something", async: false },
+      { task: "do something", inheritModel: true, async: false },
       undefined,
       undefined,
       ctx,
@@ -696,7 +701,7 @@ describe("subagent_with_context tool", () => {
 
     await toolDef.execute(
       "replacement-context",
-      { task: "do something", async: false },
+      { task: "do something", inheritModel: true, async: false },
       undefined,
       undefined,
       ctx,
@@ -755,7 +760,7 @@ describe("subagent_isolated tool", () => {
     // async now defaults to true, so pass async: false to exercise the sync path.
     const result = await toolDef.execute(
       "call-1",
-      { task: "analyze code", async: false },
+      { task: "analyze code", inheritModel: true, async: false },
       undefined,
       undefined,
       ctx,
@@ -786,7 +791,7 @@ describe("subagent_isolated tool", () => {
 
     await getToolDef(scoped.api, "subagent_isolated").execute(
       "start-declined",
-      { task: "run the prepared task", async: false },
+      { task: "run the prepared task", inheritModel: true, async: false },
       undefined,
       undefined,
       mockCtx(),
@@ -820,6 +825,7 @@ describe("subagent_isolated tool", () => {
       "sync-group",
       {
         task: "analyze code",
+        inheritModel: true,
         async: false,
         completionPolicy: "group",
         completionGroupId: "sync-group",
@@ -839,7 +845,7 @@ describe("subagent_isolated tool", () => {
     const ctx = mockCtx();
     const result = await scopedTool.execute(
       "call-async-default",
-      { task: "analyze code" },
+      { task: "analyze code", inheritModel: true },
       undefined,
       undefined,
       ctx,
@@ -869,7 +875,7 @@ describe("subagent_isolated tool", () => {
 
     const result = await scopedTool.execute(
       "call-at-capacity",
-      { task: "analyze code" },
+      { task: "analyze code", inheritModel: true },
       undefined,
       undefined,
       mockCtx(),
@@ -890,7 +896,7 @@ describe("subagent_isolated tool", () => {
       () =>
         scopedTool.execute(
           "call-too-deep",
-          { task: "spawn yet another reviewer" },
+          { task: "spawn yet another reviewer", inheritModel: true },
           undefined,
           undefined,
           ctx,
@@ -913,7 +919,7 @@ describe("subagent_isolated tool", () => {
       () =>
         scopedTool.execute(
           "call-too-deep-telemetry",
-          { task: "spawn yet another reviewer" },
+          { task: "spawn yet another reviewer", inheritModel: true },
           undefined,
           undefined,
           mockCtx(),
@@ -951,7 +957,7 @@ describe("subagent_isolated tool", () => {
       const scopedTool = getToolDef(scoped.api, "subagent_isolated");
       const result = await scopedTool.execute(
         "call-preparation-failure",
-        { task: "analyze code", async: false },
+        { task: "analyze code", inheritModel: true, async: false },
         undefined,
         undefined,
         mockCtx(),
@@ -987,7 +993,7 @@ describe("subagent_isolated tool", () => {
     const scopedTool = getToolDef(scoped.api, "subagent_isolated");
     const result = await scopedTool.execute(
       "capacity-failure",
-      { task: "analyze code" },
+      { task: "analyze code", inheritModel: true },
       undefined,
       undefined,
       mockCtx(),
@@ -1084,7 +1090,7 @@ describe("synchronous in-process result reads", () => {
 
       const result = await scopedTool.execute(
         "sync-consumed",
-        { task: "analyze code", async: false },
+        { task: "analyze code", inheritModel: true, async: false },
         undefined,
         undefined,
         makeCtx(),
@@ -1132,7 +1138,7 @@ describe("synchronous in-process result reads", () => {
 
       const toolResult = await scopedTool.execute(
         "sync-not-consumed",
-        { task: "analyze code", async: false },
+        { task: "analyze code", inheritModel: true, async: false },
         undefined,
         undefined,
         makeCtx(),
@@ -1171,7 +1177,7 @@ describe("synchronous in-process result reads", () => {
 
       const result = await scopedTool.execute(
         "sync-literal-output",
-        { task: "analyze code", async: false },
+        { task: "analyze code", inheritModel: true, async: false },
         undefined,
         undefined,
         makeCtx(),
@@ -2871,7 +2877,7 @@ describe("subagent_with_context async path", () => {
     const ctx = mockCtx();
     const result = await toolDef.execute(
       "call-1",
-      { task: "do async", async: true },
+      { task: "do async", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,
@@ -2928,7 +2934,7 @@ describe("subagent_with_context async path", () => {
 
     const result = await toolDef.execute(
       "call-1",
-      { task: "summarize", async: true },
+      { task: "summarize", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,
@@ -2947,6 +2953,7 @@ describe("subagent_with_context async path", () => {
     expect(mockStartSubagentJob).toHaveBeenCalledWith(
       expect.objectContaining({
         task: "summarize",
+        selectedModel: ctx.model,
         contextText: "User: Hello\nAssistant: Hi there",
       }),
     );
@@ -2962,7 +2969,7 @@ describe("subagent_with_context async path", () => {
     clearSessionScopes();
     const result = await unscopedTool.execute(
       "call-1",
-      { task: "test", async: true },
+      { task: "test", inheritModel: true, async: true },
       undefined,
       undefined,
       mockCtx(),
@@ -2972,14 +2979,9 @@ describe("subagent_with_context async path", () => {
     expect(mockStartSubagentJob).not.toHaveBeenCalled();
   });
 
-  it("includes modelWarning in async response when present", async () => {
+  it("rejects unknown explicit async models without starting a job", async () => {
     mockConvertToLlm.mockReturnValue([{ role: "user", content: "Hi" }]);
     mockSerializeConversation.mockReturnValue("Hi");
-
-    mockStartSubagentJob.mockResolvedValue({
-      ...defaultStartSubagentJobResult,
-      modelWarning: "Model not found, using default",
-    });
 
     const ctx = mockCtx({
       sessionManager: {
@@ -2997,13 +2999,14 @@ describe("subagent_with_context async path", () => {
 
     const result = await toolDef.execute(
       "call-1",
-      { task: "test", async: true },
+      { task: "test", async: true, model: "unknown/model" },
       undefined,
       undefined,
       ctx,
     );
 
-    expect(result.content[0].text).toContain("Model not found");
+    expect(result.content[0].text).toContain("Unknown exact model");
+    expect(mockStartSubagentJob).not.toHaveBeenCalled();
   });
 
   it("publishes a coordinated completion when an async job succeeds", async () => {
@@ -3039,7 +3042,7 @@ describe("subagent_with_context async path", () => {
 
     await toolDef.execute(
       "call-1",
-      { task: "test", async: true },
+      { task: "test", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,
@@ -3077,6 +3080,7 @@ describe("subagent_with_context async path", () => {
       "rollback-call",
       {
         task: "test",
+        inheritModel: true,
         async: true,
         completionPolicy: "group",
         completionGroupId: "rollback-group",
@@ -3120,7 +3124,7 @@ describe("subagent_with_context async path", () => {
 
     await toolDef.execute(
       "call-1",
-      { task: "test", async: true },
+      { task: "test", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,
@@ -3181,7 +3185,7 @@ describe("subagent_with_context async path", () => {
 
     await toolDef.execute(
       "call-1",
-      { task: "test", async: true },
+      { task: "test", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,
@@ -3238,7 +3242,7 @@ describe("async rejection settlement", () => {
     const startTool = getToolDef(api, "subagent_with_context");
     await startTool.execute(
       "call-1",
-      { task: "test", async: true },
+      { task: "test", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,
@@ -3330,7 +3334,7 @@ describe("async rejection settlement", () => {
     const ctx = mockCtx();
     await getToolDef(api, "subagent_isolated").execute(
       "call-1",
-      { task: "test", async: true },
+      { task: "test", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,
@@ -3400,7 +3404,7 @@ describe("async rejection settlement", () => {
     const ctx = mockCtx();
     await getToolDef(api, "subagent_isolated").execute(
       "call-1",
-      { task: "test", async: true },
+      { task: "test", inheritModel: true, async: true },
       undefined,
       undefined,
       ctx,

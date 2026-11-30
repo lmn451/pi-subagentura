@@ -477,6 +477,7 @@ describe("spawn-time state persistence", () => {
     const state = launchInteractiveSubagent({
       name: "Demo",
       task: "t",
+      model: "fixture/child-model",
       cwd,
       parentSessionId: "pi",
       sessionScope: scope,
@@ -532,6 +533,7 @@ describe("spawn-time state persistence", () => {
     const state = launchInteractiveSubagent({
       name: "Demo",
       task: "never sent to telemetry",
+      model: "fixture/child-model",
       cwd,
       parentSessionId: SESSION,
       sessionScope: scope,
@@ -593,6 +595,7 @@ describe("spawn-time state persistence", () => {
     const state = mod.launchInteractiveSubagent({
       name: "Deferred",
       task: "never sent to telemetry",
+      model: "fixture/child-model",
       cwd,
       parentSessionId: SESSION,
       sessionScope: scope,
@@ -659,6 +662,7 @@ describe("spawn-time state persistence", () => {
       mod.launchInteractiveSubagent({
         name: "Lineage failure",
         task: "not sent to telemetry",
+        model: "fixture/child-model",
         cwd,
         parentSessionId: SESSION,
         sessionScope: scope,
@@ -717,6 +721,7 @@ describe("spawn-time state persistence", () => {
       mod.launchInteractiveSubagent({
         name: "Mux failure",
         task: "not sent to telemetry",
+        model: "fixture/child-model",
         cwd,
         parentSessionId: SESSION,
         sessionScope: scope,
@@ -739,6 +744,7 @@ describe("spawn-time state persistence", () => {
     launchInteractiveSubagent({
       name: "Demo",
       task: "t",
+      model: "fixture/child-model",
       cwd,
       sessionScope: scope,
     });
@@ -752,6 +758,7 @@ describe("spawn-time state persistence", () => {
     launchInteractiveSubagent({
       name: "Demo",
       task: "t",
+      model: "fixture/child-model",
       cwd,
       sessionScope: scope,
     });
@@ -769,6 +776,7 @@ describe("spawn-time state persistence", () => {
     const state = launchInteractiveSubagent({
       name: "Demo",
       task: "t",
+      model: "fixture/child-model",
       cwd,
       parentSessionId: "pi",
       sessionScope: scope,
@@ -814,6 +822,7 @@ describe("spawn-time state persistence", () => {
     const state = launchInteractiveSubagent({
       name: "Demo",
       task: "t",
+      model: "fixture/child-model",
       cwd,
       parentSessionId: "pi",
       sessionScope: scope,
@@ -863,6 +872,7 @@ describe("spawn-time state persistence", () => {
     const state = launchInteractiveSubagent({
       name: "Demo",
       task: "t",
+      model: "fixture/child-model",
       cwd,
       parentSessionId: "pi",
       sessionScope: scope,

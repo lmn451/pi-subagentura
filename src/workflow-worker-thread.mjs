@@ -4,6 +4,7 @@ import {
   isParentWorkerMessage,
   isWorkerParentMessage,
   isWorkflowAgentIsolation,
+  isWorkflowModelChoice,
 } from "./workflow-rpc.mjs";
 import {
   makeGuardedDate,
@@ -143,12 +144,21 @@ async function executeBody(meta, body, args, depth) {
       if (typeof prompt !== "string" || prompt.trim() === "") {
         throw new Error("agent(prompt): prompt must be a non-empty string.");
       }
+      if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
+        throw new Error("agent(prompt): options must be an object.");
+      }
       if (
         opts.isolation !== undefined &&
         !isWorkflowAgentIsolation(opts.isolation)
       ) {
         throw new Error(
           'agent(prompt): isolation must be "process" or "in-process".',
+        );
+      }
+      const { model, inheritModel, ...otherOpts } = opts;
+      if (!isWorkflowModelChoice(model, inheritModel)) {
+        throw new Error(
+          "agent(prompt): omit both model and inheritModel, or set a non-empty model or inheritModel: true, not both.",
         );
       }
       if (workerConfig.budgetTotal != null && budgetRemaining() <= 0) {
@@ -162,7 +172,13 @@ async function executeBody(meta, body, args, depth) {
         hasExplicitPhase && opts.phase != null
           ? String(opts.phase)
           : currentPhase;
-      const callOpts = { ...opts, phase: resolvedPhase };
+      const modelChoice =
+        model !== undefined
+          ? { model }
+          : inheritModel === true
+            ? { inheritModel }
+            : {};
+      const callOpts = { ...otherOpts, ...modelChoice, phase: resolvedPhase };
       return await rpc({
         method: "agent",
         payload: {

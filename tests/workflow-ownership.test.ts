@@ -211,7 +211,7 @@ describe("workflow parent session ownership", () => {
     context(3, 1);
     const job = startWorkflowJob(
       "late-owner",
-      `export const meta = { name: "late-owner", description: "d" };\nreturn await agent("x");`,
+      `export const meta = { name: "late-owner", description: "d" };\nreturn await agent("x", { inheritModel: true });`,
       {
         runAgent: async () => {
           await gate;

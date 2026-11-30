@@ -287,6 +287,7 @@ const generated = await agent(
     "5. Implement state machine per the design",
     "6. Implement gate / deliberate / interactive / boundary logic per the design",
     "7. Self-contained — no imports, no external file reads at runtime",
+    "8. Omit model and inheritModel to use runner defaults. To select a model explicitly, set either model: '<provider>/<id>' or inheritModel: true, not both.",
     "",
     "Return ONLY the script content as a single string in field 'script'. No markdown fences, no commentary.",
   ].join("\n"),

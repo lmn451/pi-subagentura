@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { readChildModelEvidence } from "../../src/child-protocol";
 import { gateForMarker } from "./fixtures/mock-provider";
 import {
   createHarness,
@@ -340,17 +341,16 @@ describe("real Pi terminal E2E", () => {
     timeout,
   );
 
-  it(
-    "runs a process-isolated workflow in a retained tmux pane",
-    async () => {
-      await runGatedScenario("process-workflow");
+  it.each(["process-workflow", "process-workflow-default"])(
+    "runs %s in a retained tmux pane",
+    async (name) => {
+      await runGatedScenario(name);
+      const { marker, child } = getScenario(name);
       const pane = childPane();
       expect(pane).toBeDefined();
       await harness.waitFor(
         () =>
-          harness
-            .paneScreen(pane?.id)
-            .includes("Child result for [E2E:CHILD_WORKFLOW_PROCESS]."),
+          harness.paneScreen(pane?.id).includes(`Child result for ${child}.`),
         "process workflow child pane result",
       );
       expect(
@@ -361,10 +361,16 @@ describe("real Pi terminal E2E", () => {
           .providerEvents()
           .some(
             (event) =>
-              event.marker === "[E2E:CHILD_WORKFLOW_PROCESS]" &&
-              event.afterStage === "complete",
+              event.marker === child && event.afterStage === "complete",
           ),
       ).toBe(true);
+      const providerEvents = harness.providerEvents();
+      expect(
+        providerEvents.find((event) => event.marker === marker)?.model,
+      ).toBe("mock");
+      expect(
+        providerEvents.find((event) => event.marker === child)?.model,
+      ).toBe("child-pin");
     },
     timeout,
   );
@@ -536,6 +542,106 @@ describe("real Pi terminal E2E", () => {
       expect(
         harness.panes().some((candidate) => candidate.id === pane?.id),
       ).toBe(true);
+      await harness.assertNoNetwork();
+    },
+    timeout,
+  );
+
+  it.each([
+    { scenarioName: "interactive-model-default", actual: "child-pin" },
+    {
+      scenarioName: "interactive-model-inherit",
+      actual: "mock",
+      requested: "mock",
+    },
+  ])(
+    "selects and reports the expected model for $scenarioName",
+    async ({ scenarioName, actual, requested }) => {
+      const scenario = getScenario(scenarioName);
+      await startScenario(scenario.name);
+      await waitForParentSettled(scenario.marker);
+      await harness.waitForProvider(
+        (events) => hasStage(events, scenario.child!, "complete"),
+        `${scenario.name} child completion`,
+      );
+      const events = harness.providerEvents();
+      expect(
+        events.find(({ marker }) => marker === scenario.marker)?.model,
+      ).toBe("mock");
+      expect(
+        events.find(({ marker }) => marker === scenario.child)?.model,
+      ).toBe(actual);
+      const completion = harness
+        .artifactEvents()
+        .find((event) => event.type === "completion");
+      expect(completion?.outcome).toBe("done");
+      assertCompletionSnapshot(completion!, "[E2E:INTERACTIVE_OUTPUT_1]");
+      const artDir = dirname(String(completion?.path));
+      await harness.waitFor(
+        () => readChildModelEvidence(artDir).actual?.id === actual,
+        `${scenarioName} assistant evidence`,
+      );
+      expect(readChildModelEvidence(artDir)).toEqual({
+        status: "verified",
+        actual: { provider: "subagentura-e2e", id: actual },
+        ...(requested
+          ? { requested: { provider: "subagentura-e2e", id: requested } }
+          : {}),
+      });
+      await harness.assertNoNetwork();
+    },
+    timeout,
+  );
+
+  it(
+    "launches an interactive child with a different exact model from its parent",
+    async () => {
+      const scenario = getScenario("interactive-model-pin");
+      await startScenario(scenario.name);
+      await harness.waitForProvider(
+        (events) => hasStage(events, scenario.child!, "gated"),
+        "model-pinned child provider gate",
+      );
+      const events = harness.providerEvents();
+      expect(
+        events.find((event) => event.marker === scenario.marker)?.model,
+      ).toBe("mock");
+      expect(
+        events.find((event) => event.marker === scenario.child)?.model,
+      ).toBe("child-pin");
+      harness.release(scenario.gate!);
+      await harness.waitForProvider(
+        (current) => hasStage(current, scenario.child!, "complete"),
+        "model-pinned child completion",
+      );
+      await harness.assertNoNetwork();
+    },
+    timeout,
+  );
+
+  it(
+    "makes zero child provider requests when startup selects another model",
+    async () => {
+      const scenario = getScenario("interactive-model-pin-mismatch");
+      await startScenario(scenario.name);
+      await harness.waitFor(
+        () =>
+          harness
+            .artifactEvents()
+            .some(
+              (event) =>
+                event.type === "completion" &&
+                event.outcome === "error" &&
+                String(event.message).includes("does not match requested"),
+            ),
+        "startup model mismatch completion",
+      );
+      await waitForParentSettled(scenario.marker);
+      expect(
+        harness
+          .providerEvents()
+          .some((event) => event.marker === scenario.child),
+      ).toBe(false);
       await harness.assertNoNetwork();
     },
     timeout,
