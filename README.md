@@ -148,6 +148,9 @@ See the [workflow guide](./docs/workflows.md) and
 ## Why use it?
 
 - Route work to attachable interactive specialists with `--orchestratorv2`
+- **Let Jev help choose the right agent.** The [optional classifier](#enable-the-optional-classifier-advisor)
+  can recommend an existing specialist. In split mode, it can also suggest
+  dividing a task. The parent agent decides where to send the work.
 - Resume interactive artifacts, routing state, pending deliveries, and receipts
   within the matching parent session; delivery is bounded and at-least-once,
   while in-process jobs and background workflows remain session-scoped
