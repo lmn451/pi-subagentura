@@ -26,9 +26,11 @@
 
 import {
   findSessionScope,
+  markPendingInteractiveLaunchCancelled,
   sessionOwner,
   resolveLiveSessionScope,
   sessionIdForOwner,
+  trackPendingInteractiveLaunch,
   type SessionOwnerToken,
   type SessionScope,
 } from "./session-scope";
@@ -1226,18 +1228,44 @@ export async function launchInteractiveSubagent(params: {
     cleanupFailedSpawn();
     throw err;
   }
+  let releasePendingLaunch: (() => void) | undefined;
   try {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
     // These app terminals do not source the parent's shell startup files.
     const bash =
       mux.name === "herdr-core" || mux.name === "cmux" ? "/bin/bash" : "bash";
-    submitMuxCommand(
-      mux,
-      paneId,
-      `exec ${bash} ${escape(paths.launchScriptFile)}`,
-      muxSession,
-      ...muxServerArgs(muxServer),
-    );
+    const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
+    if (mux.sendLaunchCommand) {
+      const pending = trackPendingInteractiveLaunch(id);
+      releasePendingLaunch = pending.release;
+      const assertCurrent = () => {
+        assertLaunchCurrent(mux.name);
+        // The local supervisor may cancel before registration. A different
+        // process can signal the same intent with the durable marker.
+        if (
+          pending.isCancelled() ||
+          existsSync(join(paths.artifactDir, ".cancelled"))
+        )
+          throw new Error("Interactive launch cancelled");
+      };
+      // Wait for the reply even if cancelled: the command might have reached
+      // the terminal. Never resubmit it, and clean up only the known pane.
+      await mux.sendLaunchCommand(
+        paneId,
+        launchCommand,
+        muxServer,
+        assertCurrent,
+      );
+      assertCurrent();
+    } else {
+      submitMuxCommand(
+        mux,
+        paneId,
+        launchCommand,
+        muxSession,
+        ...muxServerArgs(muxServer),
+      );
+    }
     attach = mux.buildAttachCommands({
       paneId,
       terminalId: muxTerminalId,
@@ -1249,6 +1277,8 @@ export async function launchInteractiveSubagent(params: {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     cleanupFailedSpawn();
     throw err;
+  } finally {
+    releasePendingLaunch?.();
   }
 
   const state: InteractiveSubagentState = {
@@ -1617,6 +1647,7 @@ function cancelInteractivePane(
   state: InteractiveSubagentState,
   context: ParentCancellationContext,
 ): void {
+  markPendingInteractiveLaunchCancelled(state.id);
   const marker = join(state.artifactDir, ".cancelled");
   const mux = getMuxForState(state);
   const { paneId, muxSession, muxServer } = state;

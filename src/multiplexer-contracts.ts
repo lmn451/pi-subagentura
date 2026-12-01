@@ -518,6 +518,13 @@ export interface Multiplexer {
     session?: string,
     server?: string,
   ): void;
+  /** Launch-only submission for backends with an asynchronous transport. */
+  sendLaunchCommand?(
+    paneId: string,
+    text: string,
+    server: string | undefined,
+    assertCurrent: () => void,
+  ): Promise<void>;
 }
 
 /**

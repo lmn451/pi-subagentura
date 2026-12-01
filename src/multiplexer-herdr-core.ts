@@ -53,7 +53,18 @@ export async function herdrCoreEnvAsync(
   server: unknown,
   env = process.env,
 ): Promise<NodeJS.ProcessEnv> {
-  if (!isMuxSocketPath(server) || !(await stat(server)).isSocket())
+  if (!isMuxSocketPath(server))
+    throw new Error("Herdr Core terminal socket is unavailable");
+  const info = await stat(server).catch((error: unknown) => {
+    if (
+      !(error instanceof Error) ||
+      !("code" in error) ||
+      error.code !== "ENOENT"
+    )
+      throw error;
+    return undefined;
+  });
+  if (!info?.isSocket())
     throw new Error("Herdr Core terminal socket is unavailable");
   return coreSocketEnvironment(server, env);
 }
@@ -73,26 +84,45 @@ function requireTerminal(id: string) {
     throw new Error("Invalid Herdr Core terminal ID");
   return id;
 }
-function options(server: unknown) {
+function commandOptions(env: NodeJS.ProcessEnv) {
   return {
     encoding: "utf8" as const,
     timeout: TIMEOUT_MS,
     maxBuffer: 64 * 1024,
-    env: herdrCoreEnv(server),
+    env,
   };
 }
 
-function runAsync(
+function options(server: unknown) {
+  return commandOptions(herdrCoreEnv(server));
+}
+
+async function runAsync(
   args: string[],
   server: unknown,
-  { maxBuffer, operation }: { maxBuffer?: number; operation?: string } = {},
+  {
+    maxBuffer,
+    operation,
+    assertLaunchCurrent,
+  }: {
+    maxBuffer?: number;
+    operation?: string;
+    assertLaunchCurrent?: () => void;
+  } = {},
 ): Promise<string> {
+  const opts = assertLaunchCurrent
+    ? commandOptions(await herdrCoreEnvAsync(server))
+    : options(server);
+  assertLaunchCurrent?.();
   return new Promise((resolve, reject) => {
-    const opts = options(server);
     const child = execFile(
       "hc",
       args,
-      { ...opts, maxBuffer: maxBuffer ?? opts.maxBuffer },
+      {
+        ...opts,
+        maxBuffer: maxBuffer ?? opts.maxBuffer,
+        ...(assertLaunchCurrent ? { killSignal: "SIGKILL" as const } : {}),
+      },
       (error, stdout, stderr) => {
         if (error) {
           reject(
@@ -234,6 +264,19 @@ export class HerdrCoreMultiplexer implements Multiplexer {
       "hc",
       ["send", "--json", requireTerminal(paneId), "--", text],
       options(server),
+    );
+  }
+
+  async sendLaunchCommand(
+    paneId: string,
+    text: string,
+    server: string | undefined,
+    assertLaunchCurrent: () => void,
+  ): Promise<void> {
+    await runAsync(
+      ["send", "--json", requireTerminal(paneId), "--", text],
+      server,
+      { operation: "send", assertLaunchCurrent },
     );
   }
 

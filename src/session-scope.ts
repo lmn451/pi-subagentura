@@ -80,6 +80,10 @@ export interface SessionToolToken {
 interface SessionScopeGlobalState {
   __piSubagenturaSessionScopes?: Map<number, SessionScope>;
   __piSubagenturaSessionScopeIdCounter?: number;
+  __piSubagenturaPendingInteractiveLaunches?: Map<
+    string,
+    { cancelled: boolean }
+  >;
 }
 
 function getGlobalState(): typeof globalThis & SessionScopeGlobalState {
@@ -89,6 +93,32 @@ function getGlobalState(): typeof globalThis & SessionScopeGlobalState {
 function getSessionScopeRegistry(): Map<number, SessionScope> {
   const state = getGlobalState();
   return (state[SESSION_SCOPE_REGISTRY_KEY] ??= new Map());
+}
+
+/** A persisted pane still belongs to its launcher until submission settles. */
+export function trackPendingInteractiveLaunch(id: string) {
+  const pending =
+    (getGlobalState().__piSubagenturaPendingInteractiveLaunches ??= new Map());
+  const launch = { cancelled: false };
+  pending.set(id, launch);
+  return {
+    isCancelled: () => launch.cancelled,
+    release: () => {
+      pending.delete(id);
+    },
+  };
+}
+
+export function markPendingInteractiveLaunchCancelled(id: string): void {
+  const launch =
+    getGlobalState().__piSubagenturaPendingInteractiveLaunches?.get(id);
+  if (launch) launch.cancelled = true;
+}
+
+export function isPendingInteractiveLaunch(id: string): boolean {
+  return (
+    getGlobalState().__piSubagenturaPendingInteractiveLaunches?.has(id) ?? false
+  );
 }
 
 export function getSessionScopes(): SessionScope[] {
