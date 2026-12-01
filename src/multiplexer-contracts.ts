@@ -379,6 +379,8 @@ export interface Multiplexer {
     windowName?: string;
     /** Unique id (8 hex) for naming the new session when parent is not in a mux. */
     id?: string;
+    /** Recheck launch admission immediately before a deferred allocation. */
+    assertCurrent?: () => void;
   }): PaneRef | Promise<PaneRef>;
 
   /**
@@ -524,7 +526,10 @@ export interface Multiplexer {
     text: string,
     server: string | undefined,
     assertCurrent: () => void,
+    session?: string,
   ): Promise<void>;
+  /** Best-effort cleanup of a verified allocation before launch registration. */
+  closeLaunchPane?(ref: PaneRef): Promise<void>;
 }
 
 /**

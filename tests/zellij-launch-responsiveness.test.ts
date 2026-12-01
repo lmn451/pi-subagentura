@@ -1,0 +1,405 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { clearSessionScopes } from "../src/session-scope";
+import { registerInteractiveSubagentTools } from "../src/tools/interactive";
+import { createTestSessionScope } from "./session-scope-fixture";
+
+// This executable runs outside the parent. Every command independently waits
+// for a parent timer tick, then records whether it happened before CLI exit.
+const cli = `#!/bin/sh
+set -eu
+if [ "$1" = attach ]; then
+  phase=attach
+  session=$3
+elif [ "$1" = delete-session ]; then
+  phase=$1
+  session=$2
+else
+  [ "$1" = --session ] && [ "$3" = action ] || exit 2
+  session=$2
+  phase=$4
+  if [ "$phase" = list-panes ]; then
+    if [ -e "$FIXTURE/created" ]; then phase=after; else phase=before; fi
+  fi
+fi
+touch "$FIXTURE/$phase.ready"
+observed=no
+for attempt in $(/usr/bin/seq 1 60); do
+  if [ -e "$FIXTURE/$phase.tick" ]; then observed=yes; break; fi
+  /bin/sleep 0.01
+done
+printf '%s %s %s\\n' "$phase" "$observed" "$session" >> "$FIXTURE/commands"
+case "$phase" in
+  before)
+    if [ -e "$FIXTURE/starting" ]; then rm "$FIXTURE/starting"; echo "no active session" >&2; exit 1; fi
+    if [ -e "$FIXTURE/empty-before" ]; then rm "$FIXTURE/empty-before"; echo '[]'; exit 0; fi
+    if [ -e "$FIXTURE/fail-before" ]; then echo malformed; else printf '[{"id":0,"is_plugin":false,"tab_id":0}]\\n'; fi;;
+  current-tab-info) printf '{"position":1}\\n';;
+  new-tab)
+    printf '%s' "$6" > "$FIXTURE/window-name"; touch "$FIXTURE/created"
+    if [ ! -e "$FIXTURE/no-tab-id" ]; then printf '17\\n'; fi;;
+  new-pane) printf '%s' "$8" > "$FIXTURE/title"; touch "$FIXTURE/created"; printf 'terminal_73\\n';;
+  after)
+    if [ -e "$FIXTURE/fail-after" ]; then rm "$FIXTURE/fail-after"; echo malformed; exit 0; fi
+    title=unrelated
+    if [ -e "$FIXTURE/title" ]; then title=$(cat "$FIXTURE/title"); fi
+    tab_name=launch-heartbeat
+    if [ -e "$FIXTURE/window-name" ]; then tab_name=$(cat "$FIXTURE/window-name"); fi
+    printf '[{"id":0,"is_plugin":false,"tab_id":0},{"id":8,"is_plugin":false,"tab_name":"%s","tab_id":16,"title":"unrelated"},{"id":9,"is_plugin":true,"tab_id":17,"title":"%s"},{"id":9,"is_plugin":false,"tab_name":"%s","tab_id":17,"title":"%s"}]\\n' "unrelated-new-tab" "$title" "$tab_name" "$title";;
+  write-chars) [ "$5" = --pane-id ] && [ "$6" = 9 ] && [ "$7" = -- ] && case "$8" in "exec bash "*) true;; *) exit 2;; esac;;
+  write)
+    [ "$5" = --pane-id ] && [ "$6" = 9 ] && [ "$7" = -- ] && [ "$8" = 13 ] || exit 2
+    if [ -e "$FIXTURE/stall-write" ]; then exec /bin/sleep 30; fi;;
+  close-pane) [ "$5" = --pane-id ] && [ "$6" = 9 ];;
+  close-tab) [ "$5" = --tab-id ] && [ "$6" = 17 ];;
+esac
+`;
+
+let cwd: string;
+
+beforeEach(() => {
+  clearSessionScopes();
+  cwd = mkdtempSync(join(tmpdir(), "zellij-launch-heartbeat-"));
+  vi.stubEnv("PATH", `${cwd}:/usr/bin:/bin`);
+  vi.stubEnv("FIXTURE", cwd);
+  vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", cwd);
+  for (const key of [
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID",
+    "TMUX",
+    "TMUX_PANE",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SOCKET_PATH",
+    "REX_SESSION",
+    "REX_BLOCK",
+    "REX_SERVER",
+    "CMUX_SOCKET_PATH",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_SURFACE_ID",
+  ])
+    vi.stubEnv(key, undefined);
+  writeFileSync(join(cwd, "zellij"), cli, { mode: 0o700 });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  clearSessionScopes();
+  rmSync(cwd, { force: true, recursive: true });
+});
+
+function startLaunch(signal: AbortSignal, background = true) {
+  const tools: Parameters<ExtensionAPI["registerTool"]>[0][] = [];
+  const pi = {
+    getFlag: () => false,
+    registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
+  } as unknown as ExtensionAPI;
+  const scope = createTestSessionScope({ pi });
+  registerInteractiveSubagentTools(pi, scope);
+  const tool = tools.find((item) => item.name === "subagent_interactive")!;
+  const launch = tool.execute(
+    "heartbeat-test",
+    {
+      task: "Check launch responsiveness",
+      name: "launch-heartbeat",
+      mux: "zellij",
+      background,
+    },
+    signal,
+    undefined,
+    {
+      cwd,
+      ui: { setStatus: vi.fn() },
+      sessionManager: { getSessionId: () => "zellij-heartbeat-test" },
+    } as unknown as Parameters<typeof tool.execute>[4],
+  );
+  return { launch, scope };
+}
+
+function parentTimer(phases: string[], beforeTick?: (phase: string) => void) {
+  const pending = new Set(phases);
+  return setInterval(() => {
+    for (const phase of pending) {
+      if (!existsSync(join(cwd, `${phase}.ready`))) continue;
+      pending.delete(phase);
+      beforeTick?.(phase);
+      writeFileSync(join(cwd, `${phase}.tick`), "");
+    }
+  }, 10);
+}
+
+function commands(): string[] {
+  return readFileSync(join(cwd, "commands"), "utf8").trim().split("\n");
+}
+
+function attachedFixture() {
+  vi.stubEnv("ZELLIJ", "0");
+  vi.stubEnv("ZELLIJ_SESSION_NAME", "zellij-fixture");
+  vi.stubEnv("ZELLIJ_PANE_ID", "0");
+  vi.stubEnv("TMUX", "/tmp/not-a-real-server,1,2");
+  vi.stubEnv("TMUX_PANE", "%8");
+  vi.stubEnv("WEZTERM_PANE", "60");
+}
+
+it.each(["detached", "attached-tab", "attached-split"] as const)(
+  "keeps the parent responsive through the actual %s Zellij launch",
+  async (mode) => {
+    const attached = mode !== "detached";
+    if (attached) attachedFixture();
+    const allocation =
+      mode === "attached-split"
+        ? ["before", "new-pane", "after"]
+        : attached
+          ? ["before", "current-tab-info", "new-tab", "go-to-tab", "after"]
+          : ["attach", "before", "new-tab", "after"];
+    const phases = [...allocation, "write-chars", "write"];
+    const timer = parentTimer(phases);
+    try {
+      const { launch, scope } = startLaunch(
+        new AbortController().signal,
+        mode !== "attached-split",
+      );
+      const result = await launch;
+      expect(result).toMatchObject({
+        details: { status: "started", mux: "zellij", paneId: "9" },
+      });
+      expect(scope.interactiveStates.size).toBe(1);
+      const session = commands()[0].split(" ")[2];
+      expect(session).toMatch(
+        attached ? /^zellij-fixture$/ : /^pi-subagent-[a-f0-9]+$/,
+      );
+      expect(commands()).toEqual(
+        phases.map((phase) => `${phase} yes ${session}`),
+      );
+    } finally {
+      clearInterval(timer);
+    }
+  },
+);
+
+it("does not allocate if the fresh before listing is malformed", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "fail-before"), "");
+  const timer = parentTimer(["before"]);
+  try {
+    const { launch, scope } = startLaunch(new AbortController().signal);
+    await expect(launch).resolves.toMatchObject({ isError: true });
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(commands()).toEqual(["before yes zellij-fixture"]);
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("verifies the new tab by its unique name when the CLI omits the ID", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "no-tab-id"), "");
+  const phases = [
+    "before",
+    "current-tab-info",
+    "new-tab",
+    "go-to-tab",
+    "after",
+    "write-chars",
+    "write",
+  ];
+  const timer = parentTimer(phases);
+  try {
+    const { launch } = startLaunch(new AbortController().signal);
+    await expect(launch).resolves.toMatchObject({
+      details: {
+        status: "started",
+        paneId: "9",
+        windowName: expect.stringMatching(/^launch-heartbeat-[a-f0-9]{16}$/),
+      },
+    });
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("retires the acknowledged tab when the fresh after listing fails", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "fail-after"), "");
+  const phases = [
+    "before",
+    "current-tab-info",
+    "new-tab",
+    "go-to-tab",
+    "after",
+    "close-tab",
+  ];
+  const timer = parentTimer(phases);
+  try {
+    const { launch, scope } = startLaunch(new AbortController().signal);
+    await expect(launch).resolves.toMatchObject({ isError: true });
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it.each(["starting", "empty-before"])(
+  "retries only the read while a detached server starts (%s)",
+  async (condition) => {
+    writeFileSync(join(cwd, condition), "");
+    const phases = [
+      "attach",
+      "before",
+      "before",
+      "new-tab",
+      "after",
+      "write-chars",
+      "write",
+    ];
+    const timer = parentTimer(phases);
+    try {
+      const { launch } = startLaunch(new AbortController().signal);
+      await expect(launch).resolves.toMatchObject({
+        details: { status: "started", paneId: "9" },
+      });
+      const session = commands()[0].split(" ")[2];
+      expect(commands()).toEqual(phases.map((op) => `${op} yes ${session}`));
+    } finally {
+      clearInterval(timer);
+    }
+  },
+);
+
+it("retires only the new detached session if cancelled during attach", async () => {
+  const controller = new AbortController();
+  const timer = parentTimer(["attach", "delete-session"], (phase) => {
+    if (phase === "attach") controller.abort();
+  });
+  try {
+    const { launch, scope } = startLaunch(controller.signal);
+    await expect(launch).resolves.toMatchObject({ isError: true });
+    expect(scope.interactiveStates.size).toBe(0);
+    const session = commands()[0].split(" ")[2];
+    expect(session).toMatch(/^pi-subagent-[a-f0-9]+$/);
+    expect(commands()).toEqual([
+      `attach yes ${session}`,
+      `delete-session yes ${session}`,
+    ]);
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it.each(["before", "new-tab", "write-chars", "write"] as const)(
+  "cancels during %s without extra mutation, registration or blocking cleanup",
+  async (phase) => {
+    attachedFixture();
+    const controller = new AbortController();
+    const all = [
+      "before",
+      "current-tab-info",
+      "new-tab",
+      "go-to-tab",
+      "after",
+      "write-chars",
+      "write",
+    ];
+    const reached =
+      phase === "new-tab"
+        ? all.slice(0, 5)
+        : all.slice(0, all.indexOf(phase) + 1);
+    if (phase !== "before") reached.push("close-tab");
+    const timer = parentTimer(reached, (pending) => {
+      if (pending === phase) controller.abort();
+    });
+    try {
+      const { launch, scope } = startLaunch(controller.signal);
+      await expect(launch).resolves.toMatchObject({
+        isError: true,
+        details: {
+          error: expect.stringContaining("Interactive launch cancelled"),
+        },
+      });
+      expect(scope.interactiveStates.size).toBe(0);
+      expect(commands()).toEqual(
+        reached.map((op) => `${op} yes zellij-fixture`),
+      );
+    } finally {
+      clearInterval(timer);
+    }
+  },
+);
+
+it("bounds a hung Enter acknowledgement and cleans up without resubmitting", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "stall-write"), "");
+  const phases = [
+    "before",
+    "current-tab-info",
+    "new-tab",
+    "go-to-tab",
+    "after",
+    "write-chars",
+    "write",
+    "close-tab",
+  ];
+  const timer = parentTimer(phases);
+  try {
+    const { launch, scope } = startLaunch(new AbortController().signal);
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: { error: "[zellij] write timed out" },
+    });
+    expect(scope.interactiveStates.size).toBe(0);
+    const state = JSON.parse(
+      readFileSync(join(cwd, ".pi/subagentura-state.json"), "utf8"),
+    );
+    expect(state.states).toEqual({});
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("recovers the owned split by title after a failed verification", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "fail-after"), "");
+  const phases = ["before", "new-pane", "after", "after", "close-pane"];
+  const timer = parentTimer(phases);
+  try {
+    const { launch, scope } = startLaunch(new AbortController().signal, false);
+    await expect(launch).resolves.toMatchObject({ isError: true });
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("cancels a visible split after typing but before Enter", async () => {
+  attachedFixture();
+  const controller = new AbortController();
+  const phases = ["before", "new-pane", "after", "write-chars", "close-pane"];
+  const timer = parentTimer(phases, (phase) => {
+    if (phase === "write-chars") controller.abort();
+  });
+  try {
+    const { launch } = startLaunch(controller.signal, false);
+    await expect(launch).resolves.toMatchObject({ isError: true });
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
+  } finally {
+    clearInterval(timer);
+  }
+});

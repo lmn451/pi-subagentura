@@ -7,7 +7,14 @@ import { resolveMux, getMux, __resetMuxInstances } from "../src/multiplexer";
 const { exec, discover, asyncExec } = vi.hoisted(() => ({
   exec: vi.fn(),
   discover: vi.fn(),
-  asyncExec: vi.fn(() => {
+  asyncExec: vi.fn<
+    (
+      command: string,
+      args: string[],
+      options: unknown,
+      callback: (error: null, stdout: string, stderr: string) => void,
+    ) => void
+  >(() => {
     throw new Error("unexpected async boundary");
   }),
 }));
@@ -36,6 +43,14 @@ afterEach(() => {
   discover.mockReset();
   __resetMuxInstances();
 });
+
+function installAsyncZellij(run: (args: string[]) => string): void {
+  asyncExec.mockImplementation((command, args, _options, callback) => {
+    if (command === "/bin/sh") callback(null, "", "");
+    else if (command === "zellij") callback(null, run(args), "");
+    else throw new Error(`unexpected async boundary ${command} ${args}`);
+  });
+}
 
 it("routes rehydrated tmux references and scopes liveness caches by server", async () => {
   const server = "/persisted # socket ";
@@ -130,20 +145,23 @@ it("keeps a resolved tmux server and parent when inherited env changes", () => {
 });
 it.each([TmuxMultiplexer, ZellijMultiplexer, HerdrMultiplexer, RexMultiplexer])(
   "rejects backend context mismatch before any boundary",
-  (Backend) => {
+  async (Backend) => {
     const backend = new Backend();
-    expect(() =>
-      backend.createPane({
-        name: "child",
-        cwd: "/mock",
-        background: true,
-        context: {
-          kind: "detached",
-          mux: backend.name === "tmux" ? "zellij" : "tmux",
-        },
-      } as never),
-    ).toThrow(/context/i);
+    await expect(
+      Promise.resolve().then(() =>
+        backend.createPane({
+          name: "child",
+          cwd: "/mock",
+          background: true,
+          context: {
+            kind: "detached",
+            mux: backend.name === "tmux" ? "zellij" : "tmux",
+          },
+        } as never),
+      ),
+    ).rejects.toThrow(/context/i);
     expect(exec).not.toHaveBeenCalled();
+    expect(asyncExec).not.toHaveBeenCalled();
   },
 );
 
@@ -407,7 +425,7 @@ it("keeps the captured Herdr socket and parent pane", () => {
 
 it.each(["verified", " project work #1 ", "\u2003项目\u3000"])(
   "keeps literal Zellij session %j after markers change",
-  (session) => {
+  async (session) => {
     discover.mockReturnValue({
       kind: "ready",
       target: { mux: "zellij", paneId: "1", session },
@@ -415,30 +433,31 @@ it.each(["verified", " project work #1 ", "\u2003项目\u3000"])(
     const resolved = resolveMux();
     vi.stubEnv("ZELLIJ", "");
     vi.stubEnv("ZELLIJ_SESSION_NAME", "stale");
-    let listing = 0;
-    exec.mockImplementation((command, args) => {
-      if (command === "/bin/sh") return "";
-      if (
-        command === "zellij" &&
-        args[0] === "--session" &&
-        args[1] === session
-      ) {
-        if (args.includes("list-panes"))
-          return JSON.stringify(
-            ++listing === 1 ? [{ id: 1 }] : [{ id: 1 }, { id: 2 }],
-          );
-        if (args.includes("new-pane")) return "";
+    let title: string | undefined;
+    installAsyncZellij((args) => {
+      if (args[0] !== "--session" || args[1] !== session)
+        throw new Error(`unexpected session ${args}`);
+      if (args.includes("new-pane")) {
+        title = args[args.indexOf("--name") + 1];
+        return "";
       }
-      throw new Error(`unexpected boundary ${command} ${args}`);
+      if (args.includes("list-panes")) {
+        const original = { id: 1, is_plugin: false };
+        return JSON.stringify(
+          title ? [original, { id: 2, is_plugin: false, title }] : [original],
+        );
+      }
+      throw new Error(`unexpected action ${args}`);
     });
     expect(
-      resolved.adapter.createPane({
+      await resolved.adapter.createPane({
         name: "child",
         cwd: "/mock",
         background: false,
         context: resolved.context,
       }),
     ).toMatchObject({ session, paneId: "2" });
+    expect(exec).not.toHaveBeenCalled();
   },
 );
 
@@ -458,7 +477,7 @@ it.each(["work space", "项目", "#socket", " socket "])(
 
 it.each(["tmux", "zellij"] as const)(
   "launches detached %s despite newly inherited markers",
-  (preference) => {
+  async (preference) => {
     vi.stubEnv("TMUX", "");
     vi.stubEnv("ZELLIJ", "");
     vi.stubEnv("PI_SUBAGENTURA_TMUX_SOCKET", "");
@@ -467,24 +486,34 @@ it.each(["tmux", "zellij"] as const)(
     vi.stubEnv("TMUX_PANE", "%999");
     vi.stubEnv("ZELLIJ", "0");
     vi.stubEnv("ZELLIJ_SESSION_NAME", "stale");
-    let listing = 0;
+    let tab: string | undefined;
+    installAsyncZellij((args) => {
+      if (args[0] === "attach" && args[2] === "pi-subagent-abc") return "";
+      if (args[0] !== "--session" || args[1] !== "pi-subagent-abc")
+        throw new Error(`unexpected session ${args}`);
+      if (args.includes("new-tab")) {
+        tab = args[args.indexOf("--name") + 1];
+        return "1";
+      }
+      if (args.includes("list-panes")) {
+        const original = { id: 1, is_plugin: false, tab_id: 0 };
+        return JSON.stringify(
+          tab
+            ? [original, { id: 2, is_plugin: false, tab_id: 1, tab_name: tab }]
+            : [original],
+        );
+      }
+      throw new Error(`unexpected async action ${args}`);
+    });
     exec.mockImplementation((command, args) => {
       if (command === "/bin/sh") return "";
       if (command === "tmux" && args[0] === "new-session") return "%8";
       if (command === "tmux" && args.includes("#{socket_path}"))
         return "/actual # socket \n";
-      if (command === "zellij") {
-        if (args[0] === "attach" && args[2] === "pi-subagent-abc") return "";
-        if (args[0] === "--session" && args[1] === "pi-subagent-abc") {
-          if (args.includes("list-panes"))
-            return JSON.stringify(++listing === 1 ? [] : [{ id: 2 }]);
-          if (args.includes("new-tab")) return "";
-        }
-      }
       throw new Error(`unexpected boundary ${command} ${args}`);
     });
     expect(
-      resolved.adapter.createPane({
+      await resolved.adapter.createPane({
         name: "child",
         id: "abc",
         cwd: "/mock",

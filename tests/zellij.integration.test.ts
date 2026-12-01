@@ -93,16 +93,16 @@ async function waitFor(
  */
 async function spawnPane(mux: ZellijMultiplexer, name: string) {
   const cwd = mkdtempSync(join(tempRoot, "ws-"));
-  let created: ReturnType<ZellijMultiplexer["createPane"]> | undefined;
+  let created: Awaited<ReturnType<ZellijMultiplexer["createPane"]>> | undefined;
   // A failed create can leave the background session behind (for example,
   // when zellij accepts attach but is not ready for the first action). Use a
   // fresh session per attempt and register it before calling createPane so a
   // failed attempt is still cleaned up by afterEach.
-  await waitFor(() => {
+  await waitFor(async () => {
     const id = `it${process.pid}x${spawnCounter++}`;
     sessions.push(`pi-subagent-${id}`);
     try {
-      created = mux.createPane({ name, cwd, background: true, id });
+      created = await mux.createPane({ name, cwd, background: true, id });
       return true;
     } catch {
       return false;

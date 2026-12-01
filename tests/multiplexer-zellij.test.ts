@@ -7,30 +7,49 @@ import { importFresh } from "./test-utils";
 const MOCK_PANE_ID = "42";
 
 /** JSON returned by `list-panes --json` when one pane exists. */
-const PANES_BEFORE = JSON.stringify([{ id: 1, tab_position: 0 }]);
+const PANES_BEFORE = JSON.stringify([{ id: 1, is_plugin: false, tab_id: 0 }]);
 
 /** JSON with an added pane after `new-tab`. */
-const PANES_AFTER = JSON.stringify([
-  { id: 1, tab_position: 0 },
-  { id: 2, tab_position: 1 },
-]);
+let createdWindowName: string | undefined;
+function panesAfter(name = "demo", title?: string) {
+  return JSON.stringify([
+    { id: 1, is_plugin: false, tab_id: 0 },
+    {
+      id: 2,
+      is_plugin: false,
+      tab_id: 1,
+      tab_name: createdWindowName ?? name,
+      title,
+    },
+  ]);
+}
 
 function installMockExec(scenario: (file: string, args: string[]) => string) {
+  createdWindowName = undefined;
+  const dispatch = (args: string[]) => {
+    if (args.includes("new-tab"))
+      createdWindowName = args[args.indexOf("--name") + 1];
+    return scenario("zellij", args);
+  };
   vi.resetModules();
   vi.doMock("node:child_process", () => ({
-    execFileSync: (_file: string, args: string[]) =>
-      scenario("zellij", args as string[]),
+    execFileSync: (_file: string, args: string[]) => dispatch(args as string[]),
     execFile: (
       _file: string,
       args: string[],
       _options: object,
-      callback: (error: Error | null, stdout: string) => void,
+      callback: (error: Error | null, stdout: string, stderr: string) => void,
     ) => {
       try {
-        callback(null, scenario("zellij", args));
+        callback(null, dispatch(args), "");
       } catch (error) {
-        callback(error as Error, "");
+        callback(
+          error as Error,
+          "",
+          String((error as { stderr?: unknown }).stderr ?? ""),
+        );
       }
+      return { stdin: { end() {} } };
     },
   }));
 }
@@ -153,9 +172,9 @@ describe("multiplexer-zellij", () => {
       calls.push(args);
       if (args.includes("list-panes") && args.includes("--json")) {
         listCallCount++;
-        return listCallCount === 1 ? PANES_BEFORE : PANES_AFTER;
+        return listCallCount === 1 ? PANES_BEFORE : panesAfter();
       }
-      if (args.includes("new-tab")) return "";
+      if (args.includes("new-tab")) return "1\n";
       return "";
     });
 
@@ -163,14 +182,14 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: true,
     });
 
     expect(result.paneId).toBe("2");
-    expect(result.windowName).toBe("demo");
+    expect(result.windowName).toMatch(/^demo-[a-f0-9]{16}$/);
     // In-session spawn: session is ZELLIJ_SESSION_NAME so later ops target it.
     expect(result.session).toBe("main");
 
@@ -184,23 +203,23 @@ describe("multiplexer-zellij", () => {
   /*  createPane — visible-split mode (new-pane)                         */
   /* ------------------------------------------------------------------ */
 
-  it("createPane in visible-split mode (in zellij) uses new-pane and recovers the list-panes id via diff", async () => {
-    // `new-pane`'s `terminal_<n>` stdout counter is NOT the same number as the
-    // `id` field in `list-panes` (verified on zellij 0.44.3), so createPane
-    // recovers the canonical id from a before/after list-panes diff — the same
-    // number every other op (liveness/sendKeys/killPane) compares against.
+  it("createPane in visible-split mode recovers the list-panes id by its unique title", async () => {
     process.env.ZELLIJ = "0";
     process.env.ZELLIJ_SESSION_NAME = "main";
     const calls: string[][] = [];
     let listCallCount = 0;
+    let title: string | undefined;
 
     installMockExec((_f, args) => {
       calls.push(args);
       if (args.includes("list-panes") && args.includes("--json")) {
         listCallCount++;
-        return listCallCount === 1 ? PANES_BEFORE : PANES_AFTER;
+        return listCallCount === 1 ? PANES_BEFORE : panesAfter("demo", title);
       }
-      if (args.includes("new-pane")) return "terminal_2\n"; // distinct counter; must be ignored
+      if (args.includes("new-pane")) {
+        title = args[args.indexOf("--name") + 1];
+        return "terminal_73\n"; // A different counter, not the canonical id.
+      }
       return "";
     });
 
@@ -208,13 +227,13 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: false,
     });
 
-    expect(result.paneId).toBe("2"); // from list-panes diff, not new-pane stdout
+    expect(result.paneId).toBe("2");
     expect(result.windowName).toBeUndefined();
 
     const usedNewPane = calls.some((a) => a.includes("new-pane"));
@@ -232,14 +251,18 @@ describe("multiplexer-zellij", () => {
     process.env.ZELLIJ_SESSION_NAME = "main";
     const calls: string[][] = [];
     let listCallCount = 0;
+    let title: string | undefined;
 
     installMockExec((_f, args) => {
       calls.push(args);
       if (args.includes("list-panes") && args.includes("--json")) {
         listCallCount++;
-        return listCallCount === 1 ? PANES_BEFORE : PANES_AFTER;
+        return listCallCount === 1 ? PANES_BEFORE : panesAfter("demo", title);
       }
-      if (args.includes("new-pane")) return "terminal_2\n";
+      if (args.includes("new-pane")) {
+        title = args[args.indexOf("--name") + 1];
+        return "terminal_2\n";
+      }
       return "";
     });
 
@@ -247,7 +270,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    mux.createPane({
+    await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: false,
@@ -280,8 +303,9 @@ describe("multiplexer-zellij", () => {
         return "";
       if (args.includes("list-panes") && args.includes("--json")) {
         listCallCount++;
-        return listCallCount === 1 ? PANES_BEFORE : PANES_AFTER;
+        return listCallCount === 1 ? PANES_BEFORE : panesAfter();
       }
+      if (args.includes("new-tab")) return "1\n";
       return "";
     });
 
@@ -289,7 +313,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: false, // asked for split, but relaxed path must override
@@ -1076,16 +1100,17 @@ describe("multiplexer-zellij", () => {
         // plugin id in the "before" set would have filtered it out as not-new.
         return JSON.stringify([
           { id: 5, is_plugin: true },
-          { id: 5, is_plugin: false },
+          { id: 5, is_plugin: false, tab_id: 1, tab_name: createdWindowName },
         ]);
       }
+      if (args.includes("new-tab")) return "1\n";
       return "";
     });
 
     const { ZellijMultiplexer } = await importFresh<
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
-    const created = new ZellijMultiplexer().createPane({
+    const created = await new ZellijMultiplexer().createPane({
       name: "Collide child",
       cwd: "/tmp",
       background: true,
@@ -1164,7 +1189,7 @@ describe("multiplexer-zellij", () => {
         // Both before and after return completely empty
         return JSON.stringify([]);
       }
-      if (args.includes("new-tab")) return "";
+      if (args.includes("new-tab")) return "1\n";
       if (args.includes("current-tab-info")) return "position: 0\n";
       return "";
     });
@@ -1173,13 +1198,13 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    expect(() =>
+    await expect(
       mux.createPane({
         name: "Demo",
         cwd: "/tmp",
         background: true,
       }),
-    ).toThrow(/Failed to determine pane ID/);
+    ).rejects.toThrow(/Failed to determine pane ID/);
   });
 
   /* ------------------------------------------------------------------ */
@@ -1195,13 +1220,9 @@ describe("multiplexer-zellij", () => {
       calls.push(args);
       if (args.includes("list-panes") && args.includes("--json")) {
         listCallCount++;
-        return listCallCount === 1
-          ? JSON.stringify([{ id: 1, tab_position: 0 }])
-          : JSON.stringify([
-              { id: 1, tab_position: 0 },
-              { id: 2, tab_position: 1 },
-            ]);
+        return listCallCount === 1 ? PANES_BEFORE : panesAfter("my-custom-tab");
       }
+      if (args.includes("new-tab")) return "1\n";
       // Return position for current-tab-info so tab-focus restore is exercised
       if (args.includes("current-tab-info")) return "position: 0\n";
       return "";
@@ -1211,19 +1232,19 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: true,
       windowName: "my-custom-tab",
     });
 
-    expect(result.windowName).toBe("my-custom-tab");
+    expect(result.windowName).toMatch(/^my-custom-tab-[a-f0-9]{16}$/);
     // The new-tab call must carry --name my-custom-tab
     const nt = calls.find((a) => a.includes("new-tab"));
     expect(nt).toBeDefined();
     expect(nt).toContain("--name");
-    expect(nt).toContain("my-custom-tab");
+    expect(nt).toContain(result.windowName);
   });
 });
 
@@ -1234,34 +1255,27 @@ describe("multiplexer-zellij", () => {
 it("createPane relaxed path throws improved diagnostic on attach failure", async () => {
   delete process.env.ZELLIJ;
   delete process.env.ZELLIJ_SESSION_NAME;
-  vi.resetModules();
-  vi.doMock("node:child_process", () => ({
-    execFileSync: (_file: string, args: string[]) => {
-      if (isCommandProbe(args)) return ""; // commandExists succeeds
-      if (args[0] === "attach" && args.includes("--create-background")) {
-        const err = new Error("Command failed") as Error & {
-          stderr?: Buffer;
-          status?: number;
-        };
-        err.stderr = Buffer.from("no server running");
-        err.status = 1;
-        throw err;
-      }
-      return "";
-    },
-  }));
+  installMockExec((_file, args) => {
+    if (args[0] === "attach") {
+      throw Object.assign(new Error("Command failed"), {
+        code: 1,
+        stderr: "no server running",
+      });
+    }
+    return "";
+  });
   const { ZellijMultiplexer } = await importFresh<
     typeof import("../src/multiplexer-zellij")
   >("../src/multiplexer-zellij");
   const mux = new ZellijMultiplexer();
-  expect(() =>
+  await expect(
     mux.createPane({
       name: "Test",
       cwd: "/tmp",
       background: true,
       id: "abc12345",
     }),
-  ).toThrow(
+  ).rejects.toThrow(
     /\[zellij\] attach --create-background failed.*exit code 1.*stderr: no server running/,
   );
 });
@@ -1278,50 +1292,45 @@ describe("Zellij pane identity regression", () => {
     installMockExec((_file, args) => {
       if (args.includes("list-panes")) return PANES_BEFORE;
       if (args.includes("current-tab-info")) return "position: 0\n";
+      if (args.includes("new-tab")) return "1\n";
       return "";
     });
     const { ZellijMultiplexer } = await importFresh<
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
-    expect(() =>
+    await expect(
       new ZellijMultiplexer().createPane({
         name: "Demo",
         cwd: "/tmp",
         background: true,
       }),
-    ).toThrow(/Failed to determine pane ID/);
+    ).rejects.toThrow(/Failed to determine pane ID/);
   });
 });
 
 it("createPane background throws improved diagnostic on new-tab failure", async () => {
   process.env.ZELLIJ = "0";
-  vi.resetModules();
-  vi.doMock("node:child_process", () => ({
-    execFileSync: (_file: string, args: string[]) => {
-      if (isCommandProbe(args)) return ""; // commandExists succeeds
-      if (args.includes("new-tab")) {
-        const err = new Error("Command failed") as Error & {
-          stderr?: Buffer;
-          status?: number;
-        };
-        err.stderr = Buffer.from("cannot create tab: session is read-only");
-        err.status = 1;
-        throw err;
-      }
-      return ""; // list-panes, current-tab-info all return empty
-    },
-  }));
+  process.env.ZELLIJ_SESSION_NAME = "main";
+  installMockExec((_file, args) => {
+    if (args.includes("new-tab")) {
+      throw Object.assign(new Error("Command failed"), {
+        code: 1,
+        stderr: "cannot create tab: session is read-only",
+      });
+    }
+    return args.includes("list-panes") ? PANES_BEFORE : "";
+  });
   const { ZellijMultiplexer } = await importFresh<
     typeof import("../src/multiplexer-zellij")
   >("../src/multiplexer-zellij");
   const mux = new ZellijMultiplexer();
-  expect(() =>
+  await expect(
     mux.createPane({
       name: "Test",
       cwd: "/tmp",
       background: true,
     }),
-  ).toThrow(
+  ).rejects.toThrow(
     /\[zellij\] new-tab failed.*exit code 1.*stderr: cannot create tab/,
   );
 });
