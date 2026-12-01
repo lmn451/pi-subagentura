@@ -354,42 +354,56 @@ function installTmuxMock(options: TmuxMockOptions = {}): string[][] {
       },
     }),
   }));
-  vi.doMock("node:child_process", () => ({
-    execFileSync: (file: string, rawArgs: string[]) => {
-      if (
-        file === "/bin/sh" &&
-        rawArgs[0] === "-c" &&
-        rawArgs[1] === "command -v 'tmux'"
-      ) {
-        return "";
-      }
-      if (file !== "tmux") {
-        throw new Error(`Unexpected launch fixture command: ${file}`);
-      }
-      // Resolver-owned launches carry their captured socket explicitly.
-      const args =
-        rawArgs[0] === "-S" || rawArgs[0] === "-L" ? rawArgs.slice(2) : rawArgs;
-      tmuxMockCalls.push(args);
-      if (args[0] === "send-keys" && tmuxMockOptions.sendKeysError) {
-        throw new Error(tmuxMockOptions.sendKeysError);
-      }
-      // new-window / new-session / split-window return a pane id; everything
-      // else is a no-op (display-message would otherwise throw).
-      if (
-        args[0] === "new-window" ||
-        args[0] === "split-window" ||
-        args[0] === "new-session"
-      ) {
-        return "%99\n";
-      }
-      if (args[0] === "display-message") {
-        if (args.includes("%99")) tmuxDisplayMessageCalls += 1;
-        if (tmuxDisplayMessageCalls > 1 && tmuxMockOptions.attachError) {
-          throw new Error(tmuxMockOptions.attachError);
-        }
-        return "sess\t1\t0\n";
-      }
+  const run = (file: string, rawArgs: string[]) => {
+    if (
+      file === "/bin/sh" &&
+      rawArgs[0] === "-c" &&
+      rawArgs[1] === "command -v 'tmux'"
+    ) {
       return "";
+    }
+    if (file !== "tmux") {
+      throw new Error(`Unexpected launch fixture command: ${file}`);
+    }
+    // Resolver-owned launches carry their captured socket explicitly.
+    const args =
+      rawArgs[0] === "-S" || rawArgs[0] === "-L" ? rawArgs.slice(2) : rawArgs;
+    tmuxMockCalls.push(args);
+    if (args[0] === "send-keys" && tmuxMockOptions.sendKeysError) {
+      throw new Error(tmuxMockOptions.sendKeysError);
+    }
+    // new-window / new-session / split-window return a pane id; everything
+    // else is a no-op (display-message would otherwise throw).
+    if (
+      args[0] === "new-window" ||
+      args[0] === "split-window" ||
+      args[0] === "new-session"
+    ) {
+      return "%99\n";
+    }
+    if (args[0] === "display-message") {
+      if (args.includes("%99")) tmuxDisplayMessageCalls += 1;
+      if (tmuxDisplayMessageCalls > 1 && tmuxMockOptions.attachError) {
+        throw new Error(tmuxMockOptions.attachError);
+      }
+      return "sess\t1\t0\n";
+    }
+    return "";
+  };
+  vi.doMock("node:child_process", () => ({
+    execFileSync: run,
+    execFile: (
+      file: string,
+      args: string[],
+      _options: unknown,
+      reply: (error: unknown, stdout?: string) => void,
+    ) => {
+      try {
+        reply(null, run(file, args));
+      } catch (error) {
+        reply(error);
+      }
+      return {};
     },
   }));
   return tmuxMockCalls;

@@ -55,10 +55,24 @@ const inheritedLineageEnv = {
 };
 
 function installMockExec(scenario: (file: string, args: string[]) => string) {
+  const run = (_file: string, args: string[]) =>
+    scenario("tmux", args[0] === "-S" ? args.slice(2) : args);
   vi.resetModules();
   vi.doMock("node:child_process", () => ({
-    execFileSync: (_file: string, args: string[]) =>
-      scenario("tmux", args[0] === "-S" ? args.slice(2) : args),
+    execFileSync: run,
+    execFile: (
+      file: string,
+      args: string[],
+      _options: unknown,
+      reply: (error: unknown, stdout?: string) => void,
+    ) => {
+      try {
+        reply(null, run(file, args));
+      } catch (error) {
+        reply(error);
+      }
+      return {};
+    },
   }));
 }
 

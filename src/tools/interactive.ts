@@ -45,6 +45,7 @@ import {
   resolveCompletionPolicy,
 } from "../completion-coordinator";
 import {
+  cancelInteractiveLaunch,
   cancelInteractiveSubagent,
   captureInteractiveSubagentCreatedTelemetry,
   captureInteractiveSpawnFailure,
@@ -362,14 +363,14 @@ function persistInteractiveRollbackTombstone(
   }
 }
 
-function rollbackInteractiveSpawn(state: InteractiveSubagentState): void {
+async function rollbackInteractiveSpawn(
+  state: InteractiveSubagentState,
+): Promise<void> {
   state.completionPolicy = undefined;
   state.completionGroupId = undefined;
-  try {
-    cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state);
-  } catch {
+  const cancellation = cancelInteractiveLaunch(state).catch(() => {
     /* Registration failed; pane cleanup is best effort. */
-  }
+  });
   removeInteractiveSubagentState(state);
   if (state.parentSessionId) {
     try {
@@ -378,6 +379,7 @@ function rollbackInteractiveSpawn(state: InteractiveSubagentState): void {
       persistInteractiveRollbackTombstone(state);
     }
   }
+  await cancellation;
 }
 
 export function findArtifactById(id: string): SubagentArtifact | null {
@@ -882,7 +884,7 @@ export function registerInteractiveSubagentTools(
         });
         if (!resolveLiveSessionScope(launchOwner)) {
           reportSpawnFailure("parent_shutdown", state.mux);
-          rollbackInteractiveSpawn(state);
+          await rollbackInteractiveSpawn(state);
           throw new Error(
             "Interactive launch cancelled: its parent session is no longer live",
           );
@@ -904,7 +906,7 @@ export function registerInteractiveSubagentTools(
               "completion_registration",
             );
             releaseCompletionGroup(completionReservation);
-            rollbackInteractiveSpawn(state);
+            await rollbackInteractiveSpawn(state);
             return {
               content: [
                 {
