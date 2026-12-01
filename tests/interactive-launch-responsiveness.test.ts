@@ -118,9 +118,8 @@ async function heartbeat(launch: ReturnType<typeof startLaunch>["launch"]) {
 }
 
 async function takeCommand(file: string, operation?: string) {
-  await delay(0);
+  await vi.waitFor(() => expect(pending[0]?.file).toBe(file));
   const invocation = pending.shift();
-  expect(invocation?.file).toBe(file);
   if (operation) expect(invocation?.args[0]).toBe(operation);
   expect(pending).toEqual([]);
   return invocation!;

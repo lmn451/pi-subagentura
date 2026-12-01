@@ -30,6 +30,7 @@ vi.mock("node:child_process", () => ({
 vi.mock("../src/multiplexer-herdr-core", async (original) => ({
   ...(await original<typeof import("../src/multiplexer-herdr-core")>()),
   herdrCoreEnv: (_socket: string, env: NodeJS.ProcessEnv) => env,
+  herdrCoreEnvAsync: async (_socket: string, env: NodeJS.ProcessEnv) => env,
 }));
 const env = {
   HC_TERMINAL_ID: "t1",
@@ -43,13 +44,15 @@ const links = `${self} ${shell}\n${shell} ${server}\n${server} 1\n1 0\n`;
 const details = `${self} ${shell} ttys001 pi\n${shell} ${server} ttys001 sh\n${server} 1 ?? hc\n1 0 ?? launchd\n`;
 const ancestryFailure = {
   kind: "unavailable",
+  candidates: ["herdr-core"],
   message:
-    "Herdr Core context is unavailable: process ancestry unavailable; refusing to guess. Use an explicit mux preference to override.",
+    "Herdr Core context is unavailable: process ancestry unavailable; refusing to guess.",
 };
 const ownershipFailure = {
   kind: "unavailable",
+  candidates: ["herdr-core"],
   message:
-    "Herdr Core context is unavailable: host ownership not verified; refusing to guess. Use an explicit mux preference to override.",
+    "Herdr Core context is unavailable: host ownership not verified; refusing to guess.",
 };
 let graph: string;
 let snapshot: string;
