@@ -25,10 +25,12 @@ import type {
 import {
   boundCaptureOutput,
   commandExists,
+  commandExistsAsync,
   execMuxOrThrow,
   MAX_CAPTURE_READ_BYTES,
   PANE_LIVENESS_CACHE_MS,
   MUX_CAPABILITIES,
+  muxCommandError,
   safeSegment,
   shellEscape,
 } from "./multiplexer-contracts";
@@ -208,35 +210,6 @@ function boundedSet<V>(cache: Map<string, V>, key: string, value: V): void {
   cache.set(key, value);
 }
 
-function closeCreatedPaneBestEffort(paneId: string, session: string): void {
-  try {
-    execFileSync("herdr", ["pane", "close", requirePaneId(paneId)], {
-      stdio: "ignore",
-      timeout: HERDR_TIMEOUT_MS,
-      env: herdrEnv(session),
-    });
-  } catch {
-    // Preserve the original create-response error.
-  }
-}
-
-function requireCreatedPaneIdentity(
-  created: { paneId: string; terminalId: unknown },
-  session: string,
-): { paneId: string; muxTerminalId: string } {
-  if (!isStableTerminalId(created.terminalId)) {
-    closeCreatedPaneBestEffort(created.paneId, session);
-    throw new Error(
-      "Herdr create response did not include a stable terminal_id",
-    );
-  }
-  return { paneId: created.paneId, muxTerminalId: created.terminalId };
-}
-
-function currentSocketPath(): string {
-  return socketPathFor();
-}
-
 function isValidSocketPath(
   socketPath: string | undefined,
 ): socketPath is string {
@@ -246,6 +219,13 @@ function isValidSocketPath(
     socketPath.length <= MAX_HERDR_SOCKET_PATH_LENGTH &&
     !socketPath.includes("\0")
   );
+}
+
+function requireLaunchSocket(socketPath: string | undefined): string {
+  if (!isValidSocketPath(socketPath)) {
+    throw new Error("Herdr launch requires a captured socket path");
+  }
+  return socketPath;
 }
 
 function commandErrorOutput(
@@ -565,107 +545,111 @@ export class HerdrMultiplexer implements Multiplexer {
     );
   }
 
-  createPane(opts: {
-    context?: import("./multiplexer-contracts").MuxLaunchContext;
-    name: string;
-    cwd: string;
-    background: boolean;
-    parentPane?: string;
-    windowName?: string;
-    id?: string;
-  }): {
-    paneId: string;
-    muxTerminalId: string;
-    windowName?: string;
-    session?: string;
-  } {
+  async createPane(
+    opts: Parameters<Multiplexer["createPane"]>[0],
+  ): Promise<PaneRef> {
     validateMuxLaunchContext(this.name, opts.context);
-    if (!(opts.context ? commandExists("herdr") : this.isAvailable())) {
+    const context =
+      opts.context?.kind === "attached" ? opts.context : undefined;
+    const socket = context?.session ?? process.env.HERDR_SOCKET_PATH;
+    const parentPane =
+      context?.paneId ?? opts.parentPane ?? process.env.HERDR_PANE_ID;
+    if (
+      (!context && process.env.HERDR_ENV !== "1") ||
+      !isValidSocketPath(socket) ||
+      !(await commandExistsAsync("herdr", herdrEnv(socket)))
+    ) {
       throw new Error(
         "Herdr is not available. Install Herdr and start Pi inside a Herdr pane.",
       );
     }
-    const session =
-      opts.context?.kind === "attached"
-        ? opts.context.session!
-        : currentSocketPath();
-    // Tab labels are what the user reads in the Herdr tab strip, and
-    // `safeSegment(name)` alone collides whenever two sub-agents share a name
-    // ("review" twice). Disambiguate with the caller's unique sub-agent id, the
-    // same way tmux and zellij derive `pi-subagent-<id>` for their sessions.
+    opts.assertCurrent?.();
+    if (!parentPane) throw new Error("Herdr did not provide HERDR_PANE_ID");
+    const parentPaneId = requirePaneId(parentPane);
     const baseName = opts.windowName ?? safeSegment(opts.name);
     const windowName = opts.id
       ? `${baseName}-${safeSegment(opts.id)}`
       : baseName;
-    const parentPane =
-      opts.context?.kind === "attached"
-        ? opts.context.paneId
-        : (opts.parentPane ?? process.env.HERDR_PANE_ID);
-    if (!parentPane) throw new Error("Herdr did not provide HERDR_PANE_ID");
-    // `pane split` takes this id as its first positional, before its flags.
-    // Validate it once and use only that binding for the command below.
-    const parentPaneId = requirePaneId(parentPane);
-    if (opts.background) {
-      const parent = this.lookupPaneSync(parentPaneId, session);
-      if (parent.kind !== "found") {
-        throw new Error(
-          parent.kind === "missing"
-            ? `Herdr pane ${parentPaneId} is no longer available`
-            : `Unable to resolve Herdr pane ${parentPaneId}`,
-        );
-      }
-      const workspaceId = parent.pane.workspace_id;
-      if (!workspaceId) {
-        throw new Error(
-          `Herdr pane ${parentPaneId} did not include its workspace_id`,
-        );
-      }
-      const output = execMuxOrThrow(
-        "herdr",
-        "tab create",
-        "herdr",
-        [
-          "tab",
-          "create",
-          "--workspace",
-          workspaceId,
+    const args = opts.background
+      ? await this.backgroundCreateArgs(
+          parentPaneId,
+          socket,
+          windowName,
+          opts.cwd,
+        )
+      : [
+          "pane",
+          "split",
+          parentPaneId,
+          "--direction",
+          "right",
           "--cwd",
           opts.cwd,
-          "--label",
-          windowName,
           "--no-focus",
-        ],
-        { encoding: "utf8", timeout: 10000, env: herdrEnv(session) },
-      );
-      const created = parseCreatedPane(output, "root_pane");
-      const stable = requireCreatedPaneIdentity(created, session);
-      return {
-        ...stable,
-        windowName,
-        session,
-      };
-    }
-
-    const output = execMuxOrThrow(
-      "herdr",
-      "pane split",
-      "herdr",
-      [
-        "pane",
-        "split",
-        // This positional was validated by `requirePaneId` above.
-        parentPaneId,
-        "--direction",
-        "right",
-        "--cwd",
-        opts.cwd,
-        "--no-focus",
-      ],
-      { encoding: "utf8", timeout: 10000, env: herdrEnv(session) },
+        ];
+    opts.assertCurrent?.();
+    // Do not cancel a creation in flight: its reply carries the only identity
+    // we can use for late cleanup, and a timeout must not trigger a retry.
+    const output = await this.runLaunchCommand(args, socket, 10_000);
+    const { paneId, terminalId } = parseCreatedPane(
+      output,
+      opts.background ? "root_pane" : "pane",
     );
-    const created = parseCreatedPane(output, "pane");
-    const stable = requireCreatedPaneIdentity(created, session);
-    return { ...stable, session };
+    if (paneId === parentPaneId)
+      throw new Error("Herdr create response returned the parent pane id");
+    if (!isStableTerminalId(terminalId)) {
+      await this.closeLaunchPane({ paneId, session: socket });
+      throw new Error(
+        "Herdr create response did not include a stable terminal_id",
+      );
+    }
+    return {
+      paneId,
+      muxTerminalId: terminalId,
+      ...(opts.background ? { windowName } : {}),
+      session: socket,
+    };
+  }
+
+  private async backgroundCreateArgs(
+    parentPaneId: string,
+    session: string,
+    windowName: string,
+    cwd: string,
+  ): Promise<string[]> {
+    const parent = await this.lookupPaneAsync(parentPaneId, session);
+    if (parent.kind !== "found") {
+      throw new Error(
+        parent.kind === "missing"
+          ? `Herdr pane ${parentPaneId} is no longer available`
+          : `Unable to resolve Herdr pane ${parentPaneId}`,
+      );
+    }
+    const workspaceId = parent.pane.workspace_id;
+    if (!workspaceId) {
+      throw new Error(
+        `Herdr pane ${parentPaneId} did not include its workspace_id`,
+      );
+    }
+    return [
+      "tab",
+      "create",
+      "--workspace",
+      workspaceId,
+      "--cwd",
+      cwd,
+      "--label",
+      windowName,
+      "--no-focus",
+    ];
+  }
+
+  async closeLaunchPane(ref: PaneRef): Promise<void> {
+    const paneId = requirePaneId(ref.paneId);
+    const session = requireLaunchSocket(ref.session);
+    // Close only the exact identity returned by create, not an alias.
+    await this.runAsync(["pane", "close", paneId], session);
+    this.forgetPane(paneId, paneId, session);
   }
 
   getPaneLiveness(paneId: string, session?: string): PaneLiveness {
@@ -865,6 +849,7 @@ export class HerdrMultiplexer implements Multiplexer {
   private runAsync(
     args: readonly string[],
     session?: string,
+    timeout = HERDR_TIMEOUT_MS,
   ): Promise<HerdrCommandResult> {
     const { promise, resolve } = Promise.withResolvers<HerdrCommandResult>();
     try {
@@ -873,7 +858,7 @@ export class HerdrMultiplexer implements Multiplexer {
         [...args],
         {
           encoding: "utf8",
-          timeout: HERDR_TIMEOUT_MS,
+          timeout,
           env: herdrEnv(session),
           maxBuffer: MAX_CAPTURE_READ_BYTES,
         },
@@ -888,6 +873,42 @@ export class HerdrMultiplexer implements Multiplexer {
       resolve({ error, stdout: "", stderr: "" });
     }
     return promise;
+  }
+
+  private async runLaunchCommand(
+    args: readonly string[],
+    session: string,
+    timeout?: number,
+  ): Promise<string> {
+    const result = await this.runAsync(args, session, timeout);
+    if (result.error !== undefined) {
+      const operation = args.slice(0, 2).join(" ");
+      if (isHerdrCommandTimeout(result.error)) {
+        throw new Error(`[herdr] ${operation} timed out`, {
+          cause: result.error,
+        });
+      }
+      throw muxCommandError(this.name, operation, result.error, result);
+    }
+    return result.stdout;
+  }
+
+  async sendLaunchCommand(
+    launchPaneId: string,
+    text: string,
+    _server: string | undefined,
+    assertCurrent: () => void,
+    launchSession?: string,
+  ): Promise<void> {
+    const paneId = requirePaneId(launchPaneId);
+    const session = requireLaunchSocket(launchSession);
+    assertCurrent();
+    await this.runLaunchCommand(["pane", "send-text", paneId, text], session);
+    assertCurrent();
+    await this.runLaunchCommand(
+      ["pane", "send-keys", paneId, "enter"],
+      session,
+    );
   }
 
   async getPaneActivityAsync(

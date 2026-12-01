@@ -130,9 +130,9 @@ it("keeps a resolved tmux server and parent when inherited env changes", () => {
 });
 it.each([TmuxMultiplexer, ZellijMultiplexer, HerdrMultiplexer, RexMultiplexer])(
   "rejects backend context mismatch before any boundary",
-  (Backend) => {
+  async (Backend) => {
     const backend = new Backend();
-    expect(() =>
+    const create = Promise.resolve().then(() =>
       backend.createPane({
         name: "child",
         cwd: "/mock",
@@ -140,10 +140,12 @@ it.each([TmuxMultiplexer, ZellijMultiplexer, HerdrMultiplexer, RexMultiplexer])(
         context: {
           kind: "detached",
           mux: backend.name === "tmux" ? "zellij" : "tmux",
-        },
-      } as never),
-    ).toThrow(/context/i);
+        } as never,
+      }),
+    );
+    await expect(create).rejects.toThrow(/context/i);
     expect(exec).not.toHaveBeenCalled();
+    expect(asyncExec).not.toHaveBeenCalled();
   },
 );
 
@@ -371,7 +373,7 @@ it("keeps the captured Rex server, session and block without a second whoami", (
   );
 });
 
-it("keeps the captured Herdr socket and parent pane", () => {
+it("keeps the captured Herdr socket and parent pane", async () => {
   discover.mockReturnValue({
     kind: "ready",
     target: { mux: "herdr", paneId: "w1:p2", session: "/verified.sock" },
@@ -380,28 +382,40 @@ it("keeps the captured Herdr socket and parent pane", () => {
   vi.stubEnv("HERDR_ENV", "0");
   vi.stubEnv("HERDR_SOCKET_PATH", "/stale.sock");
   vi.stubEnv("HERDR_PANE_ID", "stale");
-  exec.mockImplementation((command, args) => {
-    if (command === "/bin/sh") return "";
-    if (command === "herdr" && args.includes("split"))
-      return JSON.stringify({
-        result: { pane: { pane_id: "w1:p3", terminal_id: "terminal-3" } },
-      });
-    throw new Error(`unexpected boundary ${command} ${args}`);
-  });
-  expect(
+  asyncExec.mockImplementation(((
+    command: string,
+    args: string[],
+    _options: unknown,
+    callback: (error: null, output: string, stderr: string) => void,
+  ) => {
+    if (command === "/bin/sh") callback(null, "", "");
+    else if (command === "herdr" && args.includes("split"))
+      callback(
+        null,
+        JSON.stringify({
+          result: { pane: { pane_id: "w1:p3", terminal_id: "terminal-3" } },
+        }),
+        "",
+      );
+    else throw new Error(`unexpected async boundary ${command} ${args}`);
+    return {};
+  }) as never);
+  await expect(
     resolved.adapter.createPane({
       name: "child",
       cwd: "/mock",
       background: false,
       context: resolved.context,
     }),
-  ).toMatchObject({ session: "/verified.sock" });
-  expect(exec).toHaveBeenCalledWith(
+  ).resolves.toMatchObject({ session: "/verified.sock" });
+  expect(exec).not.toHaveBeenCalled();
+  expect(asyncExec).toHaveBeenCalledWith(
     "herdr",
     expect.arrayContaining(["split", "w1:p2"]),
     expect.objectContaining({
       env: expect.objectContaining({ HERDR_SOCKET_PATH: "/verified.sock" }),
     }),
+    expect.any(Function),
   );
 });
 

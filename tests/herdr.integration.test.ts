@@ -95,7 +95,7 @@ async function waitFor(
  */
 async function spawnPane(mux: HerdrMultiplexer, name: string) {
   const cwd = mkdtempSync(join(tempRoot, "ws-"));
-  const created = mux.createPane({
+  const created = await mux.createPane({
     name,
     cwd,
     background: true,

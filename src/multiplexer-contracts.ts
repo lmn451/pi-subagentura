@@ -372,6 +372,8 @@ export interface Multiplexer {
    */
   createPane(opts: {
     context?: MuxLaunchContext;
+    /** Recheck launch ownership before mutating after an asynchronous read. */
+    assertCurrent?: () => void;
     name: string;
     cwd: string;
     background: boolean;
@@ -459,6 +461,8 @@ export interface Multiplexer {
    *                 tmux ignores it).
    */
   killPane(paneId: string, session?: string, server?: string): void;
+  /** Asynchronous rollback of an allocated pane before launch registration. */
+  closeLaunchPane?(ref: PaneRef): Promise<void>;
 
   /** `killPane` throws unless the backend accepts the stop or the pane is gone. */
   readonly confirmsPaneStop?: true;
@@ -524,6 +528,7 @@ export interface Multiplexer {
     text: string,
     server: string | undefined,
     assertCurrent: () => void,
+    session?: string,
   ): Promise<void>;
 }
 
