@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   isRexBlockId,
   isRexSessionId,
@@ -11,8 +11,13 @@ import {
   normalizeProcessTty,
   type ProcessContext,
 } from "./multiplexer-process-context";
-import { herdrCoreEnv, parseHerdrCoreTerminal } from "./multiplexer-herdr-core";
+import {
+  herdrCoreEnv,
+  herdrCoreEnvAsync,
+  parseHerdrCoreTerminal,
+} from "./multiplexer-herdr-core";
 import { parseJsonValue } from "./json-input";
+import { execMuxProbeAsync } from "./multiplexer-probe-io";
 
 export interface LiveMuxTarget {
   readonly mux: MuxName;
@@ -30,6 +35,7 @@ interface ProbePlan {
   readonly command: string;
   readonly args: string[];
   readonly env: NodeJS.ProcessEnv;
+  readonly coreSocket?: string;
   readonly parse: (output: string) => LiveMuxProbe;
 }
 
@@ -65,28 +71,27 @@ function query(plan: ProbePlan): string {
     maxBuffer: 64 * 1024,
     stdio: ["ignore", "pipe", "ignore"],
     shell: false,
-    env: plan.env,
+    env:
+      plan.coreSocket === undefined
+        ? plan.env
+        : herdrCoreEnv(plan.coreSocket, plan.env),
   });
 }
-function queryAsync(plan: ProbePlan): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      plan.command,
-      plan.args,
-      {
-        encoding: "utf8",
-        timeout: 1500,
-        maxBuffer: 64 * 1024,
-        shell: false,
-        env: plan.env,
-      },
-      (error, output) => {
-        if (error) reject(error);
-        else resolve(output);
-      },
-    );
-    child?.stdin?.end();
-  });
+async function queryAsync(
+  plan: ProbePlan,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const env =
+    plan.coreSocket === undefined
+      ? plan.env
+      : await herdrCoreEnvAsync(plan.coreSocket, plan.env);
+  return execMuxProbeAsync(
+    plan.command,
+    plan.args,
+    { timeout: 1500, maxBuffer: 64 * 1024, env },
+    signal,
+  );
 }
 function matchPids(
   target: LiveMuxTarget,
@@ -361,10 +366,13 @@ export async function probeLiveMuxTargetAsync(
   target: LiveMuxTarget,
   context: ProcessContext,
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<LiveMuxProbe> {
   try {
     const plan = prepareProbe(target, context, env);
-    return "command" in plan ? plan.parse(await queryAsync(plan)) : plan;
+    return "command" in plan
+      ? plan.parse(await queryAsync(plan, signal))
+      : plan;
   } catch {
     // Advisory probes cannot surface process errors or child-controlled output.
     return UNKNOWN;
@@ -380,7 +388,8 @@ function herdrCoreProbe(
   return {
     command: "hc",
     args: ["get", "--json", target.paneId],
-    env: herdrCoreEnv(target.server, env),
+    env,
+    coreSocket: target.server,
     parse(output) {
       const terminal = parseHerdrCoreTerminal(output, target.paneId);
       if (!terminal || !pid(terminal.pid)) return UNKNOWN;

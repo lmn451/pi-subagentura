@@ -107,6 +107,7 @@
     "src/multiplexer-current-context.ts",
     "src/multiplexer-live-probes.ts",
     "src/multiplexer-process-context.ts",
+    "src/multiplexer-probe-io.ts",
     "src/multiplexer-contracts.ts",
     "src/multiplexer-tmux.ts",
     "src/multiplexer-zellij.ts",

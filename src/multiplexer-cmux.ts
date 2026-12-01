@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
@@ -96,11 +97,16 @@ async function cmuxRequestAsync(
   method: string,
   params: Record<string, unknown> = {},
   timeout = SOCKET_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
+  signal?.throwIfAborted();
   const id = randomUUID();
   const input = `${JSON.stringify({ id, method, params })}\n`;
   const output = await new Promise<string>((resolve, reject) => {
     const socket = createConnection({ path });
+    const subscription = signal
+      ? addAbortListener(signal, () => socket.destroy())
+      : undefined;
     const deadline = setTimeout(
       () => socket.destroy(new Error("cmux socket request timed out")),
       timeout,
@@ -111,6 +117,7 @@ async function cmuxRequestAsync(
     socket.once("error", reject);
     socket.once("close", () => {
       clearTimeout(deadline);
+      subscription?.[Symbol.dispose]();
       reject(new Error("cmux socket closed without a complete response"));
     });
     socket.on("data", (chunk: Buffer) => {
@@ -233,15 +240,17 @@ export function verifyCmuxTarget(
 export async function verifyCmuxTargetAsync(
   target: CmuxTarget,
   tty: string | undefined,
+  signal?: AbortSignal,
 ): Promise<void> {
   const params = identifyParams(tty);
   const server = target.server;
   const timeout = CMUX_DISCOVERY_TIMEOUT_MS;
   requireCapabilities(
-    await cmuxRequestAsync(server, "system.capabilities", {}, timeout),
+    await cmuxRequestAsync(server, "system.capabilities", {}, timeout, signal),
   );
   requireCaller(
-    (await cmuxRequestAsync(server, "system.identify", params, timeout)).caller,
+    (await cmuxRequestAsync(server, "system.identify", params, timeout, signal))
+      .caller,
     target,
   );
 }

@@ -441,6 +441,8 @@ function cleanupScopeGeneration(
 const STARTUP_MUX_PREFIX =
   "Native mux at session start (advisory, not launch authority):";
 const FRESH_MUX_CHECK = "Use get_current_pane_activity for a fresh check.";
+// Covers ancestry and the longest existing probe (two sequential cmux requests).
+const STARTUP_MUX_TIMEOUT_MS = 4_500;
 
 function startupMuxGuidance(context: CurrentMuxContext): string | undefined {
   switch (context.kind) {
@@ -464,6 +466,42 @@ function startupMuxGuidance(context: CurrentMuxContext): string | undefined {
   }
 }
 
+interface StartupMuxObservation {
+  text?: string;
+  retire(): void;
+}
+
+function observeStartupMux(): StartupMuxObservation {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const deadline = performance.now() + STARTUP_MUX_TIMEOUT_MS;
+  const observation: StartupMuxObservation = {
+    text: `${STARTUP_MUX_PREFIX} Ownership check pending. ${FRESH_MUX_CHECK}`,
+    retire() {
+      clearTimeout(timer);
+      controller.abort();
+    },
+  };
+  const expire = () => {
+    observation.text = `${STARTUP_MUX_PREFIX} Ownership check timed out. ${FRESH_MUX_CHECK}`;
+    observation.retire();
+  };
+  const timer = setTimeout(expire, STARTUP_MUX_TIMEOUT_MS);
+  timer.unref();
+  void resolveCurrentMuxContextAsync(undefined, signal)
+    .then((context) => {
+      if (signal.aborted) return;
+      if (performance.now() >= deadline) expire();
+      else observation.text = startupMuxGuidance(context);
+    })
+    .catch(() => {
+      if (!signal.aborted)
+        observation.text = `${STARTUP_MUX_PREFIX} Ownership not verified. ${FRESH_MUX_CHECK}`;
+    })
+    .finally(() => clearTimeout(timer));
+  return observation;
+}
+
 export function registerSessionHandlers(
   pi: ExtensionAPI,
   initialSpawnTreeContext?: ParsedSpawnTreeContext,
@@ -484,7 +522,7 @@ export function registerSessionHandlers(
     environment,
   );
   const globalState = getGlobalState() as any;
-  let startupMux: { text?: string } | undefined;
+  let startupMux: StartupMuxObservation | undefined;
   registerSessionScope(scope);
   registerCompletionCoordinator(pi, scope);
   const flushAfterUiPrompt = (): void => {
@@ -519,12 +557,29 @@ export function registerSessionHandlers(
     markCompletionTurnStarting(owner);
     const message = prepareCompletionManifest(owner);
     if (message) recordPreparedManifest(scope, message);
+    return message ? { message } : undefined;
+  });
+  pi.on("context_with_system", (event) => {
     const note = startupMux?.text;
-    if (!note) return message ? { message } : undefined;
+    if (scope.lifecycle !== "started" || !note) return;
+    const conversation = event.messages.findIndex(
+      ({ role }) => role !== "system",
+    );
+    if (conversation < 0) return;
+    // Keep the prompt patches intact, even with a forced prompt. A custom
+    // message becomes user content, so it must not replace the latest input.
     return {
-      ...(message ? { message } : {}),
-      // This run-only prompt is not a session message or a handoff to a child.
-      systemPrompt: `${event.systemPrompt}\n\n${note}`,
+      messages: [
+        ...event.messages.slice(0, conversation),
+        {
+          role: "custom",
+          customType: "subagentura-startup-mux",
+          content: note,
+          display: false,
+          timestamp: Date.now(),
+        },
+        ...event.messages.slice(conversation),
+      ],
     };
   });
   pi.on("agent_start", () => {
@@ -541,6 +596,7 @@ export function registerSessionHandlers(
   });
 
   pi.on("session_start", (event, ctx) => {
+    startupMux?.retire();
     startupMux = undefined;
     scope.workflowAdmissionClosed = true;
     if (allowRootLineage) isOrchestratorSplitEnabled(pi);
@@ -766,24 +822,12 @@ export function registerSessionHandlers(
     }
     ensureInteractivePoller(globalState);
     scope.workflowAdmissionClosed = false;
-    if (ctx.mode === "tui" && ctx.hasUI) {
-      // A late result can update only its own session's observation.
-      const observation: { text?: string } = {
-        text: `${STARTUP_MUX_PREFIX} Ownership check pending. ${FRESH_MUX_CHECK}`,
-      };
-      startupMux = observation;
-      void resolveCurrentMuxContextAsync()
-        .then((context) => {
-          observation.text = startupMuxGuidance(context);
-        })
-        .catch(() => {
-          observation.text = `${STARTUP_MUX_PREFIX} Ownership not verified. ${FRESH_MUX_CHECK}`;
-        });
-    }
+    if (ctx.mode === "tui" && ctx.hasUI) startupMux = observeStartupMux();
   });
 
   pi.on("session_shutdown", (event, ctx) => {
     if (scope.lifecycle !== "started") return;
+    startupMux?.retire();
     startupMux = undefined;
     scope.workflowAdmissionClosed = true;
 

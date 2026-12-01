@@ -1,6 +1,7 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { basename } from "node:path";
 import type { MuxName } from "./multiplexer-contracts";
+import { execMuxProbeAsync } from "./multiplexer-probe-io";
 
 export interface ProcessIdentity {
   readonly pid: number;
@@ -171,34 +172,25 @@ export function readProcessContext(
   }
 }
 
-function queryProcessTable({ args, timeout }: Inspection): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      "ps",
-      args,
-      {
-        encoding: "utf8",
-        timeout,
-        maxBuffer: MAX_PROCESS_BYTES,
-        shell: false,
-      },
-      (error, output) => {
-        if (error) reject(error);
-        else resolve(output);
-      },
-    );
-    child?.stdin?.end();
-  });
-}
-
 export async function readProcessContextAsync(
   pid = process.pid,
   scope: InspectionScope = "all",
+  signal?: AbortSignal,
 ): Promise<ProcessContext | undefined> {
   const plan = inspectProcesses(pid, scope);
   let step = plan.next();
   try {
-    while (!step.done) step = plan.next(await queryProcessTable(step.value));
+    while (!step.done) {
+      const { args, timeout } = step.value;
+      const output = await execMuxProbeAsync(
+        "ps",
+        args,
+        { timeout, maxBuffer: MAX_PROCESS_BYTES },
+        signal,
+      );
+      signal?.throwIfAborted();
+      step = plan.next(output);
+    }
     return step.value;
   } catch {
     // As in the synchronous reader, do not surface process errors.

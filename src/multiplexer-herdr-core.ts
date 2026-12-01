@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import {
   boundCaptureOutput,
   execMuxOrThrow,
@@ -23,6 +24,18 @@ import { parseJsonRecord } from "./json-input";
 const TIMEOUT_MS = 5_000;
 const MAX_READ_LINES = 4096;
 
+function coreSocketEnvironment(
+  server: string,
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  return {
+    ...env,
+    HC_SOCKET: server,
+    HC_TERMINAL_SOCKET: server,
+    HC_TERMINAL_ID: undefined,
+  };
+}
+
 export function herdrCoreEnv(
   server: unknown,
   env = process.env,
@@ -33,12 +46,16 @@ export function herdrCoreEnv(
   ) {
     throw new Error("Herdr Core terminal socket is unavailable");
   }
-  return {
-    ...env,
-    HC_SOCKET: server,
-    HC_TERMINAL_SOCKET: server,
-    HC_TERMINAL_ID: undefined,
-  };
+  return coreSocketEnvironment(server, env);
+}
+
+export async function herdrCoreEnvAsync(
+  server: unknown,
+  env = process.env,
+): Promise<NodeJS.ProcessEnv> {
+  if (!isMuxSocketPath(server) || !(await stat(server)).isSocket())
+    throw new Error("Herdr Core terminal socket is unavailable");
+  return coreSocketEnvironment(server, env);
 }
 
 export function parseHerdrCoreTerminal(

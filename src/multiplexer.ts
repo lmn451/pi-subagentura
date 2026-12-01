@@ -142,7 +142,7 @@ async function resolveAutomaticMuxForLaunch(
 function attachedLaunch(current: CurrentMuxContext): ResolvedMux | undefined {
   if (current.kind === "unavailable")
     throw new MultiplexerContextUnavailableError(
-      `${current.message} No pane was created. Run get_current_pane_activity for a fresh check. If it verifies a pane, try auto once; otherwise report the blocker. Use an explicit backend only if the user explicitly selects it.`,
+      `${current.message} No pane was created. Run get_current_pane_activity for a fresh check. If it reports both a verified mux and pane, try auto once, even with unknown focus. If it reports no verified identity, report the blocker without retrying. Use an explicit backend only if the user explicitly selects it.`,
     );
   if (current.kind === "ready") {
     return resolvedMux(getMux({ preference: current.target.mux }), {

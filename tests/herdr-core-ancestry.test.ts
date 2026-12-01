@@ -30,6 +30,7 @@ vi.mock("node:child_process", () => ({
 vi.mock("../src/multiplexer-herdr-core", async (original) => ({
   ...(await original<typeof import("../src/multiplexer-herdr-core")>()),
   herdrCoreEnv: (_socket: string, env: NodeJS.ProcessEnv) => env,
+  herdrCoreEnvAsync: async (_socket: string, env: NodeJS.ProcessEnv) => env,
 }));
 const env = {
   HC_TERMINAL_ID: "t1",

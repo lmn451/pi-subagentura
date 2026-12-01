@@ -195,11 +195,13 @@ function probeCmux(target: CmuxTarget, context: ProcessContext): LiveMuxProbe {
 async function probeCmuxAsync(
   target: CmuxTarget,
   context: ProcessContext,
+  signal?: AbortSignal,
 ): Promise<LiveMuxProbe> {
   try {
     await verifyCmuxTargetAsync(
       target,
       context.processes.get(context.pid)?.tty,
+      signal,
     );
     return cmuxMatch(target);
   } catch {
@@ -227,21 +229,27 @@ export function resolveCurrentMuxContext(
 /** Advisory status checks must not block Pi while host commands are pending. */
 export async function resolveCurrentMuxContextAsync(
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<CurrentMuxContext> {
+  signal?.throwIfAborted();
   const observation = { ...env };
   const { names, targets, cmux } = contextCandidates(observation);
   if (names.length === 0) return { kind: "absent" };
   const context = await readProcessContextAsync(
     process.pid,
     inspectionScope(targets),
+    signal,
   );
+  signal?.throwIfAborted();
   if (!context)
     return unavailableContext(names, "process ancestry unavailable");
   const probes = targets.map((target) =>
-    probeLiveMuxTargetAsync(target, context, observation),
+    probeLiveMuxTargetAsync(target, context, observation, signal),
   );
-  if (cmux) probes.push(probeCmuxAsync(cmux, context));
-  return selectCurrentMuxContext(names, context, await Promise.all(probes));
+  if (cmux) probes.push(probeCmuxAsync(cmux, context, signal));
+  const results = await Promise.all(probes);
+  signal?.throwIfAborted();
+  return selectCurrentMuxContext(names, context, results);
 }
 
 function unavailableContext(
