@@ -5,6 +5,7 @@ interface ProbeCommandOptions {
   timeout: number;
   maxBuffer: number;
   env?: NodeJS.ProcessEnv;
+  killSignal?: "SIGKILL";
 }
 
 export function execMuxProbeAsync(

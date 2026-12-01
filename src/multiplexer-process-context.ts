@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { basename } from "node:path";
 import type { MuxName } from "./multiplexer-contracts";
+import { withCoreInspectionSlot } from "./multiplexer-core-inspection-queue";
 import { execMuxProbeAsync } from "./multiplexer-probe-io";
 
 export interface ProcessIdentity {
@@ -177,6 +178,17 @@ export async function readProcessContextAsync(
   scope: InspectionScope = "all",
   signal?: AbortSignal,
 ): Promise<ProcessContext | undefined> {
+  const scoped = scope === "ancestry" && process.platform === "darwin";
+  const inspect = () => inspectProcessesAsync(pid, scope, scoped, signal);
+  return scoped ? withCoreInspectionSlot(inspect, signal) : inspect();
+}
+
+async function inspectProcessesAsync(
+  pid: number,
+  scope: InspectionScope,
+  scoped: boolean,
+  signal?: AbortSignal,
+): Promise<ProcessContext | undefined> {
   const plan = inspectProcesses(pid, scope);
   let step = plan.next();
   try {
@@ -185,7 +197,12 @@ export async function readProcessContextAsync(
       const output = await execMuxProbeAsync(
         "ps",
         args,
-        { timeout, maxBuffer: MAX_PROCESS_BYTES },
+        {
+          timeout,
+          maxBuffer: MAX_PROCESS_BYTES,
+          // A timed-out command must not keep a shared slot occupied.
+          ...(scoped ? { killSignal: "SIGKILL" } : {}),
+        },
         signal,
       );
       signal?.throwIfAborted();

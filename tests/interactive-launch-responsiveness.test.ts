@@ -43,12 +43,16 @@ beforeEach(async () => {
   for (const key of [
     "TMUX",
     "TMUX_PANE",
+    "PI_SUBAGENTURA_TMUX_SOCKET",
     "ZELLIJ",
     "ZELLIJ_SESSION_NAME",
     "ZELLIJ_PANE_ID",
     "HERDR_ENV",
     "HERDR_PANE_ID",
     "REX_SESSION",
+    "REX_SERVER",
+    "HERDR_SOCKET_PATH",
+    "HC_SOCKET",
     "REX_BLOCK",
     "TERM_PROGRAM",
     "WEZTERM_PANE",
@@ -73,18 +77,25 @@ beforeEach(async () => {
     reply: Reply,
   ) => {
     pending.push({ file, args, options, reply });
-    return { stdin: { end: vi.fn() } };
+    const pipe = { destroy: vi.fn() };
+    return {
+      kill: vi.fn(),
+      stdin: { ...pipe, end: vi.fn() },
+      stdout: pipe,
+      stderr: pipe,
+    };
   }) as never);
 });
 
 afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   rmSync(cwd, { recursive: true, force: true });
   clearSessionScopes();
 });
 
-function startLaunch(mux: "auto" | "herdr-core" = "auto") {
+function createLauncher() {
   const tools: Parameters<ExtensionAPI["registerTool"]>[0][] = [];
   const pi = {
     getFlag: () => false,
@@ -95,20 +106,166 @@ function startLaunch(mux: "auto" | "herdr-core" = "auto") {
   const tool = tools.find(
     (candidate) => candidate.name === "subagent_interactive",
   )!;
-  const controller = new AbortController();
-  const launch = tool.execute(
-    "heartbeat-test",
-    { task: "Check launch responsiveness", mux },
-    controller.signal,
-    undefined,
-    {
-      cwd,
-      ui: { setStatus: vi.fn() },
-      sessionManager: { getSessionId: () => parent },
-    } as unknown as Parameters<typeof tool.execute>[4],
-  );
-  return { launch, controller, scope };
+  let calls = 0;
+  return (mux?: "auto" | "herdr-core") => {
+    const controller = new AbortController();
+    const name = `launch-test-${++calls}`;
+    const launch = tool.execute(
+      name,
+      { name, task: "Check launch responsiveness", ...(mux ? { mux } : {}) },
+      controller.signal,
+      undefined,
+      {
+        cwd,
+        ui: { setStatus: vi.fn() },
+        sessionManager: { getSessionId: () => parent },
+      } as unknown as Parameters<typeof tool.execute>[4],
+    );
+    return { launch, controller, scope };
+  };
 }
+
+function startLaunch(mux?: "auto" | "herdr-core") {
+  return createLauncher()(mux);
+}
+
+function takePending(file: string, operation?: string): Command[] {
+  const matches = (command: Command) =>
+    command.file === file && (!operation || command.args[0] === operation);
+  const selected = pending.filter(matches);
+  pending = pending.filter((command) => !matches(command));
+  return selected;
+}
+
+function answerBatchHostCommands(count: number): number {
+  for (const command of [...takePending("tmux"), ...takePending("wezterm")])
+    command.reply(new Error("stale selector"), "", "");
+  for (const probe of takePending("hc", "get")) answerOwnership(probe);
+  for (const create of takePending("hc", "run"))
+    create.reply(null, JSON.stringify({ address: `t${++count}` }), "");
+  return count;
+}
+
+it.each(["clean", "polluted"] as const)(
+  "gives ten overlapping auto launches fresh ancestry deadlines (%s markers)",
+  async (markers) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    if (markers === "polluted") {
+      vi.stubEnv("TMUX", `${cwd}/stale-tmux.sock,1,0`);
+      vi.stubEnv("TMUX_PANE", "%404");
+      vi.stubEnv("WEZTERM_PANE", "404");
+      vi.stubEnv("WEZTERM_UNIX_SOCKET", join(cwd, "stale-wezterm.sock"));
+    }
+    const start = createLauncher();
+    const batch = Array.from({ length: 10 }, () => start());
+    const outstanding: Command[] = [];
+    let nextChild = 0;
+    let settled = 0;
+    const results = Promise.all(
+      batch.map(async ({ launch }) => {
+        const result = await launch;
+        settled++;
+        return result;
+      }),
+    );
+    for (let wave = 0; wave < 5; wave++) {
+      // The synthetic process table can serve two selected reads per wave.
+      await delay(0);
+      for (const command of takePending("ps", "-axo"))
+        command.reply(null, `${process.pid} 1\n1 0\n`, "");
+      await delay(0);
+      outstanding.push(...takePending("ps", "-p"));
+      now += 850;
+      for (const command of outstanding.splice(0, 2))
+        command.reply(null, `${process.pid} 1 ttys1 node\n1 0 ? init\n`, "");
+      nextChild = answerBatchHostCommands(nextChild);
+    }
+    await vi.waitFor(() => {
+      nextChild = answerBatchHostCommands(nextChild);
+      expect(settled).toBe(10);
+    });
+    expect((await results).filter((r) => !r.isError)).toHaveLength(10);
+    expect(
+      vi
+        .mocked(execFile)
+        .mock.calls.filter(
+          ([file, args]) => file === "ps" && args?.[0] === "-axo",
+        ),
+    ).toHaveLength(10);
+    expect(batch[0]!.scope.interactiveStates.size).toBe(10);
+    expect(nextChild).toBe(10);
+    expect(pending).toEqual([]);
+  },
+);
+
+it("cancels a queued launch without a process read or pane allocation", async () => {
+  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+  const start = createLauncher();
+  const active = [start(), start()];
+  const queued = start();
+  queued.controller.abort();
+  await expect(queued.launch).resolves.toMatchObject({
+    isError: true,
+    details: { error: "Interactive launch cancelled" },
+  });
+  const reads = takePending("ps", "-axo");
+  expect(reads).toHaveLength(2);
+  // Missing caller identity retires both active slots without a host request.
+  for (const read of reads) read.reply(null, "1 0\n", "");
+  for (const { launch } of active)
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: {
+        error: expect.stringContaining("process ancestry unavailable"),
+      },
+    });
+  expect(queued.scope.interactiveStates.size).toBe(0);
+  expect(execFile).toHaveBeenCalledTimes(2);
+  expect(execFileSync).not.toHaveBeenCalled();
+  expect(pending).toEqual([]);
+});
+
+it.each(["another parent", "ambiguous"] as const)(
+  "does not allocate after a queued launch observes %s ownership",
+  async (ownership) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const start = createLauncher();
+    const active = [start(), start()];
+    if (ownership === "ambiguous") {
+      vi.stubEnv("TMUX", `${cwd}/other-tmux.sock,1,0`);
+      vi.stubEnv("TMUX_PANE", "%404");
+    }
+    const { launch, scope } = start();
+    const reads = takePending("ps", "-axo");
+    expect(reads).toHaveLength(2);
+    for (const read of reads) read.reply(null, "1 0\n", "");
+    await Promise.all(active.map(({ launch }) => launch));
+    await answerProcessInspection();
+    if (ownership === "ambiguous") {
+      await vi.waitFor(() =>
+        expect(pending.some(({ file }) => file === "tmux")).toBe(true),
+      );
+      const [other] = takePending("tmux");
+      expect(other).toBeDefined();
+      other!.reply(null, `%404\t${process.pid}\tttys1\n`, "");
+    }
+    answerOwnership(
+      await takeCommand("hc", "get"),
+      ownership === "another parent" ? process.pid + 1 : process.pid,
+    );
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: {
+        error: expect.stringContaining("host ownership not verified"),
+      },
+    });
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(pending).toEqual([]);
+    expect(execFileSync).not.toHaveBeenCalled();
+  },
+);
 
 async function heartbeat(launch: ReturnType<typeof startLaunch>["launch"]) {
   // Do not release the pending CLI reply until a real parent timer fires.

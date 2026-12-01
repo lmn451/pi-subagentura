@@ -118,16 +118,18 @@ export function resolveMux(opts: GetMuxOptions = {}): ResolvedMux {
 /** Only the launch path waits asynchronously for automatic discovery. */
 export function resolveMuxForLaunch(
   opts: GetMuxOptions = {},
+  signal?: AbortSignal,
 ): ResolvedMux | Promise<ResolvedMux> {
   return opts.preference && opts.preference !== "auto"
     ? resolveMux(opts)
-    : resolveAutomaticMuxForLaunch({ ...process.env });
+    : resolveAutomaticMuxForLaunch({ ...process.env }, signal);
 }
 
 async function resolveAutomaticMuxForLaunch(
   env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<ResolvedMux> {
-  const current = await resolveCurrentMuxContextAsync(env);
+  const current = await resolveCurrentMuxContextAsync(env, signal);
   const attached = attachedLaunch(current);
   if (attached) return attached;
   const tmux = getMux({ preference: "tmux" });
