@@ -53,6 +53,7 @@ import {
 } from "./telemetry";
 import { parseJsonRecord, parseJsonValue } from "./json-input";
 import { assertNever } from "./assert-never";
+import { hasPendingLaunchFence } from "./pending-launch-fence";
 export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
@@ -1396,8 +1397,8 @@ function cleanupArtifactRoot(
           continue;
         }
       }
-      // Active-ids check.
-      if (activeIds?.has(name)) {
+      // Removing a fence would leave persisted pane selectors actionable.
+      if (activeIds?.has(name) || hasPendingLaunchFence(candidate)) {
         result.skipped++;
         continue;
       }

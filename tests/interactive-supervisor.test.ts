@@ -2193,6 +2193,67 @@ describe("interactive supervisor", () => {
     expect(await harness.nodeFiles()).toEqual(["unknown.json"]);
   });
 
+  it("shows a fenced lineage row without probing or acting on its pane", async () => {
+    const harness = await lineageHarness("pending-fence-root");
+    const artifactDir = join(harness.sessionRoot, "artifacts", "fenced");
+    mkdirSync(artifactDir, { recursive: true });
+    writeFileSync(join(artifactDir, ".pending-launch"), "");
+    await harness.writeNode("fenced", { paneId: "%replacement" });
+    const probe = vi.fn().mockReturnValue("alive");
+    const killPane = vi.fn();
+    const focusPane = vi.fn();
+    const capturePane = vi.fn();
+    const sendKeys = vi.fn();
+    const buildAttachCommands = vi.fn().mockReturnValue({
+      attachCommand: "tmux attach -t replacement",
+      focusCommand: "tmux select-pane -t replacement",
+    });
+    __setTmuxMultiplexer({
+      getPaneLivenessAsync: probe,
+      getPaneLiveness: probe,
+      killPane,
+      focusPane,
+      capturePane,
+      sendKeys,
+      buildAttachCommands,
+    } as never);
+
+    let details = "";
+    const { rendered, confirm, notify } = await harness.open((component) => {
+      component.handleInput("\r");
+      details = component.render(200).join("\n");
+      for (const key of ["a", "f", "v", "n", "x", "X"]) {
+        component.handleInput(key);
+      }
+    });
+
+    expect(rendered).toContain(
+      "pending launch · agent-fenced · pane unverified",
+    );
+    expect(details).toContain(
+      "Pane operations unavailable until launch is verified.",
+    );
+    expect(details).not.toContain("tmux attach -t replacement");
+    expect(details).not.toContain("tmux select-pane -t replacement");
+    expect(confirm).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      const notices = notify.mock.calls.map(([text]) => text).join("\n");
+      expect(notices).toContain("no stop was attempted");
+      expect(notices).toContain("Subtree cancellation:");
+    });
+    for (const action of [
+      probe,
+      killPane,
+      focusPane,
+      capturePane,
+      sendKeys,
+      buildAttachCommands,
+    ]) {
+      expect(action).not.toHaveBeenCalled();
+    }
+    expect(await harness.nodeFiles()).toEqual(["fenced.json"]);
+  });
+
   it("retains unsupported backends without exposing tmux actions", async () => {
     const harness = await lineageHarness("unsupported-root");
     await harness.writeNode("unsupported", {
