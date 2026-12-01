@@ -71,6 +71,10 @@ function installRexMock(
       callback: (error: Error | null, stdout: string, stderr?: string) => void,
     ) => {
       calls.push({ file, args: [...args], options });
+      if (file === "/bin/sh" || args[0] === "help") {
+        callback(null, file === "/bin/sh" ? "" : cliHelp, "");
+        return;
+      }
       try {
         contactServer(args);
       } catch {
@@ -81,6 +85,18 @@ function installRexMock(
         callback(captureError ?? null, captureError ? "" : captureOutput, "");
       } else if (args.includes("ls")) {
         callback(null, JSON.stringify(blockListing), "");
+      } else if (args.includes("whoami")) {
+        callback(
+          null,
+          JSON.stringify({
+            endpoint: server,
+            session_id: sessionId,
+            block_id: currentBlockId,
+          }),
+          "",
+        );
+      } else if (args.includes("run")) {
+        callback(null, createOutput, "");
       } else {
         callback(null, "", "");
       }
@@ -124,7 +140,7 @@ describe("RexMultiplexer", () => {
   it("creates a background block in the current Rex session and persists server identity", async () => {
     const calls = installRexMock();
     const { RexMultiplexer } = await loadRex();
-    const created = new RexMultiplexer().createPane({
+    const created = await new RexMultiplexer().createPane({
       name: "Review agent",
       cwd: "/workspace/project",
       background: true,
@@ -159,7 +175,7 @@ describe("RexMultiplexer", () => {
   it("anchors visible Rex splits to the exact current block", async () => {
     const calls = installRexMock();
     const { RexMultiplexer } = await loadRex();
-    new RexMultiplexer().createPane({
+    await new RexMultiplexer().createPane({
       name: "Review agent",
       cwd: "/workspace/project",
       background: false,
@@ -212,13 +228,13 @@ describe("RexMultiplexer", () => {
       mux.getPaneLivenessAsync(childBlockId, sessionId, server),
     ).resolves.toBe("unknown");
 
-    expect(() =>
+    await expect(
       mux.createPane({
         name: "Review agent",
         cwd: "/workspace/project",
         background: true,
       }),
-    ).toThrow(/could not be verified/);
+    ).rejects.toThrow(/could not be verified/);
     expect(() => mux.sendKeys(childBlockId, "text", sessionId, server)).toThrow(
       /Rex server is stopped/,
     );

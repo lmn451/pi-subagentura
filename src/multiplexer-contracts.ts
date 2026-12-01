@@ -524,7 +524,10 @@ export interface Multiplexer {
     text: string,
     server: string | undefined,
     assertCurrent: () => void,
+    session?: string,
   ): Promise<void>;
+  /** Best-effort cleanup of a known pane after an unsuccessful launch. */
+  closeLaunchPane?(ref: PaneRef): Promise<void>;
 }
 
 /**

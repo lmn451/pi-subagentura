@@ -3,6 +3,7 @@ import type {
   CapturePaneOptions,
   CapturePaneResult,
   Multiplexer,
+  MuxLaunchContext,
   PaneActivity,
   PaneLiveness,
   PaneRef,
@@ -20,10 +21,17 @@ import {
   shellEscape,
 } from "./multiplexer-contracts";
 import { parseJsonValue } from "./json-input";
+import { execMuxProbeAsync } from "./multiplexer-probe-io";
 
 const REX_TIMEOUT_MS = 5_000;
 const REX_CREATE_TIMEOUT_MS = 10_000;
 const REX_CONTROL_OUTPUT_BYTES = 256 * 1024;
+const REX_CLI_UNAVAILABLE =
+  "Rex context is present but the Rex CLI is unavailable; refusing to fall back to another multiplexer.";
+const REX_CLI_UNSUPPORTED =
+  "The installed Rex CLI does not expose the required public commands; refusing to fall back to another multiplexer.";
+const REX_CONTEXT_UNVERIFIED =
+  "Rex context could not be verified against the live server; refusing to fall back to another multiplexer.";
 const REX_CONTEXT_KEYS = ["REX_SESSION", "REX_BLOCK"] as const;
 const REX_HELP_REQUIREMENTS = [
   [
@@ -82,6 +90,34 @@ function rexExecSync(
   return output;
 }
 
+function rexExecAsync(
+  args: string[],
+  {
+    timeout = REX_TIMEOUT_MS,
+    input,
+    env,
+    signal,
+  }: {
+    timeout?: number;
+    input?: string;
+    env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+  } = {},
+): Promise<string> {
+  return execMuxProbeAsync(
+    "rex",
+    args,
+    {
+      timeout,
+      maxBuffer: REX_CONTROL_OUTPUT_BYTES,
+      killSignal: "SIGKILL",
+      input,
+      env,
+    },
+    signal,
+  );
+}
+
 function rexHelpSupports(
   args: readonly string[],
   required: readonly string[],
@@ -104,6 +140,27 @@ function hasRequiredRexCliContract(): boolean {
     rexHelpSupports(command.split(" "), features),
   );
   return rexCliContractSupported;
+}
+
+async function hasRequiredRexCliContractAsync(
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (rexCliContractSupported !== undefined) return rexCliContractSupported;
+  try {
+    for (const [command, features] of REX_HELP_REQUIREMENTS) {
+      const help = await rexExecAsync(["help", ...command.split(" ")], {
+        env,
+        signal,
+      });
+      if (!features.every((feature) => help.includes(feature)))
+        return (rexCliContractSupported = false);
+    }
+  } catch {
+    signal?.throwIfAborted();
+    return (rexCliContractSupported = false);
+  }
+  return (rexCliContractSupported = true);
 }
 
 function parseWhoami(
@@ -191,46 +248,82 @@ function readRexContextEnvironment(
   };
 }
 
+function blockListArgs(context: RexTarget): string[] {
+  return contextArgs(context, [
+    "block",
+    "ls",
+    "--json",
+    "--session",
+    context.sessionId,
+  ]);
+}
+
+function verifiedRexContext(
+  context: RexContext,
+  listing: string,
+): RexContextProbe {
+  return parseBlockIds(listing).has(context.blockId)
+    ? { kind: "ready", context }
+    : { kind: "invalid", message: REX_CONTEXT_UNVERIFIED };
+}
+
 function verifyLiveRexContext(candidate: RexContextCandidate): RexContextProbe {
-  if (!commandExists("rex")) {
-    return {
-      kind: "invalid",
-      message:
-        "Rex context is present but the Rex CLI is unavailable; refusing to fall back to another multiplexer.",
-    };
-  }
-  if (!hasRequiredRexCliContract()) {
-    return {
-      kind: "invalid",
-      message:
-        "The installed Rex CLI does not expose the required public commands; refusing to fall back to another multiplexer.",
-    };
-  }
+  if (!commandExists("rex"))
+    return { kind: "invalid", message: REX_CLI_UNAVAILABLE };
+  if (!hasRequiredRexCliContract())
+    return { kind: "invalid", message: REX_CLI_UNSUPPORTED };
   try {
     const { sessionId, blockId, serverSelector } = candidate;
     const whoami = rexExecSync(
       contextArgs({ sessionId, server: serverSelector }, ["whoami", "--json"]),
     );
     const server = parseWhoami(whoami, { sessionId, blockId });
-    const listing = rexExecSync(
-      contextArgs({ sessionId, server }, [
-        "block",
-        "ls",
-        "--json",
-        "--session",
-        sessionId,
-      ]),
-    );
-    if (!parseBlockIds(listing).has(blockId)) {
-      throw new Error("Rex context block is not live in the reported session");
-    }
-    return { kind: "ready", context: { sessionId, blockId, server } };
+    const listing = rexExecSync(blockListArgs({ sessionId, server }));
+    return verifiedRexContext({ sessionId, blockId, server }, listing);
   } catch {
-    return {
-      kind: "invalid",
-      message:
-        "Rex context could not be verified against the live server; refusing to fall back to another multiplexer.",
-    };
+    return { kind: "invalid", message: REX_CONTEXT_UNVERIFIED };
+  }
+}
+
+async function verifyLiveRexContextAsync(
+  candidate: RexContextCandidate,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<RexContextProbe> {
+  try {
+    await execMuxProbeAsync(
+      "/bin/sh",
+      ["-c", "command -v rex"],
+      {
+        timeout: REX_TIMEOUT_MS,
+        maxBuffer: REX_CONTROL_OUTPUT_BYTES,
+        env,
+        killSignal: "SIGKILL",
+      },
+      signal,
+    );
+  } catch {
+    signal?.throwIfAborted();
+    return { kind: "invalid", message: REX_CLI_UNAVAILABLE };
+  }
+  if (!(await hasRequiredRexCliContractAsync(env, signal)))
+    return { kind: "invalid", message: REX_CLI_UNSUPPORTED };
+  try {
+    const { sessionId, blockId, serverSelector } = candidate;
+    const options = { env, signal };
+    const whoami = await rexExecAsync(
+      contextArgs({ sessionId, server: serverSelector }, ["whoami", "--json"]),
+      options,
+    );
+    const server = parseWhoami(whoami, { sessionId, blockId });
+    const listing = await rexExecAsync(
+      blockListArgs({ sessionId, server }),
+      options,
+    );
+    return verifiedRexContext({ sessionId, blockId, server }, listing);
+  } catch {
+    signal?.throwIfAborted();
+    return { kind: "invalid", message: REX_CONTEXT_UNVERIFIED };
   }
 }
 
@@ -287,6 +380,15 @@ function safePaneId(paneId: string): string {
   return paneId;
 }
 
+interface RexCreateOptions {
+  context?: MuxLaunchContext;
+  name: string;
+  cwd: string;
+  background: boolean;
+  parentPane?: string;
+  windowName?: string;
+}
+
 export class RexMultiplexer implements Multiplexer {
   readonly name = "rex" as const;
   readonly capabilities = MUX_CAPABILITIES.rex;
@@ -299,30 +401,42 @@ export class RexMultiplexer implements Multiplexer {
     return this.probeContext().kind === "ready";
   }
 
-  private requireCurrentContext(): RexContext {
-    const probe = this.probeContext();
+  probeContextAsync(
+    env: NodeJS.ProcessEnv,
+    signal?: AbortSignal,
+  ): Promise<RexContextProbe> {
+    const candidate = readRexContextEnvironment(env);
+    return candidate.kind === "candidate"
+      ? verifyLiveRexContextAsync(candidate.context, env, signal)
+      : Promise.resolve(candidate);
+  }
+
+  private async requireCurrentContext(): Promise<RexContext> {
+    const probe = await this.probeContextAsync({ ...process.env });
     if (probe.kind === "ready") return probe.context;
     if (probe.kind === "invalid") throw new Error(probe.message);
     throw new Error("No verified Rex context is available for this launch");
   }
 
-  createPane(opts: {
-    context?: import("./multiplexer-contracts").MuxLaunchContext;
-    name: string;
-    cwd: string;
-    background: boolean;
-    parentPane?: string;
-    windowName?: string;
-  }): { paneId: string; windowName?: string; session: string; server: string } {
+  createPane(opts: RexCreateOptions): Promise<PaneRef> {
     validateMuxLaunchContext(this.name, opts.context);
-    const context =
-      opts.context?.kind === "attached" && opts.context.mux === "rex"
-        ? {
-            sessionId: opts.context.session,
-            blockId: opts.context.paneId,
-            server: opts.context.server,
-          }
-        : this.requireCurrentContext();
+    const context = opts.context;
+    if (context?.kind === "attached" && context.mux === "rex") {
+      return this.createRexPane(opts, {
+        sessionId: context.session,
+        blockId: context.paneId,
+        server: context.server,
+      });
+    }
+    return this.requireCurrentContext().then((current) =>
+      this.createRexPane(opts, current),
+    );
+  }
+
+  private async createRexPane(
+    opts: RexCreateOptions,
+    context: RexContext,
+  ): Promise<PaneRef> {
     const label = opts.windowName ?? safeSegment(opts.name);
     const args = [
       "run",
@@ -338,18 +452,20 @@ export class RexMultiplexer implements Multiplexer {
     ];
     // Keep Rex's login-shell environment so PATH reaches the child; this Bash
     // avoids its own startup files while remaining interactive for follow-ups.
-    if (!opts.background) {
-      const parentPane = safePaneId(opts.parentPane ?? context.blockId);
-      args.push("--split=right", "--block", parentPane);
-    }
+    const parentPane = opts.background
+      ? context.blockId
+      : safePaneId(opts.parentPane ?? context.blockId);
+    if (!opts.background) args.push("--split=right", "--block", parentPane);
     args.push("--", "/bin/bash", "--noprofile", "--norc", "-i");
 
-    const output = rexExecSync(
-      contextArgs(context, args),
-      undefined,
-      REX_CREATE_TIMEOUT_MS,
-    );
+    // A timed out create may have reached the server, so never retry it or
+    // infer a new block from a listing if the reply doesn't identify it.
+    const output = await rexExecAsync(contextArgs(context, args), {
+      timeout: REX_CREATE_TIMEOUT_MS,
+    });
     const paneId = parseCreatedBlockId(output);
+    if (paneId === parentPane || paneId === context.blockId)
+      throw new Error("Rex create response returned the parent block id");
     return {
       paneId,
       ...(opts.background ? { windowName: label } : {}),
@@ -435,6 +551,41 @@ export class RexMultiplexer implements Multiplexer {
   ): Promise<PaneActivity> {
     // Rex documents focus controls but no user-visible attached/focused-client probe.
     return Promise.resolve("unknown");
+  }
+
+  async sendLaunchCommand(
+    paneId: string,
+    text: string,
+    server: string | undefined,
+    assertCurrent: () => void,
+    session?: string,
+  ): Promise<void> {
+    const context = requireContext(session, server);
+    const target = [
+      "--block",
+      safePaneId(paneId),
+      "--session",
+      context.sessionId,
+    ];
+    assertCurrent();
+    await rexExecAsync(contextArgs(context, ["send", ...target]), {
+      input: text,
+    });
+    assertCurrent();
+    await rexExecAsync(contextArgs(context, ["send-key", ...target, "enter"]));
+  }
+
+  async closeLaunchPane(ref: PaneRef): Promise<void> {
+    const context = contextForPane(ref);
+    await rexExecAsync(
+      contextArgs(context, [
+        "block",
+        "close",
+        context.blockId,
+        "--session",
+        context.sessionId,
+      ]),
+    );
   }
 
   sendKeys(

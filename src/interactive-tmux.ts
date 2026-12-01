@@ -1025,16 +1025,25 @@ export async function launchInteractiveSubagent(params: {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     throw new Error("multiplexer returned an invalid pane id");
   }
+  const closeFailedLaunchPane = async (): Promise<void> => {
+    try {
+      if (mux.closeLaunchPane)
+        await mux.closeLaunchPane({
+          paneId,
+          session: muxSession,
+          server: muxServer,
+        });
+      else mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+    } catch {
+      /* Best effort for a known pane; preserve the original error. */
+    }
+  };
   if (waitedForAllocation) {
     try {
       assertLaunchCurrent(mux.name);
       ensureLineageCapacity();
     } catch (error) {
-      try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
-      } catch {
-        /* Best effort for a verified pane. Preserve the admission error. */
-      }
+      await closeFailedLaunchPane();
       throw error;
     }
   }
@@ -1073,11 +1082,7 @@ export async function launchInteractiveSubagent(params: {
         mux.name,
         "interactive_state_write",
       );
-      try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
-      } catch {
-        /* best effort — preserve the original persistence error */
-      }
+      await closeFailedLaunchPane();
       throw err;
     }
   }
@@ -1121,16 +1126,12 @@ export async function launchInteractiveSubagent(params: {
           /* preserve the lineage error */
         }
       }
-      try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
-      } catch {
-        /* best effort — preserve the lineage error */
-      }
+      await closeFailedLaunchPane();
       throw err;
     }
   }
   let attach: { attachCommand: string; focusCommand: string };
-  const cleanupFailedSpawn = (): void => {
+  const cleanupFailedSpawn = async (): Promise<void> => {
     if (persistedState && params.parentSessionId) {
       try {
         removeInteractiveState(stateCwd, id);
@@ -1159,11 +1160,7 @@ export async function launchInteractiveSubagent(params: {
         /* best effort — the pane kill below is the important cleanup */
       }
     }
-    try {
-      mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
-    } catch {
-      /* best effort — preserve the original spawn error */
-    }
+    await closeFailedLaunchPane();
   };
   let command: string;
   try {
@@ -1178,7 +1175,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "child_command_build");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   if (spawnTreeContext) {
@@ -1197,7 +1194,7 @@ export async function launchInteractiveSubagent(params: {
         mux.name,
         "lineage_bootstrap_write",
       );
-      cleanupFailedSpawn();
+      await cleanupFailedSpawn();
       throw err;
     }
   }
@@ -1205,7 +1202,7 @@ export async function launchInteractiveSubagent(params: {
     childArtifactBootstrapPath = writeChildArtifactBootstrap(paths.artifactDir);
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "artifact_write");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   try {
@@ -1225,7 +1222,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "launch_script_write");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   let releasePendingLaunch: (() => void) | undefined;
@@ -1255,6 +1252,7 @@ export async function launchInteractiveSubagent(params: {
         launchCommand,
         muxServer,
         assertCurrent,
+        muxSession,
       );
       assertCurrent();
     } else {
@@ -1275,7 +1273,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   } finally {
     releasePendingLaunch?.();
@@ -1333,25 +1331,7 @@ export async function launchInteractiveSubagent(params: {
     interactiveCreatedTelemetry.delete(state);
     reportSpawnFailure("registration", mux.name, "completion_registration");
     removeInteractiveSubagentState(state);
-    if (persistedState && params.parentSessionId) {
-      try {
-        removeInteractiveState(stateCwd, id);
-      } catch {
-        /* best effort — the pane kill below is the important cleanup */
-      }
-    }
-    if (lineageManifestPath) {
-      try {
-        rmSync(lineageManifestPath, { force: true });
-      } catch {
-        /* best effort */
-      }
-    }
-    try {
-      mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
-    } catch {
-      /* best effort */
-    }
+    await cleanupFailedSpawn();
     throw err;
   }
   if (telemetryMetadata && !params.deferAgentCreatedTelemetry) {

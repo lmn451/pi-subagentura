@@ -338,9 +338,10 @@ it.each([true, false])(
   },
 );
 
-it("keeps the captured Rex server, session and block without a second whoami", () => {
+it("keeps the captured Rex server, session and block without a second whoami", async () => {
   const session = "session:01234567-89ab-cdef-0123-456789abcdef";
   const paneId = "block:01234567-89ab-cdef-0123-456789abcdef";
+  const child = "block:11234567-89ab-cdef-0123-456789abcdef";
   const server = "unix:///verified.sock";
   discover.mockReturnValue({
     kind: "ready",
@@ -350,24 +351,33 @@ it("keeps the captured Rex server, session and block without a second whoami", (
   vi.stubEnv("REX_SESSION", "stale");
   vi.stubEnv("REX_SERVER", "unix:///stale.sock");
   vi.stubEnv("REX_BLOCK", "stale");
-  exec.mockImplementation((command, args) => {
-    if (command === "rex" && args.includes("run"))
-      return JSON.stringify({ block_ids: [paneId] });
+  asyncExec.mockImplementation(((
+    command: string,
+    args: string[],
+    _options: unknown,
+    callback: (error: null, output: string) => void,
+  ) => {
+    if (command === "rex" && args.includes("run")) {
+      callback(null, JSON.stringify({ block_ids: [child] }));
+      return;
+    }
     throw new Error(`unexpected boundary ${command} ${args}`);
-  });
-  expect(
+  }) as never);
+  await expect(
     resolved.adapter.createPane({
       name: "child",
       cwd: "/mock",
       background: false,
       context: resolved.context,
     }),
-  ).toMatchObject({ session, server });
-  expect(exec).toHaveBeenCalledOnce();
-  expect(exec).toHaveBeenCalledWith(
+  ).resolves.toMatchObject({ paneId: child, session, server });
+  expect(exec).not.toHaveBeenCalled();
+  expect(asyncExec).toHaveBeenCalledOnce();
+  expect(asyncExec).toHaveBeenCalledWith(
     "rex",
     expect.arrayContaining([server, "--session", session, "--block", paneId]),
     expect.anything(),
+    expect.any(Function),
   );
 });
 
