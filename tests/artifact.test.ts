@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -14,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  INTERACTIVE_ARTIFACT_OWNER_FILE,
   MAX_PERSISTED_STATE_COUNT,
   MAX_PERSISTED_STATE_FILE_BYTES,
   appendCompletionEvent,
@@ -834,6 +836,46 @@ describe("artifact", () => {
       });
       expect(existsSync(join(pending, ".pending-launch"))).toBe(true);
       expect(existsSync(old)).toBe(false);
+    });
+
+    it("reclaims only owned retired payload and retains the fence across cleanup", () => {
+      const own = makeArtifact("owned-retired", 200_000);
+      const other = makeArtifact("other-retired", 200_000);
+      for (const [dir, owner] of [
+        [own, "owner"],
+        [other, "other"],
+      ] as const) {
+        writeFileSync(join(dir, INTERACTIVE_ARTIFACT_OWNER_FILE), owner);
+        writeFileSync(join(dir, ".pending-launch"), "");
+        writeFileSync(join(dir, ".pending-launch-retired"), "");
+        setDirMtime(dir, 200_000);
+      }
+      const options = { ownerSessionId: "owner", now: Date.now() };
+
+      const dry = cleanupOldArtifacts(root, 60_000, {
+        ...options,
+        dryRun: true,
+      });
+      expect(dry.removed).toBe(1);
+      expect(existsSync(join(own, "output.md"))).toBe(true);
+
+      const result = cleanupOldArtifacts(root, 60_000, options);
+      expect(result.removed).toBe(1);
+      expect(result.errors).toEqual([]);
+      expect(readdirSync(own).sort()).toEqual(
+        [
+          ".pending-launch",
+          ".pending-launch-retired",
+          INTERACTIVE_ARTIFACT_OWNER_FILE,
+        ].sort(),
+      );
+      expect(existsSync(join(other, "output.md"))).toBe(true);
+      expect(
+        cleanupOldArtifacts(root, 60_000, {
+          ...options,
+          now: options.now + 120_000,
+        }).removed,
+      ).toBe(0);
     });
 
     it("deletes old artifact dirs past TTL", () => {
