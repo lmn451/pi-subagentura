@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -12,6 +13,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   artifactPath,
+  cleanupOldArtifacts,
   loadInteractiveStates,
   readEvents,
 } from "../src/artifact";
@@ -61,6 +63,9 @@ case "$stage" in
   *) exit 67 ;;
 esac
 printf '%s\\n' "$stage:start" >> "$TEST_HERDR_LOG"
+if [ "$stage" = tab:create ]; then
+  printf '%s\\n' '${child}' >> "$TEST_HERDR_LOG.created"
+fi
 case ",$TEST_WAIT_STAGES," in
   *",$stage,"*)
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -96,7 +101,12 @@ case "$stage" in
     printf '%s\\n' 'closed' > "$TEST_HERDR_LOG.closed"
     printf '%s\\n' '{"result":{}}' ;;
   pane:split) printf '%s\\n' '{"result":{"pane":{"pane_id":"${child}","terminal_id":"terminal-child"}}}' ;;
-  tab:create) printf '%s\\n' '{"result":{"root_pane":{"pane_id":"${child}","terminal_id":"terminal-child"}}}' ;;
+  tab:create)
+    if [ "$TEST_MALFORM_CREATE" = 1 ]; then
+      printf '%s\\n' '{"result":{}}'
+    else
+      printf '%s\\n' '{"result":{"root_pane":{"pane_id":"${child}","terminal_id":"terminal-child"}}}'
+    fi ;;
   *) printf '%s\\n' '{"result":{}}' ;;
 esac
 `;
@@ -140,6 +150,7 @@ beforeEach(() => {
   vi.stubEnv("TEST_PARENT_PID", String(process.pid));
   vi.stubEnv("TEST_FAIL_STAGE", undefined);
   vi.stubEnv("TEST_HANG_STAGE", undefined);
+  vi.stubEnv("TEST_MALFORM_CREATE", "0");
   vi.stubEnv("TEST_WAIT_STAGES", "");
   vi.stubEnv("TEST_WORKFLOW_ENTER", "off");
   vi.stubEnv("SUBAGENT_CANCEL_SNAPSHOT", undefined);
@@ -624,3 +635,122 @@ it("times out an unacknowledged Enter and cleans up only the known pane", async 
     heartbeat.stop();
   }
 });
+
+function onlyLaunchArtifact() {
+  const root = join(cwd, "subagentura");
+  const labels = readdirSync(root);
+  expect(labels).toHaveLength(1);
+  const artifactRoot = join(root, labels[0]!, "artifacts");
+  const ids = readdirSync(artifactRoot);
+  expect(ids).toHaveLength(1);
+  const id = ids[0]!;
+  return { artifactRoot, id, dir: join(artifactRoot, id) };
+}
+
+const retentionScenarios: {
+  name: string;
+  waitAt: string;
+  commands: string[];
+  reclaim: boolean;
+  error?: string;
+  cancel?: boolean;
+  failure?: string;
+  malformed?: boolean;
+}[] = [
+  {
+    name: "no dispatch: abort while background workspace is pending",
+    waitAt: "pane:get",
+    error: "Interactive launch cancelled",
+    cancel: true,
+    commands: ["pane:get"],
+    reclaim: true,
+  },
+  {
+    name: "ordinary successful launch",
+    waitAt: "pane:get",
+    commands: ["pane:get", "tab:create", "pane:send-text", "pane:send-keys"],
+    reclaim: false,
+  },
+  {
+    name: "ambiguous failure after create dispatch",
+    waitAt: "tab:create",
+    failure: "tab:create",
+    error: "no usable acknowledgement",
+    commands: ["pane:get", "tab:create"],
+    reclaim: false,
+  },
+  {
+    name: "malformed acknowledgement after create dispatch",
+    waitAt: "tab:create",
+    malformed: true,
+    error: "Malformed herdr pane id",
+    commands: ["pane:get", "tab:create"],
+    reclaim: false,
+  },
+  {
+    name: "known pane closed after create dispatch",
+    waitAt: "tab:create",
+    error: "Interactive launch cancelled",
+    cancel: true,
+    commands: ["pane:get", "tab:create", "pane:close"],
+    reclaim: true,
+  },
+];
+
+it.each(retentionScenarios)(
+  "classic launch retention: $name",
+  async (scenario) => {
+    if (scenario.failure) vi.stubEnv("TEST_FAIL_STAGE", scenario.failure);
+    if (scenario.malformed) vi.stubEnv("TEST_MALFORM_CREATE", "1");
+    let launch: ReturnType<typeof startLaunch>;
+    const heartbeat = trackHeartbeat([scenario.waitAt], () => {
+      if (scenario.cancel) launch.controller.abort();
+    });
+    try {
+      launch = startLaunch(true, "herdr");
+      const result = await launch.launch;
+      if (scenario.error) {
+        expect(result).toMatchObject({
+          isError: true,
+          details: { error: expect.stringContaining(scenario.error) },
+        });
+        expect(launch.scope.interactiveStates.size).toBe(0);
+        expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
+      } else {
+        expect(result).toMatchObject({ details: { status: "started" } });
+        expect(launch.scope.interactiveStates.size).toBe(1);
+      }
+      expect(heartbeat.observed).toEqual(new Set([scenario.waitAt]));
+      expect(startedCommands()).toEqual(scenario.commands);
+      const createdLog = `${logPath}.created`;
+      if (scenario.commands.includes("tab:create")) {
+        expect(readFileSync(createdLog, "utf8")).toBe(`${child}\n`);
+      } else {
+        expect(existsSync(createdLog)).toBe(false);
+      }
+      const { artifactRoot, dir, id } = onlyLaunchArtifact();
+      const prompt = join(dir, "classic-herdr-launch-prompt.md");
+      expect(existsSync(prompt)).toBe(true);
+      const ttl = cleanupOldArtifacts(artifactRoot, 1_000, {
+        now: Date.now() + 60_000,
+        activeIds: new Set(scenario.error ? [] : [id]),
+        ownerSessionId: "test-parent",
+      });
+      expect({
+        removed: ttl.removed,
+        errors: ttl.errors,
+        prompt: existsSync(prompt),
+        fence: existsSync(join(dir, ".pending-launch")),
+        retired: existsSync(join(dir, ".pending-launch-retired")),
+      }).toEqual({
+        removed: scenario.reclaim ? 1 : 0,
+        errors: [],
+        prompt: !scenario.reclaim,
+        fence: !!scenario.error,
+        retired: scenario.reclaim,
+      });
+    } finally {
+      heartbeat.stop();
+    }
+  },
+);

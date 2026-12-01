@@ -379,6 +379,11 @@ export interface Multiplexer {
     assertCurrent?: () => void;
     /** Abort preflight reads, never an allocation already sent. */
     signal?: AbortSignal;
+    /**
+     * Terminate this attempt before handing off the first allocating operation.
+     * Preserve the thrown proof so the launcher can rethrow the original reason.
+     */
+    allocationNotDispatched?: (reason: unknown) => never;
     name: string;
     cwd: string;
     background: boolean;

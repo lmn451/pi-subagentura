@@ -548,46 +548,54 @@ export class HerdrMultiplexer implements Multiplexer {
   async createPane(
     opts: Parameters<Multiplexer["createPane"]>[0],
   ): Promise<PaneRef> {
-    validateMuxLaunchContext(this.name, opts.context);
-    const context =
-      opts.context?.kind === "attached" ? opts.context : undefined;
-    const socket = context?.session ?? process.env.HERDR_SOCKET_PATH;
-    const parentPane =
-      context?.paneId ?? opts.parentPane ?? process.env.HERDR_PANE_ID;
-    if (
-      (!context && process.env.HERDR_ENV !== "1") ||
-      !isValidSocketPath(socket) ||
-      !(await commandExistsAsync("herdr", herdrEnv(socket)))
-    ) {
-      throw new Error(
-        "Herdr is not available. Install Herdr and start Pi inside a Herdr pane.",
-      );
+    let socket: string;
+    let parentPaneId: string;
+    let windowName: string;
+    let args: string[];
+    try {
+      validateMuxLaunchContext(this.name, opts.context);
+      const context =
+        opts.context?.kind === "attached" ? opts.context : undefined;
+      const candidateSocket = context?.session ?? process.env.HERDR_SOCKET_PATH;
+      const parentPane =
+        context?.paneId ?? opts.parentPane ?? process.env.HERDR_PANE_ID;
+      if (
+        (!context && process.env.HERDR_ENV !== "1") ||
+        !isValidSocketPath(candidateSocket) ||
+        !(await commandExistsAsync("herdr", herdrEnv(candidateSocket)))
+      ) {
+        throw new Error(
+          "Herdr is not available. Install Herdr and start Pi inside a Herdr pane.",
+        );
+      }
+      socket = candidateSocket;
+      opts.assertCurrent?.();
+      if (!parentPane) throw new Error("Herdr did not provide HERDR_PANE_ID");
+      parentPaneId = requirePaneId(parentPane);
+      const baseName = opts.windowName ?? safeSegment(opts.name);
+      windowName = opts.id ? `${baseName}-${safeSegment(opts.id)}` : baseName;
+      args = opts.background
+        ? await this.backgroundCreateArgs(
+            parentPaneId,
+            socket,
+            windowName,
+            opts.cwd,
+          )
+        : [
+            "pane",
+            "split",
+            parentPaneId,
+            "--direction",
+            "right",
+            "--cwd",
+            opts.cwd,
+            "--no-focus",
+          ];
+      opts.assertCurrent?.();
+    } catch (error) {
+      if (opts.allocationNotDispatched) opts.allocationNotDispatched(error);
+      throw error;
     }
-    opts.assertCurrent?.();
-    if (!parentPane) throw new Error("Herdr did not provide HERDR_PANE_ID");
-    const parentPaneId = requirePaneId(parentPane);
-    const baseName = opts.windowName ?? safeSegment(opts.name);
-    const windowName = opts.id
-      ? `${baseName}-${safeSegment(opts.id)}`
-      : baseName;
-    const args = opts.background
-      ? await this.backgroundCreateArgs(
-          parentPaneId,
-          socket,
-          windowName,
-          opts.cwd,
-        )
-      : [
-          "pane",
-          "split",
-          parentPaneId,
-          "--direction",
-          "right",
-          "--cwd",
-          opts.cwd,
-          "--no-focus",
-        ];
-    opts.assertCurrent?.();
     // Do not cancel a creation in flight: its reply carries the only identity
     // we can use for late cleanup, and a timeout must not trigger a retry.
     const output = await this.runLaunchCommand(args, socket, 10_000);
