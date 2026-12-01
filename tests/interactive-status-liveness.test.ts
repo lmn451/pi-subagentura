@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
   type Stats,
 } from "node:fs";
@@ -15,13 +16,22 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { appendCompletionEvent, artifactPath } from "../src/artifact";
+import {
+  appendCompletionEvent,
+  appendEvent,
+  artifactPath,
+  loadInteractiveStates,
+  saveInteractiveStates,
+  stateFilePath,
+} from "../src/artifact";
+import { pollArtifactChanges } from "../src/artifact-poller";
 import type { InteractiveSubagentState } from "../src/interactive-tmux";
 import { __setTmuxMultiplexer, type PaneLiveness } from "../src/multiplexer";
 import { TmuxMultiplexer } from "../src/multiplexer-tmux";
 import {
   advanceSessionScopeGeneration,
   clearSessionScopes,
+  sessionOwner,
   type SessionScope,
 } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
@@ -408,6 +418,240 @@ esac
     await third;
     expect(state.status).toBe("running");
   });
+
+  type ProbeSource = "poll" | "status";
+
+  function installOrderedProbes() {
+    const mux = new TmuxMultiplexer();
+    __setTmuxMultiplexer(mux);
+    const pending: {
+      source: ProbeSource;
+      finish: (liveness: PaneLiveness) => void;
+    }[] = [];
+    function queue(source: ProbeSource) {
+      const probe = Promise.withResolvers<PaneLiveness>();
+      pending.push({ source, finish: probe.resolve });
+      return probe.promise;
+    }
+    vi.spyOn(mux, "getPaneLivenessAsync").mockImplementation(() =>
+      queue("poll"),
+    );
+    vi.spyOn(mux, "getPaneLivenessSnapshotAsync").mockImplementation(
+      async () => {
+        const liveness = await queue("status");
+        return () => liveness;
+      },
+    );
+    return pending;
+  }
+
+  it.each([
+    { first: "status", second: "poll", newerFirst: true },
+    { first: "status", second: "poll", newerFirst: false },
+    { first: "poll", second: "status", newerFirst: true },
+    { first: "poll", second: "status", newerFirst: false },
+    { first: "status", second: "status", newerFirst: true },
+    { first: "status", second: "status", newerFirst: false },
+  ] as const)(
+    "orders $first then $second probes by commits (newer finishes first: $newerFirst)",
+    async ({ first, second, newerFirst }) => {
+      const state = track("ordered", "%1", "b");
+      state.eventByteCursor = 0;
+      state.lifecycle = {};
+      const before = structuredClone(state);
+      const pending = installOrderedProbes();
+      const launch = (source: ProbeSource) =>
+        source === "poll"
+          ? pollArtifactChanges(scope.pi, sessionOwner(scope))
+          : execute(statusTool, state.id);
+      const older = launch(first);
+      const newer = launch(second);
+      expect(pending.map((probe) => probe.source)).toEqual([first, second]);
+      const olderProbe = pending[0]!;
+      const newerProbe = pending[1]!;
+      if (newerFirst) {
+        newerProbe.finish("alive");
+        await newer;
+        expect(state).toEqual(before);
+        olderProbe.finish("unknown");
+        await older;
+      } else {
+        olderProbe.finish("unknown");
+        await older;
+        const statusWhileNewerWaits = state.status;
+        newerProbe.finish("alive");
+        await newer;
+        expect(statusWhileNewerWaits).toBe("unknown");
+      }
+      expect(state).toEqual(before);
+      expect(pending).toHaveLength(2);
+      expect(calls()).toEqual([]);
+      expect(existsSync(join(root, ".pi"))).toBe(false);
+      expect(existsSync(state.artifactDir)).toBe(false);
+    },
+  );
+
+  it("accepts a newer status result after an earlier request reports dead", async () => {
+    const state = track("temporarily-dead", "%1", "b");
+    const pending = installOrderedProbes();
+    const older = execute(statusTool, state.id);
+    const newer = execute(statusTool, state.id);
+    expect(pending).toHaveLength(2);
+    pending[0]!.finish("dead");
+    await older;
+    const firstStatus = state.status;
+    pending[1]!.finish("alive");
+    await newer;
+    expect(firstStatus).toBe("exited");
+    expect(state.status).toBe("running");
+  });
+
+  it("records an unchanged unknown from a newer poll without treating it as dead", async () => {
+    const state = track("unknown", "%1", "b");
+    state.status = "unknown";
+    state.eventByteCursor = 0;
+    state.lifecycle = {};
+    const pending = installOrderedProbes();
+    const status = execute(statusTool, state.id);
+    const poll = pollArtifactChanges(scope.pi, sessionOwner(scope));
+    pending[1]!.finish("unknown");
+    await poll;
+    pending[0]!.finish("dead");
+    await status;
+    expect(state.status).toBe("unknown");
+    expect(pending).toHaveLength(2);
+  });
+
+  function trackPersisted() {
+    const state = track("persisted", "%1", "b");
+    state.parentSessionId = scope.sessionManager!.getSessionId!();
+    state.eventByteCursor = 0;
+    state.lifecycle = {};
+    state.completionOwner = "workflow";
+    saveInteractiveStates(root, {
+      schemaVersion: 2,
+      parent: state.parentSessionId,
+      states: {
+        [state.id]: {
+          id: state.id,
+          paneId: state.paneId,
+          mux: state.mux,
+          muxServer: state.muxServer,
+          muxSession: state.muxSession,
+          artifactDir: state.artifactDir,
+          sessionFile: state.sessionFile,
+          parentSessionId: state.parentSessionId,
+          eventByteCursor: 0,
+        },
+      },
+    });
+    expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
+    return state;
+  }
+
+  it.each([true, false])(
+    "folds the artifact on an older dead poll (confirmed alive by newer status: %s)",
+    async (confirmAlive) => {
+      const state = trackPersisted();
+      const diskState = stateFilePath(root);
+      const before = statSync(diskState, { bigint: true });
+      const pending = installOrderedProbes();
+      const poll = pollArtifactChanges(scope.pi, sessionOwner(scope));
+      if (confirmAlive) {
+        const status = execute(statusTool, state.id);
+        pending[1]!.finish("alive");
+        await status;
+        expect(statSync(diskState, { bigint: true })).toMatchObject({
+          ino: before.ino,
+          mtimeNs: before.mtimeNs,
+        });
+      }
+      appendCompletionEvent(artifactPath(root, state.id), {
+        turnId: "turn-ordering",
+        outcome: "done",
+        source: "agent_settled",
+      });
+      pending[0]!.finish("dead");
+      await poll;
+      expect(state.lifecycle?.completionOutcome).toBe("done");
+      expect(state.eventByteCursor).toBeGreaterThan(0);
+      expect(state.status).toBe(confirmAlive ? "idle" : "exited");
+      const survived = loadInteractiveStates(root)?.states[state.id];
+      if (confirmAlive) {
+        expect(survived).toMatchObject({
+          eventByteCursor: state.eventByteCursor,
+        });
+      } else expect(survived).toBeUndefined();
+      expect(pending).toHaveLength(confirmAlive ? 2 : 1);
+    },
+  );
+
+  it.each([
+    "newer pending status",
+    "older pending status",
+    "process exit",
+  ] as const)(
+    "applies durable retirement rules when a poll reports dead with %s",
+    async (scenario) => {
+      const state = trackPersisted();
+      const pending = installOrderedProbes();
+      const startStatus = () => execute(statusTool, state.id);
+      const olderStatus =
+        scenario === "older pending status" ? startStatus() : undefined;
+      const poll = pollArtifactChanges(scope.pi, sessionOwner(scope));
+      const status = olderStatus ?? startStatus();
+      if (scenario === "process exit") {
+        appendEvent(artifactPath(root, state.id), {
+          version: 2,
+          eventId: "process-exit",
+          turnId: "turn-exit",
+          ts: 1,
+          type: "process_exited",
+          status: "error",
+          exitCode: 1,
+        });
+      }
+      pending.find((probe) => probe.source === "poll")!.finish("dead");
+      await poll;
+      const statusWhilePending = state.status;
+      const retainedWhilePending =
+        loadInteractiveStates(root)?.states[state.id];
+      pending.find((probe) => probe.source === "status")!.finish("alive");
+      await status;
+
+      const canRevive = scenario === "newer pending status";
+      expect(statusWhilePending).toBe("exited");
+      expect(retainedWhilePending !== undefined).toBe(canRevive);
+      expect(state.status).toBe(canRevive ? "running" : "exited");
+      expect(loadInteractiveStates(root)?.states[state.id] !== undefined).toBe(
+        canRevive,
+      );
+      expect(pending).toHaveLength(2);
+    },
+  );
+
+  it.each(["poll", "status"] as const)(
+    "drops a %s observation from a previous pane or turn",
+    async (source) => {
+      for (const change of ["pane", "turn"] as const) {
+        const state = track(`advanced-${change}`, "%1", "b");
+        state.eventByteCursor = 0;
+        state.lifecycle = {};
+        const pending = installOrderedProbes();
+        const refresh =
+          source === "poll"
+            ? pollArtifactChanges(scope.pi, sessionOwner(scope))
+            : execute(statusTool, state.id);
+        if (change === "pane") state.paneId = "%2";
+        else state.activeTurnId = "next-turn";
+        pending[0]!.finish("dead");
+        await refresh;
+        expect(state.status).toBe("running");
+        expect(pending).toHaveLength(1);
+        scope.interactiveStates.delete(state.id);
+      }
+    },
+  );
 
   it("coalesces a delayed cmux socket listing without blocking parent work", async () => {
     const socketPath = join(root, "c.sock");

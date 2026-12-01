@@ -1,6 +1,10 @@
 import { assertNever } from "./assert-never";
 import { debugLog } from "./helpers";
 import {
+  beginPendingPaneObservation,
+  selectPaneObservation,
+} from "./interactive-liveness-observation";
+import {
   deriveInteractiveSubagentStatusFromLifecycle,
   getInteractivePaneLivenessAsync,
   type InteractiveSubagentState,
@@ -10,7 +14,6 @@ import { getMux, type Multiplexer, type PaneLiveness } from "./multiplexer";
 type IsCurrent = (state: InteractiveSubagentState) => boolean;
 type ProbeGroup = { mux: Multiplexer; states: InteractiveSubagentState[] };
 const MAX_CONCURRENT_STATUS_PROBES = 4;
-const latestProbe = new WeakMap<InteractiveSubagentState, object>();
 
 function canRefresh(state: InteractiveSubagentState): boolean {
   return (
@@ -90,41 +93,37 @@ async function refreshGroup(
 ): Promise<void> {
   const observations = group.states
     .filter((state) => isCurrent(state) && canRefresh(state))
-    .map((state) => {
-      const probe = {
-        state,
-        status: state.status,
-        cursor: state.eventByteCursor,
-        turn: state.activeTurnId,
-      };
-      latestProbe.set(state, probe);
-      return probe;
-    });
+    .map((state) => ({
+      state,
+      ...beginPendingPaneObservation(state, isCurrent),
+    }));
   if (!observations.length) return;
-  const liveness = await readLiveness(
-    group.mux,
-    observations.map(({ state }) => state),
-  );
-  for (const [index, probe] of observations.entries()) {
-    const { state } = probe;
-    // Do not overwrite newer status observations or a turn advanced by the poller.
-    if (
-      !isCurrent(state) ||
-      latestProbe.get(state) !== probe ||
-      state.status !== probe.status ||
-      state.eventByteCursor !== probe.cursor ||
-      state.activeTurnId !== probe.turn
-    )
-      continue;
-    const next = deriveInteractiveSubagentStatusFromLifecycle(
-      state.lifecycle ?? {},
-      liveness[index] ?? "unknown",
+  try {
+    const liveness = await readLiveness(
+      group.mux,
+      observations.map(({ state }) => state),
     );
-    if (next === state.status) continue;
-    state.status = next;
-    const exitCode =
-      state.lifecycle?.processExitCode ?? state.lifecycle?.completionExitCode;
-    if (next === "exited" && exitCode !== undefined) state.exitCode = exitCode;
+    for (const [index, { state, observation }] of observations.entries()) {
+      if (!isCurrent(state) || state.status === "cancelled") continue;
+      const result = selectPaneObservation(
+        state,
+        observation,
+        liveness[index] ?? "unknown",
+      );
+      if (!result.record || !result.record()) continue;
+      const next = deriveInteractiveSubagentStatusFromLifecycle(
+        state.lifecycle ?? {},
+        result.liveness,
+      );
+      if (next === state.status) continue;
+      state.status = next;
+      const exitCode =
+        state.lifecycle?.processExitCode ?? state.lifecycle?.completionExitCode;
+      if (next === "exited" && exitCode !== undefined)
+        state.exitCode = exitCode;
+    }
+  } finally {
+    for (const { finish } of observations) finish();
   }
 }
 
