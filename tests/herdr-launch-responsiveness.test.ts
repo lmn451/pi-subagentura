@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -7,13 +8,35 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { loadInteractiveStates } from "../src/artifact";
+import {
+  artifactPath,
+  loadInteractiveStates,
+  readEvents,
+} from "../src/artifact";
+import type { StartSubagentJobResult } from "../src/helpers";
+import {
+  hashLineageRoot,
+  projectLineageStore,
+  resolveLineageStorePathsSync,
+} from "../src/interactive-lineage";
+import { cancelInteractiveDescendantByState } from "../src/interactive-tmux";
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { clearSessionScopes } from "../src/session-scope";
+import { createRootSpawnTreeContext } from "../src/spawn-tree-context";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
+import { zeroUsage } from "../src/usage";
+import { registerWorkflowTool } from "../src/workflow-tool";
 import { createTestSessionScope } from "./session-scope-fixture";
+
+const { startSubagentJob } = vi.hoisted(() => ({
+  startSubagentJob: vi.fn(),
+}));
+vi.mock("../src/helpers", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/helpers")>()),
+  startSubagentJob,
+}));
 
 const parent = "w1:p1";
 const child = "w1:p2";
@@ -25,12 +48,15 @@ stage="$1:$2"
 if [ "$HERDR_SOCKET_PATH" != "$TEST_EXPECTED_SOCKET" ]; then exit 65; fi
 case "$stage" in
   pane:process-info) test "$3" = --pane && test "$4" = ${parent} ;;
-  pane:get|pane:split) test "$3" = ${parent} ;;
+  pane:get)
+    case "$3" in ${parent}|${child}) ;; *) exit 66 ;; esac ;;
+  pane:split) test "$3" = ${parent} ;;
   tab:create) test "$3" = --workspace && test "$4" = w1 ;;
   pane:send-text)
     test "$3" = ${child}
     case "$4" in "exec bash "*) ;; *) exit 66 ;; esac ;;
-  pane:send-keys) test "$3" = ${child} && test "$4" = enter ;;
+  pane:send-keys)
+    if [ "$3" != ${child} ] || [ "$4" != enter ]; then exit 66; fi ;;
   pane:close) test "$3" = ${child} ;;
   *) exit 67 ;;
 esac
@@ -43,6 +69,19 @@ case ",$TEST_WAIT_STAGES," in
     done
     ;;
 esac
+if [ "$stage" = pane:send-keys ] && [ "$TEST_WORKFLOW_ENTER" != off ]; then
+  i=0
+  while [ "$i" -lt 200 ] && [ ! -f "$TEST_HERDR_LOG.release" ]; do
+    i=$((i + 1))
+    /bin/sleep 0.025
+  done
+  test -f "$TEST_HERDR_LOG.release" || exit 68
+  if [ "$TEST_WORKFLOW_ENTER" = close-error ] && [ -f "$TEST_HERDR_LOG.closed" ]; then
+    printf '%s\\n' 'pane:send-keys:closed-error' >> "$TEST_HERDR_LOG"
+    printf '%s\\n' 'pane closed before acknowledgement' >&2
+    exit 5
+  fi
+fi
 if [ "\${TEST_HANG_STAGE:-}" = "$stage" ]; then exec /bin/sleep 12; fi
 printf '%s\\n' "$stage:ack" >> "$TEST_HERDR_LOG"
 if [ "\${TEST_FAIL_STAGE:-}" = "$stage" ]; then
@@ -52,12 +91,16 @@ fi
 case "$stage" in
   pane:process-info)
     printf '{"result":{"process_info":{"shell_pid":%s}}}\\n' "$TEST_PARENT_PID" ;;
-  pane:get) printf '%s\\n' '{"result":{"pane":{"pane_id":"${parent}","workspace_id":"w1"}}}' ;;
+  pane:get) printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"w1"}}}\\n' "$3" ;;
+  pane:close)
+    printf '%s\\n' 'closed' > "$TEST_HERDR_LOG.closed"
+    printf '%s\\n' '{"result":{}}' ;;
   pane:split) printf '%s\\n' '{"result":{"pane":{"pane_id":"${child}","terminal_id":"terminal-child"}}}' ;;
   tab:create) printf '%s\\n' '{"result":{"root_pane":{"pane_id":"${child}","terminal_id":"terminal-child"}}}' ;;
   *) printf '%s\\n' '{"result":{}}' ;;
 esac
 `;
+
 let cwd: string;
 let logPath: string;
 let session: string;
@@ -98,6 +141,9 @@ beforeEach(() => {
   vi.stubEnv("TEST_FAIL_STAGE", undefined);
   vi.stubEnv("TEST_HANG_STAGE", undefined);
   vi.stubEnv("TEST_WAIT_STAGES", "");
+  vi.stubEnv("TEST_WORKFLOW_ENTER", "off");
+  vi.stubEnv("SUBAGENT_CANCEL_SNAPSHOT", undefined);
+  startSubagentJob.mockReset();
   writeFileSync(join(cwd, "herdr"), fakeHerdr, { mode: 0o700 });
   writeFileSync(
     join(cwd, "ps"),
@@ -172,6 +218,187 @@ function trackHeartbeat(
   }, 2);
   return { observed, stop: () => clearInterval(timer) };
 }
+
+it.each([
+  { pane: parent, key: "enter", accepts: false },
+  { pane: child, key: "escape", accepts: false },
+  { pane: child, key: "enter", accepts: true },
+])("checks Enter fixture input ($pane, $key)", ({ pane, key, accepts }) => {
+  const result = spawnSync(
+    join(cwd, "herdr"),
+    ["pane", "send-keys", pane, key],
+    { encoding: "utf8" },
+  );
+  expect(result.error).toBeUndefined();
+  if (accepts) {
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ result: {} });
+    expect(logEntries()).toEqual([
+      "pane:send-keys:start",
+      "pane:send-keys:ack",
+    ]);
+  } else {
+    expect(result.status).toBe(66);
+    expect(result.stdout).toBe("");
+    expect(logEntries()).toEqual([]);
+  }
+});
+
+function startWorkflow() {
+  const tools: Parameters<ExtensionAPI["registerTool"]>[0][] = [];
+  const pi = {
+    registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
+  } as unknown as ExtensionAPI;
+  const rootId = "classic-herdr-workflow";
+  const scope = createTestSessionScope({
+    pi,
+    spawnTreeContext: createRootSpawnTreeContext(rootId, cwd),
+  });
+  registerWorkflowTool(pi, scope);
+  const tool = tools.find(({ name }) => name === "workflow")!;
+  const controller = new AbortController();
+  const execution = tool.execute(
+    "classic-herdr-workflow",
+    {
+      script:
+        'export const meta = { name: "classic-herdr-workflow", description: "fixture" };\n' +
+        'return await agent("Test pending launch");',
+      async: false,
+    },
+    controller.signal,
+    undefined,
+    { cwd, sessionManager: scope.sessionManager } as Parameters<
+      typeof tool.execute
+    >[4],
+  );
+  return { execution, rootId, scope, controller };
+}
+
+async function cancelWorkflowLineageChild(rootId: string) {
+  const store = resolveLineageStorePathsSync(cwd, rootId);
+  const projection = await projectLineageStore(
+    store.nodesDir,
+    hashLineageRoot(rootId),
+    () => false,
+  );
+  expect(projection.roots).toHaveLength(1);
+  const node = projection.roots[0]!;
+  expect(node).toMatchObject({ state: "actionable" });
+  const manifest = node.manifest;
+  expect(manifest.pane).toMatchObject({
+    backend: "herdr",
+    paneId: child,
+    muxSession: session,
+  });
+  const { artifactDir, childSessionFile } = manifest;
+  if (!artifactDir || !childSessionFile) {
+    throw new Error("Pending child manifest is missing artifact identity");
+  }
+  await cancelInteractiveDescendantByState({
+    id: manifest.agentId,
+    name: manifest.name,
+    task: manifest.taskPreview,
+    cwd: manifest.cwd,
+    startedAt: Date.parse(manifest.startedAt),
+    parentSessionId: manifest.ownerSessionId,
+    paneId: manifest.pane.paneId,
+    mux: "herdr",
+    muxSession: manifest.pane.muxSession,
+    artifactDir,
+    sessionFile: childSessionFile,
+    status: "running",
+    attachCommand: "",
+    selectPaneCommand: "",
+    launchScriptFile: "",
+  });
+  return artifactPath(dirname(artifactDir), manifest.agentId);
+}
+
+function stubWorkflowFallback() {
+  const usage = zeroUsage();
+  const start = vi.fn(() => true);
+  startSubagentJob.mockResolvedValue({
+    jobId: "workflow-fallback-fixture",
+    jobPromise: Promise.resolve({
+      isError: false,
+      output: "fallback fixture",
+      usage,
+    }),
+    session: {} as StartSubagentJobResult["session"],
+    liveStatus: { turn: 0, output: "", usage },
+    start,
+    disposeBeforeStart: vi.fn(),
+  } satisfies StartSubagentJobResult);
+  return start;
+}
+
+it.each([
+  {
+    name: "success reply after supervisor close",
+    cancel: true,
+    closeError: false,
+  },
+  {
+    name: "command error after supervisor close",
+    cancel: true,
+    closeError: true,
+  },
+  { name: "ordinary command error", cancel: false, closeError: false },
+])("handles pending workflow launch: $name", async ({ cancel, closeError }) => {
+  vi.stubEnv("TEST_WORKFLOW_ENTER", closeError ? "close-error" : "success");
+  if (!cancel) vi.stubEnv("TEST_FAIL_STAGE", "pane:send-keys");
+  const start = stubWorkflowFallback();
+  const { execution, rootId, scope, controller } = startWorkflow();
+  const deadline = setTimeout(() => controller.abort(), 8_000);
+  let cancelledArtifact: ReturnType<typeof artifactPath> | undefined;
+  try {
+    await vi.waitFor(
+      () => expect(logEntries()).toContain("pane:send-keys:start"),
+      { timeout: 4_000 },
+    );
+    expect(logEntries()).not.toContain("pane:send-keys:ack");
+    expect(scope.interactiveStates.size).toBe(0);
+    if (cancel) {
+      cancelledArtifact = await cancelWorkflowLineageChild(rootId);
+      expect(existsSync(`${logPath}.closed`)).toBe(true);
+    }
+  } finally {
+    writeFileSync(`${logPath}.release`, "release");
+    try {
+      await execution;
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+  const result = await execution;
+  expect(controller.signal.aborted).toBe(false);
+  expect(logEntries()).toContain(
+    closeError ? "pane:send-keys:closed-error" : "pane:send-keys:ack",
+  );
+  expect(startSubagentJob).toHaveBeenCalledTimes(cancel ? 0 : 1);
+  expect(start).toHaveBeenCalledTimes(cancel ? 0 : 1);
+  expect(result.details).toMatchObject({
+    status: "done",
+    errorCount: 0,
+    cancelledCount: cancel ? 1 : 0,
+  });
+  expect(
+    startedCommands().filter((command) => command === "pane:send-keys"),
+  ).toHaveLength(1);
+  expect(
+    startedCommands().filter((command) => command === "pane:close"),
+  ).toHaveLength(1);
+  if (cancelledArtifact) {
+    expect(readEvents(cancelledArtifact)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          outcome: "cancelled",
+          cancellationOrigin: "supervisor_descendant",
+        }),
+      ]),
+    );
+  }
+});
 
 it.each([
   { stage: "pane:process-info", background: true },
