@@ -85,6 +85,7 @@ export interface InteractiveSupervisorOrigin {
 export interface InteractiveSupervisorItem extends SupervisorItemBase {
   kind?: "interactive";
   state: InteractiveSubagentState;
+  pendingLaunch?: boolean;
   origin?: InteractiveSupervisorOrigin;
 }
 
@@ -435,7 +436,7 @@ export class InteractiveSupervisorComponent {
   }
 
   private cancelItem(item: AsyncSupervisorItem): void {
-    let cancelled: boolean;
+    let cancelled: boolean | Promise<boolean>;
     let label: string;
     switch (item.kind) {
       case "in-process":
@@ -447,13 +448,31 @@ export class InteractiveSupervisorComponent {
         label = item.job.name;
         break;
       case undefined:
-      case "interactive":
-        cancelled = Boolean(this.opts.cancel?.(item.state.id));
+      case "interactive": {
+        const result = this.opts.cancel?.(item.state.id);
+        cancelled =
+          result instanceof Promise ? result.then(Boolean) : Boolean(result);
         label = item.state.name;
         break;
+      }
       default:
         return assertNever(item);
     }
+    if (cancelled instanceof Promise) {
+      void cancelled
+        .then((success) => this.reportCancellation(label, success))
+        .catch((error: unknown) => {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          this.opts.notify?.(`Could not cancel: ${message}`, "error");
+          this.changed();
+        });
+      return;
+    }
+    this.reportCancellation(label, cancelled);
+  }
+
+  private reportCancellation(label: string, cancelled: boolean): void {
     this.opts.notify?.(
       cancelled ? `Cancelled ${label}.` : `${label} is no longer running.`,
       cancelled ? "warning" : "error",
@@ -483,6 +502,9 @@ export class InteractiveSupervisorComponent {
         `${action} is only available for interactive agents.`,
         "info",
       );
+    } else if (!item.actionable) {
+      this.opts.notify?.("Pending launch pane is unverified.", "warning");
+      return undefined;
     }
     return state;
   }
@@ -781,23 +803,20 @@ function interactiveState(
   }
 }
 
-// Non-actionable items are filtered out of `items()` entirely (see
-// supervisorItemIsActive), so every rendered row is actionable. The former
-// "unavailable (…)" suffix, its per-action guards, and unavailableActionMessage
-// were all unreachable and have been removed rather than made reachable —
-// hiding is the intended design and the README documents it.
+// A fenced launch is visible for reconciliation, not for pane operations.
 function supervisorItemIsActive(item: AsyncSupervisorItem): boolean {
-  if (!item.actionable) return false;
   switch (item.kind) {
     case "in-process":
     case "workflow":
-      return item.job.status === "running";
+      return item.actionable && item.job.status === "running";
     case undefined:
     case "interactive":
       return (
-        item.state.status === "running" ||
-        item.state.status === "idle" ||
-        item.state.status === "unknown"
+        item.pendingLaunch === true ||
+        (item.actionable &&
+          (item.state.status === "running" ||
+            item.state.status === "idle" ||
+            item.state.status === "unknown"))
       );
     default:
       return assertNever(item);
@@ -831,6 +850,8 @@ function formatAsyncSupervisorSummary(
     case undefined:
     case "interactive": {
       const source = item.origin?.source ?? "registry";
+      if (item.pendingLaunch)
+        return `[${source}] pending launch · ${compactText(item.state.name)} · pane unverified`;
       return `[${source}] ${formatSupervisorSummary(item.state, now)}`;
     }
     default:
@@ -936,11 +957,15 @@ function formatInteractiveDetails(
     `Recent events: ${artifact?.events ?? "loading…"}`,
     `Output preview: ${artifact?.output ?? "loading…"}`,
   ];
-  if (!(state.mux === "tmux" && process.env.TMUX)) {
-    fields.push(`Attach: ${compactText(state.attachCommand)}`);
+  if (item.pendingLaunch) {
+    fields.push("Pane operations unavailable until launch is verified.");
+  } else {
+    if (!(state.mux === "tmux" && process.env.TMUX)) {
+      fields.push(`Attach: ${compactText(state.attachCommand)}`);
+    }
+    fields.push(`Focus: ${compactText(state.selectPaneCommand)}`);
+    fields.push(`Return: ${focusReturnHint(state)}`);
   }
-  fields.push(`Focus: ${compactText(state.selectPaneCommand)}`);
-  fields.push(`Return: ${focusReturnHint(state)}`);
   return fields.map((field) => trunc(`│     ${field}`, width));
 }
 

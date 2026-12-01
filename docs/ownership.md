@@ -57,6 +57,32 @@ context.
 A completion with no matching child turn is evidence of an artifact-identity or
 lifecycle issue. Do not infer a model failure from an empty snapshot alone.
 
+## Pending interactive launches
+
+An asynchronous launch can have a pane before the multiplexer acknowledges the
+child command. The launch owner keeps the allocation reference during this
+interval. A local supervisor can request a stop through that owner; a confirmed
+stop is not sent twice. A rejected or unconfirmed stop does not authorize another
+execution of the task.
+
+The `.pending-launch` file in the artifact directory prevents recovery of an
+unacknowledged pane as an active child. The launcher creates the file before it
+allocates the pane and removes it after acknowledgement and live registration.
+If Pi exits before then, the supervisor can still show the lineage entry, but it
+cannot act on the stored pane label. A `.cancelled` marker from another process
+records cancellation intent, not proof that a stop succeeded.
+
+After a pre-create check rejects without dispatch, or an owned pane stop is
+confirmed, the launcher records retirement. Artifact cleanup can then remove
+the payload after the normal retention period. It keeps the fence and its
+metadata because a reader can still hold an old pane record. Without retirement
+proof, cleanup keeps the entire fenced artifact. Do not remove these markers
+to force recovery.
+
+The recovery guard applies to versions that understand `.pending-launch`. Older
+versions can ignore the marker. It does not reconcile an unconfirmed stop or
+prove that a stored pane selector still refers to the original allocation.
+
 ## Limits
 
 The one-use credential prevents accidental environment inheritance. It is not an

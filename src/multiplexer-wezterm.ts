@@ -6,6 +6,7 @@ import {
   MAX_CAPTURE_READ_BYTES,
   MUX_CAPABILITIES,
   shellEscape,
+  UnconfirmedPaneStopError,
   validateMuxLaunchContext,
   type CapturePaneOptions,
   type CapturePaneResult,
@@ -129,20 +130,6 @@ export class WezTermMultiplexer implements Multiplexer {
     const child = paneId(output.trim());
     if (child.replace(/^0+(?=\d)/, "") === parent.replace(/^0+(?=\d)/, ""))
       throw new Error("WezTerm returned its parent pane instead of a child");
-    if (opts.background && opts.windowName) {
-      try {
-        const row = paneRows(
-          await runAsync(["list", "--format", "json"], context.server),
-        ).find((entry) => String(entry.pane_id) === child);
-        if (Number.isSafeInteger(row?.tab_id))
-          await runAsync(
-            ["set-tab-title", "--tab-id", String(row!.tab_id), opts.windowName],
-            context.server,
-          );
-      } catch {
-        // A cosmetic title failure must not orphan an otherwise live pane.
-      }
-    }
     return {
       paneId: child,
       server: context.server,
@@ -211,13 +198,47 @@ export class WezTermMultiplexer implements Multiplexer {
     }
   }
 
+  private async setLaunchTabTitle(
+    ref: PaneRef,
+    name: string,
+    assertCurrent: () => void,
+  ): Promise<void> {
+    assertCurrent();
+    let tabId: unknown;
+    try {
+      const rows = paneRows(
+        await runAsync(["list", "--format", "json"], ref.server!),
+      );
+      tabId = rows.find(
+        (entry) => String(entry.pane_id) === ref.paneId,
+      )?.tab_id;
+    } catch {
+      // A cosmetic title lookup must not fail an otherwise live launch.
+    }
+    // Keep the guard outside the cosmetic error handling.
+    assertCurrent();
+    if (!Number.isSafeInteger(tabId)) return;
+    try {
+      await runAsync(
+        ["set-tab-title", "--tab-id", String(tabId), name],
+        ref.server!,
+      );
+    } catch {
+      // A cosmetic title update must not fail an otherwise live launch.
+    }
+  }
+
   async sendLaunchCommand(
     id: string,
     text: string,
     server: string | undefined,
     assertCurrent: () => void,
+    _session?: string,
+    options?: { readonly pane: PaneRef; readonly signal?: AbortSignal },
   ): Promise<void> {
     const args = ["send-text", "--pane-id", paneId(id), "--no-paste"];
+    const name = options?.pane.windowName;
+    if (name) await this.setLaunchTabTitle(options.pane, name, assertCurrent);
     assertCurrent();
     await runAsync(args, server!, text);
     assertCurrent();
@@ -225,7 +246,20 @@ export class WezTermMultiplexer implements Multiplexer {
   }
 
   async closeLaunchPane(ref: PaneRef): Promise<void> {
-    await runAsync(["kill-pane", "--pane-id", paneId(ref.paneId)], ref.server!);
+    try {
+      await runAsync(
+        ["kill-pane", "--pane-id", paneId(ref.paneId)],
+        ref.server!,
+      );
+    } catch (error) {
+      // A lost reply can hide a successful close. Do not list or retry by pane ID.
+      throw new UnconfirmedPaneStopError(
+        "WezTerm launch pane stop unconfirmed",
+        {
+          cause: error,
+        },
+      );
+    }
   }
 
   sendKeys(id: string, text: string, _session?: string, server?: string): void {
