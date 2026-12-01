@@ -1921,35 +1921,6 @@ export function deriveInteractiveSubagentStatusFromLifecycle(
   return typeof paneState === "boolean" ? "unknown" : "exited";
 }
 
-/**
- * Update registry status for tracked sub-agents based on artifact lifecycle
- * and pane liveness. A live pane after a protocol-v2 completion is idle and
- * can accept another prompt.
- */
-export function pruneDeadInteractiveSubagents(
-  states: Iterable<InteractiveSubagentState> = [],
-): void {
-  for (const state of states) {
-    if (
-      state.status !== "running" &&
-      state.status !== "idle" &&
-      state.status !== "unknown"
-    ) {
-      continue;
-    }
-    const paneLiveness = getInteractivePaneLiveness(state);
-    const next = deriveInteractiveSubagentStatusFromLifecycle(
-      state.lifecycle ?? {},
-      paneLiveness,
-    );
-    if (next === state.status) continue;
-    state.status = next;
-    const exitCode =
-      state.lifecycle?.processExitCode ?? state.lifecycle?.completionExitCode;
-    if (next === "exited" && exitCode !== undefined) state.exitCode = exitCode;
-  }
-}
-
 export function formatInteractiveState(
   state: InteractiveSubagentState,
 ): string {

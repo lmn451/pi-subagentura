@@ -404,6 +404,12 @@ export interface Multiplexer {
     server?: string,
   ): Promise<PaneLiveness>;
 
+  /** Fresh liveness observations from one listing on an exact backend route. */
+  getPaneLivenessSnapshotAsync?(
+    session?: string,
+    server?: string,
+  ): Promise<(paneId: string) => PaneLiveness>;
+
   /** Optional closed diagnostic detail for an unknown liveness result. */
   getPaneLivenessDiagnosticAsync?(
     paneId: string,

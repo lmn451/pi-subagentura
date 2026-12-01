@@ -52,12 +52,12 @@ import {
   removeInteractiveSubagentState,
   formatInteractiveState,
   launchInteractiveSubagent,
-  pruneDeadInteractiveSubagents,
   sendCommandToPane,
   tmuxSetupHint,
   type CurrentPaneActivity,
   type InteractiveSubagentState,
 } from "../interactive-tmux";
+import { refreshInteractiveStatus } from "../interactive-status";
 import { debugLog } from "../helpers";
 import { isOrchestratorV2Enabled } from "../completion-turn";
 import { completionDisplayLabel } from "../completion-presentation";
@@ -485,6 +485,32 @@ function resolveInteractiveToolStates(token: SessionToolToken | undefined):
   const scope = resolveToolSessionScope(token);
   if (scope) return { scope, states: scope.interactiveStates };
   return undefined;
+}
+
+function selectInteractiveStatus(
+  token: SessionToolToken | undefined,
+  jobId?: string,
+) {
+  const registration = resolveInteractiveToolStates(token);
+  if (!registration) return undefined;
+  const { scope, states } = registration;
+  const owner = sessionOwner(scope);
+  const target = jobId === undefined ? undefined : states.get(jobId);
+  if (jobId !== undefined && !target) return undefined;
+  const selected = target ? [target] : [...states.values()];
+  const live = () =>
+    resolveLiveSessionScope(owner) === scope &&
+    scope.interactiveStates === states;
+  const isCurrent = (state: InteractiveSubagentState) =>
+    live() && states.get(state.id) === state;
+  return {
+    refresh: () => refreshInteractiveStatus(selected, isCurrent),
+    collect(ui: Parameters<typeof updateRunningSubagentFooter>[0]) {
+      if (!live()) return [];
+      updateRunningSubagentFooter(ui, owner);
+      return selected.filter(isCurrent);
+    },
+  };
 }
 
 function findOwnedDiskArtifact(
@@ -1026,12 +1052,12 @@ export function registerInteractiveSubagentTools(
     },
   });
 
-  // ── Tool 8: inspect attachable tmux-backed sessions ────────────────
+  // ── Tool 8: inspect attachable sessions ─────────────────────────
   registerToolWithDefaultGuidance(pi, {
     name: "get_interactive_subagent_status",
     label: "Get Interactive Subagent Status",
     description:
-      "Inspect tmux-backed interactive subagents. Omit jobId to list all tracked sessions. Returns attach/select commands and session paths without capturing pane output.",
+      "Inspect one interactive subagent, or omit jobId to list all tracked sessions. Returns attach/select commands and session paths without capturing pane output.",
     parameters: Type.Object({
       jobId: Type.Optional(
         Type.String({
@@ -1043,35 +1069,23 @@ export function registerInteractiveSubagentTools(
     outputSchema: InteractiveStatusOutputSchema,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const registration = resolveInteractiveToolStates(toolToken);
-      const visibleStates = registration?.states;
-      if (visibleStates) {
-        pruneDeadInteractiveSubagents(visibleStates.values());
-        updateRunningSubagentFooter(
-          ctx.ui,
-          registration.scope ? sessionOwner(registration.scope) : undefined,
-        );
-      }
-      let states: InteractiveSubagentState[] = [];
-      if (params.jobId) {
-        const state = visibleStates?.get(params.jobId);
-        if (state) states = [state];
-      } else if (visibleStates) {
-        states = [...visibleStates.values()];
-      }
+      const selection = selectInteractiveStatus(toolToken, params.jobId);
+      if (selection) await selection.refresh();
+      const states = selection?.collect(ctx.ui) ?? [];
 
       if (states.length === 0) {
         return {
           content: [
             {
               type: "text",
-              text: params.jobId
-                ? `Interactive sub-agent ${params.jobId} not found.`
-                : "No interactive sub-agents are tracked.",
+              text:
+                params.jobId === undefined
+                  ? "No interactive sub-agents are tracked."
+                  : `Interactive sub-agent ${params.jobId} not found.`,
             },
           ],
           details: { status: "not_found", jobId: params.jobId },
-          isError: Boolean(params.jobId),
+          isError: params.jobId !== undefined,
           structuredContent: {
             status: "not_found",
             ...(params.jobId === undefined ? {} : { jobId: params.jobId }),
@@ -1631,16 +1645,9 @@ export function registerInteractiveSubagentTools(
     outputSchema: SubagentArtifactListOutputSchema,
 
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-      const registration = resolveInteractiveToolStates(toolToken);
-      const visibleStates = registration?.states;
-      if (visibleStates) {
-        pruneDeadInteractiveSubagents(visibleStates.values());
-        updateRunningSubagentFooter(
-          ctx.ui,
-          registration.scope ? sessionOwner(registration.scope) : undefined,
-        );
-      }
-      const states = visibleStates ? [...visibleStates.values()] : [];
+      const selection = selectInteractiveStatus(toolToken);
+      if (selection) await selection.refresh();
+      const states = selection?.collect(ctx.ui) ?? [];
       const summary = states.map((s) => {
         const art = getArtifactForState(s);
         const last = lastEvent(art);

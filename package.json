@@ -98,6 +98,7 @@
     "src/tools/orchestrator.ts",
     "src/tools/orchestrator-router.ts",
     "src/interactive-tmux.ts",
+    "src/interactive-status.ts",
     "src/interactive-supervisor-registration.ts",
     "src/interactive-supervisor-ui.ts",
     "src/interactive-lineage.ts",

@@ -73,6 +73,10 @@ interface ZellijPaneRow {
   readonly tab_position?: number;
 }
 
+function isLiveTerminalPane(pane: ZellijPaneRow): boolean {
+  return !pane.is_plugin && pane.exited !== true;
+}
+
 function isNonNegativeInteger(value: unknown): boolean {
   return (
     (typeof value === "number" && Number.isInteger(value) && value >= 0) ||
@@ -483,9 +487,7 @@ export class ZellijMultiplexer implements Multiplexer {
    * terminal pane: `createPane` only ever selects `!is_plugin`.
    */
   private paneRowMatches(pane: ZellijPaneRow, target: string): boolean {
-    return (
-      !pane.is_plugin && String(pane.id) === target && pane.exited !== true
-    );
+    return isLiveTerminalPane(pane) && String(pane.id) === target;
   }
 
   /**
@@ -524,30 +526,7 @@ export class ZellijMultiplexer implements Multiplexer {
       return Promise.resolve(probe.panes);
     }
     if (probe.inFlight) return probe.inFlight;
-    const request = new Promise<readonly ZellijPaneRow[] | undefined>(
-      (resolve) => {
-        try {
-          execFile(
-            "zellij",
-            [...this.sessionFlag(session), "action", "list-panes", "--json"],
-            { encoding: "utf8", timeout: 5000 },
-            (error, stdout) => {
-              if (error) {
-                resolve(undefined);
-                return;
-              }
-              try {
-                resolve(parsePaneListing(stdout));
-              } catch {
-                resolve(undefined);
-              }
-            },
-          );
-        } catch {
-          resolve(undefined);
-        }
-      },
-    );
+    const request = this.readPaneListingAsync(session);
     probe.inFlight = request;
     void request.then((panes) => {
       probe.cachedAt = Date.now();
@@ -555,6 +534,33 @@ export class ZellijMultiplexer implements Multiplexer {
       if (probe.inFlight === request) probe.inFlight = undefined;
     });
     return request;
+  }
+
+  private readPaneListingAsync(
+    session?: string,
+  ): Promise<readonly ZellijPaneRow[] | undefined> {
+    return new Promise((resolve) => {
+      try {
+        execFile(
+          "zellij",
+          [...this.sessionFlag(session), "action", "list-panes", "--json"],
+          { encoding: "utf8", timeout: 5000 },
+          (error, stdout) => {
+            if (error) {
+              resolve(undefined);
+              return;
+            }
+            try {
+              resolve(parsePaneListing(stdout));
+            } catch {
+              resolve(undefined);
+            }
+          },
+        );
+      } catch {
+        resolve(undefined);
+      }
+    });
   }
 
   async getPaneLivenessAsync(
@@ -568,6 +574,19 @@ export class ZellijMultiplexer implements Multiplexer {
     return panes.some((pane) => this.paneRowMatches(pane, target))
       ? "alive"
       : "dead";
+  }
+
+  async getPaneLivenessSnapshotAsync(session?: string) {
+    const panes = await this.readPaneListingAsync(session);
+    if (!panes) return (): PaneLiveness => "unknown";
+    const ids = new Set(
+      panes.filter(isLiveTerminalPane).map((pane) => String(pane.id)),
+    );
+    return (paneId: string): PaneLiveness => {
+      const target = normalizePaneId(paneId);
+      if (!/^\d+$/.test(target)) return "unknown";
+      return ids.has(target) ? "alive" : "dead";
+    };
   }
 
   private runActionAsync(

@@ -381,50 +381,56 @@ export class RexMultiplexer implements Multiplexer {
     }
   }
 
-  getPaneLivenessAsync(
+  async getPaneLivenessAsync(
     paneId: string,
     session?: string,
     server?: string,
   ): Promise<PaneLiveness> {
-    let context: RexTarget;
+    if (!isRexBlockId(paneId)) return "unknown";
+    return (await this.getPaneLivenessSnapshotAsync(session, server))(paneId);
+  }
+
+  async getPaneLivenessSnapshotAsync(session?: string, server?: string) {
     try {
-      context = requireContext(session, server);
-      safePaneId(paneId);
+      const ids = await this.listBlockIdsAsync(requireContext(session, server));
+      return (paneId: string): PaneLiveness => {
+        if (!isRexBlockId(paneId)) return "unknown";
+        return ids.has(paneId) ? "alive" : "dead";
+      };
     } catch {
-      // Invalid persisted identity must not be treated as a confirmed dead pane.
-      return Promise.resolve("unknown");
+      // Invalid identity and unusable listings are not proof of pane death.
+      return (): PaneLiveness => "unknown";
     }
-    return new Promise((resolve) => {
-      try {
-        execFile(
-          "rex",
-          contextArgs(context, [
-            "block",
-            "ls",
-            "--json",
-            "--session",
-            context.sessionId,
-          ]),
-          {
-            encoding: "utf8",
-            maxBuffer: REX_CONTROL_OUTPUT_BYTES,
-            timeout: REX_TIMEOUT_MS,
-          },
-          (error, stdout) => {
-            if (error) {
-              resolve("unknown");
-              return;
-            }
-            try {
-              resolve(livenessFromOutput(stdout, paneId));
-            } catch {
-              resolve("unknown");
-            }
-          },
-        );
-      } catch {
-        resolve("unknown");
-      }
+  }
+
+  private listBlockIdsAsync(context: RexTarget): Promise<ReadonlySet<string>> {
+    return new Promise((resolve, reject) => {
+      execFile(
+        "rex",
+        contextArgs(context, [
+          "block",
+          "ls",
+          "--json",
+          "--session",
+          context.sessionId,
+        ]),
+        {
+          encoding: "utf8",
+          maxBuffer: REX_CONTROL_OUTPUT_BYTES,
+          timeout: REX_TIMEOUT_MS,
+        },
+        (error, stdout) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          try {
+            resolve(parseBlockIds(stdout));
+          } catch (error) {
+            reject(error);
+          }
+        },
+      );
     });
   }
 
