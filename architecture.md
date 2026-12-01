@@ -133,6 +133,18 @@ Every interval firing calls `pollArtifactChanges` once per live session scope wi
 Neither child Pi, neither mux backend, nor an in-process `AgentSession` owns this timer.
 Workflow process-backed calls have a separate bounded `awaitInteractiveResult` loop in `src/workflow-worker.ts`; that loop waits for one runner call and is not the recurring global scheduler.
 
+An idle tick does not rewrite the recovery index. On progress, the poller stages
+one replacement per working directory, with delivery intents and their advanced
+cursor in the same file. The write uses the existing cross-process lock only
+for the final version and owner-generation check and atomic rename. Lock
+contention yields to the parent event loop. Changes by another writer trigger
+a fresh read rather than overwriting that writer's index. The poller batches
+receipt reconciliation and terminal removal separately, after the enqueue is
+durable. State decode, validation, and serialization remain synchronous and
+bounded by the state-file limits.
+A terminal entry is retained if unseen bytes remain, including a torn tail with
+no complete record. The poller does not repair or truncate the child's log.
+
 **How do subagents communicate?**
 
 - In-process child execution is direct Pi SDK use: `session.prompt`, `session.subscribe`, execute `onUpdate`, and shared memory.

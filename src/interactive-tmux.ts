@@ -261,6 +261,8 @@ export interface InteractiveSubagentState {
    * session_start. Optional for tests that don't care about reload semantics.
    */
   parentSessionId?: string;
+  /** Runtime-only proof that this pane has a committed recovery index entry. */
+  recoveryStatePersisted?: boolean;
   /** Live supervisor owner; intentionally not persisted for workflow children. */
   supervisorOwner?: SessionOwnerToken;
   /** Exact runtime session generation that owns this state; never persisted. */
@@ -1304,6 +1306,7 @@ export async function launchInteractiveSubagent(params: {
     completionPolicy,
     completionGroupId: params.completionGroupId,
     parentSessionId: params.parentSessionId,
+    recoveryStatePersisted: persistedState,
     supervisorOwner: params.supervisorOwner,
     workflowId: params.workflowId,
     completionOwner: params.completionOwner,

@@ -18,6 +18,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
   readSync,
   existsSync,
@@ -31,6 +32,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { open, rm, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
+import type { BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import isPathInside from "is-path-inside";
@@ -1518,6 +1522,21 @@ export interface InteractiveSubagentPersistedStateV2 {
   lifecycle?: PersistedLifecycleFold;
 }
 
+export const FAILED_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
+
+export function hasActiveFailedRecoveryTombstone(
+  entry: InteractiveSubagentPersistedStateV2,
+  now = Date.now(),
+): boolean {
+  if (entry.completionTombstone !== "failed") return false;
+  const tombstoneAt = entry.completionTombstoneAt;
+  // Missing timestamps are legacy tombstones, not a durable block.
+  return (
+    tombstoneAt !== undefined &&
+    (tombstoneAt > now || now - tombstoneAt < FAILED_TOMBSTONE_TTL_MS)
+  );
+}
+
 export interface PersistedInteractiveTelemetry {
   correlationId: string;
   invocationSource: "with_context" | "isolated" | "interactive" | "workflow";
@@ -1733,8 +1752,14 @@ function hasRemovedInteractiveStateFields(
 }
 
 function loadInteractiveStatesResult(cwd: string): StateLoadResult {
-  const file = stateFilePath(cwd);
-  const read = readStateFileSnapshot(file);
+  return parseInteractiveStateReadResult(
+    readStateFileSnapshot(stateFilePath(cwd)),
+  );
+}
+
+function parseInteractiveStateReadResult(
+  read: StateReadResult,
+): StateLoadResult {
   if (read.kind !== "ok") {
     return read.kind === "missing"
       ? { kind: "missing" }
@@ -2392,9 +2417,29 @@ const STATE_LOCK_STALE_MS = 30_000;
 const stateLockWaiter = new Int32Array(new SharedArrayBuffer(4));
 type StateLockOwner = { pid: number; token: string };
 
-function readStateLockOwner(lock: string): StateLockOwner | undefined {
+// Writer-generated ownership records are small. Do not block on special files
+// or interpret an oversized lock record as permission to reclaim it.
+function readStateLockMetadata(lock: string) {
+  const fd = openSync(
+    lock,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
   try {
-    const parsed = parseJsonRecord(readFileSync(lock, "utf8"));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 4096) {
+      throw new Error(`invalid interactive state lock metadata: ${lock}`);
+    }
+    const buffer = Buffer.alloc(stat.size);
+    const length = readSync(fd, buffer, 0, stat.size, 0);
+    return { stat, content: buffer.toString("utf8", 0, length) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseStateLockOwner(content: string): StateLockOwner | undefined {
+  try {
+    const parsed = parseJsonRecord(content);
     if (!parsed) return undefined;
     const pid = parsed.pid;
     const token = parsed.token;
@@ -2431,11 +2476,9 @@ function releaseStateLock(
 ): void {
   closeSync(fd);
   try {
-    const currentFd = openSync(lock, constants.O_RDONLY);
-    const current = fstatSync(currentFd);
-    closeSync(currentFd);
-    if (current.dev !== acquiredDevice || current.ino !== acquiredInode) return;
-    if (readFileSync(lock, "utf8") !== ownerMetadata) return;
+    const { stat, content } = readStateLockMetadata(lock);
+    if (stat.dev !== acquiredDevice || stat.ino !== acquiredInode) return;
+    if (content !== ownerMetadata) return;
     unlinkSync(lock);
   } catch {
     /* A recovery path may have already removed or replaced this lock. */
@@ -2443,16 +2486,18 @@ function releaseStateLock(
 }
 
 function isStateLockRecoverable(lock: string): boolean {
-  const owner = readStateLockOwner(lock);
+  const { stat, content } = readStateLockMetadata(lock);
+  const owner = parseStateLockOwner(content);
   return owner
     ? !isProcessAlive(owner.pid)
-    : Date.now() - statSync(lock).mtimeMs > STATE_LOCK_STALE_MS;
+    : Date.now() - stat.mtimeMs > STATE_LOCK_STALE_MS;
 }
 
 function withStateFileLock<T>(
   lock: string,
   deadline: number,
   action: () => T,
+  onBusy?: () => T,
 ): T {
   const ownerMetadata = JSON.stringify({
     pid: process.pid,
@@ -2487,16 +2532,23 @@ function withStateFileLock<T>(
         if (isStateLockRecoverable(lock)) {
           // Recover crashed reclaimers under the next claim rather than deleting
           // their claim without serialization. Live owners are never reclaimed.
-          withStateFileLock(`${lock}.recovery`, deadline, () => {
-            // The owner may have changed while waiting for the recovery claim.
-            if (isStateLockRecoverable(lock)) unlinkSync(lock);
-          });
-          continue;
+          const reclaimed = withStateFileLock(
+            `${lock}.recovery`,
+            deadline,
+            () => {
+              // The owner may have changed while waiting for the recovery claim.
+              if (isStateLockRecoverable(lock)) unlinkSync(lock);
+              return true;
+            },
+            onBusy && (() => false),
+          );
+          if (reclaimed) continue;
         }
       } catch (recoveryError: any) {
         if (recoveryError?.code !== "ENOENT") throw recoveryError;
         // The owner released its lock before the recovery check.
       }
+      if (onBusy) return onBusy();
       Atomics.wait(stateLockWaiter, 0, 0, 10);
     }
   }
@@ -2528,6 +2580,156 @@ function writeInteractiveStatesUnlocked(
     renamed = true;
   } finally {
     if (!renamed) rmSync(tmp, { force: true });
+  }
+}
+
+type VersionedStateRead = { read: StateReadResult; version?: BigIntStats };
+
+function sameStateFileVersion(left: BigIntStats, right?: BigIntStats): boolean {
+  return (
+    right !== undefined &&
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs &&
+    left.size === right.size
+  );
+}
+
+async function readVersionedState(file: string): Promise<VersionedStateRead> {
+  const unreadable: VersionedStateRead = {
+    read: { kind: "invalid", reason: "unreadable" },
+  };
+  const fd = await open(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!fd) return { read: { kind: "missing" } };
+  try {
+    const version = await fd.stat({ bigint: true });
+    if (!version.isFile()) return unreadable;
+    if (version.size > MAX_PERSISTED_STATE_FILE_BYTES) {
+      return { read: { kind: "invalid", reason: "oversized" } };
+    }
+    const buffer = Buffer.alloc(Number(version.size));
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await fd.read(
+        buffer,
+        offset,
+        buffer.length - offset,
+        offset,
+      );
+      if (bytesRead === 0) return unreadable;
+      offset += bytesRead;
+    }
+    if (!sameStateFileVersion(version, await fd.stat({ bigint: true }))) {
+      return unreadable;
+    }
+    return {
+      read: {
+        kind: "ok",
+        content: new TextDecoder("utf-8", { fatal: true }).decode(buffer),
+      },
+      version,
+    };
+  } catch {
+    // Fail closed on I/O and UTF-8 decoding failures, like the synchronous reader.
+    return unreadable;
+  } finally {
+    await fd.close();
+  }
+}
+
+/**
+ * Prepare a replacement outside the shared writer lock so synchronous callers
+ * in this process never wait on an async lock holder. Rebase on concurrent
+ * atomic writes, then check generation and rename inside the short lock hold.
+ * `mutate` can run more than once and must have no external side effects.
+ */
+export async function mutateInteractiveStatesAsync(
+  cwd: string,
+  mutate: (payload: InteractiveSubagentStateFile | undefined) => boolean,
+  isCurrent: () => boolean,
+  committed: () => void,
+): Promise<void> {
+  const file = stateFilePath(cwd);
+  const lock = join(dirname(file), "subagentura-state.lock");
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
+  while (isCurrent()) {
+    const { read, version } = await readVersionedState(file);
+    if (!isCurrent()) return;
+    const result = parseInteractiveStateReadResult(read);
+    if (result.kind === "invalid") throw stateLoadError(cwd, result);
+    if (result.kind === "missing") {
+      mutate(undefined);
+      committed();
+      return;
+    }
+    if (!version || !mutate(result.payload)) {
+      committed();
+      return;
+    }
+    const outcome = await publishStagedState({
+      file,
+      lock,
+      version,
+      deadline,
+      isCurrent,
+      committed,
+      content: serializeInteractiveStates(result.payload),
+    });
+    if (outcome !== "changed") return;
+    if (Date.now() >= deadline && isCurrent()) {
+      throw new Error(`timed out updating interactive state file: ${file}`);
+    }
+  }
+}
+
+type StagedStateOutcome = "committed" | "changed" | "retired" | "busy";
+
+async function publishStagedState(params: {
+  file: string;
+  lock: string;
+  content: string;
+  version: BigIntStats;
+  deadline: number;
+  isCurrent: () => boolean;
+  committed: () => void;
+}): Promise<StagedStateOutcome> {
+  const { file, lock, content, version, deadline, isCurrent, committed } =
+    params;
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  let renamed = false;
+  try {
+    await writeFile(tmp, content, { mode: 0o600, flag: "wx" });
+    while (isCurrent()) {
+      const outcome = withStateFileLock<StagedStateOutcome>(
+        lock,
+        deadline,
+        () => {
+          if (!isCurrent()) return "retired";
+          const current = lstatSync(file, {
+            bigint: true,
+            throwIfNoEntry: false,
+          });
+          if (!sameStateFileVersion(version, current)) return "changed";
+          renameSync(tmp, file);
+          renamed = true;
+          return "committed";
+        },
+        () => "busy",
+      );
+      if (outcome === "committed") committed();
+      if (outcome !== "busy") return outcome;
+      await delay(10);
+    }
+    return "retired";
+  } finally {
+    if (!renamed) await rm(tmp, { force: true });
   }
 }
 
@@ -2621,7 +2823,8 @@ export function updatePersistedTelemetrySession(
 
 export interface InteractiveStateUpdate {
   id: string;
-  update: (entry: InteractiveSubagentPersistedStateV2) => void;
+  /** Return false when the existing entry requires no mutation. */
+  update: (entry: InteractiveSubagentPersistedStateV2) => boolean | void;
 }
 
 /** Apply multiple state mutations under one lock and publish one atomic file. */
@@ -2639,8 +2842,7 @@ export function updateInteractiveStates(
     for (const update of updates) {
       const entry = current.states[update.id];
       if (!entry) continue;
-      update.update(entry);
-      changed = true;
+      if (update.update(entry) !== false) changed = true;
     }
     if (changed) writeInteractiveStatesUnlocked(cwd, current);
   });
