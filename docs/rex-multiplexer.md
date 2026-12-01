@@ -102,8 +102,10 @@ capture --trim`, `rex focus`, and `rex block close`. Arguments are passed as
 argv, with bounded subprocess timeouts. For an explicit Rex launch the
 available command/flag contract and live parent context are checked without
 blocking Pi. Initial allocation, literal input and Enter are each attempted
-once. If the launch fails after a valid create reply, cleanup targets only
-the returned block in the verified Rex session.
+once. The create reply must name a block that was absent in the fresh
+pre-allocation inventory and is present after allocation, on the same Rex
+endpoint and session. A failed launch can close only that verified new block;
+an existing or unverified reply is never used for input or cleanup.
 
 Rex being the outer terminal host and `mux: "rex"` being the selected child
 backend are distinct observations. Runtime routing never uses telemetry. The

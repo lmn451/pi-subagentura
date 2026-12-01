@@ -24,12 +24,14 @@ let selector: string;
 let server: string;
 
 const fixture = `
-const { appendFileSync } = require('node:fs');
+const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2);
 const commandIndex = args.indexOf('--server') + 2;
 const operation = args[0] === 'help' ? 'help:' + args.slice(1).join(' ') : args.slice(commandIndex, commandIndex + (args[commandIndex] === 'block' ? 2 : 1)).join(' ');
 const log = (phase, extra) => appendFileSync(process.env.REX_TEST_TRACE, JSON.stringify({operation, phase, args, ...extra}) + '\\n');
 const output = (value) => console.log(JSON.stringify(value));
+const allocated = process.env.REX_TEST_TRACE + '.allocated';
+const block = ${JSON.stringify(child)};
 (async () => {
   if (!operation.startsWith('help:') && (args[0] !== '--autostart=false' || commandIndex < 3)) process.exit(2);
   log('start');
@@ -45,9 +47,20 @@ const output = (value) => console.log(JSON.stringify(value));
   if (operation === process.env.REX_TEST_FAIL) process.exit(3);
   if (operation.startsWith('help:')) console.log('--json --cwd --label --keep-open --focus --split --block --session --trim enter');
   if (operation === 'whoami') output({ session_id: ${JSON.stringify(session)}, block_id: ${JSON.stringify(parent)}, endpoint: process.env.REX_TEST_SERVER });
-  if (operation === 'block ls') output({ blocks: [{ block_id: ${JSON.stringify(parent)} }, { block_id: ${JSON.stringify(child)} }] });
+  if (operation === 'block ls') {
+    const blocks = [{ block_id: ${JSON.stringify(parent)} }];
+    const inventory = process.env.REX_TEST_INVENTORY;
+    if (inventory === 'alias' && !existsSync(allocated))
+      blocks.push({ block_id: 'block:' + block.slice(6).toUpperCase() });
+    else if (inventory === 'pre-existing' || (inventory !== 'missing-child' && existsSync(allocated)))
+      blocks.push({ block_id: block });
+    output({ blocks });
+  }
   if (operation === 'block call') output({ child: { pid: Number(process.env.REX_TEST_PID) } });
-  if (operation === 'run') output({ block_id: process.env.REX_TEST_CHILD_BLOCK });
+  if (operation === 'run') {
+    writeFileSync(allocated, '');
+    output({ block_id: process.env.REX_TEST_CHILD_BLOCK });
+  }
 })().catch(() => process.exit(4));
 `;
 
@@ -99,6 +112,7 @@ beforeEach(() => {
   vi.stubEnv("REX_TEST_FAIL", undefined);
   vi.stubEnv("REX_TEST_HANG", undefined);
   vi.stubEnv("REX_TEST_CHILD_BLOCK", child);
+  vi.stubEnv("REX_TEST_INVENTORY", undefined);
   vi.stubEnv("REX_TEST_DELAY", "");
   vi.stubEnv("TERM_PROGRAM", "rex");
   vi.stubEnv("REX_SERVER", selector);
@@ -193,6 +207,25 @@ function assertSubmission(targetServer: string) {
     if (request.operation !== "run") expect(request.args).toContain(child);
   }
   expect(
+    requests()
+      .filter(
+        ({ operation, phase }) =>
+          phase === "start" && operation !== "block call",
+      )
+      .slice(-5)
+      .map(({ operation, args }) => [
+        operation,
+        args[2],
+        args.includes(session),
+      ]),
+  ).toEqual([
+    ["block ls", targetServer, true],
+    ["run", targetServer, true],
+    ["block ls", targetServer, true],
+    ["send", targetServer, true],
+    ["send-key", targetServer, true],
+  ]);
+  expect(
     mutation.find(
       ({ operation, phase }) => operation === "send" && phase === "end",
     )?.input,
@@ -209,6 +242,34 @@ it("keeps the parent timer running through explicit Rex verification, create, se
   expect(phases.filter((phase) => !observed.has(phase))).toEqual([]);
 });
 
+async function withRexSocket<T>(run: () => Promise<T>): Promise<T> {
+  const socket = createServer();
+  await new Promise<void>((resolve, reject) =>
+    socket.once("error", reject).listen(selector, resolve),
+  );
+  try {
+    return await run();
+  } finally {
+    await new Promise<void>((resolve) => socket.close(() => resolve()));
+  }
+}
+
+it("does not allocate after cancellation during the fresh Rex inventory", async () => {
+  vi.stubEnv("REX_TEST_DELAY", "block ls");
+  const { result, observed, scope } = await withRexSocket(() =>
+    launch("auto", (operation, controller) => {
+      if (operation === "block ls") controller.abort();
+    }),
+  );
+  expect(observed.has("block ls")).toBe(true);
+  expect(mutations()).toEqual([]);
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(result).toMatchObject({
+    isError: true,
+    details: { error: "Interactive launch cancelled" },
+  });
+});
+
 it.each(["clean", "polluted"] as const)(
   "keeps verified auto Rex responsive with %s markers",
   async (markers) => {
@@ -218,20 +279,12 @@ it.each(["clean", "polluted"] as const)(
       vi.stubEnv("WEZTERM_PANE", "404");
       vi.stubEnv("WEZTERM_UNIX_SOCKET", join(cwd, "stale-wezterm.sock"));
     }
-    const phases = ["block call", "run", "send", "send-key"];
+    const phases = ["block call", "block ls", "run", "send", "send-key"];
     vi.stubEnv("REX_TEST_DELAY", phases.join(","));
-    const socket = createServer();
-    await new Promise<void>((resolve, reject) =>
-      socket.once("error", reject).listen(selector, resolve),
-    );
-    try {
-      const { result, observed } = await launch("auto");
-      expect(result.isError, JSON.stringify(result.details)).not.toBe(true);
-      assertSubmission(selector);
-      expect(phases.filter((phase) => !observed.has(phase))).toEqual([]);
-    } finally {
-      await new Promise<void>((resolve) => socket.close(() => resolve()));
-    }
+    const { result, observed } = await withRexSocket(() => launch("auto"));
+    expect(result.isError, JSON.stringify(result.details)).not.toBe(true);
+    assertSubmission(selector);
+    expect(phases.filter((phase) => !observed.has(phase))).toEqual([]);
   },
 );
 
@@ -307,6 +360,29 @@ it.each([
       "run",
       "run",
     ]);
+  },
+);
+
+it.each([
+  ["pre-existing", undefined, "returned an existing block id"],
+  ["pre-existing", "send", "returned an existing block id"],
+  ["alias", undefined, "returned an existing block id"],
+  ["missing-child", undefined, "new block could not be verified"],
+])(
+  "does not send or close a Rex block with %s inventory (command rejection: %s)",
+  async (inventory, fail, message) => {
+    vi.stubEnv("REX_TEST_INVENTORY", inventory);
+    vi.stubEnv("REX_TEST_FAIL", fail);
+    const { result, scope } = await launch("rex");
+    expect(mutations().map(({ operation }) => operation)).toEqual([
+      "run",
+      "run",
+    ]);
+    expect(result).toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining(message) },
+    });
+    expect(scope.interactiveStates.size).toBe(0);
   },
 );
 

@@ -28,10 +28,12 @@ function setRexEnvironment(): void {
 }
 
 function installRexMock(
-  options: { serverStartCounter?: { value: number } } = {},
+  options: { serverStartCounter?: { value: number }; closeError?: Error } = {},
 ): RexCall[] {
+  const { closeError } = options;
   const calls: RexCall[] = [];
   let serverStarted = false;
+  let launched = false;
   const contactServer = (args: string[]): void => {
     const counter = options.serverStartCounter;
     if (!counter || args[0] === "help") return;
@@ -84,7 +86,15 @@ function installRexMock(
       if (args.includes("capture")) {
         callback(captureError ?? null, captureError ? "" : captureOutput, "");
       } else if (args.includes("ls")) {
-        callback(null, JSON.stringify(blockListing), "");
+        const listing = launched
+          ? {
+              blocks: [
+                { block_id: currentBlockId },
+                { block_id: childBlockId },
+              ],
+            }
+          : blockListing;
+        callback(null, JSON.stringify(listing), "");
       } else if (args.includes("whoami")) {
         callback(
           null,
@@ -96,7 +106,10 @@ function installRexMock(
           "",
         );
       } else if (args.includes("run")) {
+        launched = true;
         callback(null, createOutput, "");
+      } else if (args.includes("close")) {
+        callback(closeError ?? null, "", "");
       } else {
         callback(null, "", "");
       }
@@ -127,6 +140,33 @@ afterEach(() => {
 });
 
 describe("RexMultiplexer", () => {
+  it("does not retry an unconfirmed Rex launch close", async () => {
+    const closeError = new Error("fixture close acknowledgement timeout");
+    const calls = installRexMock({ closeError });
+    const { RexMultiplexer } = await loadRex();
+    const { UnconfirmedPaneStopError } =
+      await import("../src/multiplexer-contracts");
+    const close = new RexMultiplexer().closeLaunchPane({
+      paneId: childBlockId,
+      session: sessionId,
+      server,
+    });
+    await expect(close).rejects.toBeInstanceOf(UnconfirmedPaneStopError);
+    await expect(close).rejects.toMatchObject({ cause: closeError });
+    expect(calls.map(({ args }) => args)).toEqual([
+      [
+        "--autostart=false",
+        "--server",
+        server,
+        "block",
+        "close",
+        childBlockId,
+        "--session",
+        sessionId,
+      ],
+    ]);
+  });
+
   it("requires a live Rex context and the documented CLI command set", async () => {
     const calls = installRexMock();
     const { RexMultiplexer } = await loadRex();

@@ -19,6 +19,7 @@ import {
   MUX_CAPABILITIES,
   safeSegment,
   shellEscape,
+  UnconfirmedPaneStopError,
 } from "./multiplexer-contracts";
 import { parseJsonValue } from "./json-input";
 import { execMuxProbeAsync } from "./multiplexer-probe-io";
@@ -387,6 +388,8 @@ interface RexCreateOptions {
   background: boolean;
   parentPane?: string;
   windowName?: string;
+  assertCurrent?: () => void;
+  signal?: AbortSignal;
 }
 
 export class RexMultiplexer implements Multiplexer {
@@ -458,6 +461,19 @@ export class RexMultiplexer implements Multiplexer {
     if (!opts.background) args.push("--split=right", "--block", parentPane);
     args.push("--", "/bin/bash", "--noprofile", "--norc", "-i");
 
+    const inventoryArgs = blockListArgs(context);
+    const inventory = await rexExecAsync(inventoryArgs, {
+      signal: opts.signal,
+    }).catch((error: unknown) => {
+      if (opts.signal?.aborted) opts.assertCurrent?.();
+      throw error;
+    });
+    const existing = parseBlockIds(inventory);
+    if (!existing.has(context.blockId) || !existing.has(parentPane))
+      throw new Error("Rex launch parent could not be verified before create");
+    opts.assertCurrent?.();
+    opts.signal?.throwIfAborted();
+
     // A timed out create may have reached the server, so never retry it or
     // infer a new block from a listing if the reply doesn't identify it.
     const output = await rexExecAsync(contextArgs(context, args), {
@@ -466,6 +482,12 @@ export class RexMultiplexer implements Multiplexer {
     const paneId = parseCreatedBlockId(output);
     if (paneId === parentPane || paneId === context.blockId)
       throw new Error("Rex create response returned the parent block id");
+    const paneKey = paneId.toLowerCase();
+    if ([...existing].some((id) => id.toLowerCase() === paneKey))
+      throw new Error("Rex create response returned an existing block id");
+    const current = parseBlockIds(await rexExecAsync(inventoryArgs));
+    if (!current.has(paneId))
+      throw new Error("Rex create response's new block could not be verified");
     return {
       paneId,
       ...(opts.background ? { windowName: label } : {}),
@@ -577,15 +599,21 @@ export class RexMultiplexer implements Multiplexer {
 
   async closeLaunchPane(ref: PaneRef): Promise<void> {
     const context = contextForPane(ref);
-    await rexExecAsync(
-      contextArgs(context, [
-        "block",
-        "close",
-        context.blockId,
-        "--session",
-        context.sessionId,
-      ]),
-    );
+    try {
+      await rexExecAsync(
+        contextArgs(context, [
+          "block",
+          "close",
+          context.blockId,
+          "--session",
+          context.sessionId,
+        ]),
+      );
+    } catch (cause) {
+      throw new UnconfirmedPaneStopError("Rex launch block close unconfirmed", {
+        cause,
+      });
+    }
   }
 
   sendKeys(
