@@ -1,11 +1,20 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { loadInteractiveStates } from "../src/artifact";
+import { cancelInteractiveDescendantByState } from "../src/interactive-tmux";
+import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createTestSessionScope } from "./session-scope-fixture";
@@ -143,6 +152,7 @@ function answerBatchHostCommands(count: number): number {
   for (const probe of takePending("hc", "get")) answerOwnership(probe);
   for (const create of takePending("hc", "run"))
     create.reply(null, JSON.stringify({ address: `t${++count}` }), "");
+  for (const send of takePending("hc", "send")) send.reply(null, "", "");
   return count;
 }
 
@@ -348,6 +358,27 @@ it("lets parent timers run during automatic ownership discovery and targeted Cor
     maxBuffer: 64 * 1024,
   });
   create.reply(null, JSON.stringify({ address: child }), "");
+  const send = await Promise.race([
+    takeCommand("hc", "send"),
+    launch.then(() => {
+      throw new Error("Launch settled before asynchronous Core send");
+    }),
+  ]);
+  await heartbeat(launch);
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(execFileSync).not.toHaveBeenCalled();
+  expect(send.args).toEqual([
+    "send",
+    "--json",
+    child,
+    "--",
+    expect.stringMatching(/^exec \/bin\/bash /),
+  ]);
+  expect(send.options).toMatchObject({
+    ...create.options,
+    killSignal: "SIGKILL",
+  });
+  send.reply(null, "", "");
   await expect(launch).resolves.toMatchObject({
     details: {
       status: "started",
@@ -358,9 +389,7 @@ it("lets parent timers run during automatic ownership discovery and targeted Cor
   });
   expect(scope.interactiveStates.size).toBe(1);
   expect(pending).toEqual([]);
-  expect(
-    vi.mocked(execFileSync).mock.calls.map(([file, args]) => [file, args?.[0]]),
-  ).toEqual([["hc", "send"]]);
+  expect(execFileSync).not.toHaveBeenCalled();
 });
 
 it("refuses a marked host without verified ownership instead of checking detached tmux", async () => {
@@ -459,4 +488,126 @@ it("keeps the Core allocation error diagnostics without spawning or killing a pa
   });
   expect(execFileSync).not.toHaveBeenCalled();
   expect(scope.interactiveStates.size).toBe(0);
+});
+
+function verifyFailedSendCleanup(artifactDir: string) {
+  expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
+  expect(readdirSync(artifactDir)).not.toContainEqual(
+    expect.stringMatching(/^\.child-artifact-bootstrap-/),
+  );
+  expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
+    "hc",
+    ["kill", "--json", child],
+    expect.objectContaining({
+      env: expect.objectContaining({ HC_SOCKET: socket }),
+    }),
+  );
+  expect(vi.mocked(execFile).mock.calls.map(([, args]) => args?.[0])).toEqual([
+    "run",
+    "send",
+  ]);
+  expect(pending).toEqual([]);
+}
+
+it.each([
+  "abort",
+  "generation",
+  "supervisor cancel",
+  "supervisor cancel without marker",
+  "nonzero exit",
+  "timeout",
+] as const)(
+  "cleans up a pending Core send after %s without resubmitting",
+  async (change) => {
+    const { launch, controller, scope } = startLaunch("herdr-core");
+    const create = await takeCommand("hc", "run");
+    create.reply(null, JSON.stringify({ address: child }), "");
+    const send = await takeCommand("hc", "send");
+    const [record] = Object.values(loadInteractiveStates(cwd)?.states ?? {});
+    expect(record?.paneId).toBe(child);
+    expect(readdirSync(record!.artifactDir)).toContainEqual(
+      expect.stringMatching(/^\.child-artifact-bootstrap-/),
+    );
+    expect(scope.interactiveStates.size).toBe(0);
+    if (change === "abort") controller.abort();
+    if (change === "generation") {
+      scope.generation++;
+      expect(
+        rehydrateInteractiveSubagents(cwd, parent, [], scope),
+      ).toMatchObject({
+        recovered: 0,
+      });
+    }
+    if (change === "supervisor cancel") {
+      writeFileSync(join(record!.artifactDir, ".cancelled"), "", {
+        mode: 0o600,
+      });
+    }
+    if (change === "supervisor cancel without marker") {
+      vi.stubEnv("SUBAGENT_CANCEL_SNAPSHOT", undefined);
+      vi.mocked(execFileSync).mockReturnValueOnce(
+        JSON.stringify({ address: child, state: "finished" }),
+      );
+      cancelInteractiveDescendantByState({
+        ...record!,
+        name: "Pending launch",
+        task: "Check launch cancellation",
+        cwd,
+        startedAt: Date.now(),
+        status: "running",
+        attachCommand: "",
+        selectPaneCommand: "",
+        launchScriptFile: "",
+      });
+      expect(execFileSync).toHaveBeenCalledTimes(1);
+      vi.mocked(execFileSync).mockClear();
+      rmSync(join(record!.artifactDir, ".cancelled"));
+    }
+    await heartbeat(launch);
+    expect(execFileSync).not.toHaveBeenCalled();
+    let failure = "Interactive launch cancelled";
+    if (change === "nonzero exit") {
+      send.reply(
+        Object.assign(new Error("send failed"), { code: 4 }),
+        "partial reply",
+        "server refused send",
+      );
+      failure =
+        "[herdr-core] send failed: exit code 4, stderr: server refused send, stdout: partial reply";
+    } else if (change === "timeout") {
+      send.reply(
+        Object.assign(new Error("timed out"), {
+          killed: true,
+          signal: "SIGKILL",
+        }),
+        "",
+        "",
+      );
+      failure = "[herdr-core] send failed";
+    } else {
+      send.reply(null, "", "");
+    }
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining(failure) },
+    });
+    expect(scope.interactiveStates.size).toBe(0);
+    verifyFailedSendCleanup(record!.artifactDir);
+  },
+);
+
+it("fails closed with the existing diagnostic if the Core socket disappears before send", async () => {
+  const { launch, scope } = startLaunch("herdr-core");
+  const create = await takeCommand("hc", "run");
+  rmSync(socket);
+  create.reply(null, JSON.stringify({ address: child }), "");
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: { error: "Herdr Core terminal socket is unavailable" },
+  });
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
+  expect(execFile).toHaveBeenCalledTimes(1);
+  expect(execFileSync).not.toHaveBeenCalled();
+  expect(pending).toEqual([]);
 });
