@@ -460,6 +460,9 @@ export interface Multiplexer {
    */
   killPane(paneId: string, session?: string, server?: string): void;
 
+  /** Asynchronous rollback of an allocated pane before launch registration. */
+  closeLaunchPane?(ref: PaneRef): Promise<void>;
+
   /** `killPane` throws unless the backend accepts the stop or the pane is gone. */
   readonly confirmsPaneStop?: true;
 

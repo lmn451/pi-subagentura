@@ -55,21 +55,38 @@ function run(args: string[], server: string, input?: string): string {
   });
 }
 
-function runAsync(args: string[], server: string): Promise<string> {
+function runAsync(
+  args: string[],
+  server: string,
+  input?: string,
+): Promise<string> {
   return new Promise((resolve, reject) => {
+    let inputError: Error | undefined;
     const child = execFile(
       "wezterm",
       ["cli", "--no-auto-start", ...args],
       {
         encoding: "utf8",
         timeout: 5_000,
+        killSignal: "SIGKILL",
         maxBuffer: MAX_CAPTURE_READ_BYTES,
         shell: false,
         env: socketEnv(server),
       },
-      (error, output) => (error ? reject(error) : resolve(output)),
+      (error, output) => {
+        const failure = error ?? inputError;
+        if (failure) reject(failure);
+        else resolve(output);
+      },
     );
-    child?.stdin?.end();
+    if (input !== undefined) {
+      // A failed write must not escape as an unhandled stream error. Wait
+      // for CLI settlement before closing a pane it may have reached.
+      child.stdin?.on("error", (error) => {
+        inputError = error;
+      });
+    }
+    child.stdin?.end(input);
   });
 }
 
@@ -88,7 +105,7 @@ export class WezTermMultiplexer implements Multiplexer {
     }
   }
 
-  createPane(opts: {
+  async createPane(opts: {
     context?: MuxLaunchContext;
     name: string;
     cwd: string;
@@ -96,7 +113,7 @@ export class WezTermMultiplexer implements Multiplexer {
     parentPane?: string;
     windowName?: string;
     id?: string;
-  }): { paneId: string; windowName?: string; server: string } {
+  }): Promise<{ paneId: string; windowName?: string; server: string }> {
     validateMuxLaunchContext(this.name, opts.context);
     const context = opts.context;
     if (!context || context.kind !== "attached" || context.mux !== "wezterm")
@@ -105,18 +122,20 @@ export class WezTermMultiplexer implements Multiplexer {
     const args = opts.background
       ? ["spawn", "--pane-id", parent]
       : ["split-pane", "--pane-id", parent, "--right"];
-    const output = run(
+    const output = await runAsync(
       [...args, "--cwd", opts.cwd, "--", "bash", "--noprofile", "--norc", "-i"],
       context.server,
     );
     const child = paneId(output.trim());
+    if (child.replace(/^0+(?=\d)/, "") === parent.replace(/^0+(?=\d)/, ""))
+      throw new Error("WezTerm returned its parent pane instead of a child");
     if (opts.background && opts.windowName) {
       try {
         const row = paneRows(
-          run(["list", "--format", "json"], context.server),
+          await runAsync(["list", "--format", "json"], context.server),
         ).find((entry) => String(entry.pane_id) === child);
         if (Number.isSafeInteger(row?.tab_id))
-          run(
+          await runAsync(
             ["set-tab-title", "--tab-id", String(row!.tab_id), opts.windowName],
             context.server,
           );
@@ -190,6 +209,23 @@ export class WezTermMultiplexer implements Multiplexer {
     } catch {
       return "unknown";
     }
+  }
+
+  async sendLaunchCommand(
+    id: string,
+    text: string,
+    server: string | undefined,
+    assertCurrent: () => void,
+  ): Promise<void> {
+    const args = ["send-text", "--pane-id", paneId(id), "--no-paste"];
+    assertCurrent();
+    await runAsync(args, server!, text);
+    assertCurrent();
+    await runAsync(args, server!, "\r");
+  }
+
+  async closeLaunchPane(ref: PaneRef): Promise<void> {
+    await runAsync(["kill-pane", "--pane-id", paneId(ref.paneId)], ref.server!);
   }
 
   sendKeys(id: string, text: string, _session?: string, server?: string): void {

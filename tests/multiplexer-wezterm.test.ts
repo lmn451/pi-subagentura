@@ -62,7 +62,6 @@ describe("WezTermMultiplexer", () => {
         options: Record<string, unknown>,
       ) => {
         calls.push({ args, options });
-        if (args.includes("spawn")) return `${childPane}\n`;
         if (args.includes("list"))
           return JSON.stringify([{ pane_id: Number(childPane) }]);
         return "";
@@ -74,7 +73,12 @@ describe("WezTermMultiplexer", () => {
         callback: (error: Error | null, output: string) => void,
       ) => {
         calls.push({ args, options });
-        callback(null, args.includes("get-text") ? "one\ntwo\nthree" : "[]");
+        const output = args.includes("spawn")
+          ? `${childPane}\n`
+          : args.includes("get-text")
+            ? "one\ntwo\nthree"
+            : "[]";
+        callback(null, output);
         return { stdin: { end: () => {} } };
       },
     }));
@@ -82,7 +86,7 @@ describe("WezTermMultiplexer", () => {
       typeof import("../src/multiplexer-wezterm")
     >("../src/multiplexer-wezterm");
     const mux = new WezTermMultiplexer();
-    const created = mux.createPane({
+    const created = await mux.createPane({
       context: {
         kind: "attached",
         mux: "wezterm",

@@ -18,7 +18,7 @@ describe.skipIf(!server || !parentPane)("real WezTerm backend", () => {
       return JSON.parse(output)[0]?.focused_pane_id;
     };
     const before = focusedPane();
-    const child = mux.createPane({
+    const child = await mux.createPane({
       context: {
         kind: "attached",
         mux: "wezterm",
@@ -54,7 +54,7 @@ describe.skipIf(!server || !parentPane)("real WezTerm backend", () => {
         output.split("WEZTERM_BACKEND_OK").length,
         output,
       ).toBeGreaterThanOrEqual(3);
-      const split = mux.createPane({
+      const split = await mux.createPane({
         context: {
           kind: "attached",
           mux: "wezterm",
