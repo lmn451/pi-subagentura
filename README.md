@@ -768,6 +768,13 @@ Parameters:
 - `completionPolicy` — `"each"` (default) or `"group"`; group errors are eligible before the named barrier, while success and cancellation wait for it
 - `completionGroupId` — caller-declared named group ID required with `completionPolicy: "group"`; safe 1–128 character ID shared by related agents (max 32 members per group, 512 groups per parent session)
 
+When an interactive Pi session starts, pi-subagentura checks native pane
+ownership in the background, without Intercom. The agent's startup guidance
+distinguishes detected candidates from a verified mux and pane. This check does
+not measure focus and does not select a launch target. If automatic selection
+fails before creating a pane, use `get_current_pane_activity` for a fresh check
+instead of forcing a backend or repeating the failed launch.
+
 **Example inside cmux.** In the parent Pi, ask: “Start an interactive child to
 review the diff against `master`. Report findings only.” Leave `mux` unset. If
 Pi can verify the caller's surface, the child opens in the same cmux workspace,

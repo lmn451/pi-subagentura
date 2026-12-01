@@ -81,6 +81,11 @@ import {
   readExtensionSettings,
 } from "./settings";
 import { detectEnvironment, type EnvironmentSnapshot } from "./environment";
+import { assertNever } from "./assert-never";
+import {
+  resolveCurrentMuxContextAsync,
+  type CurrentMuxContext,
+} from "./multiplexer-current-context";
 import {
   captureTelemetry,
   createTelemetrySession,
@@ -433,6 +438,32 @@ function cleanupScopeGeneration(
   if (scope.ui) clearSessionScopeUiContributions(scope.ui, owner);
 }
 
+const STARTUP_MUX_PREFIX =
+  "Native mux at session start (advisory, not launch authority):";
+const FRESH_MUX_CHECK = "Use get_current_pane_activity for a fresh check.";
+
+function startupMuxGuidance(context: CurrentMuxContext): string | undefined {
+  switch (context.kind) {
+    case "absent":
+      return undefined;
+    case "unavailable":
+      return `${STARTUP_MUX_PREFIX} Detected mux candidates: ${context.candidates.join(", ")}. Ownership not verified. ${FRESH_MUX_CHECK}`;
+    case "ready": {
+      const { mux, paneId } = context.target;
+      // Share only a bounded pane token, not sockets, session names, or output.
+      const pane =
+        paneId.length > 0 &&
+        paneId.length <= 128 &&
+        !/[^A-Za-z0-9_.:%-]/.test(paneId)
+          ? `Pane: ${paneId}.`
+          : "Pane identifier omitted.";
+      return `${STARTUP_MUX_PREFIX} Verified mux: ${mux}. ${pane} Focus: unknown. ${FRESH_MUX_CHECK}`;
+    }
+    default:
+      return assertNever(context);
+  }
+}
+
 export function registerSessionHandlers(
   pi: ExtensionAPI,
   initialSpawnTreeContext?: ParsedSpawnTreeContext,
@@ -453,6 +484,7 @@ export function registerSessionHandlers(
     environment,
   );
   const globalState = getGlobalState() as any;
+  let startupMux: { text?: string } | undefined;
   registerSessionScope(scope);
   registerCompletionCoordinator(pi, scope);
   const flushAfterUiPrompt = (): void => {
@@ -487,7 +519,13 @@ export function registerSessionHandlers(
     markCompletionTurnStarting(owner);
     const message = prepareCompletionManifest(owner);
     if (message) recordPreparedManifest(scope, message);
-    return message ? { message } : undefined;
+    const note = startupMux?.text;
+    if (!note) return message ? { message } : undefined;
+    return {
+      ...(message ? { message } : {}),
+      // This run-only prompt is not a session message or a handoff to a child.
+      systemPrompt: `${event.systemPrompt}\n\n${note}`,
+    };
   });
   pi.on("agent_start", () => {
     if (scope.lifecycle !== "started") return;
@@ -503,6 +541,7 @@ export function registerSessionHandlers(
   });
 
   pi.on("session_start", (event, ctx) => {
+    startupMux = undefined;
     scope.workflowAdmissionClosed = true;
     if (allowRootLineage) isOrchestratorSplitEnabled(pi);
     if (allowRootLineage) emitExtensionSettingsRegistration(pi);
@@ -727,10 +766,25 @@ export function registerSessionHandlers(
     }
     ensureInteractivePoller(globalState);
     scope.workflowAdmissionClosed = false;
+    if (ctx.mode === "tui" && ctx.hasUI) {
+      // A late result can update only its own session's observation.
+      const observation: { text?: string } = {
+        text: `${STARTUP_MUX_PREFIX} Ownership check pending. ${FRESH_MUX_CHECK}`,
+      };
+      startupMux = observation;
+      void resolveCurrentMuxContextAsync()
+        .then((context) => {
+          observation.text = startupMuxGuidance(context);
+        })
+        .catch(() => {
+          observation.text = `${STARTUP_MUX_PREFIX} Ownership not verified. ${FRESH_MUX_CHECK}`;
+        });
+    }
   });
 
   pi.on("session_shutdown", (event, ctx) => {
     if (scope.lifecycle !== "started") return;
+    startupMux = undefined;
     scope.workflowAdmissionClosed = true;
 
     const owner = sessionOwner(scope);

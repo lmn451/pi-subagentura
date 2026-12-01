@@ -525,7 +525,9 @@ function findOwnedDiskArtifact(
 
 function formatCurrentPaneActivity(activity: CurrentPaneActivity): string {
   const location = [
-    activity.mux ? `Mux: ${activity.mux}.` : "No mux pane was detected.",
+    activity.mux
+      ? `Mux: ${activity.mux}.`
+      : "No verified mux pane for this Pi process.",
     activity.paneId ? `Pane: ${activity.paneId}.` : "",
     activity.session ? `Session: ${activity.session}.` : "",
   ]
@@ -547,7 +549,7 @@ export function registerInteractiveSubagentTools(
     name: "get_current_pane_activity",
     label: "Current Pane Activity",
     description:
-      "Report whether this Pi process's tmux, Zellij, or WezTerm pane is active in the user's current client. Activity is advisory, not launch authority. Herdr, Herdr Core, Rex, and cmux report unknown without public focused-client proof.",
+      "Run a fresh check of which mux pane owns this Pi process and whether it is active in the user's current client. Activity is advisory, not launch authority. Herdr, Herdr Core, Rex, and cmux report unknown focus without public focused-client proof.",
     parameters: Type.Object({}),
     outputSchema: CurrentPaneActivityOutputSchema,
     async execute() {
