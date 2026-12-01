@@ -70,9 +70,14 @@ unacknowledged pane as an active child. The launcher creates the file before it
 allocates the pane and removes it after acknowledgement and live registration.
 If Pi exits before then, the supervisor can still show the lineage entry, but it
 cannot act on the stored pane label. A `.cancelled` marker from another process
-records cancellation intent, not proof that a stop succeeded. Artifact cleanup
-does not delete fenced directories, even after their normal retention period.
-Do not remove these markers to force recovery.
+records cancellation intent, not proof that a stop succeeded.
+
+After a pre-create check rejects without dispatch, or an owned pane stop is
+confirmed, the launcher records retirement. Artifact cleanup can then remove
+the payload after the normal retention period. It keeps the fence and its
+metadata because a reader can still hold an old pane record. Without retirement
+proof, cleanup keeps the entire fenced artifact. Do not remove these markers
+to force recovery.
 
 The recovery guard applies to versions that understand `.pending-launch`. Older
 versions can ignore the marker. It does not reconcile an unconfirmed stop or
