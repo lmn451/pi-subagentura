@@ -9,6 +9,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+  getPersistedTelemetrySession,
   hasPersistedTelemetryField,
   loadInteractiveStates,
   removeInteractiveStatesForParent,
@@ -528,6 +529,7 @@ export function registerSessionHandlers(
   );
   const globalState = getGlobalState() as any;
   let startupMux: StartupMuxObservation | undefined;
+  let telemetryParentSessionId: string | undefined;
   registerSessionScope(scope);
   registerCompletionCoordinator(pi, scope);
   const flushAfterUiPrompt = (): void => {
@@ -613,7 +615,6 @@ export function registerSessionHandlers(
       event.reason === "startup" ||
       event.reason === "reload" ||
       event.reason === "resume";
-    const previousTelemetry = scope.telemetry;
     if (scope.lifecycle === "started") {
       const previousOwner = sessionOwner(scope);
       retireTelemetrySession(scope.telemetry);
@@ -635,6 +636,9 @@ export function registerSessionHandlers(
     scope.sessionManager = ctx.sessionManager;
     clearFreshChildLineage(scope, event.reason);
     const sessionId = ctx.sessionManager?.getSessionId?.();
+    const previousTelemetry =
+      telemetryParentSessionId === sessionId ? scope.telemetry : undefined;
+    telemetryParentSessionId = sessionId;
     const orchestratorMode = isOrchestratorMode(pi);
     const orchestratorV2Mode = isOrchestratorV2Enabled(pi);
     const isChild = !allowRootLineage;
@@ -642,10 +646,10 @@ export function registerSessionHandlers(
       allowRootLineage && continuityReason
         ? loadInteractiveStates(ctx.cwd)
         : undefined;
-    const persistedTelemetry =
-      persisted && sessionId && persisted.parent === sessionId
-        ? persisted.telemetry
-        : undefined;
+    const persistedTelemetry = getPersistedTelemetrySession(
+      persisted,
+      sessionId,
+    );
     const activeSpawnTelemetry =
       scope.spawnTreeContext?.role === "descendant"
         ? {
@@ -655,23 +659,11 @@ export function registerSessionHandlers(
           }
         : undefined;
     const recoveredTelemetry = continuityReason
-      ? previousTelemetry?.correlationId
-        ? {
-            correlationId: previousTelemetry.correlationId,
-            mode: previousTelemetry.mode,
-            trafficOrigin: previousTelemetry.trafficOrigin,
-          }
-        : ((persistedTelemetry
-            ? {
-                ...persistedTelemetry,
-                trafficOrigin:
-                  persistedTelemetry.trafficOrigin ??
-                  resolveTelemetryTrafficOrigin(),
-              }
-            : undefined) ??
-          (activeSpawnTelemetry?.correlationId && activeSpawnTelemetry.mode
-            ? activeSpawnTelemetry
-            : undefined))
+      ? (previousTelemetry ??
+        persistedTelemetry ??
+        (activeSpawnTelemetry?.correlationId && activeSpawnTelemetry.mode
+          ? activeSpawnTelemetry
+          : undefined))
       : undefined;
     const currentTrafficOrigin = resolveTelemetryTrafficOrigin();
     const trafficOrigin =
@@ -707,12 +699,12 @@ export function registerSessionHandlers(
     }
     // With telemetry off there is nothing to persist, so touching `.pi/`, the
     // state lock, and the state file would make the opt-out observable. The one
-    // exception is a correlation an earlier opted-in run left behind: that has
-    // to be cleared.
+    // exception is a correlation an earlier opted-in run of this parent left behind.
     if (
       allowRootLineage &&
       sessionId &&
-      (scope.telemetry.enabled || hasPersistedTelemetryField(ctx.cwd))
+      (scope.telemetry.enabled ||
+        hasPersistedTelemetryField(ctx.cwd, sessionId))
     ) {
       try {
         updatePersistedTelemetrySession(

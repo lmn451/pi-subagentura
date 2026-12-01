@@ -15,6 +15,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   INTERACTIVE_ARTIFACT_OWNER_FILE,
+  getPersistedTelemetrySession,
   loadInteractiveStates,
   updateInteractiveState,
   type InteractiveSubagentPersistedStateV2,
@@ -265,9 +266,11 @@ export function rehydrateInteractiveSubagents(
     })();
 
     const telemetryEligible =
+      scope.telemetry?.enabled === true &&
       entry.telemetry !== undefined &&
-      payload.telemetry?.correlationId === entry.telemetry.correlationId &&
-      scope?.telemetry?.correlationId === entry.telemetry.correlationId;
+      getPersistedTelemetrySession(payload, entry.parentSessionId)
+        ?.correlationId === entry.telemetry.correlationId &&
+      scope.telemetry.correlationId === entry.telemetry.correlationId;
     const telemetryActiveTurnId =
       telemetryEligible && entry.telemetry?.turnStartedAt !== undefined
         ? entry.telemetry.activeTurnId
