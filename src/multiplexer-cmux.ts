@@ -479,6 +479,37 @@ function resolveCloseFailure(error: unknown, liveness: PaneLiveness): void {
   );
 }
 
+async function prepareCmuxAllocation({
+  context,
+  assertCurrent,
+  signal,
+}: Parameters<Multiplexer["createPane"]>[0]) {
+  validateMuxLaunchContext("cmux", context);
+  if (context?.kind !== "attached" || context.mux !== "cmux") {
+    throw new Error(
+      "Start Pi inside a verified cmux terminal to use this backend",
+    );
+  }
+  const { server } = context;
+  const existing = await launchRead(async () => {
+    await verifyCmuxTargetAsync(
+      context,
+      await controllingTTYAsync(signal),
+      signal,
+      SOCKET_TIMEOUT_MS,
+    );
+    assertCurrent?.();
+    return listSurfacesAsync(server, context.session, signal);
+  }, assertCurrent);
+  const parent = terminalSurface(existing, context.paneId);
+  if (!parent || !isCmuxId(parent.pane_id)) {
+    throw new Error("cmux did not confirm the caller surface's pane");
+  }
+  assertCurrent?.();
+  signal?.throwIfAborted();
+  return { context, existing, parentPaneId: parent.pane_id };
+}
+
 export class CmuxMultiplexer implements Multiplexer {
   readonly name = "cmux" as const;
   readonly capabilities = MUX_CAPABILITIES[this.name];
@@ -493,35 +524,21 @@ export class CmuxMultiplexer implements Multiplexer {
   }
 
   async createPane(
-    opts: Parameters<Multiplexer["createPane"]>[0] & { signal?: AbortSignal },
+    opts: Parameters<Multiplexer["createPane"]>[0],
   ): Promise<PaneRef> {
-    const { context, cwd, background, assertCurrent, signal } = opts;
-    validateMuxLaunchContext(this.name, context);
-    if (context?.kind !== "attached" || context.mux !== this.name) {
-      throw new Error(
-        "Start Pi inside a verified cmux terminal to use this backend",
-      );
-    }
+    const { cwd, background, assertCurrent } = opts;
+    const { context, existing, parentPaneId } = await prepareCmuxAllocation(
+      opts,
+    ).catch((error: unknown) => {
+      if (opts.allocationNotDispatched) opts.allocationNotDispatched(error);
+      throw error;
+    });
     const { server } = context;
-    const existing = await launchRead(async () => {
-      await verifyCmuxTargetAsync(
-        context,
-        await controllingTTYAsync(signal),
-        signal,
-        SOCKET_TIMEOUT_MS,
-      );
-      assertCurrent?.();
-      return listSurfacesAsync(server, context.session, signal);
-    }, assertCurrent);
-    const parent = terminalSurface(existing, context.paneId);
-    if (!parent || !isCmuxId(parent.pane_id)) {
-      throw new Error("cmux did not confirm the caller surface's pane");
-    }
     const method = background ? "surface.create" : "surface.split";
     const params = background
       ? {
           workspace_id: context.session,
-          pane_id: parent.pane_id,
+          pane_id: parentPaneId,
           type: "terminal",
           focus: false,
           working_directory: cwd,

@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
   statSync,
@@ -11,10 +12,10 @@ import {
 } from "node:fs";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadInteractiveStates } from "../src/artifact";
+import { cleanupOldArtifacts, loadInteractiveStates } from "../src/artifact";
 import { CmuxMultiplexer, cmuxLaunchContext } from "../src/multiplexer-cmux";
 import * as cmuxModule from "../src/multiplexer-cmux";
 import {
@@ -164,6 +165,8 @@ async function startSocketServer(
   methods = SOCKET_METHODS,
   options: {
     replyGates?: string[];
+    failReplies?: string[];
+    pendingAckCloseError?: string;
     dropReplies?: readonly string[];
     dropBeforeHandle?: readonly string[];
     rejectClose?: boolean;
@@ -791,6 +794,118 @@ describe("cmux local-socket backend", () => {
         ).toHaveLength(1);
       }
       expect(scope.interactiveStates.size).toBe(0);
+    },
+  );
+
+  it.each([
+    ["preflight abort", "surface.list:1", [], true, "dead"],
+    ["preflight read rejection", "surface.list:1", [], true, "dead"],
+    [
+      "confirmed rollback",
+      "surface.send_key:1",
+      ["surface.create", "terminal.paste", "surface.send_key", "surface.close"],
+      true,
+      "dead",
+    ],
+    [
+      "dispatched create with lost reply",
+      "surface.create:1",
+      ["surface.create"],
+      false,
+      "alive",
+    ],
+  ] as const)(
+    "post-fence payload TTL: %s",
+    async (scenario, gate, mutations, retires, liveness) => {
+      await startSocketServer(
+        SOCKET_METHODS,
+        scenario === "dispatched create with lost reply"
+          ? { dropReplies: ["surface.create"] }
+          : {
+              replyGates: [gate],
+              ...(scenario === "preflight read rejection"
+                ? {
+                    failReplies: [gate],
+                    pendingAckCloseError: "fixture rejected the parent read",
+                  }
+                : {}),
+            },
+      );
+      const { launch, scope, controller } = launchRegisteredTool();
+      await awaitGate(gate);
+      const sessionRoot = join(rootDir, "subagentura");
+      const marker = readdirSync(sessionRoot, {
+        encoding: "utf8",
+        recursive: true,
+      }).find((path) => path.endsWith("/.pending-launch"));
+      if (!marker) throw new Error("pending launch fence is missing");
+      const artifactDir = dirname(join(sessionRoot, marker));
+      const prompt = join(artifactDir, "child-prompt.md");
+      expect(readFileSync(prompt, "utf8")).toContain(
+        "Check launch responsiveness",
+      );
+      if (scenario === "preflight abort") {
+        controller.abort();
+        await expect(
+          Promise.race([launch, delay(250, "still pending")]),
+        ).resolves.toMatchObject({ isError: true });
+      } else if (scenario === "confirmed rollback") {
+        controller.abort();
+        await expect(
+          Promise.race([launch, delay(100, "awaiting acknowledgement")]),
+        ).resolves.toBe("awaiting acknowledgement");
+      }
+      if (scenario !== "dispatched create with lost reply") {
+        await releaseGate(gate);
+        const prefix =
+          scenario === "preflight read rejection" ? "replied-error" : "replied";
+        await vi.waitFor(
+          () =>
+            expect(existsSync(join(rootDir, `${prefix}-${gate}`))).toBe(true),
+          { interval: 5, timeout: 2_000 },
+        );
+      }
+      const result = await launch;
+      expect(result.isError).toBe(true);
+      if (
+        scenario === "preflight abort" ||
+        scenario === "preflight read rejection"
+      ) {
+        expect(result.details).toMatchObject({
+          error: expect.stringContaining(
+            scenario === "preflight abort"
+              ? "Interactive launch cancelled"
+              : "cmux surface.list failed: fixture rejected the parent read",
+          ),
+        });
+      }
+      expect(scope.interactiveStates.size).toBe(0);
+      expect(
+        requests()
+          .map(({ method }) => method)
+          .filter((method) =>
+            /^(surface\.(create|split|send_key|close)|terminal\.paste)$/.test(
+              String(method),
+            ),
+          ),
+      ).toEqual(mutations);
+      await expect(
+        new CmuxMultiplexer().getPaneLivenessAsync(
+          CHILD_SURFACE_ID,
+          WORKSPACE_ID,
+          socketPath,
+        ),
+      ).resolves.toBe(liveness);
+      const cleanup = cleanupOldArtifacts(sessionRoot, 60_000, {
+        now: Date.now() + 600_000,
+      });
+      expect(cleanup.errors).toEqual([]);
+      expect(existsSync(join(artifactDir, ".pending-launch"))).toBe(true);
+      expect
+        .soft(existsSync(join(artifactDir, ".pending-launch-retired")))
+        .toBe(retires);
+      expect.soft(cleanup.removed).toBe(retires ? 1 : 0);
+      expect.soft(existsSync(prompt)).toBe(!retires);
     },
   );
 
