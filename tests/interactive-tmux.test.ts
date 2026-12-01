@@ -128,7 +128,7 @@ describe("interactive-tmux", () => {
     scope = createTestSessionScope();
     // Launch fixtures exercise the real resolver with synthetic ownership proof.
     vi.doMock("../src/multiplexer-current-context", () => ({
-      resolveCurrentMuxContext: vi.fn(() => ({
+      resolveCurrentMuxContextAsync: vi.fn(async () => ({
         kind: "ready",
         target: {
           mux: "tmux",
@@ -415,9 +415,9 @@ describe("interactive-tmux", () => {
       );
 
       expect(result.isError).not.toBe(true);
-      const { resolveCurrentMuxContext } =
+      const { resolveCurrentMuxContextAsync } =
         await import("../src/multiplexer-current-context");
-      expect(resolveCurrentMuxContext).toHaveBeenCalled();
+      expect(resolveCurrentMuxContextAsync).toHaveBeenCalledTimes(1);
       expect(result.details).toMatchObject({
         status: "started",
         mux: "tmux",

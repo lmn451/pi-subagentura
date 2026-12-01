@@ -8,6 +8,7 @@ import {
   isMuxSocketPath,
   MAX_CAPTURE_READ_BYTES,
   MUX_CAPABILITIES,
+  muxCommandError,
   shellEscape,
   validateMuxLaunchContext,
   type CapturePaneOptions,
@@ -67,7 +68,7 @@ function options(server: unknown) {
 function runAsync(
   args: string[],
   server: unknown,
-  maxBuffer?: number,
+  { maxBuffer, operation }: { maxBuffer?: number; operation?: string } = {},
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const opts = options(server);
@@ -75,9 +76,17 @@ function runAsync(
       "hc",
       args,
       { ...opts, maxBuffer: maxBuffer ?? opts.maxBuffer },
-      (error, output) => {
-        if (error) reject(error);
-        else resolve(output);
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(
+            operation
+              ? muxCommandError("herdr-core", operation, error, {
+                  stdout,
+                  stderr,
+                })
+              : error,
+          );
+        } else resolve(stdout);
       },
     );
     child.stdin?.end();
@@ -112,7 +121,11 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     );
   }
 
-  createPane({ context, name, cwd }: Parameters<Multiplexer["createPane"]>[0]) {
+  async createPane({
+    context,
+    name,
+    cwd,
+  }: Parameters<Multiplexer["createPane"]>[0]) {
     validateMuxLaunchContext(this.name, context);
     if (context?.kind !== "attached" || context.mux !== this.name) {
       throw new Error(
@@ -127,10 +140,7 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     const windowName = `${label}-${randomBytes(4).toString("hex")}`;
     // Core has independent terminals, not splits. Retain them across parent exit
     // so Subagentura can rehydrate and cancel them using the recorded identity.
-    const output = execMuxOrThrow(
-      this.name,
-      "run",
-      "hc",
+    const output = await runAsync(
       [
         "run",
         "--bg",
@@ -149,7 +159,8 @@ export class HerdrCoreMultiplexer implements Multiplexer {
         "--norc",
         "-i",
       ],
-      options(context.server),
+      context.server,
+      { operation: "run" },
     );
     const paneId: unknown = parseJsonRecord(output)?.address;
     if (!isHerdrCoreTerminalId(paneId) || paneId === context.paneId) {
@@ -238,7 +249,7 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     const output = await runAsync(
       ["read", "--json", "--lines", String(lines), requireTerminal(ref.paneId)],
       ref.server,
-      6 * MAX_CAPTURE_READ_BYTES,
+      { maxBuffer: 6 * MAX_CAPTURE_READ_BYTES },
     );
     const result = parseJsonRecord(output);
     if (

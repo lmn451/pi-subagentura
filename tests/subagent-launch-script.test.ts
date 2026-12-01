@@ -345,7 +345,7 @@ function installTmuxMock(options: TmuxMockOptions = {}): string[][] {
   vi.resetModules();
   // Persistence tests need deterministic ownership, not live process discovery.
   vi.doMock("../src/multiplexer-current-context", () => ({
-    resolveCurrentMuxContext: () => ({
+    resolveCurrentMuxContextAsync: async () => ({
       kind: "ready",
       target: {
         mux: "tmux",
