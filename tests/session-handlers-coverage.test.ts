@@ -984,6 +984,137 @@ describe("session handler lifecycle callbacks", () => {
       telemetry: { correlationId: rootCorrelation },
     });
   });
+
+  it.each([
+    {
+      label: "matching inherited root",
+      enabled: true,
+      matchingRoot: true,
+      ownsRow: true,
+    },
+    {
+      label: "another root has the correlation",
+      enabled: true,
+      matchingRoot: false,
+      ownsRow: true,
+    },
+    {
+      label: "descendant opts out",
+      enabled: false,
+      matchingRoot: true,
+      ownsRow: true,
+    },
+    {
+      label: "sibling owns the row",
+      enabled: true,
+      matchingRoot: true,
+      ownsRow: false,
+    },
+  ])(
+    "recovers nested turn telemetry only with a matching owner: $label",
+    async ({ enabled, matchingRoot, ownsRow }) => {
+      const correlationId = "11111111-1111-4111-8111-111111111111";
+      const otherCorrelation = "22222222-2222-4222-8222-222222222222";
+      updatePersistedTelemetrySession(root, "peer-root", {
+        correlationId: matchingRoot ? otherCorrelation : correlationId,
+        mode: "straight",
+      });
+      updatePersistedTelemetrySession(root, "actual-root", {
+        correlationId: matchingRoot ? correlationId : otherCorrelation,
+        mode: "straight",
+      });
+      const lineage = createDescendantSpawnTreeContext(
+        createRootSpawnTreeContext(
+          "actual-root",
+          root,
+          false,
+          false,
+          8,
+          correlationId,
+          "straight",
+        ),
+        "child-agent",
+        join(root, "child-agent"),
+      );
+      const captured: Array<{ event: string; distinct_id: string }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url, init: RequestInit) => {
+          captured.push(JSON.parse(String(init.body)));
+          return new Response(null, { status: 200 });
+        }),
+      );
+      __setTmuxMultiplexer({
+        getPaneLiveness: () => "alive",
+        getPaneLivenessAsync: async () => "alive",
+      } as any);
+      const child = registerHandlers(lineage, false, "orchestratorv2", enabled);
+      const ctx = startSession(child, root, "child-session");
+      const art = artifactPath(root, "grandchild-agent");
+      appendEvent(art, {
+        version: 2,
+        eventId: "started",
+        turnId: "nested-turn",
+        ts: 1_000,
+        type: "turn_started",
+        status: "running",
+      });
+      appendInteractiveState(root, {
+        id: art.id,
+        paneId: "%42",
+        mux: "tmux",
+        artifactDir: art.dir,
+        sessionFile: join(root, "nested.jsonl"),
+        parentSessionId: ownsRow ? "child-session" : "sibling-session",
+        eventByteCursor: eventLogEndOffset(art),
+        activeTurnId: "nested-turn",
+        telemetry: {
+          correlationId,
+          invocationSource: "interactive",
+          mux: "tmux",
+          async: true,
+          depthBucket: "2",
+          completionPolicy: "each",
+          model: "default",
+          activeTurnId: "nested-turn",
+          turnStartedAt: 1_000,
+        },
+      });
+
+      child.handlers.get("session_start")![0]({ reason: "reload" }, ctx);
+      const eligible = enabled && matchingRoot && ownsRow;
+      const restored = child.sessionScope.interactiveStates.get(art.id);
+      if (ownsRow) {
+        expect.soft(restored).toMatchObject({
+          telemetryEligible: eligible,
+          telemetryActiveTurnId: eligible ? "nested-turn" : undefined,
+        });
+      } else {
+        expect(restored).toBeUndefined();
+      }
+      appendEvent(art, {
+        version: 2,
+        eventId: "finished",
+        turnId: "nested-turn",
+        ts: 2_000,
+        type: "completion",
+        source: "explicit",
+        status: "done",
+        outcome: "done",
+      });
+      await pollArtifactChanges(child.pi, sessionOwner(child.sessionScope));
+      expect(
+        captured.filter(
+          ({ event }) => event === "pi_subagentura_task_completed",
+        ),
+      ).toEqual(
+        eligible
+          ? [expect.objectContaining({ distinct_id: correlationId })]
+          : [],
+      );
+    },
+  );
+
   it("propagates an explicit current origin into a child lineage", () => {
     const initial = createDescendantSpawnTreeContext(
       createRootSpawnTreeContext(

@@ -265,12 +265,24 @@ export function rehydrateInteractiveSubagents(
       }
     })();
 
+    const telemetry = scope.telemetry;
+    const lineage = scope.spawnTreeContext;
+    // A descendant has no root record of its own. Use only the root proved
+    // by its inherited lineage, and only for an exactly owned nested row.
+    const telemetryParentSessionId =
+      lineage?.role === "descendant"
+        ? currentSessionId &&
+          entry.parentSessionId === currentSessionId &&
+          lineage.telemetrySessionId === telemetry?.correlationId
+          ? lineage.rootId
+          : undefined
+        : entry.parentSessionId;
     const telemetryEligible =
-      scope.telemetry?.enabled === true &&
+      telemetry?.enabled === true &&
       entry.telemetry !== undefined &&
-      getPersistedTelemetrySession(payload, entry.parentSessionId)
-        ?.correlationId === entry.telemetry.correlationId &&
-      scope.telemetry.correlationId === entry.telemetry.correlationId;
+      telemetry.correlationId === entry.telemetry.correlationId &&
+      getPersistedTelemetrySession(payload, telemetryParentSessionId)
+        ?.correlationId === entry.telemetry.correlationId;
     const telemetryActiveTurnId =
       telemetryEligible && entry.telemetry?.turnStartedAt !== undefined
         ? entry.telemetry.activeTurnId
