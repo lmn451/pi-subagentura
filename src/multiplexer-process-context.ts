@@ -3,6 +3,33 @@ import { basename } from "node:path";
 import type { MuxName } from "./multiplexer-contracts";
 import { withCoreInspectionSlot } from "./multiplexer-core-inspection-queue";
 import { execMuxProbeAsync } from "./multiplexer-probe-io";
+export interface CoreInspectionFailure {
+  stage: "links" | "details";
+  reason:
+    | "ps_timeout"
+    | "ps_failed"
+    | "invalid_table"
+    | "invalid_chain"
+    | "chain_mismatch"
+    | "deadline_elapsed";
+  elapsedMs: number;
+}
+type ReportFailure = (failure: CoreInspectionFailure) => void;
+type CommandFailure = "ps_timeout" | "ps_failed";
+function commandFailure(error: unknown): { reason: CommandFailure } {
+  // Node reports sync timeouts with ETIMEDOUT. Its async timer kills the child.
+  const timeout =
+    error !== null &&
+    typeof error === "object" &&
+    "code" in error &&
+    (error.code === "ETIMEDOUT" ||
+      (error.code === null &&
+        "killed" in error &&
+        error.killed === true &&
+        "signal" in error &&
+        error.signal === "SIGKILL"));
+  return { reason: timeout ? "ps_timeout" : "ps_failed" };
+}
 
 export interface ProcessIdentity {
   readonly pid: number;
@@ -112,17 +139,39 @@ interface Inspection {
 function* inspectProcesses(
   pid: number,
   scope: InspectionScope,
-): Generator<Inspection, ProcessContext | undefined, string> {
+  report?: ReportFailure,
+): Generator<
+  Inspection,
+  ProcessContext | undefined,
+  string | { reason: CommandFailure }
+> {
   if (!supportedProcessPid(pid)) return undefined;
   const scoped = scope === "ancestry" && process.platform === "darwin";
-  const deadline = performance.now() + INSPECTION_TIMEOUT_MS;
+  const start = performance.now();
+  const deadline = start + INSPECTION_TIMEOUT_MS;
+  const reject = (
+    stage: CoreInspectionFailure["stage"],
+    reason: CoreInspectionFailure["reason"],
+  ) => {
+    if (scoped)
+      report?.({
+        stage,
+        reason,
+        elapsedMs: Math.round(performance.now() - start),
+      });
+    return undefined;
+  };
   let expected: ProcessLink[] | undefined;
   let args = ["-axo", DETAIL_FIELDS];
   let timeout = INSPECTION_TIMEOUT_MS;
   if (scoped) {
     const links = yield { args: ["-axo", "pid=,ppid="], timeout };
-    expected = processChain(parseTable(links, parseLink), pid);
-    if (!expected || expected.at(-1)?.pid !== 1) return undefined;
+    if (typeof links !== "string") return reject("links", links.reason);
+    const table = parseTable(links, parseLink);
+    if (!table) return reject("links", "invalid_table");
+    expected = processChain(table, pid);
+    if (!expected || expected.at(-1)?.pid !== 1)
+      return reject("links", "invalid_chain");
     args = [
       "-p",
       expected.map((row) => row.pid).join(","),
@@ -130,28 +179,32 @@ function* inspectProcesses(
       DETAIL_FIELDS,
     ];
     timeout = Math.floor(deadline - performance.now());
-    if (timeout <= 0) return undefined;
+    if (timeout <= 0) return reject("links", "deadline_elapsed");
   }
   const details = yield { args, timeout };
+  if (typeof details !== "string") return reject("details", details.reason);
   const processes = parseTable(details, parseIdentity);
   const chain = processChain(processes, pid);
-  if (!processes || !chain) return undefined;
+  if (!processes) return reject("details", "invalid_table");
+  if (!chain) return reject("details", "invalid_chain");
   if (
     expected &&
     (processes.size !== expected.length ||
       chain.length !== expected.length ||
-      chain.some((row, index) => row.pid !== expected[index]!.pid) ||
-      performance.now() >= deadline)
+      chain.some((row, index) => row.pid !== expected[index]!.pid))
   )
-    return undefined;
+    return reject("details", "chain_mismatch");
+  if (expected && performance.now() >= deadline)
+    return reject("details", "deadline_elapsed");
   return { pid, processes, ancestors: chain.slice(1) };
 }
 
 export function readProcessContext(
   pid = process.pid,
   scope: InspectionScope = "all",
+  report?: ReportFailure,
 ): ProcessContext | undefined {
-  const plan = inspectProcesses(pid, scope);
+  const plan = inspectProcesses(pid, scope, report);
   let step = plan.next();
   try {
     while (!step.done) {
@@ -167,8 +220,8 @@ export function readProcessContext(
       );
     }
     return step.value;
-  } catch {
-    // Failed inspection is missing evidence. Do not surface process output.
+  } catch (error) {
+    plan.next(commandFailure(error));
     return undefined;
   }
 }
@@ -177,9 +230,11 @@ export async function readProcessContextAsync(
   pid = process.pid,
   scope: InspectionScope = "all",
   signal?: AbortSignal,
+  report?: ReportFailure,
 ): Promise<ProcessContext | undefined> {
   const scoped = scope === "ancestry" && process.platform === "darwin";
-  const inspect = () => inspectProcessesAsync(pid, scope, scoped, signal);
+  const inspect = () =>
+    inspectProcessesAsync(pid, scope, scoped, signal, report);
   return scoped ? withCoreInspectionSlot(inspect, signal) : inspect();
 }
 
@@ -188,8 +243,9 @@ async function inspectProcessesAsync(
   scope: InspectionScope,
   scoped: boolean,
   signal?: AbortSignal,
+  report?: ReportFailure,
 ): Promise<ProcessContext | undefined> {
-  const plan = inspectProcesses(pid, scope);
+  const plan = inspectProcesses(pid, scope, report);
   let step = plan.next();
   try {
     while (!step.done) {
@@ -209,8 +265,9 @@ async function inspectProcessesAsync(
       step = plan.next(output);
     }
     return step.value;
-  } catch {
-    // As in the synchronous reader, do not surface process errors.
+  } catch (error) {
+    if (signal?.aborted) return undefined;
+    plan.next(commandFailure(error));
     return undefined;
   }
 }

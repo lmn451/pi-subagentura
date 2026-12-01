@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Report the failed `ps` stage, rejection reason, and elapsed inspection time
+  when macOS Herdr Core cannot verify process ancestry.
+
 ## [4.5.0] - 2026-11-30
 
 ### Added

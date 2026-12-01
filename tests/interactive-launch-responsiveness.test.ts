@@ -218,7 +218,9 @@ it("cancels a queued launch without a process read or pane allocation", async ()
     await expect(launch).resolves.toMatchObject({
       isError: true,
       details: {
-        error: expect.stringContaining("process ancestry unavailable"),
+        error: expect.stringMatching(
+          /process ancestry unavailable \(stage=links, reason=invalid_chain, elapsed=\d+ ms\)/,
+        ),
       },
     });
   expect(queued.scope.interactiveStates.size).toBe(0);
