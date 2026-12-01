@@ -27,6 +27,7 @@ import {
   readProcessContext,
   readProcessContextAsync,
   type ProcessContext,
+  type ProcessInspectionFailure,
 } from "./multiplexer-process-context";
 
 export type CurrentMuxContext =
@@ -216,9 +217,17 @@ export function resolveCurrentMuxContext(
 ): CurrentMuxContext {
   const { names, targets, cmux } = contextCandidates(env);
   if (names.length === 0) return { kind: "absent" };
-  const context = readProcessContext(process.pid, inspectionScope(targets));
+  let failure: ProcessInspectionFailure | undefined;
+  const recordFailure = (value: ProcessInspectionFailure) => {
+    failure = value;
+  };
+  const context = readProcessContext(
+    process.pid,
+    inspectionScope(targets),
+    recordFailure,
+  );
   if (!context)
-    return unavailableContext(names, "process ancestry unavailable");
+    return unavailableContext(names, "process ancestry unavailable", failure);
   const probes = targets.map((target) =>
     probeLiveMuxTarget(target, context, env),
   );
@@ -235,14 +244,19 @@ export async function resolveCurrentMuxContextAsync(
   const observation = { ...env };
   const { names, targets, cmux } = contextCandidates(observation);
   if (names.length === 0) return { kind: "absent" };
+  let failure: ProcessInspectionFailure | undefined;
+  const recordFailure = (value: ProcessInspectionFailure) => {
+    failure = value;
+  };
   const context = await readProcessContextAsync(
     process.pid,
     inspectionScope(targets),
     signal,
+    recordFailure,
   );
   signal?.throwIfAborted();
   if (!context)
-    return unavailableContext(names, "process ancestry unavailable");
+    return unavailableContext(names, "process ancestry unavailable", failure);
   const probes = targets.map((target) =>
     probeLiveMuxTargetAsync(target, context, observation, signal),
   );
@@ -255,11 +269,15 @@ export async function resolveCurrentMuxContextAsync(
 function unavailableContext(
   names: MuxName[],
   reason: "process ancestry unavailable" | "host ownership not verified",
+  failure?: ProcessInspectionFailure,
 ): CurrentMuxContext {
+  const detail = failure
+    ? ` (stage=${failure.stage}, reason=${failure.reason}, elapsed=${failure.elapsedMs} ms)`
+    : "";
   return {
     kind: "unavailable",
     candidates: names,
-    message: `${names.map((name) => MUX_LABELS[name]).join("/")} context is unavailable: ${reason}; refusing to guess.`,
+    message: `${names.map((name) => MUX_LABELS[name]).join("/")} context is unavailable: ${reason}${detail}; refusing to guess.`,
   };
 }
 
