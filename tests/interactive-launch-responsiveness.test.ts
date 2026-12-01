@@ -1,0 +1,304 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { clearSessionScopes } from "../src/session-scope";
+import { registerInteractiveSubagentTools } from "../src/tools/interactive";
+import { createTestSessionScope } from "./session-scope-fixture";
+
+vi.mock("node:child_process", () => ({
+  execFile: vi.fn(),
+  execFileSync: vi.fn(),
+}));
+
+type Reply = (error: Error | null, output: string, stderr: string) => void;
+type Command = {
+  file: string;
+  args: readonly string[];
+  options: { env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number };
+  reply: Reply;
+};
+
+const parent = "t123";
+const child = "t456";
+let cwd: string;
+let socket: string;
+let server: Server;
+let pending: Command[];
+
+beforeEach(async () => {
+  clearSessionScopes();
+  vi.resetAllMocks();
+  pending = [];
+  cwd = mkdtempSync(join(tmpdir(), "launch-heartbeat-"));
+  socket = join(cwd, "hc.sock");
+  server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject).listen(socket, resolve);
+  });
+  for (const key of [
+    "TMUX",
+    "TMUX_PANE",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "REX_SESSION",
+    "REX_BLOCK",
+    "TERM_PROGRAM",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "CMUX_SOCKET_PATH",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_SURFACE_ID",
+  ])
+    vi.stubEnv(key, undefined);
+  vi.stubEnv("HC_TERMINAL_ID", parent);
+  vi.stubEnv("HC_TERMINAL_SOCKET", socket);
+  vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", cwd);
+  vi.mocked(execFileSync).mockImplementation((file, args) => {
+    if (file === "hc" && (args?.[0] === "send" || args?.[0] === "kill"))
+      return "";
+    throw new Error(`Unexpected synchronous command: ${file} ${args}`);
+  });
+  vi.mocked(execFile).mockImplementation(((
+    file: Command["file"],
+    args: Command["args"],
+    options: Command["options"],
+    reply: Reply,
+  ) => {
+    pending.push({ file, args, options, reply });
+    return { stdin: { end: vi.fn() } };
+  }) as never);
+});
+
+afterEach(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  vi.unstubAllEnvs();
+  rmSync(cwd, { recursive: true, force: true });
+  clearSessionScopes();
+});
+
+function startLaunch(mux: "auto" | "herdr-core" = "auto") {
+  const tools: Parameters<ExtensionAPI["registerTool"]>[0][] = [];
+  const pi = {
+    getFlag: () => false,
+    registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
+  } as unknown as ExtensionAPI;
+  const scope = createTestSessionScope({ pi });
+  registerInteractiveSubagentTools(pi, scope);
+  const tool = tools.find(
+    (candidate) => candidate.name === "subagent_interactive",
+  )!;
+  const controller = new AbortController();
+  const launch = tool.execute(
+    "heartbeat-test",
+    { task: "Check launch responsiveness", mux },
+    controller.signal,
+    undefined,
+    {
+      cwd,
+      ui: { setStatus: vi.fn() },
+      sessionManager: { getSessionId: () => parent },
+    } as unknown as Parameters<typeof tool.execute>[4],
+  );
+  return { launch, controller, scope };
+}
+
+async function heartbeat(launch: ReturnType<typeof startLaunch>["launch"]) {
+  // Do not release the pending CLI reply until a real parent timer fires.
+  await expect(Promise.race([launch, delay(0, "timer")])).resolves.toBe(
+    "timer",
+  );
+}
+
+async function takeCommand(file: string, operation?: string) {
+  await delay(0);
+  const invocation = pending.shift();
+  expect(invocation?.file).toBe(file);
+  if (operation) expect(invocation?.args[0]).toBe(operation);
+  expect(pending).toEqual([]);
+  return invocation!;
+}
+
+async function answerProcessInspection() {
+  const inspection = await takeCommand("ps");
+  if (process.platform === "darwin") {
+    expect(inspection.args).toEqual(["-axo", "pid=,ppid="]);
+    inspection.reply(null, `${process.pid} 1\n1 0\n`, "");
+    const details = await takeCommand("ps");
+    expect(details.args.slice(0, 2)).toEqual(["-p", `${process.pid},1`]);
+    details.reply(null, `${process.pid} 1 ttys1 node\n1 0 ? init\n`, "");
+  } else {
+    inspection.reply(null, `${process.pid} 1 pts/1 node\n1 0 ? init\n`, "");
+  }
+}
+
+function answerOwnership(probe: Command, pid = process.pid) {
+  expect(probe.args).toEqual(["get", "--json", parent]);
+  expect(probe.options.env?.HC_SOCKET).toBe(socket);
+  probe.reply(
+    null,
+    JSON.stringify({ address: parent, state: "live", pid }),
+    "",
+  );
+}
+
+it("lets parent timers run during automatic ownership discovery and targeted Core allocation", async () => {
+  const { launch, scope } = startLaunch();
+  await heartbeat(launch);
+  expect(pending.map(({ file }) => file)).toEqual(["ps"]);
+  await answerProcessInspection();
+  const probe = await takeCommand("hc", "get");
+  await heartbeat(launch);
+  expect(execFileSync).not.toHaveBeenCalled();
+  answerOwnership(probe);
+  const create = await takeCommand("hc", "run");
+  await heartbeat(launch);
+  expect(execFileSync).not.toHaveBeenCalled();
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(create.args).toEqual([
+    "run",
+    "--bg",
+    "--json",
+    "--no-notify",
+    "--outlive-parent",
+    "--parent",
+    parent,
+    "--name",
+    expect.any(String),
+    "--cwd",
+    cwd,
+    "--",
+    "/bin/bash",
+    "--noprofile",
+    "--norc",
+    "-i",
+  ]);
+  expect(create.options).toMatchObject({
+    env: {
+      HC_SOCKET: socket,
+      HC_TERMINAL_SOCKET: socket,
+      HC_TERMINAL_ID: undefined,
+    },
+    timeout: 5_000,
+    maxBuffer: 64 * 1024,
+  });
+  create.reply(null, JSON.stringify({ address: child }), "");
+  await expect(launch).resolves.toMatchObject({
+    details: {
+      status: "started",
+      mux: "herdr-core",
+      paneId: child,
+      muxServer: socket,
+    },
+  });
+  expect(scope.interactiveStates.size).toBe(1);
+  expect(pending).toEqual([]);
+  expect(
+    vi.mocked(execFileSync).mock.calls.map(([file, args]) => [file, args?.[0]]),
+  ).toEqual([["hc", "send"]]);
+});
+
+it("refuses a marked host without verified ownership instead of checking detached tmux", async () => {
+  const { launch } = startLaunch();
+  await answerProcessInspection();
+  answerOwnership(await takeCommand("hc", "get"), 2);
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: { error: expect.stringContaining("host ownership not verified") },
+  });
+  expect(execFileSync).not.toHaveBeenCalled();
+  expect(pending).toEqual([]);
+});
+
+it("lets parent timers run while checking the detached tmux fallback on PATH", async () => {
+  vi.stubEnv("HC_TERMINAL_ID", undefined);
+  vi.stubEnv("HC_TERMINAL_SOCKET", undefined);
+  const { launch } = startLaunch();
+  const check = await takeCommand("/bin/sh", "-c");
+  expect(check.args[1]).toBe("command -v 'tmux'");
+  await heartbeat(launch);
+  expect(execFileSync).not.toHaveBeenCalled();
+  check.reply(new Error("not on PATH"), "", "");
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: { error: expect.stringContaining("No multiplexer available") },
+  });
+  expect(execFileSync).not.toHaveBeenCalled();
+  expect(pending).toEqual([]);
+});
+
+it.each(["abort", "generation"] as const)(
+  "does not allocate after %s during discovery",
+  async (change) => {
+    const { launch, controller, scope } = startLaunch();
+    await answerProcessInspection();
+    const probe = await takeCommand("hc", "get");
+    if (change === "abort") controller.abort();
+    else scope.generation++;
+    answerOwnership(probe);
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: {
+        error: expect.stringContaining("Interactive launch cancelled"),
+      },
+    });
+    expect(existsSync(join(cwd, "subagentura"))).toBe(false);
+    expect(pending).toEqual([]);
+    expect(execFileSync).not.toHaveBeenCalled();
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(existsSync(join(cwd, ".pi/subagentura-state.json"))).toBe(false);
+  },
+);
+
+it.each(["abort", "generation"] as const)(
+  "kills only the late Core terminal after %s during allocation",
+  async (change) => {
+    const { launch, controller, scope } = startLaunch("herdr-core");
+    const create = await takeCommand("hc", "run");
+    await heartbeat(launch);
+    if (change === "abort") controller.abort();
+    else scope.generation++;
+    create.reply(null, JSON.stringify({ address: child }), "");
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: {
+        error: expect.stringContaining("Interactive launch cancelled"),
+      },
+    });
+    expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
+      "hc",
+      ["kill", "--json", child],
+      expect.objectContaining({
+        env: expect.objectContaining({ HC_SOCKET: socket }),
+      }),
+    );
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(existsSync(join(cwd, ".pi/subagentura-state.json"))).toBe(false);
+  },
+);
+
+it("keeps the Core allocation error diagnostics without spawning or killing a pane", async () => {
+  const { launch, scope } = startLaunch("herdr-core");
+  const create = await takeCommand("hc", "run");
+  create.reply(
+    Object.assign(new Error("command failed"), { code: 4 }),
+    "partial reply",
+    "server refused run",
+  );
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: {
+      error:
+        "[herdr-core] run failed: exit code 4, stderr: server refused run, stdout: partial reply",
+    },
+  });
+  expect(execFileSync).not.toHaveBeenCalled();
+  expect(scope.interactiveStates.size).toBe(0);
+});

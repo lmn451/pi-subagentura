@@ -66,7 +66,7 @@ beforeEach(() => {
       );
     return {
       ...actual,
-      resolveMux: () => ({
+      resolveMuxForLaunch: () => ({
         adapter: mux,
         context: {
           kind: "attached",

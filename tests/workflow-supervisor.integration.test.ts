@@ -60,6 +60,7 @@ vi.mock("../src/multiplexer-rex", () => ({
 // This synthetic suite exercises detached launch and fallback, not host probes.
 vi.mock("../src/multiplexer-current-context", () => ({
   resolveCurrentMuxContext: vi.fn(() => ({ kind: "absent" })),
+  resolveCurrentMuxContextAsync: vi.fn(async () => ({ kind: "absent" })),
 }));
 
 vi.mock("node:child_process", async (importOriginal) => {

@@ -19,8 +19,13 @@ import { ZellijMultiplexer } from "./multiplexer-zellij";
 import { HerdrMultiplexer } from "./multiplexer-herdr";
 import { RexMultiplexer } from "./multiplexer-rex";
 import { WezTermMultiplexer } from "./multiplexer-wezterm";
-import { resolveCurrentMuxContext } from "./multiplexer-current-context";
 import {
+  resolveCurrentMuxContext,
+  resolveCurrentMuxContextAsync,
+  type CurrentMuxContext,
+} from "./multiplexer-current-context";
+import {
+  commandExistsAsync,
   validateMuxLaunchContext,
   type MuxName,
   type Multiplexer,
@@ -44,16 +49,10 @@ export function resolveMux(opts: GetMuxOptions = {}): ResolvedMux {
   let adapter: Multiplexer;
   let context: MuxLaunchContext;
   if (preference === "auto") {
-    const current = resolveCurrentMuxContext(env);
-    if (current.kind === "unavailable")
-      throw new MultiplexerContextUnavailableError(current.message);
-    if (current.kind === "ready") {
-      adapter = getMux({ preference: current.target.mux });
-      context = { ...current.target, kind: "attached" };
-    } else {
-      adapter = detachedTmuxFallback();
-      context = detachedContext("tmux", env);
-    }
+    return (
+      attachedLaunch(resolveCurrentMuxContext(env)) ??
+      resolvedMux(detachedTmuxFallback(), detachedContext("tmux", env))
+    );
   } else {
     adapter = getMux({ preference });
     if (adapter.name === "cmux") {
@@ -113,6 +112,49 @@ export function resolveMux(opts: GetMuxOptions = {}): ResolvedMux {
       context = detachedContext(adapter.name, env);
     }
   }
+  return resolvedMux(adapter, context);
+}
+
+/** Only the launch path waits asynchronously for automatic discovery. */
+export function resolveMuxForLaunch(
+  opts: GetMuxOptions = {},
+): ResolvedMux | Promise<ResolvedMux> {
+  return opts.preference && opts.preference !== "auto"
+    ? resolveMux(opts)
+    : resolveAutomaticMuxForLaunch({ ...process.env });
+}
+
+async function resolveAutomaticMuxForLaunch(
+  env: NodeJS.ProcessEnv,
+): Promise<ResolvedMux> {
+  const current = await resolveCurrentMuxContextAsync(env);
+  const attached = attachedLaunch(current);
+  if (attached) return attached;
+  const tmux = getMux({ preference: "tmux" });
+  const available =
+    tmux instanceof TmuxMultiplexer
+      ? await commandExistsAsync("tmux", env)
+      : tmux.isAvailable();
+  if (!available) throw new NoMultiplexerAvailableError();
+  return resolvedMux(tmux, detachedContext("tmux", env));
+}
+
+function attachedLaunch(current: CurrentMuxContext): ResolvedMux | undefined {
+  if (current.kind === "unavailable")
+    throw new MultiplexerContextUnavailableError(current.message);
+  if (current.kind === "ready") {
+    return resolvedMux(getMux({ preference: current.target.mux }), {
+      ...current.target,
+      kind: "attached",
+    });
+  }
+  return undefined;
+}
+
+function resolvedMux(
+  adapter: Multiplexer,
+  context: MuxLaunchContext,
+): ResolvedMux {
   validateMuxLaunchContext(adapter.name, context);
   if (adapter instanceof TmuxMultiplexer) adapter = adapter.forContext(context);
   return Object.freeze({ adapter, context: Object.freeze(context) });

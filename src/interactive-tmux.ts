@@ -70,7 +70,7 @@ import {
   type CapturePaneOptions,
   type CapturePaneResult,
   getMux,
-  resolveMux,
+  resolveMuxForLaunch,
   type MuxLaunchContext,
   NoMultiplexerAvailableError,
   type MuxName,
@@ -809,6 +809,57 @@ export async function launchInteractiveSubagent(params: {
       `interactive sub-agent depth ${nextDepth} exceeds max ${effectiveMaxDepth}`,
     );
   }
+  // Cap the persona to prevent a misbehaving parent from shipping a huge
+  // system prompt to the model on every turn. 64 KiB is well above what any
+  // realistic persona needs; larger values are rejected so the child session
+  // fails fast with a clear error.
+  const MAX_PERSONA_BYTES = 64 * 1024;
+  if (
+    params.persona !== undefined &&
+    Buffer.byteLength(params.persona, "utf8") > MAX_PERSONA_BYTES
+  ) {
+    reportSpawnFailure("context", undefined, "persona_limit");
+    throw new Error(
+      `persona too large: ${Buffer.byteLength(params.persona, "utf8")} bytes (max ${MAX_PERSONA_BYTES})`,
+    );
+  }
+
+  const assertLaunchCurrent = (mux?: MuxName) => {
+    if (resolveLiveSessionScope(liveOwner) !== liveScope) {
+      reportSpawnFailure("parent_shutdown", mux);
+      throw new Error(
+        "Interactive launch cancelled: its parent session is no longer live",
+      );
+    }
+    if (params.signal?.aborted) {
+      reportSpawnFailure("pane_launch", mux, "pane_launch");
+      throw new Error("Interactive launch cancelled");
+    }
+  };
+  assertLaunchCurrent();
+
+  // Wait for live mux evidence before mutating launch state. Recheck the
+  // owning generation and tree admission before using that evidence.
+  let mux: Multiplexer;
+  let muxContext: MuxLaunchContext;
+  try {
+    const resolution = resolveMuxForLaunch({
+      preference: params.muxPreference,
+    });
+    const resolved =
+      resolution instanceof Promise ? await resolution : resolution;
+    mux = resolved.adapter;
+    muxContext = resolved.context;
+  } catch (err) {
+    assertLaunchCurrent();
+    reportSpawnFailure("mux_resolution", undefined, "mux_resolution");
+    if (err instanceof NoMultiplexerAvailableError) {
+      throw new Error(`${err.message}\n${tmuxSetupHint()}`);
+    }
+    throw err;
+  }
+  assertLaunchCurrent(mux.name);
+
   const maxNodes = spawnTreeContext?.maxNodes ?? DEFAULT_MAX_NODES;
   // The cap applies whenever a lineage root exists, even when this spawn will
   // not persist a manifest of its own — recursion inside a tree still has to be
@@ -867,21 +918,6 @@ export async function launchInteractiveSubagent(params: {
     throw error;
   }
 
-  // Cap the persona to prevent a misbehaving parent from shipping a huge
-  // system prompt to the model on every turn. 64 KiB is well above what any
-  // realistic persona needs; larger values are rejected so the child session
-  // fails fast with a clear error.
-  const MAX_PERSONA_BYTES = 64 * 1024;
-  if (
-    params.persona !== undefined &&
-    Buffer.byteLength(params.persona, "utf8") > MAX_PERSONA_BYTES
-  ) {
-    reportSpawnFailure("context", undefined, "persona_limit");
-    throw new Error(
-      `persona too large: ${Buffer.byteLength(params.persona, "utf8")} bytes (max ${MAX_PERSONA_BYTES})`,
-    );
-  }
-
   // Always write a system prompt that includes the child protocol, and place
   // the user-supplied persona (if any) ABOVE the protocol. Recency wins for
   // instruction-following, so the protocol — the part that keeps the
@@ -918,22 +954,6 @@ export async function launchInteractiveSubagent(params: {
     throw error;
   }
 
-  // Resolve the multiplexer up front so a clear error reaches the caller
-  // before we start writing files. The resolver throws NoMultiplexerAvailableError
-  // with a setup hint if neither backend is usable.
-  let mux;
-  let muxContext: MuxLaunchContext;
-  try {
-    const resolved = resolveMux({ preference: params.muxPreference });
-    mux = resolved.adapter;
-    muxContext = resolved.context;
-  } catch (err) {
-    reportSpawnFailure("mux_resolution", undefined, "mux_resolution");
-    if (err instanceof NoMultiplexerAvailableError) {
-      throw new Error(`${err.message}\n${tmuxSetupHint()}`);
-    }
-    throw err;
-  }
   const telemetry = liveScope?.telemetry;
   let telemetryMetadata:
     | {
@@ -1004,16 +1024,7 @@ export async function launchInteractiveSubagent(params: {
   }
   if (waitedForAllocation) {
     try {
-      if (resolveLiveSessionScope(liveOwner) !== liveScope) {
-        reportSpawnFailure("parent_shutdown", mux.name);
-        throw new Error(
-          "Interactive launch cancelled: its parent session is no longer live",
-        );
-      }
-      if (params.signal?.aborted) {
-        reportSpawnFailure("pane_launch", mux.name, "pane_launch");
-        throw new Error("Interactive launch cancelled");
-      }
+      assertLaunchCurrent(mux.name);
       ensureLineageCapacity();
     } catch (error) {
       try {
