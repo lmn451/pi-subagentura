@@ -17,7 +17,8 @@ import {
   artifactPath,
   assertNever,
   isCompletionEvent,
-  readEventBatch,
+  MAX_EVENT_BATCH_BYTES,
+  MAX_EVENT_RECORD_BYTES,
   removeInteractiveState,
   updateInteractiveStates,
   type CompletionEvent,
@@ -26,6 +27,10 @@ import {
   type SubagentEvent,
   type InteractiveSubagentPersistedStateV2,
 } from "./artifact";
+import {
+  readArtifactEventBatch,
+  type ArtifactEventCursor,
+} from "./artifact-event-reader";
 import {
   deriveInteractiveSubagentStatusFromLifecycle,
   foldInteractiveLifecycle,
@@ -671,11 +676,87 @@ function reportArtifactReadIssues(
   }
 }
 
+const MAX_CONCURRENT_ARTIFACT_READS = 8;
+const MAX_ARTIFACTS_PER_TICK = 256;
+const MAX_PREFETCH_BYTES_PER_TICK = 16 * 1024 * 1024;
+const READ_BYTES_PER_ARTIFACT = MAX_EVENT_BATCH_BYTES + MAX_EVENT_RECORD_BYTES;
+const nextArtifactIndex = new WeakMap<
+  Map<string, InteractiveSubagentState>,
+  number
+>();
+const eventScans = new WeakMap<
+  InteractiveSubagentState,
+  { dir: string; cursor: ArtifactEventCursor }
+>();
 const pollsInFlight = new Map<string, Promise<void>>();
 // ── Poller ─────────────────────────────────────────────────────────────
 
 function pollOwnerKey(owner: SessionOwnerToken | undefined): string {
   return owner ? `${owner.id}:${owner.generation}` : "unscoped";
+}
+
+type PollLiveness = readonly [
+  InteractiveSubagentState,
+  Awaited<ReturnType<typeof getInteractivePaneLivenessDiagnosticAsync>>,
+];
+
+async function readPolledArtifactBatch(
+  [state, livenessDiagnostic]: PollLiveness,
+  stateMap: Map<string, InteractiveSubagentState>,
+) {
+  if (stateMap.get(state.id) !== state) return null;
+  const artifactDir = state.artifactDir;
+  const art = artifactPath(dirname(artifactDir), basename(artifactDir));
+  const cursor = state.eventByteCursor ?? 0;
+  const cached = eventScans.get(state);
+  const batch = await readArtifactEventBatch(
+    art,
+    cached?.dir === artifactDir && cached.cursor.offset === cursor
+      ? cached.cursor
+      : { offset: cursor },
+  );
+  return { state, livenessDiagnostic, artifactDir, cursor, batch };
+}
+
+async function readPolledArtifactBatches(
+  stateMap: Map<string, InteractiveSubagentState>,
+  liveness: readonly PollLiveness[],
+  isCurrentOwner: () => boolean,
+) {
+  const batches: NonNullable<
+    Awaited<ReturnType<typeof readPolledArtifactBatch>>
+  >[] = [];
+  const count = liveness.length;
+  if (count === 0) return { batches, nextIndex: 0 };
+  const start = (nextArtifactIndex.get(stateMap) ?? 0) % count;
+  const limit = Math.min(count, MAX_ARTIFACTS_PER_TICK);
+  let visited = 0;
+  let bytesLeft = MAX_PREFETCH_BYTES_PER_TICK;
+  while (visited < limit) {
+    // Reserve a worst-case read for each new slot before starting a wave.
+    const waveSize = Math.min(
+      MAX_CONCURRENT_ARTIFACT_READS,
+      limit - visited,
+      Math.floor(bytesLeft / READ_BYTES_PER_ARTIFACT),
+    );
+    if (waveSize === 0) break;
+    const results = await Promise.all(
+      Array.from({ length: waveSize }, (_, i) =>
+        readPolledArtifactBatch(
+          liveness[(start + visited + i) % count],
+          stateMap,
+        ),
+      ),
+    );
+    if (!isCurrentOwner()) return undefined;
+    for (const result of results) {
+      if (!result) continue;
+      batches.push(result);
+      bytesLeft -= result.batch.readBytes;
+    }
+    visited += waveSize;
+  }
+  return { batches, nextIndex: (start + visited) % count };
 }
 
 function persistPolledState(
@@ -806,35 +887,41 @@ async function runPollArtifactChanges(
         }
       }),
     );
-    if (owner) {
-      const liveOwnerContext = resolveLiveSessionScope(owner);
-      if (
-        !liveOwnerContext ||
-        liveOwnerContext.interactiveStates !== stateMap
-      ) {
-        return;
-      }
-    }
+    const isCurrentOwner = () =>
+      resolveLiveSessionScope(owner) === ownerContext &&
+      ownerContext.interactiveStates === stateMap;
+    if (!isCurrentOwner()) return;
     const ui = ownerContext.ui;
     const persistedStates: InteractiveSubagentState[] = [];
-    for (const [state, livenessDiagnostic] of liveness) {
-      if (stateMap.get(state.id) !== state) continue;
+    const retirementEligible = new Set<InteractiveSubagentState>();
+    const prefetch = await readPolledArtifactBatches(
+      stateMap,
+      liveness,
+      isCurrentOwner,
+    );
+    // Lifecycle hooks can flush live intents during an await. Do not expose
+    // any fold until all reads finish and the original sync commit can run.
+    if (!prefetch || !isCurrentOwner()) return;
+    nextArtifactIndex.set(stateMap, prefetch.nextIndex);
+    for (const {
+      state,
+      livenessDiagnostic,
+      artifactDir,
+      cursor,
+      batch,
+    } of prefetch.batches) {
+      if (
+        stateMap.get(state.id) !== state ||
+        state.artifactDir !== artifactDir ||
+        (state.eventByteCursor ?? 0) !== cursor
+      )
+        continue;
       const paneLiveness = livenessDiagnostic.liveness;
       if (paneLiveness === "unknown") {
         logMuxProbeUnknown(state, livenessDiagnostic.failureReason);
       } else {
         clearRuntimeFailureEpisodeForState(state, "mux_probe");
       }
-      // Cancelled is terminal. Unknown means pane liveness is unavailable, so keep polling
-      // the artifact log: a later done/error event must still reach the parent.
-      // 'exited' is intentionally not skipped: a follow-up user entry can revive it to "running".
-      const art = artifactPath(
-        dirname(state.artifactDir),
-        basename(state.artifactDir),
-      );
-
-      const cursor = state.eventByteCursor ?? 0;
-      const batch = readEventBatch(art, cursor);
       reportArtifactReadIssues(state, ownerContext?.telemetry, batch.issues);
       const records = batch.records;
       const lifecycle = (state.lifecycle ??= {});
@@ -1041,7 +1128,7 @@ async function runPollArtifactChanges(
         for (const issue of batch.issues) {
           if (
             issue.kind !== "record_too_large" ||
-            issue.endOffset > batch.endOffset
+            issue.endOffset > batch.cursor.offset
           ) {
             continue;
           }
@@ -1080,7 +1167,10 @@ async function runPollArtifactChanges(
           );
         }
       }
-      if (!queueBlocked) nextCursor = batch.endOffset;
+      if (!queueBlocked) {
+        nextCursor = batch.cursor.offset;
+        eventScans.set(state, { dir: artifactDir, cursor: batch.cursor });
+      }
       state.eventByteCursor = nextCursor;
       const next = deriveInteractiveSubagentStatusFromLifecycle(
         lifecycle,
@@ -1095,10 +1185,14 @@ async function runPollArtifactChanges(
         }
       }
       if (state.parentSessionId) persistedStates.push(state);
+      if (!queueBlocked && !batch.moreAvailable) retirementEligible.add(state);
     }
+    if (!isCurrentOwner()) return;
     // Queue state and its advanced byte cursor reach disk atomically. A crash
     // before this write replays the old cursor; deterministic delivery ids dedupe it.
-    persistPolledStates(persistedStates);
+    persistPolledStates(
+      persistedStates.filter((state) => stateMap.get(state.id) === state),
+    );
     // One clock for both widgets so their coarse elapsed buckets stay aligned.
     const now = Date.now();
     const widgetRows = projectActivityWidgetRows(ui, owner, now);
@@ -1109,6 +1203,7 @@ async function runPollArtifactChanges(
         state.status === "cancelled" || state.status === "exited";
       if (
         terminal &&
+        retirementEligible.has(state) &&
         state.parentSessionId &&
         (state.pendingDeliveries?.length ?? 0) === 0
       ) {

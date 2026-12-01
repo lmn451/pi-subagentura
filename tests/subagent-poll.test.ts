@@ -27,6 +27,7 @@ import {
   artifactPath,
   eventLogEndOffset,
   loadInteractiveStates,
+  MAX_EVENT_BATCH_BYTES,
   MAX_EVENT_RECORD_BYTES,
   writeOutput,
 } from "../src/artifact";
@@ -944,12 +945,15 @@ describe("pollArtifactChanges", () => {
     const pollA = mod.pollArtifactChanges({} as any, ownerA);
     await Promise.resolve();
     const pollB = mod.pollArtifactChanges({} as any, ownerB);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const bProcessedWhileAWasBlocked = (b.state.eventByteCursor ?? 0) > 0;
-    releaseA();
-    await Promise.all([pollA, pollB]);
-
-    expect(bProcessedWhileAWasBlocked).toBe(true);
+    try {
+      await vi.waitFor(() =>
+        expect(b.state.eventByteCursor ?? 0).toBeGreaterThan(0),
+      );
+      expect(a.state.eventByteCursor ?? 0).toBe(0);
+    } finally {
+      releaseA();
+      await Promise.all([pollA, pollB]);
+    }
   });
 
   it("retains shared activity rows and footer when a sibling owner has none", async () => {
@@ -2839,6 +2843,11 @@ describe("pollArtifactChanges — terminal cleanup of state.json", () => {
         Buffer.from("\n"),
       ]),
     );
+    const ticks = Math.ceil(eventLogEndOffset(art) / MAX_EVENT_BATCH_BYTES);
+    for (let tick = 1; tick < ticks; tick++) {
+      await mod.pollArtifactChanges({ sendMessage: vi.fn() } as any, owner);
+      expect(state.eventByteCursor).toBe(0);
+    }
     await mod.pollArtifactChanges({ sendMessage: vi.fn() } as any, owner);
     await mod.pollArtifactChanges({ sendMessage: vi.fn() } as any, owner);
 

@@ -116,89 +116,80 @@ function isSettled(event: SubagentEvent): boolean {
   }
 }
 
-export function completionForRead(
-  allEvents: readonly SubagentEvent[],
-  selector: { turnId?: string },
-): ReadCompletionSelection {
-  if (selector.turnId !== undefined) {
-    let selected: Extract<SubagentEvent, { type: "completion" }> | undefined;
-    let artifactClosed = false;
-    for (const event of allEvents) {
-      switch (event.type) {
-        case "process_exited":
-          artifactClosed = true;
-          break;
-        case "completion":
-          if (selected === undefined && event.turnId === selector.turnId)
-            selected = event;
-          break;
-        case "turn_started":
-        case "tool_activity":
-          break;
-        default:
-          return assertNever(event);
-      }
-    }
-    return {
-      completion: selected ? selectedCompletion(selected) : undefined,
-      lifecycleEvent: selected ?? null,
-      processExitEvent: null,
-      artifactClosed,
-    };
-  }
-
+export function createCompletionSelection(selector: { turnId?: string }) {
   let activeTurnId: string | undefined;
-  let activeCompletion:
+  let completionEvent:
     | Extract<SubagentEvent, { type: "completion" }>
     | undefined;
-  let activeLifecycle: SubagentEvent | null = null;
-  let unscopedCompletion:
-    | Extract<SubagentEvent, { type: "completion" }>
-    | undefined;
-  let unscopedLifecycle: SubagentEvent | null = null;
+  let lifecycleEvent: SubagentEvent | null = null;
   let processExitEvent: SubagentEvent | null = null;
   let artifactClosed = false;
-  for (const event of allEvents) {
+  function observe(event: SubagentEvent): void {
+    if (event.type === "process_exited") {
+      artifactClosed = true;
+      if (selector.turnId === undefined) processExitEvent = event;
+      return;
+    }
+    if (selector.turnId !== undefined) {
+      if (
+        event.type === "completion" &&
+        event.turnId === selector.turnId &&
+        !completionEvent
+      ) {
+        completionEvent = event;
+        lifecycleEvent = event;
+      }
+      return;
+    }
     switch (event.type) {
       case "turn_started":
         activeTurnId = event.turnId;
-        activeCompletion = undefined;
-        activeLifecycle = event;
-        break;
-      case "process_exited":
-        processExitEvent = event;
-        artifactClosed = true;
+        completionEvent = undefined;
+        lifecycleEvent = event;
         break;
       case "completion":
-        if (activeTurnId === undefined) {
-          unscopedCompletion = event;
-          unscopedLifecycle = event;
-        } else if (event.turnId === activeTurnId) {
-          activeCompletion = event;
-          activeLifecycle = event;
+        if (activeTurnId === undefined || event.turnId === activeTurnId) {
+          completionEvent = event;
+          lifecycleEvent = event;
         }
         break;
       case "tool_activity":
-        if (activeTurnId === undefined) unscopedLifecycle = event;
-        else if (
-          event.turnId === activeTurnId &&
-          activeCompletion === undefined
-        )
-          activeLifecycle = event;
+        if (
+          activeTurnId === undefined ||
+          (event.turnId === activeTurnId && !completionEvent)
+        ) {
+          lifecycleEvent = event;
+        }
         break;
       default:
         return assertNever(event);
     }
   }
-  const selected =
-    activeTurnId === undefined ? unscopedCompletion : activeCompletion;
   return {
-    completion: selected ? selectedCompletion(selected) : undefined,
-    lifecycleEvent:
-      activeTurnId === undefined ? unscopedLifecycle : activeLifecycle,
-    processExitEvent,
-    artifactClosed,
+    observe,
+    get snapshotEvent() {
+      return completionEvent;
+    },
+    get selection(): ReadCompletionSelection {
+      return {
+        completion: completionEvent
+          ? selectedCompletion(completionEvent)
+          : undefined,
+        lifecycleEvent,
+        processExitEvent,
+        artifactClosed,
+      };
+    },
   };
+}
+
+export function completionForRead(
+  events: readonly SubagentEvent[],
+  selector: { turnId?: string },
+): ReadCompletionSelection {
+  const reader = createCompletionSelection(selector);
+  for (const event of events) reader.observe(event);
+  return reader.selection;
 }
 
 function selectedCompletion(
@@ -254,10 +245,16 @@ export function planArtifactRead(
   events: readonly SubagentEvent[],
   request: ArtifactReadRequest,
 ): ArtifactReadPlan {
-  const selection = completionForRead(
-    events,
-    request.kind === "turn" ? { turnId: request.turnId } : {},
+  return planSelectedArtifactRead(
+    completionForRead(events, request.kind === "turn" ? request : {}),
+    request,
   );
+}
+
+export function planSelectedArtifactRead(
+  selection: ReadCompletionSelection,
+  request: ArtifactReadRequest,
+): ArtifactReadPlan {
   const lifecycle = selection.lifecycleEvent;
   const terminalEvent =
     selection.processExitEvent ??

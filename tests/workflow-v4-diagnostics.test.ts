@@ -37,6 +37,7 @@ import {
   registerSessionScope,
   sessionOwner,
   type SessionOwnerToken,
+  type SessionScope,
 } from "../src/session-scope";
 import {
   createTelemetrySession,
@@ -73,6 +74,7 @@ function telemetryScope(id: number): {
   owner: SessionOwnerToken;
   payloads: TelemetryPayload[];
   telemetry: TelemetrySession;
+  scope: SessionScope;
 } {
   const payloads: TelemetryPayload[] = [];
   const telemetry = createTelemetrySession(true);
@@ -90,7 +92,7 @@ function telemetryScope(id: number): {
     pi: {} as ExtensionAPI,
     telemetry,
   });
-  return { owner: sessionOwner(scope), payloads, telemetry };
+  return { owner: sessionOwner(scope), payloads, telemetry, scope };
 }
 const jobs: Array<{ id: string }> = [];
 
@@ -524,7 +526,7 @@ describe("workflow mux probe diagnostics", () => {
   });
   it("returns a typed sustained-unknown failure without settlement duplication", async () => {
     const root = mkdtempSync(join(tmpdir(), "workflow-mux-sustained-"));
-    const { owner, payloads, telemetry } = telemetryScope(905);
+    const { owner, payloads, telemetry, scope } = telemetryScope(905);
     const art = artifactPath(root, "mux-sustained");
     mkdirSync(art.dir, { recursive: true });
     writeFileSync(art.statusFile, "");
@@ -562,6 +564,7 @@ describe("workflow mux probe diagnostics", () => {
       telemetryCorrelationId: telemetry.correlationId,
       sessionOwner: owner,
     } as unknown as InteractiveSubagentState;
+    scope.interactiveStates.set(state.id, state);
 
     try {
       const result = await awaitInteractiveResult(
@@ -619,7 +622,7 @@ describe("workflow mux probe diagnostics", () => {
   });
   it("does not report a sustained probe failure after cancellation", async () => {
     const root = mkdtempSync(join(tmpdir(), "workflow-mux-cancelled-probe-"));
-    const { owner, payloads, telemetry } = telemetryScope(907);
+    const { owner, payloads, telemetry, scope } = telemetryScope(907);
     const art = artifactPath(root, "mux-cancelled-probe");
     mkdirSync(art.dir, { recursive: true });
     writeFileSync(art.statusFile, "");
@@ -665,6 +668,7 @@ describe("workflow mux probe diagnostics", () => {
       telemetryCorrelationId: telemetry.correlationId,
       sessionOwner: owner,
     } as unknown as InteractiveSubagentState;
+    scope.interactiveStates.set(state.id, state);
 
     try {
       const result = await awaitInteractiveResult(

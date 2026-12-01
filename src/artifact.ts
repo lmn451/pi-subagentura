@@ -1101,12 +1101,7 @@ export function readEventBatch(
     const recordStart = offset + start;
     const recordEnd = offset + lineEnd;
     const raw = content.subarray(start, newline).toString("utf8");
-    let normalized: SubagentEvent | null = null;
-    try {
-      normalized = normalizeEvent(parseJsonValue(raw));
-    } catch {
-      normalized = null;
-    }
+    const normalized = parseArtifactEventLine(raw);
     if (normalized) {
       records.push({
         event: normalized,
@@ -1125,6 +1120,15 @@ export function readEventBatch(
     endOffset = recordEnd;
   }
   return { records, issues, endOffset };
+}
+
+/** Decode one complete, size-checked physical event record. */
+export function parseArtifactEventLine(raw: string): SubagentEvent | null {
+  try {
+    return normalizeEvent(parseJsonValue(raw));
+  } catch {
+    return null;
+  }
 }
 
 export function eventLogEndOffset(art: SubagentArtifact): number {
