@@ -129,6 +129,8 @@ import {
   type TelemetrySpawnFailureStage,
 } from "./telemetry";
 
+import { debugLog } from "./helpers";
+
 // Re-export the tmux-specific `readPaneExitCode` for the test suite. The
 // launch script's EXIT trap still writes the @pi-exit-code pane option
 // (it's a no-op on non-tmux systems thanks to `2>/dev/null || true`); this
@@ -140,6 +142,7 @@ import { UnconfirmedPaneStopError } from "./multiplexer-contracts";
 import {
   clearPendingLaunchFence,
   hasPendingLaunchFence,
+  retirePendingLaunchFence,
   writePendingLaunchFence,
 } from "./pending-launch-fence";
 
@@ -1097,6 +1100,17 @@ export async function launchInteractiveSubagent(params: {
   }
 
   const usesPendingFence = mux.sendLaunchCommand !== undefined;
+  const retireFence = async (): Promise<void> => {
+    if (!usesPendingFence) return;
+    try {
+      await retirePendingLaunchFence(paths.artifactDir);
+    } catch (error) {
+      // Cleanup is best-effort and cannot change a confirmed stop outcome.
+      debugLog("warn", "pending_launch_retirement_write_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
   if (usesPendingFence) {
     try {
       await writePendingLaunchFence(paths.artifactDir, firstArtifactDir);
@@ -1104,8 +1118,13 @@ export async function launchInteractiveSubagent(params: {
       reportSpawnFailure("state_persistence", mux.name, "artifact_write");
       throw error;
     }
-    assertLaunchCurrent(mux.name);
-    ensureLineageCapacity();
+    try {
+      assertLaunchCurrent(mux.name);
+      ensureLineageCapacity();
+    } catch (error) {
+      await retireFence();
+      throw error;
+    }
   }
 
   // Create the pane FIRST (so we have a target for the launch script to attach
@@ -1146,8 +1165,12 @@ export async function launchInteractiveSubagent(params: {
   let paneClose: Promise<void> | undefined;
   const closeAllocatedPane = (): Promise<void> =>
     (paneClose ??= (async () => {
-      if (mux.closeLaunchPane) await mux.closeLaunchPane(created);
-      else mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      if (mux.closeLaunchPane) {
+        await mux.closeLaunchPane(created);
+        await retireFence();
+      } else {
+        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      }
     })().catch((error: unknown) => {
       if (!(error instanceof UnconfirmedPaneStopError)) paneClose = undefined;
       throw error;

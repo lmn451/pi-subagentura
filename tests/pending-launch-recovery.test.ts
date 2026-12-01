@@ -1,17 +1,21 @@
+import { spawn } from "node:child_process";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  cleanupOldArtifacts,
   loadInteractiveStates,
   saveInteractiveStates,
   type InteractiveSubagentPersistedStateV2,
@@ -21,12 +25,16 @@ import {
   cancelInteractiveDescendantByState,
   launchInteractiveSubagent,
 } from "../src/interactive-tmux";
+import { hasPendingLaunchFence } from "../src/pending-launch-fence";
 import { __setTmuxMultiplexer } from "../src/multiplexer";
 import { clearSessionScopes } from "../src/session-scope";
 import { createTestSessionScope } from "./session-scope-fixture";
 
-const { fenceWriteFailure } = vi.hoisted(() => ({
+const { fenceWriteFailure, afterFenceWrite } = vi.hoisted(() => ({
   fenceWriteFailure: { value: false },
+  afterFenceWrite: {
+    value: undefined as ((artifactDir: string) => void) | undefined,
+  },
 }));
 vi.mock("../src/pending-launch-fence", async (importOriginal) => {
   const actual =
@@ -38,7 +46,8 @@ vi.mock("../src/pending-launch-fence", async (importOriginal) => {
     ) => {
       if (fenceWriteFailure.value)
         throw new Error("fixture fence write failed");
-      return actual.writePendingLaunchFence(...args);
+      await actual.writePendingLaunchFence(...args);
+      afterFenceWrite.value?.(args[0]);
     },
   };
 });
@@ -48,6 +57,7 @@ const OWNER_SESSION = "ambiguous-owner";
 const FENCE = ".pending-launch";
 const CHILD_MODE = process.env.PENDING_LAUNCH_RECOVERY_CHILD === "1";
 const PRODUCER_MODE = process.env.PENDING_LAUNCH_PRODUCER === "1";
+const STALE_READER_MODE = process.env.PENDING_LAUNCH_STALE_READER === "1";
 let dir: string;
 
 beforeEach(() => {
@@ -61,6 +71,7 @@ beforeEach(() => {
 afterEach(() => {
   __setTmuxMultiplexer(undefined);
   fenceWriteFailure.value = false;
+  afterFenceWrite.value = undefined;
   clearSessionScopes();
   vi.unstubAllEnvs();
   if (!process.env.PENDING_LAUNCH_RECOVERY_DIR) {
@@ -272,6 +283,251 @@ it("fresh process does not rehydrate or cancel a same-selector replacement", asy
   });
 }, 60_000);
 
+it("reclaims a prompt-only artifact when ownership aborts after fencing", async () => {
+  const controller = new AbortController();
+  let artifactDir: string | undefined;
+  const createPane = vi.fn(async () => ({ paneId: "%43", session: "fixture" }));
+  const sendLaunchCommand = vi.fn(async () => {});
+  __setTmuxMultiplexer({
+    name: "tmux",
+    isAvailable: () => true,
+    createPane,
+    getPaneLiveness: () => "alive",
+    killPane: vi.fn(),
+    buildAttachCommands: () => ({
+      attachCommand: "attach",
+      focusCommand: "focus",
+    }),
+    sendLaunchCommand,
+  } as never);
+  afterFenceWrite.value = (path) => {
+    artifactDir = path;
+    controller.abort();
+  };
+  await expect(
+    launchInteractiveSubagent({
+      name: "owner-abort",
+      task: "never reaches pane allocation",
+      cwd: dir,
+      parentCwd: dir,
+      parentSessionId: OWNER_SESSION,
+      sessionScope: freshOwner(),
+      muxPreference: "tmux",
+      signal: controller.signal,
+    }),
+  ).rejects.toThrow();
+  expect(createPane).not.toHaveBeenCalled();
+  expect(sendLaunchCommand).not.toHaveBeenCalled();
+  expect(artifactDir).toBeDefined();
+  const prompt = readdirSync(artifactDir!).find((name) =>
+    name.endsWith("-prompt.md"),
+  );
+  expect(prompt).toBeDefined();
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(artifactDir!, old, old);
+  cleanupOldArtifacts(dirname(artifactDir!), 1_000, { now: Date.now() });
+  expect(existsSync(join(artifactDir!, prompt!))).toBe(false);
+});
+
+it("reclaims confirmed-close artifacts but rejects stale snapshots without a second stop", async () => {
+  const pane = {
+    paneId: "%47",
+    session: "replacement-session",
+    server: "/tmp/replacement.sock",
+  };
+  let persistedSnapshot: InteractiveSubagentPersistedStateV2 | undefined;
+  const closeLaunchPane = vi.fn(async () => {});
+  const killPane = vi.fn();
+  __setTmuxMultiplexer({
+    name: "tmux",
+    isAvailable: () => true,
+    createPane: async () => pane,
+    getPaneLiveness: () => "alive",
+    killPane,
+    closeLaunchPane,
+    buildAttachCommands: () => ({
+      attachCommand: "attach",
+      focusCommand: "focus",
+    }),
+    sendLaunchCommand: async () => {
+      const states = loadInteractiveStates(dir)?.states ?? {};
+      [persistedSnapshot] = Object.values(
+        states,
+      ) as InteractiveSubagentPersistedStateV2[];
+      expect(persistedSnapshot).toBeDefined();
+      writeFileSync(
+        join(persistedSnapshot!.artifactDir, "output.md"),
+        "partial payload",
+      );
+      throw new Error("ordinary submission rejection");
+    },
+  } as never);
+  await expect(
+    launchInteractiveSubagent({
+      name: "confirmed-close",
+      task: "submission rejected",
+      cwd: dir,
+      parentCwd: dir,
+      parentSessionId: OWNER_SESSION,
+      sessionScope: freshOwner(),
+      muxPreference: "tmux",
+    }),
+  ).rejects.toThrow("ordinary submission rejection");
+  expect(persistedSnapshot).toBeDefined();
+  expect(closeLaunchPane).toHaveBeenCalledOnce();
+  expect(killPane).not.toHaveBeenCalled();
+  expect(
+    (loadInteractiveStates(dir)?.states ?? {})[persistedSnapshot!.id],
+  ).toBeUndefined();
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(persistedSnapshot!.artifactDir, old, old);
+  cleanupOldArtifacts(dirname(persistedSnapshot!.artifactDir), 1_000, {
+    now: Date.now(),
+  });
+  expect(existsSync(join(persistedSnapshot!.artifactDir, "output.md"))).toBe(
+    false,
+  );
+  expect(hasPendingLaunchFence(persistedSnapshot!.artifactDir)).toBe(true);
+  await expect(
+    cancelInteractiveDescendantByState(persistedSnapshot as never),
+  ).rejects.toThrow("Pending launch pane is unverified; no stop was attempted");
+  expect(closeLaunchPane).toHaveBeenCalledOnce();
+  expect(killPane).not.toHaveBeenCalled();
+  expect(
+    (loadInteractiveStates(dir)?.states ?? {})[persistedSnapshot!.id],
+  ).toBeUndefined();
+});
+
+it("a stale reader process cannot stop a selector after close and TTL cleanup", async () => {
+  const readyPath = join(dir, "stale-reader-ready");
+  const releasePath = join(dir, "release-stale-reader");
+  const resultPath = join(dir, "stale-reader-result.json");
+  if (STALE_READER_MODE) {
+    const state = loadInteractiveStates(dir)?.states[STATE_ID];
+    expect(state).toBeDefined();
+    const killPane = vi.fn();
+    __setTmuxMultiplexer({
+      name: "tmux",
+      isAvailable: () => true,
+      getPaneLiveness: () => "alive",
+      killPane,
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+    } as never);
+    writeFileSync(readyPath, JSON.stringify(state));
+    await vi.waitFor(() => expect(existsSync(releasePath)).toBe(true), {
+      interval: 10,
+      timeout: 60_000,
+    });
+    let rejected = false;
+    try {
+      await cancelInteractiveDescendantByState(state as never);
+    } catch {
+      rejected = true;
+    }
+    writeFileSync(
+      resultPath,
+      JSON.stringify({ rejected, killCount: killPane.mock.calls.length }),
+    );
+    return;
+  }
+  const pane = {
+    paneId: "%49",
+    session: "replacement-session",
+    server: "/tmp/replacement.sock",
+  };
+  const sent = Promise.withResolvers<void>();
+  const finishSubmission = Promise.withResolvers<void>();
+  const closeLaunchPane = vi.fn(async () => {});
+  __setTmuxMultiplexer({
+    name: "tmux",
+    isAvailable: () => true,
+    createPane: async () => pane,
+    getPaneLiveness: () => "alive",
+    killPane: vi.fn(),
+    closeLaunchPane,
+    buildAttachCommands: () => ({
+      attachCommand: "attach",
+      focusCommand: "focus",
+    }),
+    sendLaunchCommand: async () => {
+      sent.resolve();
+      await finishSubmission.promise;
+      throw new Error("ordinary submission rejection");
+    },
+  } as never);
+  const launch = launchInteractiveSubagent({
+    name: "stale-reader",
+    task: "persist before close",
+    cwd: dir,
+    parentCwd: dir,
+    parentSessionId: OWNER_SESSION,
+    sessionScope: freshOwner(),
+    muxPreference: "tmux",
+  });
+  await sent.promise;
+  const states = loadInteractiveStates(dir)?.states ?? {};
+  const [snapshot] = Object.values(
+    states,
+  ) as InteractiveSubagentPersistedStateV2[];
+  expect(snapshot).toBeDefined();
+  writeFileSync(join(snapshot!.artifactDir, "output.md"), "candidate payload");
+  const child = spawn(
+    resolve("node_modules/.bin/vitest"),
+    [
+      "run",
+      "tests/pending-launch-recovery.test.ts",
+      "-t",
+      "stale reader process",
+    ],
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PENDING_LAUNCH_STALE_READER: "1",
+        PENDING_LAUNCH_RECOVERY_DIR: dir,
+        PENDING_LAUNCH_STATE_ID: snapshot!.id,
+      },
+      stdio: "ignore",
+    },
+  );
+  const childExit = new Promise<number | null>((resolveExit, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code) => resolveExit(code));
+  });
+  try {
+    await vi.waitFor(() => expect(existsSync(readyPath)).toBe(true), {
+      interval: 10,
+      timeout: 60_000,
+    });
+    finishSubmission.resolve();
+    await expect(launch).rejects.toThrow("ordinary submission rejection");
+    expect(closeLaunchPane).toHaveBeenCalledOnce();
+    expect(
+      (loadInteractiveStates(dir)?.states ?? {})[snapshot!.id],
+    ).toBeUndefined();
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(snapshot!.artifactDir, old, old);
+    cleanupOldArtifacts(dirname(snapshot!.artifactDir), 1_000, {
+      now: Date.now(),
+    });
+    expect(existsSync(join(snapshot!.artifactDir, "output.md"))).toBe(false);
+    writeFileSync(releasePath, "continue");
+    expect(await childExit).toBe(0);
+    expect(JSON.parse(readFileSync(resultPath, "utf8"))).toEqual({
+      rejected: true,
+      killCount: 0,
+    });
+    expect(closeLaunchPane).toHaveBeenCalledOnce();
+  } finally {
+    finishSubmission.resolve();
+    if (!existsSync(releasePath)) writeFileSync(releasePath, "abort");
+    if (child.exitCode === null) await childExit;
+  }
+}, 60_000);
+
 it("fence persistence failure prevents pane allocation and send", async () => {
   const createPane = vi.fn(async () => ({ paneId: "%43", session: "fixture" }));
   const sendLaunchCommand = vi.fn(async () => {});
@@ -325,6 +581,15 @@ it("retains the fence when submission and rollback both fail", async () => {
       focusCommand: "focus",
     }),
     sendLaunchCommand: async () => {
+      const current = loadInteractiveStates(dir)?.states ?? {};
+      const [persisted] = Object.values(
+        current,
+      ) as InteractiveSubagentPersistedStateV2[];
+      expect(persisted).toBeDefined();
+      writeFileSync(
+        join(persisted!.artifactDir, "output.md"),
+        "possibly submitted",
+      );
       stateReady.resolve();
       throw new Error("ack lost after submission");
     },
@@ -347,6 +612,13 @@ it("retains the fence when submission and rollback both fail", async () => {
   expect(state).toBeDefined();
   expect(existsSync(join(state!.artifactDir, FENCE))).toBe(true);
   expect(closeLaunchPane).toHaveBeenCalledOnce();
+  expect(hasPendingLaunchFence(state!.artifactDir)).toBe(true);
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(state!.artifactDir, old, old);
+  cleanupOldArtifacts(dirname(state!.artifactDir), 1_000, { now: Date.now() });
+  expect(existsSync(join(state!.artifactDir, "output.md"))).toBe(true);
+  expect(hasPendingLaunchFence(state!.artifactDir)).toBe(true);
+  expect((loadInteractiveStates(dir)?.states ?? {})[state!.id]).toBeDefined();
 });
 
 it("rehydrates a real acknowledged launch after its fence is cleared", async () => {
