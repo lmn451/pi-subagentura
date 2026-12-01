@@ -67,9 +67,10 @@ Herdr, or other terminal.
    wait, or failed inspection cannot authorize a launch. Other macOS and
    Linux paths use `ps -axo pid=,ppid=,tty=,comm=`. An ancestry failure stops
    the selector before host verification; it does not establish a host CLI
-   failure. For a failed macOS Core inspection, save `stage`, `reason`, and
-   `elapsed` from the tool result. `links` is the first `ps` read; `details`
-   is the second. Elapsed time excludes the queue wait. `ps_timeout` means
+   failure. For any failed mux process read, save `stage`, `reason`, and
+   `elapsed` from the tool result. `process_table` is the single full-table
+   read. On the two-read macOS Core path, `links` is the first read and
+   `details` is the second. Elapsed time excludes any queue wait. `ps_timeout` means
    the command timed out; `deadline_elapsed` means the inspection used its
    budget without a command timeout. `invalid_table`, `invalid_chain`, and
    `chain_mismatch` identify rejected process evidence. `ps_failed` means a

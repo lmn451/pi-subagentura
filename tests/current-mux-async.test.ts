@@ -86,3 +86,42 @@ describe("asynchronous current mux discovery", () => {
     expect(execFileSync).not.toHaveBeenCalled();
   });
 });
+it.each([
+  ["tmux", { TMUX_PANE: "%4" }],
+  ["zellij", { ZELLIJ: "1" }],
+  ["herdr", { HERDR_ENV: "1" }],
+  ["rex", { TERM_PROGRAM: "rex" }],
+  [
+    "herdr-core",
+    { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: "/tmp/core.sock" },
+  ],
+  ["wezterm", { WEZTERM_PANE: "1" }],
+  ["cmux", { TERM_PROGRAM: "cmux" }],
+] as const)(
+  "reports Linux process-table failures before probing %s",
+  async (mux, markers) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    const now = vi.spyOn(performance, "now").mockReturnValue(20);
+    const result = resolveCurrentMuxContextAsync(markers);
+    const read = pending.shift()!;
+    expect(read.file).toBe("ps");
+    now.mockReturnValue(1522);
+    read.reply(
+      Object.assign(new Error("private process text"), {
+        code: null,
+        killed: true,
+        signal: "SIGTERM",
+      }),
+      "",
+      "",
+    );
+    await expect(result).resolves.toMatchObject({
+      kind: "unavailable",
+      candidates: [mux],
+      message: expect.stringMatching(
+        /process ancestry unavailable \(stage=process_table, reason=ps_timeout, elapsed=1502 ms\); refusing to guess\.$/,
+      ),
+    });
+    expect(execFile).toHaveBeenCalledTimes(1);
+  },
+);

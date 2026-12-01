@@ -27,7 +27,7 @@ import {
   readProcessContext,
   readProcessContextAsync,
   type ProcessContext,
-  type CoreInspectionFailure,
+  type ProcessInspectionFailure,
 } from "./multiplexer-process-context";
 
 export type CurrentMuxContext =
@@ -217,8 +217,8 @@ export function resolveCurrentMuxContext(
 ): CurrentMuxContext {
   const { names, targets, cmux } = contextCandidates(env);
   if (names.length === 0) return { kind: "absent" };
-  let failure: CoreInspectionFailure | undefined;
-  const recordFailure = (value: CoreInspectionFailure) => {
+  let failure: ProcessInspectionFailure | undefined;
+  const recordFailure = (value: ProcessInspectionFailure) => {
     failure = value;
   };
   const context = readProcessContext(
@@ -244,8 +244,8 @@ export async function resolveCurrentMuxContextAsync(
   const observation = { ...env };
   const { names, targets, cmux } = contextCandidates(observation);
   if (names.length === 0) return { kind: "absent" };
-  let failure: CoreInspectionFailure | undefined;
-  const recordFailure = (value: CoreInspectionFailure) => {
+  let failure: ProcessInspectionFailure | undefined;
+  const recordFailure = (value: ProcessInspectionFailure) => {
     failure = value;
   };
   const context = await readProcessContextAsync(
@@ -269,7 +269,7 @@ export async function resolveCurrentMuxContextAsync(
 function unavailableContext(
   names: MuxName[],
   reason: "process ancestry unavailable" | "host ownership not verified",
-  failure?: CoreInspectionFailure,
+  failure?: ProcessInspectionFailure,
 ): CurrentMuxContext {
   const detail = failure
     ? ` (stage=${failure.stage}, reason=${failure.reason}, elapsed=${failure.elapsedMs} ms)`

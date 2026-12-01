@@ -3,8 +3,8 @@ import { basename } from "node:path";
 import type { MuxName } from "./multiplexer-contracts";
 import { withCoreInspectionSlot } from "./multiplexer-core-inspection-queue";
 import { execMuxProbeAsync } from "./multiplexer-probe-io";
-export interface CoreInspectionFailure {
-  stage: "links" | "details";
+export interface ProcessInspectionFailure {
+  stage: "links" | "details" | "process_table";
   reason:
     | "ps_timeout"
     | "ps_failed"
@@ -14,7 +14,7 @@ export interface CoreInspectionFailure {
     | "deadline_elapsed";
   elapsedMs: number;
 }
-type ReportFailure = (failure: CoreInspectionFailure) => void;
+type ReportFailure = (failure: ProcessInspectionFailure) => void;
 type CommandFailure = "ps_timeout" | "ps_failed";
 function commandFailure(error: unknown): { reason: CommandFailure } {
   // Node reports sync timeouts with ETIMEDOUT. Its async timer kills the child.
@@ -27,7 +27,7 @@ function commandFailure(error: unknown): { reason: CommandFailure } {
         "killed" in error &&
         error.killed === true &&
         "signal" in error &&
-        error.signal === "SIGKILL"));
+        (error.signal === "SIGKILL" || error.signal === "SIGTERM")));
   return { reason: timeout ? "ps_timeout" : "ps_failed" };
 }
 
@@ -150,15 +150,14 @@ function* inspectProcesses(
   const start = performance.now();
   const deadline = start + INSPECTION_TIMEOUT_MS;
   const reject = (
-    stage: CoreInspectionFailure["stage"],
-    reason: CoreInspectionFailure["reason"],
+    stage: ProcessInspectionFailure["stage"],
+    reason: ProcessInspectionFailure["reason"],
   ) => {
-    if (scoped)
-      report?.({
-        stage,
-        reason,
-        elapsedMs: Math.round(performance.now() - start),
-      });
+    report?.({
+      stage,
+      reason,
+      elapsedMs: Math.round(performance.now() - start),
+    });
     return undefined;
   };
   let expected: ProcessLink[] | undefined;
@@ -181,21 +180,22 @@ function* inspectProcesses(
     timeout = Math.floor(deadline - performance.now());
     if (timeout <= 0) return reject("links", "deadline_elapsed");
   }
+  const detailStage = scoped ? "details" : "process_table";
   const details = yield { args, timeout };
-  if (typeof details !== "string") return reject("details", details.reason);
+  if (typeof details !== "string") return reject(detailStage, details.reason);
   const processes = parseTable(details, parseIdentity);
   const chain = processChain(processes, pid);
-  if (!processes) return reject("details", "invalid_table");
-  if (!chain) return reject("details", "invalid_chain");
+  if (!processes) return reject(detailStage, "invalid_table");
+  if (!chain) return reject(detailStage, "invalid_chain");
   if (
     expected &&
     (processes.size !== expected.length ||
       chain.length !== expected.length ||
       chain.some((row, index) => row.pid !== expected[index]!.pid))
   )
-    return reject("details", "chain_mismatch");
+    return reject(detailStage, "chain_mismatch");
   if (expected && performance.now() >= deadline)
-    return reject("details", "deadline_elapsed");
+    return reject(detailStage, "deadline_elapsed");
   return { pid, processes, ancestors: chain.slice(1) };
 }
 
