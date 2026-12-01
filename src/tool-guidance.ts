@@ -6,6 +6,10 @@ import type {
 import type { TSchema } from "typebox";
 import { debugLog } from "./helpers";
 import { withOperationTelemetry } from "./telemetry-operations";
+import {
+  pendingToolSessionRecovery,
+  type SessionToolToken,
+} from "./session-scope";
 
 export const TOOL_DEFAULT_GUIDANCE =
   "Treat documented defaults as reasonable defaults. Override them only when the user explicitly asks.";
@@ -14,7 +18,11 @@ export function registerToolWithDefaultGuidance<
   TParams extends TSchema,
   TDetails = unknown,
   TState = unknown,
->(pi: ExtensionAPI, tool: ToolDefinition<TParams, TDetails, TState>): void {
+>(
+  pi: ExtensionAPI,
+  tool: ToolDefinition<TParams, TDetails, TState>,
+  recoveryToken?: SessionToolToken,
+): void {
   const executeWithTelemetry = withOperationTelemetry(
     pi,
     "tool",
@@ -26,8 +34,24 @@ export function registerToolWithDefaultGuidance<
     ...tool,
     description: `${tool.description}\n${TOOL_DEFAULT_GUIDANCE}`,
     execute(toolCallId, args, signal, onUpdate, ctx) {
-      debugLog("info", "extension_tool_call", { toolName: tool.name, args });
-      return executeWithTelemetry(toolCallId, args, signal, onUpdate, ctx);
+      const execute = () => {
+        debugLog("info", "extension_tool_call", { toolName: tool.name, args });
+        return executeWithTelemetry(toolCallId, args, signal, onUpdate, ctx);
+      };
+      const recovery = pendingToolSessionRecovery(recoveryToken, signal);
+      if (!recovery) return execute();
+      return recovery.settled.then(() => {
+        if (signal?.aborted)
+          throw new Error(
+            "Tool cancelled while waiting for parent session recovery.",
+          );
+        if (!recovery.canExecute()) {
+          throw new Error(
+            "Tool not run: the parent session changed or recovery did not finish.",
+          );
+        }
+        return execute();
+      });
     },
     renderCall(args, theme, context) {
       const summary =
@@ -49,4 +73,16 @@ export function registerToolWithDefaultGuidance<
       return component;
     },
   });
+}
+
+export function registerRecoveryScopedTool<
+  TParams extends TSchema,
+  TDetails = unknown,
+  TState = unknown,
+>(
+  pi: ExtensionAPI,
+  token: SessionToolToken | undefined,
+  tool: ToolDefinition<TParams, TDetails, TState>,
+): void {
+  registerToolWithDefaultGuidance(pi, tool, token);
 }

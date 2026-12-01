@@ -533,7 +533,7 @@ it.each([
     if (change === "generation") {
       scope.generation++;
       expect(
-        rehydrateInteractiveSubagents(cwd, parent, [], scope),
+        await rehydrateInteractiveSubagents(cwd, parent, [], scope),
       ).toMatchObject({
         recovered: 0,
       });

@@ -786,7 +786,7 @@ async function runPollArtifactChanges(
   // pi ctx) try again. A stale extension context after session replacement is the most likely cause.
   try {
     const ownerContext = owner ? resolveLiveSessionScope(owner) : undefined;
-    if (!ownerContext) return;
+    if (!ownerContext || ownerContext.recoveryPending) return;
     const interactivePi = ownerContext.pi;
     const stateMap = ownerContext.interactiveStates;
     const states = [...stateMap.values()];

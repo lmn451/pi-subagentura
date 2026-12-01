@@ -88,6 +88,7 @@
     "src/job-settlement.ts",
     "src/usage.ts",
     "src/orchestrator-routing.ts",
+    "src/recovery-files.ts",
     "src/routing-engine.ts",
     "src/routing-factory.ts",
     "src/system-one-choice.ts",

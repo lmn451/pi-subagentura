@@ -804,6 +804,10 @@ export async function launchInteractiveSubagent(params: {
       "interactive sub-agent spawn requires a live session scope",
     );
   }
+  if (liveScope.recoveryPending) {
+    reportSpawnFailure("registration", undefined, "completion_registration");
+    throw new Error("The parent session is still recovering sub-agents.");
+  }
   const liveOwner = sessionOwner(liveScope);
   if (rootId && nextDepth > effectiveMaxDepth) {
     reportSpawnFailure("depth_limit");
@@ -1586,6 +1590,21 @@ export function buildAttachCommandsForState(
     windowName: state.windowName,
     session: state.muxSession,
     ...(state.muxServer === undefined ? {} : { server: state.muxServer }),
+  });
+}
+
+/** Recovery must not invoke a blocking mux command. */
+export async function buildAttachCommandsForStateAsync(
+  state: InteractiveSubagentState,
+): Promise<ReturnType<Multiplexer["buildAttachCommands"]>> {
+  const mux = getMuxForState(state);
+  if (!mux.buildAttachCommandsAsync) return buildAttachCommandsForState(state);
+  return mux.buildAttachCommandsAsync({
+    paneId: state.paneId,
+    terminalId: state.muxTerminalId,
+    windowName: state.windowName,
+    session: state.muxSession,
+    server: state.muxServer,
   });
 }
 

@@ -78,7 +78,10 @@ import {
   type SessionScope,
 } from "./session-scope";
 import { attachAsyncJobSettlement } from "./job-settlement";
-import { registerToolWithDefaultGuidance } from "./tool-guidance";
+import {
+  registerRecoveryScopedTool,
+  registerToolWithDefaultGuidance,
+} from "./tool-guidance";
 import { registerCommandWithTelemetry } from "./telemetry-operations";
 import {
   assertCompletionGroupOpen,
@@ -321,6 +324,7 @@ export function registerWorkflowTool(
   debugLog("info", "workflow_registered", {});
   const owner = (): SessionOwnerToken | undefined =>
     sessionScope ? sessionOwner(sessionScope) : undefined;
+  const toolToken = sessionScope ? { id: sessionScope.id } : undefined;
   // Build the real spawn function from the tool ctx. Switches backend on `isolation`.
   function makeRunAgent(
     ctx: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry">,
@@ -771,7 +775,7 @@ export function registerWorkflowTool(
     );
   }
 
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "workflow",
     label: "Workflow",
     description: [
@@ -1383,11 +1387,28 @@ export function registerWorkflowTool(
           cancelledCount > 0
             ? ` (${cancelledCount} cancellation${cancelledCount === 1 ? "" : "s"})`
             : "";
-        consumeCompletionSource(
+        await consumeCompletionSource(
           pi,
           { source: "workflow", sourceId: st.id },
           workflowOwner,
         );
+        if (workflowOwner && !resolveLiveSessionScope(workflowOwner)) {
+          emitWorkflowResultReadTelemetry(st, workflowOwner, "unavailable");
+          return {
+            content: [
+              {
+                type: "text",
+                text: "The parent session changed during workflow collection.",
+              },
+            ],
+            details: { status: "session_unavailable", workflowId: st.id },
+            isError: true,
+            structuredContent: {
+              status: "session_unavailable",
+              workflowId: st.id,
+            },
+          };
+        }
         emitWorkflowResultReadTelemetry(
           st,
           workflowOwner,
@@ -1445,11 +1466,28 @@ export function registerWorkflowTool(
         cancelledCount > 0
           ? `, ${cancelledCount} cancellation${cancelledCount === 1 ? "" : "s"}`
           : "";
-      consumeCompletionSource(
+      await consumeCompletionSource(
         pi,
         { source: "workflow", sourceId: st.id },
         workflowOwner,
       );
+      if (workflowOwner && !resolveLiveSessionScope(workflowOwner)) {
+        emitWorkflowResultReadTelemetry(st, workflowOwner, "unavailable");
+        return {
+          content: [
+            {
+              type: "text",
+              text: "The parent session changed during workflow collection.",
+            },
+          ],
+          details: { status: "session_unavailable", workflowId: st.id },
+          isError: true,
+          structuredContent: {
+            status: "session_unavailable",
+            workflowId: st.id,
+          },
+        };
+      }
       const firstResultRead = !st.resultRetrieved;
       st.resultRetrieved = true;
       const readOutcome: TelemetryResultReadOutcome =

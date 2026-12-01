@@ -72,7 +72,10 @@ import {
   type OrchestratorRoutingEntry,
 } from "../orchestrator-routing";
 import { InteractiveParams, MAX_INTERACTIVE_CONTEXT_BYTES } from "../schemas";
-import { registerToolWithDefaultGuidance } from "../tool-guidance";
+import {
+  registerRecoveryScopedTool,
+  registerToolWithDefaultGuidance,
+} from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
   findSessionScope,
@@ -439,12 +442,12 @@ function getArtifactForState(
   return artifactPath(dirname(state.artifactDir), basename(state.artifactDir));
 }
 
-function recordArtifactReadConsumption(
+async function recordArtifactReadConsumption(
   pi: ExtensionAPI,
   sourceId: string,
   result: ArtifactReadResult,
   owner: SessionOwnerToken | undefined,
-): ArtifactConsumption {
+): Promise<ArtifactConsumption> {
   const completion = consumableArtifactCompletion(result);
   if (!completion) return "not_applicable";
   // Durable consumption must succeed before output is returned to the caller.
@@ -457,7 +460,8 @@ function recordArtifactReadConsumption(
     },
     owner,
   );
-  return first ? "consumed" : "already_consumed";
+  const consumed = await first;
+  return consumed ? "consumed" : "already_consumed";
 }
 
 function readLatencyFromTerminal(
@@ -574,7 +578,7 @@ export function registerInteractiveSubagentTools(
     },
   });
   // ── Tool 7: spawn an attachable mux-backed Pi session ──────────────
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "subagent_interactive",
     label: "Interactive Subagent",
     description: [
@@ -679,7 +683,9 @@ export function registerInteractiveSubagentTools(
           content: [
             {
               type: "text",
-              text: "This interactive tool registration is no longer attached to a live session.",
+              text: staleScope?.recoveryPending
+                ? "This session is still recovering sub-agents. Retry after recovery completes."
+                : "This interactive tool registration is no longer attached to a live session.",
             },
           ],
           details: { status: "session_unavailable" },
@@ -1027,7 +1033,7 @@ export function registerInteractiveSubagentTools(
   });
 
   // ── Tool 8: inspect attachable tmux-backed sessions ────────────────
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "get_interactive_subagent_status",
     label: "Get Interactive Subagent Status",
     description:
@@ -1127,7 +1133,7 @@ export function registerInteractiveSubagentTools(
     },
   });
   // ── Tool 9: cancel an attachable tmux-backed session ───────────────
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "cancel_interactive_subagent",
     label: "Cancel Interactive Subagent",
     description:
@@ -1207,7 +1213,7 @@ export function registerInteractiveSubagentTools(
   // blank prompt) and at most MAX_FOLLOWUP_BYTES UTF-8 bytes (symmetric with
   // MAX_PERSONA_BYTES in interactive-tmux.ts — 64 KiB is well above any realistic
   // follow-up prompt; larger values are rejected up-front with a structured error).
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "send_interactive_subagent_message",
     label: "Send Interactive Subagent Message",
     description: [
@@ -1443,7 +1449,7 @@ export function registerInteractiveSubagentTools(
 
   // ── Tool: read an interactive sub-agent's artifact ───────────────
   // Protocol-v2 completion events and immutable snapshots are authoritative.
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "read_subagent_artifact",
     label: "Read Subagent Artifact",
     description: [
@@ -1563,12 +1569,37 @@ export function registerInteractiveSubagentTools(
       try {
         const document = readArtifactDocument(art, params);
         const { result, events, outputHistory } = document;
-        const consumption = recordArtifactReadConsumption(
+        const consumptionOwner = registration?.scope
+          ? sessionOwner(registration.scope)
+          : undefined;
+        const consumption = await recordArtifactReadConsumption(
           pi,
           params.id,
           result,
-          registration?.scope ? sessionOwner(registration.scope) : undefined,
+          consumptionOwner,
         );
+        if (consumptionOwner && !resolveLiveSessionScope(consumptionOwner)) {
+          captureResultRead("unavailable");
+          return {
+            content: [
+              {
+                type: "text",
+                text: "The parent session changed during artifact collection.",
+              },
+            ],
+            details: { id: params.id, status: "session_unavailable" },
+            isError: true,
+            structuredContent: {
+              id: params.id,
+              status: "session_unavailable",
+              eventCount: events.length,
+              outputState: "unavailable",
+              output: null,
+              outputTruncated: false,
+              error: "session unavailable",
+            },
+          };
+        }
         const view = renderArtifactRead(params.id, document, params);
         captureResultRead(
           artifactReadOutcome(result, consumption),
@@ -1619,7 +1650,7 @@ export function registerInteractiveSubagentTools(
   });
 
   // ── Tool: list known interactive sub-agent artifacts ─────────────
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "list_subagent_artifacts",
     label: "List Subagent Artifacts",
     description: [

@@ -2233,7 +2233,7 @@ describe("pollArtifactChanges", () => {
           completionSource: "explicit",
         },
       });
-      mod.rehydrateInteractiveSubagents(cwd, "pi", [], fixtureScope);
+      await mod.rehydrateInteractiveSubagents(cwd, "pi", [], fixtureScope);
       const state = fixtureScope.interactiveStates.get(id)!;
       expect(state.status).toBe("idle");
       const setStatus = vi.fn();

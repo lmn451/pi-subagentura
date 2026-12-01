@@ -634,7 +634,7 @@ describe("generic extension settings", () => {
     ["a primitive extension value", '{"pi-subagentura":"bad"}'],
   ])(
     "keeps session_start functional when persisted settings are %s",
-    (_description, settingsDocument) => {
+    async (_description, settingsDocument) => {
       writeFileSync(
         join(settingsSandbox.agentDir, "settings-extensions.json"),
         settingsDocument,
@@ -665,13 +665,12 @@ describe("generic extension settings", () => {
         },
       };
 
-      expect(() =>
-        handlers.get("session_start")![0]({ reason: "startup" }, ctx),
-      ).not.toThrow();
+      await handlers.get("session_start")![0]({ reason: "startup" }, ctx);
 
       const scope = getSessionScopes().find(
         (candidate) => candidate.pi === extensionApi,
       );
+      await scope?.recoveryTask;
       // Init completed past the settings read: scope registered and live.
       expect(scope?.lifecycle).toBe("started");
       expect(scope?.ui).toBe(ctx.ui);
@@ -753,7 +752,7 @@ describe("generic extension settings", () => {
     ).toBe(8);
   });
 
-  it("honors a CLI max-depth override applied before session_start", () => {
+  it("honors a CLI max-depth override applied before session_start", async () => {
     const flags = new Map<string, unknown>();
     const handlers = new Map<string, Function[]>();
     const api = {
@@ -790,11 +789,12 @@ describe("generic extension settings", () => {
         getBranch: () => [],
       },
     };
-    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await handlers.get("session_start")![0]({ reason: "startup" }, ctx);
 
     const scope = getSessionScopes().find(
       (candidate) => candidate.pi === extensionApi,
     );
+    await scope?.recoveryTask;
     expect(scope?.spawnTreeContext).toMatchObject({
       role: "root",
       maxDepth: 4,
@@ -803,7 +803,7 @@ describe("generic extension settings", () => {
     handlers.get("session_shutdown")![0]({ reason: "quit" }, ctx);
   });
 
-  it("resolves max-depth from the resumed session cwd", () => {
+  it("resolves max-depth from the resumed session cwd", async () => {
     expect(settingsSandbox.cwd).not.toBe(process.cwd());
     writeFileSync(
       join(settingsSandbox.cwd, ".pi", "settings-extensions.json"),
@@ -839,11 +839,12 @@ describe("generic extension settings", () => {
         getBranch: () => [],
       },
     };
-    handlers.get("session_start")![0]({ reason: "resume" }, ctx);
+    await handlers.get("session_start")![0]({ reason: "resume" }, ctx);
 
     const scope = getSessionScopes().find(
       (candidate) => candidate.pi === extensionApi,
     );
+    await scope?.recoveryTask;
     expect(scope?.spawnTreeContext).toMatchObject({
       role: "root",
       maxDepth: 7,

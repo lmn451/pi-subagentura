@@ -170,11 +170,14 @@ directly; only their background workflow aggregate does. Preserve that suppressi
 on both
 process and in-process runner paths.
 
-Manual consumption appends and calls `fsyncSync` on the private receipt ledger beneath the parent Pi session directory before mirroring
-the receipt into Pi. Pi can expose an entry in memory before its disk write fails;
-that entry alone must not unlock result collection. Receipt-ledger reads also call `fsyncSync`
-their snapshot before accepting it. Lifecycle retirement may still use Pi when
-the ledger is unavailable, because the corresponding jobs are being removed.
+Manual consumption serializes asynchronous appends to the private receipt ledger
+beneath the parent Pi session directory. Wait for `FileHandle.sync()` before
+mirroring the receipt into Pi or returning the result. A Pi mirror alone is not
+proof of manual consumption. Receipt-ledger readers also sync their fixed
+snapshot before accepting records. An unverified receipt write fences automatic
+delivery until a result retry or reload verifies storage. Lifecycle retirement
+may still use Pi when the ledger is unavailable, because the corresponding jobs
+are being removed.
 
 Durable notice persistence gates parent manifests. Retain failed notice appends for
 a later bounded retry, reconcile append-then-throw against session entries, and
@@ -226,6 +229,12 @@ session's subagents should not pollute the new session's view. The state file is
 deleted on `session_shutdown(reason="new")` to give the next session a clean slate.
 On `session_shutdown(reason="quit")` the panes and state file are preserved so the
 subagents survive a restart.
+
+Continuity startup holds a generation-scoped recovery barrier. It reuses one
+validated interactive state snapshot and completes bounded artifact and mux
+probes before restoring completion expectations, group members, and durable
+consumption. It opens polling, delivery, and tool admission only after recovery.
+A replacement or shutdown invalidates outstanding recovery work.
 
 Standalone interactive panes are preserved for continuity transitions (`startup`,
 `reload`, `resume`, and `quit`) and unknown lifecycle reasons. Automatic lifecycle

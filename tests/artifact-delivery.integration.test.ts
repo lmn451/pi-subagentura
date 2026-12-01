@@ -904,6 +904,7 @@ describe("protocol-v2 artifact delivery", () => {
     );
     if (!scope)
       throw new Error("native provider test session was not registered");
+    await scope.recoveryTask;
 
     await withIsolatedPiRuntime(async ({ cwd }) => {
       const prepared = await startSubagentJob({

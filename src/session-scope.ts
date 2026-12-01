@@ -31,12 +31,17 @@ export interface SessionScope {
   lifecycle: SessionScopeLifecycle;
   /** Closed while the session lifecycle retires or replaces this generation. */
   workflowAdmissionClosed: boolean;
+  /** Blocks tool admission and delivery until this generation is restored. */
+  recoveryPending?: boolean;
   sessionManager?: SessionScopeManager;
   spawnTreeContext?: ParsedSpawnTreeContext;
   /** Closed activation-scoped observations, not live mux authority. */
   readonly environment: EnvironmentSnapshot;
   lineageMode?: "root" | "child";
   isParentIdle?: () => boolean;
+  /** Current background startup operation; never awaited by Pi's lifecycle hook. */
+  recoveryTask?: Promise<void>;
+  recoverySignal?: AbortSignal;
   /** True while Pi is waiting on a blocking extension UI prompt. */
   uiPromptActive?: boolean;
   parentStreaming: boolean;
@@ -292,7 +297,46 @@ export function resolveToolSessionScope(
 ): SessionScope | undefined {
   if (!token) return undefined;
   const scope = findSessionScope(token.id);
-  return scope?.lifecycle === "started" ? scope : undefined;
+  return scope?.lifecycle === "started" && !scope.recoveryPending
+    ? scope
+    : undefined;
+}
+
+/** Only registered tools that use recovered state wait for the exact owner. */
+export function pendingToolSessionRecovery(
+  token: SessionToolToken | undefined,
+  requestSignal: AbortSignal | undefined,
+) {
+  const scope = token ? findSessionScope(token.id) : undefined;
+  if (scope?.lifecycle !== "started" || !scope.recoveryPending)
+    return undefined;
+  const owner = sessionOwner(scope);
+  const signals = [scope.recoverySignal, requestSignal].filter(
+    (signal) => signal !== undefined,
+  );
+  const signal = AbortSignal.any(signals);
+  return {
+    settled: waitForRecoveryOrAbort(scope.recoveryTask, signal),
+    canExecute: () =>
+      !signal.aborted &&
+      resolveLiveSessionScope(owner) === scope &&
+      !scope.recoveryPending,
+  };
+}
+
+async function waitForRecoveryOrAbort(
+  task: Promise<void> | undefined,
+  signal: AbortSignal,
+): Promise<void> {
+  if (!task || signal.aborted) return;
+  const cancelled = Promise.withResolvers<void>();
+  const abort = () => cancelled.resolve();
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    await Promise.race([task, cancelled.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 export function resolveToolSessionOwner(

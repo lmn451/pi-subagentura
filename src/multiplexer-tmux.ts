@@ -87,15 +87,28 @@ function getPaneLocation(
     "tmux",
     "display-message",
     "tmux",
-    route([
-      "display-message",
-      "-p",
-      "-t",
-      paneId,
-      "#{session_name}\t#{window_index}\t#{pane_index}",
-    ]),
+    route(paneLocationArgs(paneId)),
     { encoding: "utf8", timeout: 5000 },
-  ).trim();
+  );
+  return parsePaneLocation(output);
+}
+
+function paneLocationArgs(paneId: string): string[] {
+  return [
+    "display-message",
+    "-p",
+    "-t",
+    paneId,
+    "#{session_name}\t#{window_index}\t#{pane_index}",
+  ];
+}
+
+function parsePaneLocation(raw: string): {
+  session: string;
+  window: string;
+  pane: string;
+} {
+  const output = raw.trim();
   const fields = output.split("\t");
   if (fields.length !== 3 || fields.some((field) => field.length === 0)) {
     throw new Error(`Malformed tmux pane location: ${output || "(empty)"}`);
@@ -793,6 +806,28 @@ export class TmuxMultiplexer implements Multiplexer {
     const location = getPaneLocation(opts.paneId, (args) =>
       this.withSocket(args, opts.server),
     );
+    return this.attachCommandsAt(opts, location);
+  }
+
+  async buildAttachCommandsAsync(
+    opts: Parameters<Multiplexer["buildAttachCommands"]>[0],
+  ): Promise<ReturnType<Multiplexer["buildAttachCommands"]>> {
+    const args = this.withSocket(paneLocationArgs(opts.paneId), opts.server);
+    const output = await new Promise<string>((resolve, reject) => {
+      execFile(
+        "tmux",
+        args,
+        { encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024 },
+        (error, stdout) => (error ? reject(error) : resolve(stdout)),
+      );
+    });
+    return this.attachCommandsAt(opts, parsePaneLocation(output));
+  }
+
+  private attachCommandsAt(
+    opts: Parameters<Multiplexer["buildAttachCommands"]>[0],
+    location: ReturnType<typeof parsePaneLocation>,
+  ): ReturnType<Multiplexer["buildAttachCommands"]> {
     const targetWindow = `${location.session}:${location.window}`;
     const tmux =
       this.launchContext || opts.server

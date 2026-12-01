@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   mkdirSync,
   appendFileSync,
-  fsyncSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -39,12 +38,44 @@ import {
   settleCompletionParentTurn,
   type CompletionRecord,
 } from "../src/completion-coordinator";
+import { prepareCompletionRecovery } from "../src/completion-coordinator";
 import { sessionLedgerPath } from "../src/completion-ledger";
 import { createTelemetrySession } from "../src/telemetry";
 
+const { syncFailure } = vi.hoisted(() => ({
+  syncFailure: {
+    enabled: false,
+    wait: undefined as (() => Promise<void>) | undefined,
+  },
+}));
+
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, fsyncSync: vi.fn(actual.fsyncSync) };
+  return { ...actual };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: vi.fn(async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      return new Proxy(handle, {
+        get(target, property) {
+          if (property === "sync" && syncFailure.wait) {
+            return syncFailure.wait;
+          }
+          if (property === "sync" && syncFailure.enabled) {
+            return async () => {
+              throw new Error("disk sync unavailable");
+            };
+          }
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }),
+  };
 });
 const coordinatorLedgerRoots: string[] = [];
 
@@ -527,11 +558,11 @@ describe("completion coordinator", () => {
     ).toBe(1);
   });
 
-  it("marks manually collected results consumed before later publication", () => {
+  it("marks manually collected results consumed before later publication", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
 
-    consumeCompletionSource(
+    await consumeCompletionSource(
       setupResult.pi as never,
       { source: "interactive", sourceId: "a", turnId: "turn-a" },
       sessionOwner(scope),
@@ -543,16 +574,16 @@ describe("completion coordinator", () => {
     expect(manifests(setupResult.pi)).toHaveLength(0);
   });
 
-  it("persists one manual-consumption receipt per terminal turn", () => {
+  it("persists one manual-consumption receipt per terminal turn", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
 
-    const first = consumeCompletionSource(
+    const first = await consumeCompletionSource(
       setupResult.pi as never,
       { source: "interactive", sourceId: "a", turnId: "turn-a" },
       sessionOwner(scope),
     );
-    const repeated = consumeCompletionSource(
+    const repeated = await consumeCompletionSource(
       setupResult.pi as never,
       { source: "interactive", sourceId: "a", turnId: "turn-a" },
       sessionOwner(scope),
@@ -569,7 +600,7 @@ describe("completion coordinator", () => {
     ).toHaveLength(1);
   });
 
-  it("preserves group terminality when every result was manually consumed", () => {
+  it("preserves group terminality when every result was manually consumed", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
     const group = {
@@ -588,13 +619,13 @@ describe("completion coordinator", () => {
     sealCompletionGroups(sessionOwner(scope));
 
     publishCompletion(record("a", group), sessionOwner(scope));
-    consumeCompletionSource(
+    await consumeCompletionSource(
       setupResult.pi as never,
       { source: "interactive", sourceId: "a", turnId: "turn-a" },
       sessionOwner(scope),
     );
     publishCompletion(record("b", group), sessionOwner(scope));
-    consumeCompletionSource(
+    await consumeCompletionSource(
       setupResult.pi as never,
       { source: "interactive", sourceId: "b", turnId: "turn-b" },
       sessionOwner(scope),
@@ -1200,7 +1231,23 @@ describe("completion coordinator", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("keeps successful consumption durable when the receipt append fails", () => {
+  it("returns a promise for durable consumption receipt writes", async () => {
+    const { pi, scope } = setup();
+    const result = consumeCompletionSource(
+      pi as never,
+      {
+        source: "interactive",
+        sourceId: "async-receipt",
+        turnId: "turn-async-receipt",
+      },
+      sessionOwner(scope),
+    );
+
+    expect(result).toBeInstanceOf(Promise);
+    await expect(result).resolves.toBe(true);
+  });
+
+  it("keeps successful consumption durable when the receipt append fails", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
     scope.telemetry = createTelemetrySession(true);
@@ -1225,7 +1272,7 @@ describe("completion coordinator", () => {
       throw new Error("receipt storage unavailable");
     });
     try {
-      expect(() =>
+      await expect(
         consumeCompletionSource(
           setupResult.pi as never,
           {
@@ -1235,7 +1282,13 @@ describe("completion coordinator", () => {
           },
           sessionOwner(scope),
         ),
-      ).not.toThrow();
+      ).resolves.toBe(true);
+      const receiptPath = sessionLedgerPath(
+        coordinatorLedgerRoots.at(-1)!,
+        "parent-session",
+        "subagentura-completion-consumed",
+      );
+      expect(readFileSync(receiptPath, "utf8")).toContain("consumed");
       expect(
         payloads.filter(
           (payload) =>
@@ -1251,6 +1304,18 @@ describe("completion coordinator", () => {
       );
       clearCompletionCoordinator(sessionOwner(scope));
       registerCompletionCoordinator(setupResult.pi as never, scope);
+      await prepareCompletionRecovery(sessionOwner(scope));
+      expect(
+        await consumeCompletionSource(
+          setupResult.pi as never,
+          {
+            source: "interactive",
+            sourceId: "consumed",
+            turnId: "turn-consumed",
+          },
+          sessionOwner(scope),
+        ),
+      ).toBe(false);
       flushCompletionManifests(sessionOwner(scope));
       expect(manifests(setupResult.pi)).toHaveLength(0);
     } finally {
@@ -1268,14 +1333,12 @@ describe("completion coordinator", () => {
       sourceId: "sync-failure",
       turnId: "turn-sync-failure",
     };
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-    vi.mocked(fsyncSync).mockImplementation(() => {
-      throw new Error("disk sync unavailable");
-    });
+    await prepareCompletionRecovery(owner);
+    syncFailure.enabled = true;
     try {
-      expect(() =>
+      await expect(
         consumeCompletionSource(pi as never, selector, owner),
-      ).toThrow(/persist.*receipt/i);
+      ).rejects.toThrow(/persist.*receipt/i);
       const path = sessionLedgerPath(
         ledgerRoot,
         "parent-session",
@@ -1283,16 +1346,57 @@ describe("completion coordinator", () => {
       );
       expect(readFileSync(path, "utf8")).toContain("sync-failure");
       clearCompletionCoordinator(owner);
-      expect(prepareCompletionManifest(owner)).toBeDefined();
-      expect(() =>
+      await expect(prepareCompletionRecovery(owner)).rejects.toThrow();
+      await expect(
         consumeCompletionSource(pi as never, selector, owner),
-      ).toThrow(/persist.*receipt/i);
+      ).rejects.toThrow(/persist.*receipt/i);
     } finally {
-      vi.mocked(fsyncSync).mockImplementation(actual.fsyncSync);
+      syncFailure.enabled = false;
     }
-    expect(consumeCompletionSource(pi as never, selector, owner)).toBe(true);
+    await prepareCompletionRecovery(owner);
+    expect(await consumeCompletionSource(pi as never, selector, owner)).toBe(
+      false,
+    );
     clearCompletionCoordinator(owner);
+    await prepareCompletionRecovery(owner);
     expect(prepareCompletionManifest(owner)).toBeUndefined();
+  });
+
+  it("holds TUI notice publication until a manual receipt is fsynced", async () => {
+    const setupResult = setup();
+    scope = setupResult.scope;
+    const owner = sessionOwner(scope);
+    await prepareCompletionRecovery(owner);
+    let releaseSync: (() => void) | undefined;
+    let signalSyncStarted: (() => void) | undefined;
+    const syncStarted = new Promise<void>((resolve) => {
+      signalSyncStarted = resolve;
+    });
+    syncFailure.wait = () =>
+      new Promise<void>((resolve) => {
+        releaseSync = resolve;
+        signalSyncStarted?.();
+      });
+
+    const collection = consumeCompletionSource(
+      setupResult.pi as never,
+      { source: "interactive", sourceId: "held-sync", turnId: "held-turn" },
+      owner,
+    );
+    try {
+      await syncStarted;
+      publishCompletion(record("held-sync", { turnId: "held-turn" }), owner);
+      expect(userCompletions(setupResult.entries)).toHaveLength(0);
+      expect(manifests(setupResult.pi)).toHaveLength(0);
+      releaseSync?.();
+      await expect(collection).resolves.toBe(true);
+      syncFailure.wait = undefined;
+      flushCompletionManifests(owner);
+      expect(userCompletions(setupResult.entries)).toHaveLength(1);
+    } finally {
+      releaseSync?.();
+      syncFailure.wait = undefined;
+    }
   });
 
   it("persists lifecycle retirement through Pi when the receipt ledger is unavailable", () => {
@@ -1348,6 +1452,7 @@ describe("completion coordinator", () => {
       }),
     );
     const owner = sessionOwner(scope);
+    await prepareCompletionRecovery(owner);
     publishCompletion(record("receipt-retry"), owner);
     const ledgerPath = sessionLedgerPath(
       setupResult.ledgerRoot,
@@ -1373,8 +1478,8 @@ describe("completion coordinator", () => {
         owner,
       );
 
-    expect(consume).toThrow(/receipt.*persist|persist.*receipt/i);
-    expect(consume).toThrow(/receipt.*persist|persist.*receipt/i);
+    await expect(consume()).rejects.toThrow(/persist.*receipt/i);
+    await expect(consume()).rejects.toThrow(/persist.*receipt/i);
     expect(
       payloads.filter(
         (payload) =>
@@ -1395,11 +1500,12 @@ describe("completion coordinator", () => {
     expect(JSON.stringify(payloads)).not.toMatch(
       /receipt storage unavailable|private|project-secret/,
     );
-    expect(prepareCompletionManifest(owner)).toBeDefined();
+    expect(prepareCompletionManifest(owner)).toBeUndefined();
     rmSync(ledgerPath, { recursive: true });
     unavailable = false;
-    expect(consume()).toBe(true);
+    expect(await consume()).toBe(true);
     clearCompletionCoordinator(owner);
+    await prepareCompletionRecovery(owner);
     expect(prepareCompletionManifest(owner)).toBeUndefined();
   });
 
@@ -1538,11 +1644,11 @@ describe("completion coordinator", () => {
     ]);
   });
 
-  it("does not let an explicit source receipt consume a turn-scoped completion", () => {
+  it("does not let an explicit source receipt consume a turn-scoped completion", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
     const owner = sessionOwner(scope);
-    consumeCompletionSource(
+    await consumeCompletionSource(
       setupResult.pi as never,
       { source: "interactive", sourceId: "source-selector", scope: "source" },
       owner,
@@ -1567,17 +1673,17 @@ describe("completion coordinator", () => {
     ]);
   });
 
-  it("records a specific turn after an earlier source-only consumption", () => {
+  it("records a specific turn after an earlier source-only consumption", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
     const owner = sessionOwner(scope);
 
-    consumeCompletionSource(
+    await consumeCompletionSource(
       setupResult.pi as never,
       { source: "interactive", sourceId: "reused-source", scope: "source" },
       owner,
     );
-    consumeCompletionSource(
+    await consumeCompletionSource(
       setupResult.pi as never,
       {
         source: "interactive",
@@ -1597,7 +1703,7 @@ describe("completion coordinator", () => {
     expect(receipts[1]).toHaveProperty("data.turnId", "later-turn");
   });
 
-  it("fails open when fallback receipts exceed the bounded scan", () => {
+  it("matches early fallback receipts across bounded scan chunks", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
     scope.cwd = mkdtempSync(join(tmpdir(), "completion-receipt-many-"));
@@ -1610,9 +1716,10 @@ describe("completion coordinator", () => {
       },
     );
     try {
+      await prepareCompletionRecovery(sessionOwner(scope));
       for (let index = 0; index < 513; index++) {
         const sourceId = `receipt-${index}`;
-        consumeCompletionSource(
+        await consumeCompletionSource(
           setupResult.pi as never,
           { source: "in-process", sourceId },
           sessionOwner(scope),
@@ -1628,12 +1735,9 @@ describe("completion coordinator", () => {
       }
       clearCompletionCoordinator(sessionOwner(scope));
       registerCompletionCoordinator(setupResult.pi as never, scope);
+      await prepareCompletionRecovery(sessionOwner(scope));
       flushCompletionManifests(sessionOwner(scope));
-      expect(manifests(setupResult.pi)).toHaveLength(1);
-      expect(manifests(setupResult.pi)[0]?.[0]).toHaveProperty(
-        "details.completionIds",
-        expect.arrayContaining(["receipt-completion-0"]),
-      );
+      expect(manifests(setupResult.pi)).toHaveLength(0);
     } finally {
       rmSync(scope.cwd, { recursive: true, force: true });
     }
@@ -1773,7 +1877,7 @@ describe("completion coordinator", () => {
       rmSync(scope.cwd, { recursive: true, force: true });
     }
   });
-  it("reconciles old fallback receipts for completions expected after rehydrate", () => {
+  it("reconciles old fallback receipts for completions expected after rehydrate", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
     const owner = sessionOwner(scope);
@@ -1816,6 +1920,7 @@ describe("completion coordinator", () => {
         ],
         owner,
       );
+      await prepareCompletionRecovery(owner);
       publishCompletion(
         record("existing", {
           source: "in-process",
@@ -1841,7 +1946,7 @@ describe("completion coordinator", () => {
     }
   });
 
-  it("retries a failed fallback scan after the receipt ledger recovers", () => {
+  it("retries a failed fallback scan after the receipt ledger recovers", async () => {
     const setupResult = setup();
     scope = setupResult.scope;
     const owner = sessionOwner(scope);
@@ -1877,6 +1982,7 @@ describe("completion coordinator", () => {
         })}\n`,
         { mode: 0o600 },
       );
+      await prepareCompletionRecovery(owner);
 
       publishCompletion(
         record("recovered", {

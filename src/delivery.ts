@@ -231,6 +231,7 @@ export function flushDeliveries(
   _ui: unknown,
   owner?: SessionOwnerToken,
 ): void {
+  if (resolveLiveSessionScope(owner)?.recoveryPending) return;
   reconcileAllDeliveryReceipts(owner);
   for (const state of interactiveStatesForOwner(owner)) {
     if (!interactiveStateBelongsToOwner(state, owner)) continue;
@@ -290,7 +291,15 @@ function consumedInteractiveDeliveryIds(
     return [];
   }
   const data = objectRecord(record.data);
-  if (data?.source !== "interactive" || data.sourceId !== state.id) return [];
+  if (
+    data?.schemaVersion !== COMPLETION_RECORD_SCHEMA_VERSION ||
+    (data.reason !== "manifest" && data.reason !== "lifecycle") ||
+    data.source !== "interactive" ||
+    data.sourceId !== state.id
+  ) {
+    // A Pi mirror is not proof that a manual receipt reached durable storage.
+    return [];
+  }
   return (state.pendingDeliveries ?? [])
     .filter((intent) => intent.turnId === data.turnId)
     .map((intent) => intent.deliveryId);
@@ -326,11 +335,11 @@ function reconcileDeliveryReceiptsInMemory(
 export function reconcileDeliveryReceipts(
   state: InteractiveSubagentState,
   entries: unknown[],
-  _owner?: SessionOwnerToken,
-): void {
-  if (reconcileDeliveryReceiptsInMemory(state, entries)) {
-    persistState(state);
-  }
+  options: { persist?: boolean } = {},
+): boolean {
+  const changed = reconcileDeliveryReceiptsInMemory(state, entries);
+  if (changed && options.persist !== false) persistState(state);
+  return changed;
 }
 
 export function reconcileAllDeliveryReceipts(owner?: SessionOwnerToken): void {
