@@ -7,11 +7,14 @@ import {
   rmSync,
   writeFileSync,
   readdirSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { loadInteractiveStates } from "../src/artifact";
+import { abortableWait } from "../src/abortable-wait";
+import { cleanupOldArtifacts, loadInteractiveStates } from "../src/artifact";
+import { hasPendingLaunchFence } from "../src/pending-launch-fence";
 import { __resetMuxInstances } from "../src/multiplexer";
 import {
   resolveLineageStorePathsSync,
@@ -32,6 +35,8 @@ import {
 } from "../src/spawn-tree-context";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createTestSessionScope } from "./session-scope-fixture";
+
+vi.mock("../src/abortable-wait", { spy: true });
 
 vi.mock("../src/helpers", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/helpers")>();
@@ -159,6 +164,9 @@ case "$op" in
     if [ -e "$TMUX_FIXTURE/enter.end" ]; then phase=attach; fi
     case "\${5:-}" in
       '#{socket_path}') reply="$TMUX_FIXTURE_SOCKET";;
+      *window_index*)
+        if [ "$phase" != attach ]; then phase=location; fi
+        reply="$(printf 'work\\t1\\t0')";;
       *) reply="$(printf 'work\\t1\\t0')";;
     esac;;
   select-pane) phase=title; reply=;;
@@ -211,6 +219,10 @@ if [ "$1" = start-server ]; then
 fi
 case "$phase:$request" in
   allocate:*'#{start_time}'*)
+    if [ -e "$TMUX_FIXTURE/malformed-allocate" ]; then
+      printf '%s\\n' "$reply"
+      exit 0
+    fi
     printf '%s\\t1\\t1\\t$0\\t%s\\twork\\n' "$reply" "$TMUX_FIXTURE_SOCKET"
     exit 0;;
 esac
@@ -232,6 +244,7 @@ beforeEach(() => vi.mocked(startSubagentJob).mockClear());
 function startLaunch(
   mux?: "tmux",
   scopeOverrides: Parameters<typeof createTestSessionScope>[0] = {},
+  background = false,
 ) {
   const tools: Parameters<ExtensionAPI["registerTool"]>[0][] = [];
   const pi = {
@@ -251,7 +264,7 @@ function startLaunch(
         name: "tmux-launch",
         task: "Check tmux launch responsiveness",
         mux,
-        ...(mux ? { background: false } : {}),
+        ...(mux ? { background } : {}),
       },
       controller.signal,
       undefined,
@@ -263,6 +276,156 @@ function startLaunch(
     ),
   };
 }
+
+function findFencedFixtures(): string[] {
+  return readdirSync(join(cwd, "sessions"), {
+    recursive: true,
+    encoding: "utf8",
+  })
+    .filter((file) => basename(file) === ".pending-launch")
+    .map((file) => dirname(join(cwd, "sessions", file)));
+}
+
+function allocationCommands(): string[] {
+  return readFileSync(join(cwd, "commands"), "utf8")
+    .trim()
+    .split("\n")
+    .filter((op) =>
+      /^(new-session|new-window|start-server|split-window)$/.test(op),
+    );
+}
+
+async function expireFencedFixture(artifactDir: string) {
+  const payload = join(artifactDir, "output.md");
+  // Also exercise the non-retired scanner, which requires a direct artifact.
+  writeFileSync(payload, "fixture payload");
+  const prompt = readdirSync(artifactDir).find((name) =>
+    name.endsWith("-prompt.md"),
+  );
+  expect(prompt).toBeDefined();
+  const now = Date.now();
+  const old = new Date(now - 60_000);
+  utimesSync(artifactDir, old, old);
+  cleanupOldArtifacts(dirname(artifactDir), 1_000, { now });
+  expect(hasPendingLaunchFence(artifactDir)).toBe(true);
+  const stale: InteractiveSubagentState = {
+    id: basename(artifactDir),
+    paneId: "%2",
+    mux: "tmux",
+    muxServer: socket,
+    artifactDir,
+    sessionFile: join(cwd, "stale-session.jsonl"),
+    cwd,
+    name: "stale-reader",
+    task: "must not stop a replacement",
+    status: "running",
+    startedAt: 0,
+    launchScriptFile: join(artifactDir, "launch.sh"),
+    attachCommand: "",
+    selectPaneCommand: "",
+  };
+  const closePath = join(cwd, "close-attempts");
+  const closeAttempts = () =>
+    existsSync(closePath) ? readFileSync(closePath, "utf8") : "";
+  const previous = closeAttempts();
+  await expect(cancelInteractiveDescendantByState(stale)).rejects.toThrow(
+    "Pending launch pane is unverified; no stop was attempted",
+  );
+  expect(closeAttempts()).toBe(previous);
+  return {
+    payload: existsSync(payload),
+    prompt: existsSync(join(artifactDir, prompt!)),
+  };
+}
+
+it("expires fenced payload after queued tmux allocation is cancelled before dispatch", async () => {
+  vi.stubEnv("TMUX_FIXTURE_PAUSE", "allocate");
+  const first = startLaunch();
+  let artifact: string | undefined;
+  try {
+    await atPhase("allocate");
+    const [active] = findFencedFixtures();
+    expect(active).toBeDefined();
+    const second = startLaunch();
+    await vi.waitFor(() =>
+      expect(
+        vi
+          .mocked(abortableWait)
+          .mock.calls.some((call) => call[1] === second.controller.signal),
+      ).toBe(true),
+    );
+    second.controller.abort();
+    await expect(second.launch).resolves.toMatchObject({
+      isError: true,
+      details: { status: "cancelled" },
+    });
+    const pending = findFencedFixtures().filter((dir) => dir !== active);
+    expect(pending).toHaveLength(1);
+    [artifact] = pending;
+    expect(allocationCommands()).toEqual(["new-session"]);
+  } finally {
+    writeFileSync(join(cwd, "allocate.release"), "");
+    await expect(first.launch).resolves.toMatchObject({
+      details: { status: "started" },
+    });
+  }
+  expect(await expireFencedFixture(artifact!)).toEqual({
+    payload: false,
+    prompt: false,
+  });
+});
+
+it("expires fenced payload after attached tmux location fails before dispatch", async () => {
+  vi.stubEnv("TMUX", `${socket},1,0`);
+  vi.stubEnv("TMUX_PANE", "%1");
+  vi.stubEnv("TMUX_FIXTURE_FAIL", "location");
+  const { launch } = startLaunch("tmux", {}, true);
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: {
+      status: "error",
+      error: expect.stringContaining("display-message"),
+    },
+  });
+  expect(existsSync(join(cwd, "location.end"))).toBe(true);
+  expect(allocationCommands()).toEqual([]);
+  const [artifact] = findFencedFixtures();
+  expect(artifact).toBeDefined();
+  expect(await expireFencedFixture(artifact!)).toEqual({
+    payload: false,
+    prompt: false,
+  });
+});
+
+it.each(["allocate", "enter", "lost reply", "malformed reply"] as const)(
+  "compares fence TTL after tmux %s rejection",
+  async (phase) => {
+    if (phase === "lost reply") vi.stubEnv("TMUX_FIXTURE_TIMEOUT", "allocate");
+    else if (phase === "malformed reply")
+      writeFileSync(join(cwd, "malformed-allocate"), "");
+    else vi.stubEnv("TMUX_FIXTURE_FAIL", phase);
+    const { launch } = startLaunch();
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: {
+        status: "error",
+        error: expect.stringContaining(
+          phase.endsWith("reply") ? "may have allocated a pane" : "failed",
+        ),
+      },
+    });
+    expect(allocationCommands()).toEqual(["new-session"]);
+    expect(existsSync(join(cwd, "server"))).toBe(phase !== "enter");
+    const [artifact] = findFencedFixtures();
+    expect(artifact).toBeDefined();
+    const retained = phase !== "enter";
+    expect(await expireFencedFixture(artifact!)).toEqual({
+      payload: retained,
+      prompt: retained,
+    });
+  },
+  20_000,
+);
 
 it.each(["clean detached auto", "polluted attached explicit"] as const)(
   "runs the parent heartbeat during tmux launch I/O (%s)",

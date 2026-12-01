@@ -85,6 +85,14 @@ type PaneLocation = { session: string; window: string; pane: string };
 type CreatePaneOptions = Parameters<Multiplexer["createPane"]>[0];
 type AttachOptions = Parameters<Multiplexer["buildAttachCommands"]>[0];
 
+function failTmuxLaunchPreflight(
+  opts: CreatePaneOptions,
+  error: unknown,
+): never {
+  opts.allocationNotDispatched?.(error);
+  throw error;
+}
+
 function locationArgs(paneId: string): string[] {
   return [
     "display-message",
@@ -322,12 +330,19 @@ export class TmuxMultiplexer implements Multiplexer {
   ): Promise<PaneRef> {
     const context = this.launchContext;
     if (context?.mux !== "tmux" || !this.launchEnv || opts.context !== context)
-      throw new Error("Interactive tmux launch requires a resolved context");
-    if (!(await commandExistsAsync("tmux", this.launchEnv)))
-      throw new Error(
-        "tmux is not available. Install tmux or set PATH to include it.",
+      return failTmuxLaunchPreflight(
+        opts,
+        new Error("Interactive tmux launch requires a resolved context"),
       );
-    await assertCurrent();
+    try {
+      if (!(await commandExistsAsync("tmux", this.launchEnv)))
+        throw new Error(
+          "tmux is not available. Install tmux or set PATH to include it.",
+        );
+      await assertCurrent();
+    } catch (error) {
+      return failTmuxLaunchPreflight(opts, error);
+    }
     const created =
       context.kind === "detached"
         ? await this.createDetachedLaunchPane(opts, assertCurrent, signal)
@@ -361,8 +376,12 @@ export class TmuxMultiplexer implements Multiplexer {
         this.detachedAllocations.delete(key);
     });
     try {
-      await abortableWait(previous, signal);
-      await assertCurrent();
+      try {
+        await abortableWait(previous, signal);
+        await assertCurrent();
+      } catch (error) {
+        return failTmuxLaunchPreflight(opts, error);
+      }
       const windowName = opts.windowName ?? safeSegment(opts.name);
       const freshSession = `pi-subagent-${opts.id ?? safeSegment(opts.name)}`;
       const formatArgs = [
@@ -422,24 +441,28 @@ export class TmuxMultiplexer implements Multiplexer {
   ): Promise<TmuxLaunchPane> {
     let windowName: string | undefined;
     let args: string[];
-    if (opts.background) {
-      windowName = opts.windowName ?? safeSegment(opts.name);
-      const parent = await this.getLaunchPaneLocation(
-        context.paneId,
-        context.server,
-      );
-      args = [
-        "new-window",
-        "-d",
-        "-t",
-        `=${parent.session}:`,
-        "-n",
-        windowName,
-      ];
-    } else {
-      args = ["split-window", "-d", "-h", "-t", context.paneId];
+    try {
+      if (opts.background) {
+        windowName = opts.windowName ?? safeSegment(opts.name);
+        const parent = await this.getLaunchPaneLocation(
+          context.paneId,
+          context.server,
+        );
+        args = [
+          "new-window",
+          "-d",
+          "-t",
+          `=${parent.session}:`,
+          "-n",
+          windowName,
+        ];
+      } else {
+        args = ["split-window", "-d", "-h", "-t", context.paneId];
+      }
+      await assertCurrent();
+    } catch (error) {
+      return failTmuxLaunchPreflight(opts, error);
     }
-    await assertCurrent();
     const created = await this.allocateLaunchPane(
       [...args, "-c", opts.cwd, "-P", "-F", LAUNCH_PANE_FORMAT],
       windowName,
