@@ -1136,6 +1136,7 @@ export async function launchInteractiveSubagent(params: {
   let muxSession: string | undefined;
   let muxServer: string | undefined;
   let waitedForAllocation = false;
+  let notDispatched: Error | undefined;
   try {
     const allocation = mux.createPane({
       name: params.name,
@@ -1144,6 +1145,12 @@ export async function launchInteractiveSubagent(params: {
       context: muxContext,
       signal: params.signal,
       assertCurrent: () => assertLaunchCurrent(mux.name),
+      allocationNotDispatched: (reason) => {
+        notDispatched = new Error("Pane allocation was not dispatched", {
+          cause: reason,
+        });
+        throw notDispatched;
+      },
       windowName: safeSegment(params.name),
       id,
     });
@@ -1156,6 +1163,11 @@ export async function launchInteractiveSubagent(params: {
     muxServer = created.server;
   } catch (error) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
+    if (notDispatched && error === notDispatched) {
+      const reason = notDispatched.cause;
+      await retireFence();
+      throw reason;
+    }
     throw error;
   }
   if (typeof paneId !== "string" || paneId.length === 0) {
