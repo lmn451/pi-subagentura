@@ -82,7 +82,7 @@ interface SessionScopeGlobalState {
   __piSubagenturaSessionScopeIdCounter?: number;
   __piSubagenturaPendingInteractiveLaunches?: Map<
     string,
-    { cancelled: boolean }
+    (state: InteractiveSubagentState) => Promise<InteractiveSubagentState>
   >;
 }
 
@@ -96,23 +96,26 @@ function getSessionScopeRegistry(): Map<number, SessionScope> {
 }
 
 /** A persisted pane still belongs to its launcher until submission settles. */
-export function trackPendingInteractiveLaunch(id: string) {
+export function trackPendingInteractiveLaunch(
+  id: string,
+  cancel: (
+    state: InteractiveSubagentState,
+  ) => Promise<InteractiveSubagentState>,
+): () => void {
   const pending =
     (getGlobalState().__piSubagenturaPendingInteractiveLaunches ??= new Map());
-  const launch = { cancelled: false };
-  pending.set(id, launch);
-  return {
-    isCancelled: () => launch.cancelled,
-    release: () => {
-      pending.delete(id);
-    },
+  pending.set(id, cancel);
+  return () => {
+    if (pending.get(id) === cancel) pending.delete(id);
   };
 }
 
-export function markPendingInteractiveLaunchCancelled(id: string): void {
-  const launch =
-    getGlobalState().__piSubagenturaPendingInteractiveLaunches?.get(id);
-  if (launch) launch.cancelled = true;
+export function cancelPendingInteractiveLaunch(
+  state: InteractiveSubagentState,
+) {
+  return getGlobalState().__piSubagenturaPendingInteractiveLaunches?.get(
+    state.id,
+  )?.(state);
 }
 
 export function isPendingInteractiveLaunch(id: string): boolean {

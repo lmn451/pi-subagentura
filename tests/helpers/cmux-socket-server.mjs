@@ -5,6 +5,7 @@ import {
   existsSync,
   openSync,
   readFileSync,
+  writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
@@ -229,6 +230,13 @@ async function handle({ method, params }) {
     case "surface.focus":
       return {};
     case "surface.close": {
+      const pendingAck = fixture.failPendingReplyOnClose;
+      if (
+        typeof pendingAck === "string" &&
+        !existsSync(join(root, `release-${pendingAck}`))
+      ) {
+        writeFileSync(join(root, `fail-${pendingAck}`), "");
+      }
       if (!params.force || fixture.rejectClose)
         throw new Error("terminal close rejected");
       const id = params.surface_id;
@@ -247,13 +255,24 @@ async function waitForReplyGate(method) {
   const count = (requestCounts.get(method) ?? 0) + 1;
   requestCounts.set(method, count);
   const gate = `${method}:${count}`;
-  if (!fixture.replyGates?.includes(gate)) return;
+  if (!fixture.replyGates?.includes(gate)) return undefined;
   const deadline = performance.now() + 1_000;
-  while (!existsSync(join(root, `release-${gate}`))) {
+  const released = join(root, `release-${gate}`);
+  const failed = join(root, `fail-${gate}`);
+  while (!existsSync(released) && !existsSync(failed)) {
     if (performance.now() >= deadline)
       throw new Error(`Parent timer did not release ${gate}`);
     await delay(5);
   }
+  if (existsSync(failed) || fixture.failReplies?.includes(gate)) {
+    const error = new Error(
+      fixture.pendingAckCloseError ??
+        "cmux surface closed before acknowledgement",
+    );
+    error.replyGate = gate;
+    throw error;
+  }
+  return gate;
 }
 
 const server = createServer((socket) => {
@@ -266,20 +285,31 @@ const server = createServer((socket) => {
     socket.off("data", onData);
     const request = JSON.parse(buffered.slice(0, newline));
     appendFileSync(logPath, `${JSON.stringify(request)}\n`);
+    if (fixture.dropBeforeHandle?.includes(request.method)) {
+      socket.end();
+      return;
+    }
     try {
       const result = await handle(request);
       if (fixture.dropReplies?.includes(request.method)) {
         socket.end();
         return;
       }
-      await waitForReplyGate(request.method);
+      const gate = await waitForReplyGate(request.method);
       socket.end(`${JSON.stringify({ id: request.id, ok: true, result })}\n`);
+      if (gate) writeFileSync(join(root, `replied-${gate}`), "");
     } catch (error) {
       socket.end(
         `${JSON.stringify({ id: request.id, ok: false, error: { message: error.message } })}\n`,
       );
+      if (typeof error.replyGate === "string")
+        writeFileSync(join(root, `replied-error-${error.replyGate}`), "");
     }
   };
+  socket.on("error", (error) => {
+    if (error.code === "EPIPE" || error.code === "ECONNRESET") return;
+    throw error;
+  });
   socket.on("data", onData);
 });
 

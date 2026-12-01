@@ -817,6 +817,25 @@ describe("artifact", () => {
       expect(result.errors[0]).toMatch(/filesystem root/);
     });
 
+    it("retains expired fenced artifacts even without a live registry entry", () => {
+      const pending = makeArtifact("pending", 200_000);
+      writeFileSync(join(pending, ".pending-launch"), "");
+      setDirMtime(pending, 200_000);
+      const old = makeArtifact("old", 200_000);
+      setDirMtime(old, 200_000);
+
+      const result = cleanupOldArtifacts(root, 60_000);
+
+      expect(result).toEqual({
+        removed: 1,
+        skipped: 1,
+        errors: [],
+        dryRun: false,
+      });
+      expect(existsSync(join(pending, ".pending-launch"))).toBe(true);
+      expect(existsSync(old)).toBe(false);
+    });
+
     it("deletes old artifact dirs past TTL", () => {
       const old1dir = makeArtifact("old1", 200_000);
       const old2dir = makeArtifact("old2", 200_000);

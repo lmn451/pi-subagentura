@@ -453,19 +453,16 @@ it.each(["abort", "generation"] as const)(
     if (change === "abort") controller.abort();
     else scope.generation++;
     create.reply(null, JSON.stringify({ address: child }), "");
+    const close = await takeCommand("hc", "kill");
+    expect(close.args).toEqual(["kill", "--json", child]);
+    close.reply(null, "", "");
     await expect(launch).resolves.toMatchObject({
       isError: true,
       details: {
         error: expect.stringContaining("Interactive launch cancelled"),
       },
     });
-    expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
-      "hc",
-      ["kill", "--json", child],
-      expect.objectContaining({
-        env: expect.objectContaining({ HC_SOCKET: socket }),
-      }),
-    );
+    expect(execFileSync).not.toHaveBeenCalled();
     expect(scope.interactiveStates.size).toBe(0);
     expect(existsSync(join(cwd, ".pi/subagentura-state.json"))).toBe(false);
   },
@@ -490,21 +487,16 @@ it("keeps the Core allocation error diagnostics without spawning or killing a pa
   expect(scope.interactiveStates.size).toBe(0);
 });
 
-function verifyFailedSendCleanup(artifactDir: string) {
+function verifyFailedSendCleanup(artifactDir: string, closeCount: number) {
   expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
   expect(readdirSync(artifactDir)).not.toContainEqual(
     expect.stringMatching(/^\.child-artifact-bootstrap-/),
   );
-  expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
-    "hc",
-    ["kill", "--json", child],
-    expect.objectContaining({
-      env: expect.objectContaining({ HC_SOCKET: socket }),
-    }),
-  );
+  expect(execFileSync).not.toHaveBeenCalled();
   expect(vi.mocked(execFile).mock.calls.map(([, args]) => args?.[0])).toEqual([
     "run",
     "send",
+    ...Array.from({ length: closeCount }, () => "kill"),
   ]);
   expect(pending).toEqual([]);
 }
@@ -545,10 +537,7 @@ it.each([
     }
     if (change === "supervisor cancel without marker") {
       vi.stubEnv("SUBAGENT_CANCEL_SNAPSHOT", undefined);
-      vi.mocked(execFileSync).mockReturnValueOnce(
-        JSON.stringify({ address: child, state: "finished" }),
-      );
-      cancelInteractiveDescendantByState({
+      const cancel = cancelInteractiveDescendantByState({
         ...record!,
         name: "Pending launch",
         task: "Check launch cancellation",
@@ -559,8 +548,9 @@ it.each([
         selectPaneCommand: "",
         launchScriptFile: "",
       });
-      expect(execFileSync).toHaveBeenCalledTimes(1);
-      vi.mocked(execFileSync).mockClear();
+      const close = await takeCommand("hc", "kill");
+      close.reply(null, "", "");
+      await cancel;
       rmSync(join(record!.artifactDir, ".cancelled"));
     }
     await heartbeat(launch);
@@ -587,12 +577,26 @@ it.each([
     } else {
       send.reply(null, "", "");
     }
+    if (
+      change !== "supervisor cancel" &&
+      change !== "supervisor cancel without marker"
+    ) {
+      const close = await takeCommand("hc", "kill");
+      close.reply(null, "", "");
+    }
     await expect(launch).resolves.toMatchObject({
       isError: true,
       details: { error: expect.stringContaining(failure) },
     });
     expect(scope.interactiveStates.size).toBe(0);
-    verifyFailedSendCleanup(record!.artifactDir);
+    if (change === "supervisor cancel") {
+      expect(loadInteractiveStates(cwd)?.states[record!.id]).toBeDefined();
+      expect(
+        vi.mocked(execFile).mock.calls.map(([, args]) => args?.[0]),
+      ).toEqual(["run", "send"]);
+    } else {
+      verifyFailedSendCleanup(record!.artifactDir, 1);
+    }
   },
 );
 
@@ -603,10 +607,14 @@ it("fails closed with the existing diagnostic if the Core socket disappears befo
   create.reply(null, JSON.stringify({ address: child }), "");
   await expect(launch).resolves.toMatchObject({
     isError: true,
-    details: { error: "Herdr Core terminal socket is unavailable" },
+    details: {
+      error: expect.stringContaining("pane close could not be confirmed"),
+    },
   });
   expect(scope.interactiveStates.size).toBe(0);
-  expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
+  expect(Object.values(loadInteractiveStates(cwd)?.states ?? {})).toHaveLength(
+    1,
+  );
   expect(execFile).toHaveBeenCalledTimes(1);
   expect(execFileSync).not.toHaveBeenCalled();
   expect(pending).toEqual([]);

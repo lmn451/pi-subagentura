@@ -11,6 +11,7 @@ import {
   MUX_CAPABILITIES,
   shellEscape,
   UnconfirmedPaneAllocationError,
+  UnconfirmedPaneStopError,
   validateMuxLaunchContext,
   type CapturePaneOptions,
   type CapturePaneResult,
@@ -21,6 +22,7 @@ import {
   type PaneLiveness,
   type PaneRef,
 } from "./multiplexer-contracts";
+import { abortableWait } from "./abortable-wait";
 import { parseJsonRecord } from "./json-input";
 import { execMuxProbeAsync } from "./multiplexer-probe-io";
 
@@ -75,14 +77,41 @@ function cmuxSocketPath(path: unknown): string {
   return path;
 }
 
-async function cmuxSocketPathAsync(path: unknown): Promise<string> {
-  if (
-    !isMuxSocketPath(path) ||
-    !(await stat(path).catch(() => undefined))?.isSocket()
-  ) {
+async function cmuxSocketPathAsync(
+  path: unknown,
+  timeout = SOCKET_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  if (!isMuxSocketPath(path))
     throw new Error("cmux local socket is unavailable");
-  }
+  const deadline = AbortSignal.timeout(timeout);
+  const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  // Node cannot cancel stat once issued. Drop its late result before any RPC.
+  const result = await abortableWait(
+    stat(path).catch(() => undefined),
+    stop,
+  );
+  signal?.throwIfAborted();
+  if (result.aborted || deadline.aborted)
+    throw new Error("cmux socket check timed out");
+  if (!result.value?.isSocket())
+    throw new Error("cmux local socket is unavailable");
   return path;
+}
+
+async function launchRead<T>(
+  read: () => Promise<T>,
+  assertCurrent?: () => void,
+): Promise<T> {
+  assertCurrent?.();
+  try {
+    return await read();
+  } catch (error) {
+    // Prefer the launch cancellation diagnostic over the interrupted read.
+    assertCurrent?.();
+    throw error;
+  }
 }
 
 /** One request per local Unix-socket connection; no cmux CLI fallback. */
@@ -118,7 +147,10 @@ async function cmuxRequestAsync(
   const output = await new Promise<string>((resolve, reject) => {
     const socket = createConnection({ path });
     const subscription = signal
-      ? addAbortListener(signal, () => socket.destroy())
+      ? addAbortListener(signal, () => {
+          socket.destroy();
+          reject(signal.reason);
+        })
       : undefined;
     const deadline = setTimeout(
       () => socket.destroy(new Error("cmux socket request timed out")),
@@ -128,6 +160,7 @@ async function cmuxRequestAsync(
     let size = 0;
     socket.once("connect", () => {
       try {
+        signal?.throwIfAborted();
         beforeWrite?.();
         socket.write(input);
       } catch (error) {
@@ -157,8 +190,11 @@ async function cmuxRequestAsync(
       }
     });
   });
+  signal?.throwIfAborted();
   return parseResponse(output, id, method);
 }
+
+class CmuxCloseRejectedError extends Error {}
 
 function parseResponse(
   output: string,
@@ -167,11 +203,20 @@ function parseResponse(
 ): Record<string, unknown> {
   const response = parseJsonRecord(output);
   if (response?.id !== id || response.ok !== true || !record(response.result)) {
-    const message =
+    const detail =
       record(response?.error) && typeof response.error.message === "string"
         ? response.error.message
-        : "malformed response";
-    throw new Error(`cmux ${method} failed: ${message}`);
+        : undefined;
+    const message = `cmux ${method} failed: ${detail ?? "malformed response"}`;
+    if (
+      method === "surface.close" &&
+      response?.id === id &&
+      response.ok === false &&
+      detail !== undefined
+    ) {
+      throw new CmuxCloseRejectedError(message);
+    }
+    throw new Error(message);
   }
   return response.result;
 }
@@ -285,7 +330,7 @@ export async function verifyCmuxTargetAsync(
   timeout = CMUX_DISCOVERY_TIMEOUT_MS,
 ): Promise<void> {
   const params = identifyParams(tty);
-  const server = await cmuxSocketPathAsync(target.server);
+  const server = await cmuxSocketPathAsync(target.server, timeout, signal);
   requireCapabilities(
     await cmuxRequestAsync(server, "system.capabilities", {}, timeout, signal),
   );
@@ -350,9 +395,19 @@ function listSurfaces(path: string, workspaceId: string) {
   );
 }
 
-async function listSurfacesAsync(path: string, workspaceId: string) {
+async function listSurfacesAsync(
+  path: string,
+  workspaceId: string,
+  signal?: AbortSignal,
+) {
   return listedSurfaces(
-    await cmuxRequestAsync(path, "surface.list", { workspace_id: workspaceId }),
+    await cmuxRequestAsync(
+      path,
+      "surface.list",
+      { workspace_id: workspaceId },
+      SOCKET_TIMEOUT_MS,
+      signal,
+    ),
     workspaceId,
   );
 }
@@ -414,6 +469,16 @@ function requireClosedSurface(
   }
 }
 
+function resolveCloseFailure(error: unknown, liveness: PaneLiveness): void {
+  if (liveness === "dead") return;
+  if (liveness === "alive" && error instanceof CmuxCloseRejectedError)
+    throw error;
+  throw new UnconfirmedPaneStopError(
+    "cmux did not confirm that the child surface closed",
+    { cause: error },
+  );
+}
+
 export class CmuxMultiplexer implements Multiplexer {
   readonly name = "cmux" as const;
   readonly capabilities = MUX_CAPABILITIES[this.name];
@@ -428,9 +493,9 @@ export class CmuxMultiplexer implements Multiplexer {
   }
 
   async createPane(
-    opts: Parameters<Multiplexer["createPane"]>[0],
+    opts: Parameters<Multiplexer["createPane"]>[0] & { signal?: AbortSignal },
   ): Promise<PaneRef> {
-    const { context, cwd, background, assertCurrent } = opts;
+    const { context, cwd, background, assertCurrent, signal } = opts;
     validateMuxLaunchContext(this.name, context);
     if (context?.kind !== "attached" || context.mux !== this.name) {
       throw new Error(
@@ -438,14 +503,16 @@ export class CmuxMultiplexer implements Multiplexer {
       );
     }
     const { server } = context;
-    await verifyCmuxTargetAsync(
-      context,
-      await controllingTTYAsync(),
-      undefined,
-      SOCKET_TIMEOUT_MS,
-    );
-    assertCurrent?.();
-    const existing = await listSurfacesAsync(server, context.session);
+    const existing = await launchRead(async () => {
+      await verifyCmuxTargetAsync(
+        context,
+        await controllingTTYAsync(signal),
+        signal,
+        SOCKET_TIMEOUT_MS,
+      );
+      assertCurrent?.();
+      return listSurfacesAsync(server, context.session, signal);
+    }, assertCurrent);
     const parent = terminalSurface(existing, context.paneId);
     if (!parent || !isCmuxId(parent.pane_id)) {
       throw new Error("cmux did not confirm the caller surface's pane");
@@ -566,10 +633,21 @@ export class CmuxMultiplexer implements Multiplexer {
     server: string | undefined,
     assertCurrent: () => void,
     session?: string,
+    options?: { readonly pane: PaneRef; readonly signal?: AbortSignal },
   ): Promise<void> {
-    const path = await cmuxSocketPathAsync(server);
+    const signal = options?.signal;
+    const path = await launchRead(
+      () => cmuxSocketPathAsync(server, SOCKET_TIMEOUT_MS, signal),
+      assertCurrent,
+    );
     const params = { workspace_id: session, surface_id: paneId };
-    await this.requireLaunchSurface(path, session, paneId, assertCurrent);
+    await this.requireLaunchSurface(
+      path,
+      session,
+      paneId,
+      assertCurrent,
+      signal,
+    );
     await cmuxRequestAsync(
       path,
       "terminal.paste",
@@ -578,7 +656,13 @@ export class CmuxMultiplexer implements Multiplexer {
       undefined,
       assertCurrent,
     );
-    await this.requireLaunchSurface(path, session, paneId, assertCurrent);
+    await this.requireLaunchSurface(
+      path,
+      session,
+      paneId,
+      assertCurrent,
+      signal,
+    );
     await cmuxRequestAsync(
       path,
       "surface.send_key",
@@ -604,9 +688,10 @@ export class CmuxMultiplexer implements Multiplexer {
       });
       requireClosedSurface(result, paneId, session);
     } catch (error) {
-      // A race is benign only if the exact terminal is already gone.
-      if ((await this.getPaneLivenessAsync(paneId, session, path)) !== "dead")
-        throw error;
+      resolveCloseFailure(
+        error,
+        await this.getPaneLivenessAsync(paneId, session, path),
+      );
     }
   }
 
@@ -624,9 +709,7 @@ export class CmuxMultiplexer implements Multiplexer {
       });
       requireClosedSurface(result, paneId, session);
     } catch (error) {
-      // Tolerate races with an independently closed surface, not a close
-      // rejection that leaves the target live (or its status unproven).
-      if (this.getPaneLiveness(paneId, session, server) !== "dead") throw error;
+      resolveCloseFailure(error, this.getPaneLiveness(paneId, session, server));
     }
   }
 
@@ -672,12 +755,18 @@ export class CmuxMultiplexer implements Multiplexer {
     session: string | undefined,
     paneId: string,
     assertCurrent: () => void,
+    signal?: AbortSignal,
   ): Promise<void> {
-    assertCurrent();
     if (
       !isCmuxId(paneId) ||
       !isCmuxId(session) ||
-      !terminalSurface(await listSurfacesAsync(path, session), paneId)
+      !terminalSurface(
+        await launchRead(
+          () => listSurfacesAsync(path, session, signal),
+          assertCurrent,
+        ),
+        paneId,
+      )
     ) {
       throw new Error(
         "cmux child surface is unavailable or could not be verified",

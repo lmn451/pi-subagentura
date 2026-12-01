@@ -6,7 +6,10 @@ import {
   readFileSync,
   rmSync,
   writeFileSync,
+  statSync,
+  type Stats,
 } from "node:fs";
+import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -93,6 +96,11 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, stat: vi.fn(actual.stat) };
+});
+
 const SOCKET_METHODS = [
   "system.capabilities",
   "system.identify",
@@ -156,7 +164,8 @@ async function startSocketServer(
   methods = SOCKET_METHODS,
   options: {
     replyGates?: string[];
-    dropReplies?: string[];
+    dropReplies?: readonly string[];
+    dropBeforeHandle?: readonly string[];
     rejectClose?: boolean;
     surfaceListDelayMs?: number;
     hideChildForLists?: number;
@@ -587,9 +596,12 @@ describe("cmux local-socket backend", () => {
     ["explicit cmux", "system.capabilities:1", "cmux"],
     ["parent re-verification", "system.identify:2"],
     ["parent listing", "surface.list:1"],
+    ["parent capabilities re-verification", "system.capabilities:2"],
     ["create", "surface.create:1"],
     ["child verification", "surface.list:2"],
+    ["pre-paste listing", "surface.list:3"],
     ["paste", "terminal.paste:1"],
+    ["pre-Enter listing", "surface.list:4"],
     ["Enter acknowledgement", "surface.send_key:1"],
   ] as const)(
     "lets a parent timer run during %s",
@@ -680,6 +692,108 @@ describe("cmux local-socket backend", () => {
     expect(scope.interactiveStates.size).toBe(0);
   });
 
+  it.each(["deadline", "abort", "normal reply"] as const)(
+    "bounds a pending socket stat: %s",
+    async (outcome) => {
+      await startSocketServer();
+      const hold = Promise.withResolvers<Stats>();
+      vi.mocked(stat).mockImplementationOnce(() => hold.promise);
+      const controller = new AbortController();
+      const verify = cmuxModule
+        .verifyCmuxTargetAsync(
+          {
+            mux: "cmux",
+            server: socketPath,
+            session: WORKSPACE_ID,
+            paneId: PARENT_SURFACE_ID,
+          },
+          controllingTTY.value,
+          controller.signal,
+          outcome === "deadline" ? 25 : 1_500,
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      if (outcome === "abort")
+        controller.abort(new Error("socket stat aborted"));
+      if (outcome === "normal reply") {
+        expect(requests()).toEqual([]);
+        hold.resolve(statSync(socketPath));
+        await expect(verify).resolves.toBeUndefined();
+        expect(requests().map(({ method }) => method)).toEqual([
+          "system.capabilities",
+          "system.identify",
+        ]);
+        return;
+      }
+      let beforeRelease: unknown;
+      try {
+        beforeRelease = await Promise.race([
+          verify,
+          delay(175, "still pending"),
+        ]);
+      } finally {
+        hold.resolve(statSync(socketPath));
+        await verify;
+      }
+      expect(beforeRelease).toBeInstanceOf(Error);
+      expect(String(beforeRelease)).toMatch(
+        outcome === "abort" ? /socket stat aborted/ : /cmux.*timed out/,
+      );
+      await delay(25);
+      expect(requests()).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["system.capabilities:2", []],
+    ["system.identify:2", []],
+    ["surface.list:1", []],
+    ["surface.list:3", ["surface.create", "surface.close"]],
+    ["surface.list:4", ["surface.create", "terminal.paste", "surface.close"]],
+  ] as const)(
+    "aborts the pending read %s before the backend replies",
+    async (gate, expected) => {
+      await startSocketServer(SOCKET_METHODS, { replyGates: [gate] });
+      const { launch, scope, controller } = launchRegisteredTool();
+      await awaitGate(gate);
+      let beforeRelease: unknown;
+      try {
+        controller.abort();
+        beforeRelease = await Promise.race([
+          launch,
+          delay(250, "still pending"),
+        ]);
+      } finally {
+        await releaseGate(gate);
+        await launch;
+      }
+      expect(beforeRelease).toMatchObject({ isError: true });
+      await vi.waitFor(
+        () => expect(existsSync(join(rootDir, `replied-${gate}`))).toBe(true),
+        { interval: 5, timeout: 2_000 },
+      );
+      const methods = requests().map(({ method }) => method);
+      expect(
+        methods.filter((method) =>
+          [
+            "surface.create",
+            "terminal.paste",
+            "surface.send_key",
+            "surface.close",
+          ].includes(String(method)),
+        ),
+      ).toEqual(expected);
+      if (gate === "system.capabilities:2") {
+        expect(
+          methods.filter((method) => method === "system.identify"),
+        ).toHaveLength(1);
+      }
+      expect(scope.interactiveStates.size).toBe(0);
+    },
+  );
+
   it.each([
     ["abort before create", "surface.list:1", []],
     [
@@ -707,10 +821,25 @@ describe("cmux local-socket backend", () => {
     await startSocketServer(SOCKET_METHODS, { replyGates: [gate, close] });
     const { launch, scope, controller } = launchRegisteredTool();
     await awaitGate(gate);
-    await releaseGate(gate, () => {
+    const awaitingMutation = !gate.startsWith("surface.list");
+    let beforeRelease: unknown;
+    try {
       if (gate === "surface.send_key:1") scope.generation++;
       else controller.abort();
-    });
+      if (awaitingMutation) {
+        beforeRelease = await Promise.race([
+          launch,
+          delay(100, "awaiting acknowledgement"),
+        ]);
+        expect(
+          requests().some(({ method }) => method === "surface.close"),
+        ).toBe(false);
+      }
+    } finally {
+      await releaseGate(gate);
+    }
+    if (awaitingMutation)
+      expect(beforeRelease).toBe("awaiting acknowledgement");
     if (expected.length > 0) {
       await awaitGate(close);
       await releaseGate(close);
@@ -872,6 +1001,66 @@ describe("cmux local-socket backend", () => {
     expect(
       mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
     ).toBe("alive");
+  });
+
+  describe.each(["sync", "async"] as const)("%s launch close", (mode) => {
+    it.each([
+      ["explicit rejection", { rejectClose: true }, "alive"],
+      [
+        "ambiguous with live child",
+        { dropBeforeHandle: ["surface.close"] },
+        "alive",
+      ],
+      [
+        "lost reply with proven absence",
+        { dropReplies: ["surface.close"] },
+        "dead",
+      ],
+    ] as const)("distinguishes %s", async (outcome, options, liveness) => {
+      await startSocketServer(SOCKET_METHODS, { ...options });
+      const mux = new CmuxMultiplexer();
+      const ref = await mux.createPane({
+        context: cmuxLaunchContext(),
+        name: "child",
+        cwd: rootDir,
+        background: true,
+      });
+      const closed = Promise.resolve().then(() =>
+        mode === "async"
+          ? mux.closeLaunchPane(ref)
+          : mux.killPane(ref.paneId, ref.session, ref.server),
+      );
+      if (outcome === "explicit rejection") {
+        const rejection = await closed.catch((error: unknown) => error);
+        expect(rejection).toBeInstanceOf(Error);
+        expect(rejection?.constructor.name).not.toBe(
+          "UnconfirmedPaneStopError",
+        );
+        expect(String(rejection)).toMatch(
+          /surface.close failed: terminal close rejected/,
+        );
+      } else if (outcome === "ambiguous with live child") {
+        const rejection = await closed.catch((error: unknown) => error);
+        expect(rejection).toBeInstanceOf(Error);
+        expect(rejection?.constructor.name).toBe("UnconfirmedPaneStopError");
+      } else {
+        await expect(closed).resolves.toBeUndefined();
+      }
+      await expect(
+        mux.getPaneLivenessAsync(ref.paneId, ref.session, ref.server),
+      ).resolves.toBe(liveness);
+      expect(
+        requests().filter(({ method }) => method === "surface.close"),
+      ).toEqual([
+        expect.objectContaining({
+          params: {
+            workspace_id: WORKSPACE_ID,
+            surface_id: CHILD_SURFACE_ID,
+            force: true,
+          },
+        }),
+      ]);
+    });
   });
 
   it.each(["direct", "descendant"])(
