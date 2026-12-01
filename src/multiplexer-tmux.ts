@@ -50,6 +50,7 @@ import {
   shellEscape,
   spawnNativeViewer,
   UnconfirmedPaneAllocationError,
+  UnconfirmedPaneStopError,
 } from "./multiplexer-contracts";
 
 /**
@@ -136,16 +137,75 @@ function launchErrorCode(error: unknown): unknown {
     : undefined;
 }
 
+function launchAcknowledgementLost(error: unknown): boolean {
+  const code = launchErrorCode(error);
+  return (
+    (typeof code !== "number" && code !== "ENOENT" && code !== "EACCES") ||
+    (error instanceof Error &&
+      error.message.includes("stderr: server exited unexpectedly"))
+  );
+}
+
+type TmuxLaunchPane = PaneRef & {
+  readonly server: string;
+  readonly session: string;
+  readonly sessionId: string;
+  readonly serverPid: string;
+  readonly serverStart: string;
+};
+
+const LAUNCH_PANE_FORMAT =
+  "#{pane_id}\t#{pid}\t#{start_time}\t#{session_id}\t#{socket_path}\t#{session_name}";
+const LAUNCH_TARGET_CHANGED = "pi-subagentura launch target changed";
+
+function tmuxCommand(args: readonly string[]): string {
+  // if-shell parses its command argument as tmux syntax, not as shell argv.
+  return args.map((value) => `'${value.replace(/'/g, `'\\''`)}'`).join(" ");
+}
+
+function launchServerMatches(pane: TmuxLaunchPane): string {
+  return `#{&&:#{==:#{pid},${pane.serverPid}},#{==:#{start_time},${pane.serverStart}}}`;
+}
+
+function parseLaunchPane(output: string, windowName?: string): TmuxLaunchPane {
+  const [paneId, serverPid, serverStart, sessionId, server, session, extra] =
+    output.replace(/\r?\n$/, "").split("\t");
+  if (
+    !/^%\d+$/.test(paneId ?? "") ||
+    !/^[1-9]\d*$/.test(serverPid ?? "") ||
+    !/^[1-9]\d*$/.test(serverStart ?? "") ||
+    !/^\$\d+$/.test(sessionId ?? "") ||
+    !isMuxSocketPath(server) ||
+    !session ||
+    /[\r\n]/.test(session) ||
+    extra !== undefined
+  )
+    throw new UnconfirmedPaneAllocationError(
+      "Unexpected tmux pane allocation identity; tmux may have allocated a pane. Inspect the server before retrying.",
+    );
+  return {
+    paneId: paneId!,
+    serverPid: serverPid!,
+    serverStart: serverStart!,
+    sessionId: sessionId!,
+    server,
+    session,
+    windowName,
+  };
+}
+
 export class TmuxMultiplexer implements Multiplexer {
   readonly name = "tmux" as const;
   readonly capabilities = MUX_CAPABILITIES.tmux;
 
   private readonly launchEnv?: NodeJS.ProcessEnv;
+  private readonly launchPanes = new WeakMap<PaneRef, TmuxLaunchPane>();
 
   constructor(
     private readonly launchContext?: MuxLaunchContext,
     private readonly detachedSessions = new Map<string, string>(),
     private readonly detachedAllocations = new Map<string, Promise<void>>(),
+    private readonly detachedLaunchPanes = new Map<string, TmuxLaunchPane>(),
   ) {
     validateMuxLaunchContext("tmux", launchContext);
     if (launchContext) {
@@ -162,6 +222,7 @@ export class TmuxMultiplexer implements Multiplexer {
       context,
       this.detachedSessions,
       this.detachedAllocations,
+      this.detachedLaunchPanes,
     );
   }
 
@@ -256,7 +317,7 @@ export class TmuxMultiplexer implements Multiplexer {
 
   async createLaunchPane(
     opts: CreatePaneOptions,
-    assertCurrent: () => void,
+    assertCurrent: () => void | Promise<void>,
     signal?: AbortSignal,
   ): Promise<PaneRef> {
     const context = this.launchContext;
@@ -266,11 +327,12 @@ export class TmuxMultiplexer implements Multiplexer {
       throw new Error(
         "tmux is not available. Install tmux or set PATH to include it.",
       );
-    assertCurrent();
+    await assertCurrent();
     const created =
       context.kind === "detached"
         ? await this.createDetachedLaunchPane(opts, assertCurrent, signal)
         : await this.createAttachedLaunchPane(context, opts, assertCurrent);
+    this.launchPanes.set(created, created);
     // Isolated integration servers may still be starting the pane's shell.
     if (context.socketName) await delay(500);
     return created;
@@ -278,11 +340,16 @@ export class TmuxMultiplexer implements Multiplexer {
 
   private async createDetachedLaunchPane(
     opts: CreatePaneOptions,
-    assertCurrent: () => void,
+    assertCurrent: () => void | Promise<void>,
     signal?: AbortSignal,
-  ): Promise<PaneRef> {
+  ): Promise<TmuxLaunchPane> {
     // Serialize session selection/allocation per socket, not child submission.
-    const key = this.detachedSessionKey();
+    const key = JSON.stringify([
+      this.launchEnv?.TMUX_TMPDIR || "/tmp",
+      this.launchContext?.kind === "detached"
+        ? (this.launchContext.socketName ?? "default")
+        : "default",
+    ]);
     const previous = this.detachedAllocations.get(key) ?? Promise.resolve();
     const completion = Promise.withResolvers<void>();
     const current = previous.then(() => completion.promise);
@@ -295,68 +362,64 @@ export class TmuxMultiplexer implements Multiplexer {
     });
     try {
       await abortableWait(previous, signal);
-      assertCurrent();
-      let session = this.detachedSessionName;
-      if (session !== undefined) {
-        try {
-          await this.runLaunchCommand("has-session", [
-            "has-session",
-            "-t",
-            `=${session}`,
-          ]);
-        } catch (error) {
-          // Exit 1 covers a missing session/server. Do not retry after a timeout.
-          if (launchErrorCode(error) !== 1) throw error;
-          session = undefined;
-        }
-      }
-      assertCurrent();
+      await assertCurrent();
       const windowName = opts.windowName ?? safeSegment(opts.name);
-      const newSession = session === undefined;
-      session ??= `pi-subagent-${opts.id ?? safeSegment(opts.name)}`;
-      const operation = newSession ? "new-session" : "new-window";
-      const target = newSession ? ["-s", session] : ["-t", `=${session}:`];
-      const paneId = await this.allocateLaunchPane([
-        operation,
-        "-d",
-        ...target,
+      const freshSession = `pi-subagent-${opts.id ?? safeSegment(opts.name)}`;
+      const formatArgs = [
         "-n",
         windowName,
         "-c",
         opts.cwd,
-      ]);
-      const server = await this.readLaunchServer(paneId);
-      this.detachedSessionName = session;
-      return { paneId, windowName, session, server };
+        "-P",
+        "-F",
+        LAUNCH_PANE_FORMAT,
+      ];
+      const fresh = ["new-session", "-d", "-s", freshSession, ...formatArgs];
+      const prior = this.detachedLaunchPanes.get(key);
+      const created = await this.allocateLaunchPane(
+        prior ? this.selectDetachedSession(prior, fresh, formatArgs) : fresh,
+        windowName,
+        prior?.server,
+      );
+      this.detachedLaunchPanes.set(key, created);
+      return created;
     } finally {
       completion.resolve();
     }
   }
 
-  private async readLaunchServer(paneId: string): Promise<string> {
-    try {
-      const output = await this.runLaunchCommand("read socket path", [
-        "display-message",
-        "-p",
-        "-t",
-        paneId,
-        "#{socket_path}",
-      ]);
-      const server = output.replace(/\r?\n$/, "");
-      if (!isMuxSocketPath(server))
-        throw new Error("Malformed tmux server socket path");
-      return server;
-    } catch (error) {
-      await this.killLaunchPane(paneId);
-      throw error;
-    }
+  private selectDetachedSession(
+    prior: TmuxLaunchPane,
+    fresh: string[],
+    formatArgs: string[],
+  ): string[] {
+    // Choose and allocate in a single server command queue. The last old
+    // pane may close immediately before this command, not between the
+    // choice and its new-window. No mutation is retried.
+    const available = `#{&&:${launchServerMatches(prior)},#{S:#{?#{==:#{session_id},${prior.sessionId}},1,}}}`;
+    const existing = [
+      "new-window",
+      "-d",
+      "-t",
+      `${prior.sessionId}:`,
+      ...formatArgs,
+    ];
+    return [
+      "start-server",
+      ";",
+      "if-shell",
+      "-F",
+      available,
+      tmuxCommand(existing),
+      tmuxCommand(fresh),
+    ];
   }
 
   private async createAttachedLaunchPane(
     context: Extract<MuxLaunchContext, { kind: "attached"; mux: "tmux" }>,
     opts: CreatePaneOptions,
-    assertCurrent: () => void,
-  ): Promise<PaneRef> {
+    assertCurrent: () => void | Promise<void>,
+  ): Promise<TmuxLaunchPane> {
     let windowName: string | undefined;
     let args: string[];
     if (opts.background) {
@@ -376,49 +439,40 @@ export class TmuxMultiplexer implements Multiplexer {
     } else {
       args = ["split-window", "-d", "-h", "-t", context.paneId];
     }
-    assertCurrent();
-    const paneId = await this.allocateLaunchPane([...args, "-c", opts.cwd]);
-    let session: string;
-    try {
-      assertCurrent();
-      session = (await this.getLaunchPaneLocation(paneId, context.server))
-        .session;
-      assertCurrent();
-      if (!opts.background) {
-        try {
-          await this.runLaunchCommand("select-pane", [
-            "select-pane",
-            "-t",
-            paneId,
-            "-T",
-            opts.name,
-          ]);
-        } catch {
-          // Pane title is cosmetic and can fail on older tmux versions.
-        }
+    await assertCurrent();
+    const created = await this.allocateLaunchPane(
+      [...args, "-c", opts.cwd, "-P", "-F", LAUNCH_PANE_FORMAT],
+      windowName,
+      context.server,
+    );
+    if (!opts.background) {
+      try {
+        await this.runForLaunchPane(created, "select-pane", [
+          "select-pane",
+          "-t",
+          created.paneId,
+          "-T",
+          opts.name,
+        ]);
+      } catch {
+        // The title is cosmetic; submission separately checks identity.
       }
-    } catch (error) {
-      await this.killLaunchPane(paneId, context.server);
-      throw error;
     }
-    return { paneId, windowName, session, server: context.server };
+    return created;
   }
 
-  private async allocateLaunchPane(args: string[]): Promise<string> {
-    let paneId: string;
+  private async allocateLaunchPane(
+    args: string[],
+    windowName?: string,
+    server?: string,
+  ): Promise<TmuxLaunchPane> {
+    const operation =
+      args[0] === "start-server" ? "allocate detached pane" : args[0]!;
+    let output: string;
     try {
-      paneId = (
-        await this.runLaunchCommand(
-          args[0]!,
-          [...args, "-P", "-F", "#{pane_id}"],
-          undefined,
-          10000,
-        )
-      ).trim();
+      output = await this.runLaunchCommand(operation, args, server, 10000);
     } catch (error) {
-      const code = launchErrorCode(error);
-      if (typeof code === "number" || code === "ENOENT" || code === "EACCES")
-        throw error;
+      if (!launchAcknowledgementLost(error)) throw error;
       // A timeout can lose the response even after the server allocated a
       // pane. Do not guess its identity or retry the mutating command.
       throw new UnconfirmedPaneAllocationError(
@@ -426,11 +480,7 @@ export class TmuxMultiplexer implements Multiplexer {
         { cause: error },
       );
     }
-    if (!/^%\d+$/.test(paneId))
-      throw new UnconfirmedPaneAllocationError(
-        `Unexpected tmux pane id: ${paneId || "(empty)"}; tmux may have allocated a pane. Inspect the server before retrying.`,
-      );
-    return paneId;
+    return parseLaunchPane(output, windowName);
   }
 
   private async getLaunchPaneLocation(
@@ -446,41 +496,124 @@ export class TmuxMultiplexer implements Multiplexer {
     );
   }
 
+  private launchPane(ref: PaneRef | undefined): TmuxLaunchPane {
+    const pane = ref && this.launchPanes.get(ref);
+    if (!pane) throw new Error("Missing exact tmux launch allocation identity");
+    return pane;
+  }
+
+  private async runForLaunchPane(
+    pane: TmuxLaunchPane,
+    operation: string,
+    args: string[],
+    closing = false,
+  ): Promise<string> {
+    const output = await this.runLaunchCommand(
+      operation,
+      [
+        "if-shell",
+        "-F",
+        launchServerMatches(pane),
+        tmuxCommand(args),
+        ...(closing
+          ? []
+          : [tmuxCommand(["display-message", "-p", LAUNCH_TARGET_CHANGED])]),
+      ],
+      pane.server,
+    );
+    if (!closing && output.trim() === LAUNCH_TARGET_CHANGED)
+      throw new Error(LAUNCH_TARGET_CHANGED);
+    return output;
+  }
+
   async sendLaunchCommand(
     paneId: string,
     text: string,
-    server: string | undefined,
+    _server: string | undefined,
     assertCurrent: () => void,
+    _session?: string,
+    options?: { readonly pane: PaneRef },
   ): Promise<void> {
     assertCurrent();
-    await this.runLaunchCommand(
+    const pane = this.launchPane(options?.pane);
+    if (paneId !== pane.paneId)
+      throw new Error("Tmux launch target does not match its allocation");
+    await this.runForLaunchPane(pane, "send-keys", [
       "send-keys",
-      ["send-keys", "-t", paneId, "-l", "--", text],
-      server,
-    );
+      "-t",
+      paneId,
+      "-l",
+      "--",
+      text,
+    ]);
     assertCurrent();
-    await this.runLaunchCommand(
-      "send-keys Enter",
-      ["send-keys", "-t", paneId, "Enter"],
-      server,
-    );
+    await this.runForLaunchPane(pane, "send-keys Enter", [
+      "send-keys",
+      "-t",
+      paneId,
+      "Enter",
+    ]);
   }
 
-  async killLaunchPane(paneId: string, server?: string): Promise<void> {
+  async closeLaunchPane(ref: PaneRef): Promise<void> {
+    const pane = this.launchPane(ref);
     try {
-      await this.runLaunchCommand(
+      await this.runForLaunchPane(
+        pane,
         "kill-pane",
-        ["kill-pane", "-t", paneId],
-        server,
+        ["kill-pane", "-t", pane.paneId],
+        true,
       );
-    } catch {
-      // Best effort. The pane or server may already be gone.
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      const absent =
+        launchErrorCode(error) === 1 &&
+        [
+          `can't find pane: ${pane.paneId}`,
+          `no server running on ${pane.server}`,
+          `error connecting to ${pane.server} (No such file or directory)`,
+        ].some(
+          (stderr) =>
+            message ===
+            `[tmux] kill-pane failed: exit code 1, stderr: ${stderr}`,
+        );
+      if (absent) return;
+      if (launchAcknowledgementLost(error))
+        throw new UnconfirmedPaneStopError(
+          "Tmux launch pane close was not acknowledged",
+          { cause: error },
+        );
+      throw error;
     }
   }
 
-  async buildLaunchAttachCommands(opts: AttachOptions) {
-    const location = await this.getLaunchPaneLocation(opts.paneId, opts.server);
+  async buildLaunchAttachCommands(opts: AttachOptions, ref: PaneRef) {
+    const pane = this.launchPane(ref);
+    const location = parsePaneLocation(
+      await this.runForLaunchPane(
+        pane,
+        "display-message",
+        locationArgs(pane.paneId),
+      ),
+    );
     return this.renderAttachCommands(opts, location);
+  }
+
+  async listPanesForLaunch(
+    server?: string,
+  ): Promise<ReadonlySet<string> | undefined> {
+    try {
+      return parsePaneListing(
+        await this.runLaunchCommand(
+          "list-panes",
+          ["list-panes", "-a", "-F", "#{pane_id}"],
+          server,
+        ),
+      );
+    } catch {
+      // A failed or malformed listing cannot confirm death for admission.
+      return undefined;
+    }
   }
 
   private paneListingInFlight?: Promise<ReadonlySet<string> | undefined>;

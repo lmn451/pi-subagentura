@@ -41,6 +41,10 @@ import { createTestSessionScope } from "./session-scope-fixture";
 import { clearSessionScopes, type SessionScope } from "../src/session-scope";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { registerInteractiveSubagentTools } from "../src/tools/interactive";
+import {
+  tmuxLaunchReply,
+  unwrapTmuxLaunchCommand,
+} from "./tmux-launch-command-fixture";
 
 type InteractiveToolsModule = {
   registerInteractiveSubagentTools: typeof registerInteractiveSubagentTools;
@@ -55,8 +59,12 @@ const inheritedLineageEnv = {
 };
 
 function installMockExec(scenario: (file: string, args: string[]) => string) {
-  const run = (_file: string, args: string[]) =>
-    scenario("tmux", args[0] === "-S" ? args.slice(2) : args);
+  const run = (_file: string, rawArgs: string[]) => {
+    const pinned = rawArgs[0] === "-S" || rawArgs[0] === "-L";
+    const args = unwrapTmuxLaunchCommand(pinned ? rawArgs.slice(2) : rawArgs);
+    const server = rawArgs[0] === "-S" ? rawArgs[1]! : "/tmp/tmux-1000/default";
+    return tmuxLaunchReply(args, scenario("tmux", args), server);
+  };
   vi.resetModules();
   vi.doMock("node:child_process", () => ({
     execFileSync: run,

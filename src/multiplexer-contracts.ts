@@ -206,6 +206,9 @@ export interface PaneRef {
 /** The backend may have allocated a pane, but its identity was not confirmed. */
 export class UnconfirmedPaneAllocationError extends Error {}
 
+/** A close may have taken effect; retrying against this ref is unsafe. */
+export class UnconfirmedPaneStopError extends Error {}
+
 /**
  * Optional transport features supported by a multiplexer backend.
  *
@@ -372,6 +375,10 @@ export interface Multiplexer {
    */
   createPane(opts: {
     context?: MuxLaunchContext;
+    /** Check launch authority immediately before a create mutation after a wait. */
+    assertCurrent?: () => void;
+    /** Abort preflight reads, never an allocation already sent. */
+    signal?: AbortSignal;
     name: string;
     cwd: string;
     background: boolean;
@@ -524,7 +531,12 @@ export interface Multiplexer {
     text: string,
     server: string | undefined,
     assertCurrent: () => void,
+    session?: string,
+    options?: { readonly pane: PaneRef; readonly signal?: AbortSignal },
   ): Promise<void>;
+
+  /** Close the exact allocation or confirm it is gone. Throw if unconfirmed. */
+  closeLaunchPane?(ref: PaneRef): Promise<void>;
 }
 
 /**

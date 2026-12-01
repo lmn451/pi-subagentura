@@ -26,7 +26,7 @@
 
 import {
   findSessionScope,
-  markPendingInteractiveLaunchCancelled,
+  cancelPendingInteractiveLaunch,
   sessionOwner,
   resolveLiveSessionScope,
   sessionIdForOwner,
@@ -136,6 +136,13 @@ import {
 // event is the source of truth in production.
 import { TmuxMultiplexer } from "./multiplexer-tmux";
 import { parseJsonRecord } from "./json-input";
+import { UnconfirmedPaneStopError } from "./multiplexer-contracts";
+import {
+  clearPendingLaunchFence,
+  hasPendingLaunchFence,
+  hasPendingLaunchFenceAsync,
+  writePendingLaunchFence,
+} from "./pending-launch-fence";
 
 export { readPaneExitCode } from "./multiplexer-tmux";
 
@@ -342,6 +349,10 @@ interface InteractiveCreatedTelemetry {
 const interactiveCreatedTelemetry = new WeakMap<
   InteractiveSubagentState,
   InteractiveCreatedTelemetry
+>();
+const closeRegisteredTmuxLaunch = new WeakMap<
+  InteractiveSubagentState,
+  () => Promise<void>
 >();
 /** Insert a state into its authoritative session map. */
 export function registerInteractiveSubagentState(
@@ -613,6 +624,103 @@ export function captureInteractiveSubagentCreatedTelemetry(
   });
 }
 
+export class InteractiveLaunchCancelledError extends Error {
+  constructor(cause?: unknown, unconfirmedStop = false) {
+    const suffix = unconfirmedStop
+      ? ": pane stop unconfirmed; tracking retained"
+      : "";
+    super(`Interactive launch cancelled${suffix}`, { cause });
+  }
+}
+
+export class InteractiveLaunchRollbackError extends Error {
+  constructor(launchError: unknown, closeError: unknown) {
+    super(
+      "Interactive launch failed and its pane close could not be confirmed",
+      {
+        cause: new AggregateError([launchError, closeError]),
+      },
+    );
+  }
+}
+
+export class InteractiveLaunchPublicationError extends Error {
+  constructor(cause: unknown) {
+    super(
+      "Interactive launch acknowledged, but pane tracking could not be published; tracking retained",
+      { cause },
+    );
+  }
+}
+
+function holdPendingSubmission(
+  id: string,
+  artifactDir: string,
+  mux: MuxName,
+  pane: PaneRef,
+  stop: () => Promise<void>,
+  forget: () => void,
+) {
+  let stopped = false;
+  let retained = false;
+  let closeFailure: { error: unknown } | undefined;
+  let cancellation: Promise<InteractiveSubagentState> | undefined;
+  const release = trackPendingInteractiveLaunch(id, async (state) => {
+    if (
+      state.artifactDir !== artifactDir ||
+      state.mux !== mux ||
+      state.paneId !== pane.paneId ||
+      state.muxSession !== pane.session ||
+      state.muxServer !== pane.server
+    ) {
+      throw new Error("Pending interactive launch ownership changed");
+    }
+    if (stopped) return { ...state, status: "cancelled" };
+    if (existsSync(join(artifactDir, ".cancelled"))) {
+      // A foreign supervisor may already have issued a stop. Its durable
+      // intent is not authority to close the same selector a second time.
+      throw new InteractiveLaunchCancelledError(undefined, true);
+    }
+    cancellation ??= (async () => {
+      const snapshot = snapshotDescendantCancellation(state);
+      try {
+        await stop();
+      } catch (error) {
+        closeFailure = { error };
+        throw error;
+      }
+      stopped = true;
+      state.status = "cancelled";
+      state.cancellationSnapshot = snapshot;
+      try {
+        writeFileSync(join(artifactDir, ".cancelled"), "", { mode: 0o600 });
+        retireLineageBootstraps(artifactDir);
+        appendCancellation(state, { origin: "supervisor_descendant" });
+      } finally {
+        if (retained) {
+          forget();
+          release();
+        }
+      }
+      return state;
+    })().finally(() => {
+      cancellation = undefined;
+    });
+    return cancellation;
+  });
+  return {
+    release: () => {
+      if (!retained) release();
+    },
+    retain: () => {
+      retained = true;
+    },
+    cancellation: () => cancellation,
+    closeFailure: () => closeFailure,
+    stopped: () => stopped,
+  };
+}
+
 export async function launchInteractiveSubagent(params: {
   name: string;
   task: string;
@@ -880,20 +988,12 @@ export async function launchInteractiveSubagent(params: {
     );
     throw error;
   }
-  const ensureLineageCapacity = () => {
-    if (!lineageStore) return;
-    let activeCount = existsSync(lineageStore.nodesDir)
-      ? countLineageManifestsSync(lineageStore.nodesDir)
-      : 0;
-    if (activeCount >= maxNodes) {
-      // Physical manifests include confirmed-dead ancestors retained to keep
-      // child lineage connected. Probe only at the cap, then admit by the
-      // active/non-dead count; unknown panes conservatively consume capacity.
-      activeCount = pruneTerminalLineageNodesSync(
-        lineageStore.nodesDir,
-        (manifest) => getLineagePaneLiveness(manifest) === "dead",
-      ).active;
-    }
+  const tmux = mux instanceof TmuxMultiplexer ? mux : undefined;
+  const tmuxAdmission =
+    tmux && lineageStore
+      ? createTmuxLineageAdmission(lineageStore.nodesDir, maxNodes)
+      : undefined;
+  const assertWithinLineageCapacity = (activeCount: number) => {
     if (activeCount >= maxNodes) {
       reportSpawnFailure("capacity");
       throw new Error(
@@ -901,13 +1001,32 @@ export async function launchInteractiveSubagent(params: {
       );
     }
   };
-  ensureLineageCapacity();
+  const ensureLineageCapacity = () => {
+    if (!lineageStore) return;
+    const count = countLineageManifestsSync(lineageStore.nodesDir);
+    const activeCount =
+      count >= maxNodes
+        ? pruneTerminalLineageNodesSync(
+            lineageStore.nodesDir,
+            (manifest) => getLineagePaneLiveness(manifest) === "dead",
+          ).active
+        : count;
+    assertWithinLineageCapacity(activeCount);
+  };
+  if (tmuxAdmission) {
+    await tmuxAdmission.refresh();
+    assertLaunchCurrent(mux.name);
+    assertWithinLineageCapacity(tmuxAdmission.count());
+  } else if (!tmux) {
+    ensureLineageCapacity();
+  }
   const prompt = buildInteractivePrompt({
     task: params.task,
     contextText: params.contextText,
   });
+  let firstArtifactDir: string | undefined;
   try {
-    mkdirSync(paths.artifactDir, { recursive: true });
+    firstArtifactDir = mkdirSync(paths.artifactDir, { recursive: true });
     if (artifactOwnerSessionId) {
       writeFileSync(
         join(paths.artifactDir, INTERACTIVE_ARTIFACT_OWNER_FILE),
@@ -992,22 +1111,34 @@ export async function launchInteractiveSubagent(params: {
     }
   }
 
+  const usesPendingFence = mux.sendLaunchCommand !== undefined;
+  if (usesPendingFence) {
+    try {
+      await writePendingLaunchFence(paths.artifactDir, firstArtifactDir);
+    } catch (error) {
+      reportSpawnFailure("state_persistence", mux.name, "artifact_write");
+      throw error;
+    }
+    assertLaunchCurrent(mux.name);
+    if (!tmux) ensureLineageCapacity();
+  }
+
   // Create the pane FIRST (so we have a target for the launch script to attach
   // to). If any later step throws, try to kill the orphan pane and rethrow.
+  let created: PaneRef;
   let paneId: string;
   let muxTerminalId: string | undefined;
   let windowName: string | undefined;
   let muxSession: string | undefined;
   let muxServer: string | undefined;
-  const tmux = mux instanceof TmuxMultiplexer ? mux : undefined;
-  const assertAllocationCurrent = () => {
+  const assertAllocationCurrent = async () => {
     assertLaunchCurrent(mux.name);
-    ensureLineageCapacity();
+    if (tmuxAdmission) {
+      await tmuxAdmission.refresh();
+      assertLaunchCurrent(mux.name);
+      assertWithinLineageCapacity(tmuxAdmission.count());
+    }
   };
-  const killCreatedPane = () =>
-    tmux
-      ? tmux.killLaunchPane(paneId, muxServer)
-      : mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
   let waitedForAllocation = false;
   try {
     const opts = {
@@ -1015,6 +1146,8 @@ export async function launchInteractiveSubagent(params: {
       cwd,
       background,
       context: muxContext,
+      signal: params.signal,
+      assertCurrent: () => assertLaunchCurrent(mux.name),
       windowName: safeSegment(params.name),
       id,
     };
@@ -1022,8 +1155,7 @@ export async function launchInteractiveSubagent(params: {
       ? tmux.createLaunchPane(opts, assertAllocationCurrent, params.signal)
       : mux.createPane(opts);
     waitedForAllocation = allocation instanceof Promise;
-    const created =
-      allocation instanceof Promise ? await allocation : allocation;
+    created = allocation instanceof Promise ? await allocation : allocation;
     paneId = created.paneId;
     muxTerminalId = created.muxTerminalId;
     windowName = created.windowName;
@@ -1037,15 +1169,30 @@ export async function launchInteractiveSubagent(params: {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     throw new Error("multiplexer returned an invalid pane id");
   }
+  let paneClose: Promise<void> | undefined;
+  const closeAllocatedPane = (): Promise<void> =>
+    (paneClose ??= (async () => {
+      if (mux.closeLaunchPane) await mux.closeLaunchPane(created);
+      else mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+    })().catch((error: unknown) => {
+      if (!(error instanceof UnconfirmedPaneStopError)) paneClose = undefined;
+      throw error;
+    }));
+  const stopAfterLaunchFailure = async (error: unknown) => {
+    try {
+      await closeAllocatedPane();
+    } catch (closeError) {
+      throw new InteractiveLaunchRollbackError(error, closeError);
+    }
+  };
   if (waitedForAllocation) {
     try {
-      assertAllocationCurrent();
+      if (tmuxAdmission) await tmuxAdmission.refresh();
+      assertLaunchCurrent(mux.name);
+      if (tmuxAdmission) assertWithinLineageCapacity(tmuxAdmission.count());
+      else if (!tmux) ensureLineageCapacity();
     } catch (error) {
-      try {
-        await killCreatedPane();
-      } catch {
-        /* Best effort for a verified pane. Preserve the admission error. */
-      }
+      await stopAfterLaunchFailure(error);
       throw error;
     }
   }
@@ -1084,11 +1231,7 @@ export async function launchInteractiveSubagent(params: {
         mux.name,
         "interactive_state_write",
       );
-      try {
-        await killCreatedPane();
-      } catch {
-        /* best effort — preserve the original persistence error */
-      }
+      await stopAfterLaunchFailure(err);
       throw err;
     }
   }
@@ -1125,6 +1268,7 @@ export async function launchInteractiveSubagent(params: {
         mux.name,
         "lineage_manifest_write",
       );
+      await stopAfterLaunchFailure(err);
       if (persistedState) {
         try {
           removeInteractiveState(stateCwd, id);
@@ -1132,21 +1276,16 @@ export async function launchInteractiveSubagent(params: {
           /* preserve the lineage error */
         }
       }
-      try {
-        await killCreatedPane();
-      } catch {
-        /* best effort — preserve the lineage error */
-      }
       throw err;
     }
   }
   let attach: { attachCommand: string; focusCommand: string };
-  const cleanupFailedSpawn = async (): Promise<void> => {
+  const forgetFailedSpawn = (): void => {
     if (persistedState && params.parentSessionId) {
       try {
         removeInteractiveState(stateCwd, id);
       } catch {
-        /* best effort — the pane kill below is the important cleanup */
+        /* The pane is stopped. Preserve the launch error. */
       }
     }
     if (lineageManifestPath) {
@@ -1160,21 +1299,20 @@ export async function launchInteractiveSubagent(params: {
       try {
         rmSync(lineageBootstrapPath, { force: true });
       } catch {
-        /* best effort — the pane kill below is the important cleanup */
+        /* The pane is stopped. Preserve the launch error. */
       }
     }
     if (childArtifactBootstrapPath) {
       try {
         rmSync(childArtifactBootstrapPath, { force: true });
       } catch {
-        /* best effort — the pane kill below is the important cleanup */
+        /* The pane is stopped. Preserve the launch error. */
       }
     }
-    try {
-      await killCreatedPane();
-    } catch {
-      /* best effort — preserve the original spawn error */
-    }
+  };
+  const cleanupFailedSpawn = async (error: unknown): Promise<void> => {
+    await stopAfterLaunchFailure(error);
+    forgetFailedSpawn();
   };
   let command: string;
   try {
@@ -1189,7 +1327,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "child_command_build");
-    await cleanupFailedSpawn();
+    await cleanupFailedSpawn(err);
     throw err;
   }
   if (spawnTreeContext) {
@@ -1208,7 +1346,7 @@ export async function launchInteractiveSubagent(params: {
         mux.name,
         "lineage_bootstrap_write",
       );
-      await cleanupFailedSpawn();
+      await cleanupFailedSpawn(err);
       throw err;
     }
   }
@@ -1216,7 +1354,7 @@ export async function launchInteractiveSubagent(params: {
     childArtifactBootstrapPath = writeChildArtifactBootstrap(paths.artifactDir);
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "artifact_write");
-    await cleanupFailedSpawn();
+    await cleanupFailedSpawn(err);
     throw err;
   }
   try {
@@ -1236,38 +1374,43 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "launch_script_write");
-    await cleanupFailedSpawn();
+    await cleanupFailedSpawn(err);
     throw err;
   }
-  let releasePendingLaunch: (() => void) | undefined;
+  const pending = mux.sendLaunchCommand
+    ? holdPendingSubmission(
+        id,
+        paths.artifactDir,
+        mux.name,
+        created,
+        closeAllocatedPane,
+        forgetFailedSpawn,
+      )
+    : undefined;
+  const cancelled = () =>
+    pending?.stopped() || existsSync(join(paths.artifactDir, ".cancelled"));
+  const assertCurrent = () => {
+    assertLaunchCurrent(mux.name);
+    if (cancelled()) throw new InteractiveLaunchCancelledError();
+  };
+  let readyToRegister = false;
   try {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
     // These app terminals do not source the parent's shell startup files.
     const bash =
       mux.name === "herdr-core" || mux.name === "cmux" ? "/bin/bash" : "bash";
     const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
-    const pending = mux.sendLaunchCommand
-      ? trackPendingInteractiveLaunch(id)
-      : undefined;
-    releasePendingLaunch = pending?.release;
-    const assertCurrent = () => {
-      assertLaunchCurrent(mux.name);
-      // The local supervisor may cancel before registration. A different
-      // process can signal the same intent with the durable marker.
-      if (
-        pending?.isCancelled() ||
-        existsSync(join(paths.artifactDir, ".cancelled"))
-      )
-        throw new Error("Interactive launch cancelled");
-    };
     if (mux.sendLaunchCommand) {
       // Wait for the reply even if cancelled: the command might have reached
-      // the terminal. Never resubmit it, and clean up only the known pane.
+      // the terminal. Never resubmit it.
+      assertCurrent();
       await mux.sendLaunchCommand(
         paneId,
         launchCommand,
         muxServer,
         assertCurrent,
+        muxSession,
+        { pane: created, signal: params.signal },
       );
       assertCurrent();
     } else {
@@ -1286,18 +1429,48 @@ export async function launchInteractiveSubagent(params: {
       session: muxSession,
       ...(muxServer === undefined ? {} : { server: muxServer }),
     };
-    if (tmux) {
-      attach = await tmux.buildLaunchAttachCommands(attachOptions);
-      assertCurrent();
-    } else {
-      attach = mux.buildAttachCommands(attachOptions);
-    }
+    attach = tmux
+      ? await tmux.buildLaunchAttachCommands(attachOptions, created)
+      : mux.buildAttachCommands(attachOptions);
+    const cancellation = pending?.cancellation();
+    if (cancellation)
+      await cancellation.catch(() => {
+        // The supervisor reports a rejected stop. A live launch may proceed.
+      });
+    if (pending) assertCurrent();
+    const closeFailure = pending?.closeFailure()?.error;
+    if (closeFailure instanceof UnconfirmedPaneStopError) throw closeFailure;
+    readyToRegister = true;
   } catch (err) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
-    await cleanupFailedSpawn();
-    throw err;
+    const cancellation = pending?.cancellation();
+    if (cancellation)
+      await cancellation.catch(() => {
+        // The supervisor reports the rejected stop. Do not repeat it here.
+      });
+    if (cancelled() && !pending?.stopped()) {
+      // A cross-process marker proves intent, not a successful stop or
+      // ownership of the pane currently using this selector.
+      pending?.retain();
+      throw new InteractiveLaunchCancelledError(err, true);
+    }
+    const rejectedStop = pending?.closeFailure();
+    if (rejectedStop && !pending?.stopped()) {
+      // The supervisor already attempted the mutation. Do not retry it as
+      // ordinary rollback even if the submission also failed.
+      pending?.retain();
+      throw new InteractiveLaunchRollbackError(err, rejectedStop.error);
+    }
+    try {
+      await cleanupFailedSpawn(err);
+    } catch (rollbackError) {
+      // Leave both the persisted lookup and the original close authority usable.
+      pending?.retain();
+      throw rollbackError;
+    }
+    throw cancelled() ? new InteractiveLaunchCancelledError(err) : err;
   } finally {
-    releasePendingLaunch?.();
+    if (!readyToRegister) pending?.release();
   }
 
   const state: InteractiveSubagentState = {
@@ -1352,9 +1525,28 @@ export async function launchInteractiveSubagent(params: {
     interactiveCreatedTelemetry.delete(state);
     reportSpawnFailure("registration", mux.name, "completion_registration");
     removeInteractiveSubagentState(state);
-    await cleanupFailedSpawn();
+    try {
+      await cleanupFailedSpawn(err);
+    } catch (rollbackError) {
+      pending?.retain();
+      throw rollbackError;
+    } finally {
+      pending?.release();
+    }
     throw err;
   }
+  try {
+    if (usesPendingFence) clearPendingLaunchFence(paths.artifactDir);
+  } catch (error) {
+    reportSpawnFailure("state_persistence", mux.name, "artifact_write");
+    interactiveCreatedTelemetry.delete(state);
+    removeInteractiveSubagentState(state);
+    pending?.retain();
+    throw new InteractiveLaunchPublicationError(error);
+  } finally {
+    pending?.release();
+  }
+  if (tmux) closeRegisteredTmuxLaunch.set(state, closeAllocatedPane);
   if (telemetryMetadata && !params.deferAgentCreatedTelemetry) {
     captureInteractiveSubagentCreatedTelemetry(state);
   }
@@ -1492,11 +1684,7 @@ export async function isPaneAliveAsync(
   return (await getInteractivePaneLivenessAsync(state)) !== "dead";
 }
 
-/** Probe the pane recorded in a lineage manifest. */
-export function getLineagePaneLiveness(
-  manifest: LineageManifest,
-): PaneLiveness {
-  const backend = manifest.pane.backend;
+function lineageMuxName(backend: string): MuxName | undefined {
   if (
     backend !== "tmux" &&
     backend !== "zellij" &&
@@ -1505,9 +1693,18 @@ export function getLineagePaneLiveness(
     backend !== "wezterm" &&
     backend !== "herdr-core" &&
     backend !== "cmux"
-  ) {
-    return "unknown";
-  }
+  )
+    return undefined;
+  return backend;
+}
+
+/** Probe the pane recorded in a lineage manifest. */
+export function getLineagePaneLiveness(
+  manifest: LineageManifest,
+): PaneLiveness {
+  if (hasPendingLaunchFence(manifest.artifactDir)) return "unknown";
+  const backend = lineageMuxName(manifest.pane.backend);
+  if (!backend) return "unknown";
   try {
     return getMux({ preference: backend }).getPaneLiveness(
       manifest.pane.paneId,
@@ -1516,6 +1713,86 @@ export function getLineagePaneLiveness(
     );
   } catch {
     return "unknown";
+  }
+}
+
+function lineageAdmissionKey(manifest: LineageManifest): string {
+  const { backend, paneId, muxSession, muxServer, muxTerminalId } =
+    manifest.pane;
+  return JSON.stringify([
+    manifest.agentId,
+    manifest.startedAt,
+    manifest.artifactDir,
+    backend,
+    paneId,
+    muxSession,
+    muxServer,
+    muxTerminalId,
+  ]);
+}
+
+function createTmuxLineageAdmission(nodesDir: string, maxNodes: number) {
+  const dead = new Set<string>();
+  const count = (candidates?: LineageManifest[]) => {
+    const physical = countLineageManifestsSync(nodesDir);
+    return physical < maxNodes
+      ? physical
+      : pruneTerminalLineageNodesSync(nodesDir, (manifest) => {
+          if (
+            dead.has(lineageAdmissionKey(manifest)) &&
+            !hasPendingLaunchFence(manifest.artifactDir)
+          )
+            return true;
+          candidates?.push(manifest);
+          return false;
+        }).active;
+  };
+  return {
+    count,
+    refresh: async () => {
+      const candidates: LineageManifest[] = [];
+      if (count(candidates) < maxNodes) return;
+      const lists = new Map<
+        string | undefined,
+        ReadonlySet<string> | undefined
+      >();
+      // Reuse confirmed-dead manifests for this launch only. New manifests
+      // at later checkpoints get a fresh listing, never a stale socket cache.
+      for (const manifest of candidates) {
+        if (await isDeadForTmuxAdmission(manifest, lists))
+          dead.add(lineageAdmissionKey(manifest));
+      }
+    },
+  };
+}
+
+async function isDeadForTmuxAdmission(
+  manifest: LineageManifest,
+  lists: Map<string | undefined, ReadonlySet<string> | undefined>,
+): Promise<boolean> {
+  const { backend, paneId, muxSession, muxServer } = manifest.pane;
+  const preference = lineageMuxName(backend);
+  if (!preference || (await hasPendingLaunchFenceAsync(manifest.artifactDir)))
+    return false;
+  try {
+    const adapter = getMux({ preference });
+    if (adapter instanceof TmuxMultiplexer) {
+      if (!lists.has(muxServer))
+        lists.set(muxServer, await adapter.listPanesForLaunch(muxServer));
+      return (
+        /^%\d+$/.test(paneId) && lists.get(muxServer)?.has(paneId) === false
+      );
+    }
+    return (
+      (await adapter.getPaneLivenessAsync(
+        paneId,
+        muxSession,
+        ...muxServerArgs(muxServer),
+      )) === "dead"
+    );
+  } catch {
+    // An unavailable backend or listing does not establish death.
+    return false;
   }
 }
 
@@ -1649,9 +1926,8 @@ export function cancelInteractiveSubagent(
 export async function cancelInteractiveLaunch(
   state: InteractiveSubagentState,
 ): Promise<void> {
-  const mux = getMuxForState(state);
-  const server = state.muxServer;
-  if (!(mux instanceof TmuxMultiplexer) || !server) {
+  const close = closeRegisteredTmuxLaunch.get(state);
+  if (!close) {
     cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state);
     return;
   }
@@ -1662,7 +1938,7 @@ export async function cancelInteractiveLaunch(
       "cancel_interactive_subagent",
       state,
       () => {
-        stop = mux.killLaunchPane(state.paneId, server);
+        stop = close();
       },
     );
   } finally {
@@ -1675,7 +1951,6 @@ function cancelInteractivePane(
   context: ParentCancellationContext,
   stopOverride?: () => void,
 ): void {
-  markPendingInteractiveLaunchCancelled(state.id);
   const marker = join(state.artifactDir, ".cancelled");
   const mux = getMuxForState(state);
   const { paneId, muxSession, muxServer } = state;
@@ -1768,10 +2043,8 @@ function appendCancellation(
  * session. The descendant's owning Pi process remains responsible for polling
  * the durable completion and delivering it to its own session.
  */
-export function cancelInteractiveDescendantByState(
-  state: InteractiveSubagentState,
-): InteractiveSubagentState {
-  state.cancellationSnapshot = snapshotInteractiveContext({
+function snapshotDescendantCancellation(state: InteractiveSubagentState) {
+  return snapshotInteractiveContext({
     kind: "interactive",
     id: state.id,
     parentSessionId: state.parentSessionId,
@@ -1782,6 +2055,19 @@ export function cancelInteractiveDescendantByState(
     source: "cancel_interactive_subagent",
     cancellationOrigin: "supervisor_descendant",
   });
+}
+
+export function cancelInteractiveDescendantByState(
+  state: InteractiveSubagentState,
+): InteractiveSubagentState | Promise<InteractiveSubagentState> {
+  const pending = cancelPendingInteractiveLaunch(state);
+  if (pending) return pending;
+  if (hasPendingLaunchFence(state.artifactDir)) {
+    return Promise.reject(
+      new Error("Pending launch pane is unverified; no stop was attempted"),
+    );
+  }
+  state.cancellationSnapshot = snapshotDescendantCancellation(state);
   cancelInteractivePane(state, { origin: "supervisor_descendant" });
   return state;
 }

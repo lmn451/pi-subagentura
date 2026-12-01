@@ -40,6 +40,10 @@ import {
   type SessionScope,
 } from "../src/session-scope";
 import { createTestSessionScope } from "./session-scope-fixture";
+import {
+  tmuxLaunchReply,
+  unwrapTmuxLaunchCommand,
+} from "./tmux-launch-command-fixture";
 
 function makeTmp(): string {
   return mkdtempSync(join(tmpdir(), "pi-subagentura-launch-"));
@@ -336,12 +340,10 @@ interface TmuxMockOptions {
 
 let tmuxMockOptions: TmuxMockOptions = {};
 let tmuxMockCalls: string[][] = [];
-let tmuxDisplayMessageCalls = 0;
 
 function installTmuxMock(options: TmuxMockOptions = {}): string[][] {
   tmuxMockOptions = options;
   tmuxMockCalls = [];
-  tmuxDisplayMessageCalls = 0;
   vi.resetModules();
   // Persistence tests need deterministic ownership, not live process discovery.
   vi.doMock("../src/multiplexer-current-context", () => ({
@@ -366,8 +368,9 @@ function installTmuxMock(options: TmuxMockOptions = {}): string[][] {
       throw new Error(`Unexpected launch fixture command: ${file}`);
     }
     // Resolver-owned launches carry their captured socket explicitly.
-    const args =
-      rawArgs[0] === "-S" || rawArgs[0] === "-L" ? rawArgs.slice(2) : rawArgs;
+    const args = unwrapTmuxLaunchCommand(
+      rawArgs[0] === "-S" || rawArgs[0] === "-L" ? rawArgs.slice(2) : rawArgs,
+    );
     tmuxMockCalls.push(args);
     if (args[0] === "send-keys" && tmuxMockOptions.sendKeysError) {
       throw new Error(tmuxMockOptions.sendKeysError);
@@ -379,11 +382,10 @@ function installTmuxMock(options: TmuxMockOptions = {}): string[][] {
       args[0] === "split-window" ||
       args[0] === "new-session"
     ) {
-      return "%99\n";
+      return tmuxLaunchReply(args, "%99\n", "/tmp/tmux-1000/default");
     }
     if (args[0] === "display-message") {
-      if (args.includes("%99")) tmuxDisplayMessageCalls += 1;
-      if (tmuxDisplayMessageCalls > 1 && tmuxMockOptions.attachError) {
+      if (args.includes("%99") && tmuxMockOptions.attachError) {
         throw new Error(tmuxMockOptions.attachError);
       }
       return "sess\t1\t0\n";
