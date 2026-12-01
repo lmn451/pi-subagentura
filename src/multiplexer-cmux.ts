@@ -1,12 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { statSync } from "node:fs";
 import { createConnection } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   isCmuxId,
   isMuxSocketPath,
   MUX_CAPABILITIES,
   shellEscape,
+  UnconfirmedPaneAllocationError,
   validateMuxLaunchContext,
   type CapturePaneOptions,
   type CapturePaneResult,
@@ -20,6 +23,8 @@ import {
 import { parseJsonRecord } from "./json-input";
 
 const SOCKET_TIMEOUT_MS = 5_000;
+const CREATED_SURFACE_TIMEOUT_MS = 250;
+const CREATED_SURFACE_RETRY_MS = 20;
 export const CMUX_DISCOVERY_TIMEOUT_MS = 1_500;
 const RESPONSE_MAX_BYTES = 1024 * 1024;
 const REQUIRED_METHODS = [
@@ -92,11 +97,16 @@ async function cmuxRequestAsync(
   method: string,
   params: Record<string, unknown> = {},
   timeout = SOCKET_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
+  signal?.throwIfAborted();
   const id = randomUUID();
   const input = `${JSON.stringify({ id, method, params })}\n`;
   const output = await new Promise<string>((resolve, reject) => {
     const socket = createConnection({ path });
+    const subscription = signal
+      ? addAbortListener(signal, () => socket.destroy())
+      : undefined;
     const deadline = setTimeout(
       () => socket.destroy(new Error("cmux socket request timed out")),
       timeout,
@@ -107,6 +117,7 @@ async function cmuxRequestAsync(
     socket.once("error", reject);
     socket.once("close", () => {
       clearTimeout(deadline);
+      subscription?.[Symbol.dispose]();
       reject(new Error("cmux socket closed without a complete response"));
     });
     socket.on("data", (chunk: Buffer) => {
@@ -229,15 +240,17 @@ export function verifyCmuxTarget(
 export async function verifyCmuxTargetAsync(
   target: CmuxTarget,
   tty: string | undefined,
+  signal?: AbortSignal,
 ): Promise<void> {
   const params = identifyParams(tty);
   const server = target.server;
   const timeout = CMUX_DISCOVERY_TIMEOUT_MS;
   requireCapabilities(
-    await cmuxRequestAsync(server, "system.capabilities", {}, timeout),
+    await cmuxRequestAsync(server, "system.capabilities", {}, timeout, signal),
   );
   requireCaller(
-    (await cmuxRequestAsync(server, "system.identify", params, timeout)).caller,
+    (await cmuxRequestAsync(server, "system.identify", params, timeout, signal))
+      .caller,
     target,
   );
 }
@@ -286,6 +299,44 @@ function terminalSurface(surfaces: Record<string, unknown>[], paneId: string) {
   );
 }
 
+async function verifyCreatedSurface(
+  server: string,
+  workspaceId: string,
+  surfaceId: string,
+): Promise<void> {
+  const deadline = performance.now() + CREATED_SURFACE_TIMEOUT_MS;
+  const params = { workspace_id: workspaceId };
+  for (;;) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) break;
+    const result = await cmuxRequestAsync(
+      server,
+      "surface.list",
+      params,
+      remaining,
+    );
+    const matches = listedSurfaces(result, workspaceId).filter((row) =>
+      sameUUID(row.id, surfaceId),
+    );
+    if (matches.length > 0) {
+      if (matches.length !== 1 || matches[0]?.type !== "terminal") {
+        throw new Error("cmux returned an invalid created child surface");
+      }
+      if (performance.now() < deadline) return;
+      break;
+    }
+
+    // A valid list can briefly omit a newly allocated terminal.
+    const wait = Math.min(
+      CREATED_SURFACE_RETRY_MS,
+      Math.floor(deadline - performance.now()),
+    );
+    if (wait <= 0) break;
+    await delay(wait);
+  }
+  throw new Error("cmux did not verify the created child surface");
+}
+
 export class CmuxMultiplexer implements Multiplexer {
   readonly name = "cmux" as const;
   readonly capabilities = MUX_CAPABILITIES[this.name];
@@ -299,7 +350,9 @@ export class CmuxMultiplexer implements Multiplexer {
     }
   }
 
-  createPane(opts: Parameters<Multiplexer["createPane"]>[0]) {
+  async createPane(
+    opts: Parameters<Multiplexer["createPane"]>[0],
+  ): Promise<PaneRef> {
     const { context, cwd, background } = opts;
     validateMuxLaunchContext(this.name, context);
     if (context?.kind !== "attached" || context.mux !== this.name) {
@@ -334,26 +387,26 @@ export class CmuxMultiplexer implements Multiplexer {
           focus: true,
           working_directory: cwd,
         };
-    const created = cmuxRequest(server, method, params);
-    const childId = created.surface_id;
-    if (
-      !isCmuxId(childId) ||
-      !sameUUID(created.workspace_id, context.session) ||
-      existing.some((surface) => sameUUID(surface.id, childId))
-    ) {
-      throw new Error(
-        "cmux did not return a new surface in the requested workspace",
+    try {
+      const created = cmuxRequest(server, method, params);
+      const childId = created.surface_id;
+      if (
+        !isCmuxId(childId) ||
+        !sameUUID(created.workspace_id, context.session) ||
+        existing.some((surface) => sameUUID(surface.id, childId))
+      ) {
+        throw new Error(
+          "cmux did not return a new surface in the requested workspace",
+        );
+      }
+      await verifyCreatedSurface(server, context.session, childId);
+      return { paneId: childId, session: context.session, server };
+    } catch (error) {
+      throw new UnconfirmedPaneAllocationError(
+        error instanceof Error ? error.message : String(error),
+        { cause: error },
       );
     }
-    const surfaces = listSurfaces(server, context.session);
-    if (!terminalSurface(surfaces, childId)) {
-      throw new Error("cmux did not verify the created child surface");
-    }
-    return {
-      paneId: childId,
-      session: context.session,
-      server,
-    };
   }
 
   getPaneLiveness(

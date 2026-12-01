@@ -30,6 +30,7 @@ vi.mock("node:child_process", () => ({
 vi.mock("../src/multiplexer-herdr-core", async (original) => ({
   ...(await original<typeof import("../src/multiplexer-herdr-core")>()),
   herdrCoreEnv: (_socket: string, env: NodeJS.ProcessEnv) => env,
+  herdrCoreEnvAsync: async (_socket: string, env: NodeJS.ProcessEnv) => env,
 }));
 const env = {
   HC_TERMINAL_ID: "t1",
@@ -41,15 +42,16 @@ const server = self + 2;
 const pids = `${self},${shell},${server},1`;
 const links = `${self} ${shell}\n${shell} ${server}\n${server} 1\n1 0\n`;
 const details = `${self} ${shell} ttys001 pi\n${shell} ${server} ttys001 sh\n${server} 1 ?? hc\n1 0 ?? launchd\n`;
-const ancestryFailure = {
+const ancestryFailure = (stage: string, reason: string, elapsedMs = 0) => ({
   kind: "unavailable",
-  message:
-    "Herdr Core context is unavailable: process ancestry unavailable; refusing to guess. Use an explicit mux preference to override.",
-};
+  candidates: ["herdr-core"],
+  message: `Herdr Core context is unavailable: process ancestry unavailable (stage=${stage}, reason=${reason}, elapsed=${elapsedMs} ms); refusing to guess.`,
+});
 const ownershipFailure = {
   kind: "unavailable",
+  candidates: ["herdr-core"],
   message:
-    "Herdr Core context is unavailable: host ownership not verified; refusing to guess. Use an explicit mux preference to override.",
+    "Herdr Core context is unavailable: host ownership not verified; refusing to guess.",
 };
 let graph: string;
 let snapshot: string;
@@ -122,7 +124,18 @@ for (const resolve of [
     `${resolve.name}: rejects a %s in process links`,
     async (_label, invalid) => {
       graph = invalid;
-      expect(await resolve(env)).toEqual(ancestryFailure);
+      const invalidChain = [
+        "cycle",
+        "missing parent",
+        "premature root",
+        "too many ancestors",
+      ].includes(_label);
+      expect(await resolve(env)).toEqual(
+        ancestryFailure(
+          "links",
+          invalidChain ? "invalid_chain" : "invalid_table",
+        ),
+      );
       expect(query).toHaveBeenCalledTimes(1);
     },
   );
@@ -147,7 +160,13 @@ for (const resolve of [
     `${resolve.name}: rejects %s before any host check`,
     async (_label, invalid) => {
       snapshot = invalid;
-      expect(await resolve(env)).toEqual(ancestryFailure);
+      const reason =
+        _label === "missing detail"
+          ? "invalid_chain"
+          : _label === "malformed tty"
+            ? "invalid_table"
+            : "chain_mismatch";
+      expect(await resolve(env)).toEqual(ancestryFailure("details", reason));
       expect(query).toHaveBeenCalledTimes(2);
     },
   );
@@ -177,8 +196,34 @@ for (const resolve of [
           code: "ETIMEDOUT",
         });
       });
-      expect(await resolve(env)).toEqual(ancestryFailure);
+      expect(await resolve(env)).toEqual(
+        ancestryFailure(failedRead === 1 ? "links" : "details", "ps_timeout"),
+      );
       expect(query).toHaveBeenCalledTimes(failedRead);
+    },
+  );
+  it.each([
+    [{ code: null, killed: true, signal: "SIGKILL" }, "ps_timeout"],
+    [
+      {
+        code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+        killed: true,
+        signal: "SIGKILL",
+      },
+      "ps_failed",
+    ],
+    [{ code: null, killed: false, signal: "SIGKILL" }, "ps_failed"],
+  ] as const)(
+    `${resolve.name}: reports bounded command evidence (%j)`,
+    async (fields, reason) => {
+      query.mockReturnValueOnce(graph).mockImplementationOnce(() => {
+        now += 1384;
+        throw Object.assign(new Error("private process output"), fields);
+      });
+      expect(await resolve(env)).toEqual(
+        ancestryFailure("details", reason, 1384),
+      );
+      expect(query).toHaveBeenCalledTimes(2);
     },
   );
   it(`${resolve.name}: deducts time spent in the first read`, async () => {
@@ -196,7 +241,13 @@ for (const resolve of [
     async (first, second, calls) => {
       linkTime = first;
       detailTime = second;
-      expect(await resolve(env)).toEqual(ancestryFailure);
+      expect(await resolve(env)).toEqual(
+        ancestryFailure(
+          calls === 1 ? "links" : "details",
+          "deadline_elapsed",
+          first + second,
+        ),
+      );
       expect(query).toHaveBeenCalledTimes(calls);
     },
   );

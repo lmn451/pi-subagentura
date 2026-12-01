@@ -21,16 +21,16 @@
  * selected only from a verified live Rex block and persists the server/session
  * identity used for later operations.
  *
- * The exports kept here are the public surface consumed by `subagent.ts`
- * and the test suite. Their signatures are preserved verbatim so the rest
- * of the codebase compiles unchanged.
+ * The exports are consumed by the interactive and workflow tools and tests.
  */
 
 import {
   findSessionScope,
+  markPendingInteractiveLaunchCancelled,
   sessionOwner,
   resolveLiveSessionScope,
   sessionIdForOwner,
+  trackPendingInteractiveLaunch,
   type SessionOwnerToken,
   type SessionScope,
 } from "./session-scope";
@@ -72,7 +72,7 @@ import {
   type CapturePaneOptions,
   type CapturePaneResult,
   getMux,
-  resolveMux,
+  resolveMuxForLaunch,
   type MuxLaunchContext,
   NoMultiplexerAvailableError,
   type MuxName,
@@ -613,7 +613,7 @@ export function captureInteractiveSubagentCreatedTelemetry(
   });
 }
 
-export function launchInteractiveSubagent(params: {
+export async function launchInteractiveSubagent(params: {
   name: string;
   task: string;
   persona?: string;
@@ -669,7 +669,8 @@ export function launchInteractiveSubagent(params: {
   }) => void;
   /** Caller-observed attempt start; direct callers default to launcher entry. */
   spawnRequestedAt?: number;
-}): InteractiveSubagentState {
+  signal?: AbortSignal;
+}): Promise<InteractiveSubagentState> {
   const completionPolicy = params.completionPolicy ?? "each";
   const spawnStartedAt = params.spawnRequestedAt ?? Date.now();
   let spawnFailureReported = false;
@@ -803,12 +804,65 @@ export function launchInteractiveSubagent(params: {
       "interactive sub-agent spawn requires a live session scope",
     );
   }
+  const liveOwner = sessionOwner(liveScope);
   if (rootId && nextDepth > effectiveMaxDepth) {
     reportSpawnFailure("depth_limit");
     throw new Error(
       `interactive sub-agent depth ${nextDepth} exceeds max ${effectiveMaxDepth}`,
     );
   }
+  // Cap the persona to prevent a misbehaving parent from shipping a huge
+  // system prompt to the model on every turn. 64 KiB is well above what any
+  // realistic persona needs; larger values are rejected so the child session
+  // fails fast with a clear error.
+  const MAX_PERSONA_BYTES = 64 * 1024;
+  if (
+    params.persona !== undefined &&
+    Buffer.byteLength(params.persona, "utf8") > MAX_PERSONA_BYTES
+  ) {
+    reportSpawnFailure("context", undefined, "persona_limit");
+    throw new Error(
+      `persona too large: ${Buffer.byteLength(params.persona, "utf8")} bytes (max ${MAX_PERSONA_BYTES})`,
+    );
+  }
+
+  const assertLaunchCurrent = (mux?: MuxName) => {
+    if (resolveLiveSessionScope(liveOwner) !== liveScope) {
+      reportSpawnFailure("parent_shutdown", mux);
+      throw new Error(
+        "Interactive launch cancelled: its parent session is no longer live",
+      );
+    }
+    if (params.signal?.aborted) {
+      reportSpawnFailure("pane_launch", mux, "pane_launch");
+      throw new Error("Interactive launch cancelled");
+    }
+  };
+  assertLaunchCurrent();
+
+  // Wait for live mux evidence before mutating launch state. Recheck the
+  // owning generation and tree admission before using that evidence.
+  let mux: Multiplexer;
+  let muxContext: MuxLaunchContext;
+  try {
+    const resolution = resolveMuxForLaunch(
+      { preference: params.muxPreference },
+      params.signal,
+    );
+    const resolved =
+      resolution instanceof Promise ? await resolution : resolution;
+    mux = resolved.adapter;
+    muxContext = resolved.context;
+  } catch (err) {
+    assertLaunchCurrent();
+    reportSpawnFailure("mux_resolution", undefined, "mux_resolution");
+    if (err instanceof NoMultiplexerAvailableError) {
+      throw new Error(`${err.message}\n${tmuxSetupHint()}`);
+    }
+    throw err;
+  }
+  assertLaunchCurrent(mux.name);
+
   const maxNodes = spawnTreeContext?.maxNodes ?? DEFAULT_MAX_NODES;
   // The cap applies whenever a lineage root exists, even when this spawn will
   // not persist a manifest of its own — recursion inside a tree still has to be
@@ -826,7 +880,8 @@ export function launchInteractiveSubagent(params: {
     );
     throw error;
   }
-  if (lineageStore) {
+  const ensureLineageCapacity = () => {
+    if (!lineageStore) return;
     let activeCount = existsSync(lineageStore.nodesDir)
       ? countLineageManifestsSync(lineageStore.nodesDir)
       : 0;
@@ -845,7 +900,8 @@ export function launchInteractiveSubagent(params: {
         `interactive sub-agent tree reached max nodes ${maxNodes} (${activeCount} nodes are active or have unknown liveness)`,
       );
     }
-  }
+  };
+  ensureLineageCapacity();
   const prompt = buildInteractivePrompt({
     task: params.task,
     contextText: params.contextText,
@@ -863,21 +919,6 @@ export function launchInteractiveSubagent(params: {
   } catch (error) {
     reportSpawnFailure("state_persistence", undefined, "artifact_write");
     throw error;
-  }
-
-  // Cap the persona to prevent a misbehaving parent from shipping a huge
-  // system prompt to the model on every turn. 64 KiB is well above what any
-  // realistic persona needs; larger values are rejected so the child session
-  // fails fast with a clear error.
-  const MAX_PERSONA_BYTES = 64 * 1024;
-  if (
-    params.persona !== undefined &&
-    Buffer.byteLength(params.persona, "utf8") > MAX_PERSONA_BYTES
-  ) {
-    reportSpawnFailure("context", undefined, "persona_limit");
-    throw new Error(
-      `persona too large: ${Buffer.byteLength(params.persona, "utf8")} bytes (max ${MAX_PERSONA_BYTES})`,
-    );
   }
 
   // Always write a system prompt that includes the child protocol, and place
@@ -916,22 +957,6 @@ export function launchInteractiveSubagent(params: {
     throw error;
   }
 
-  // Resolve the multiplexer up front so a clear error reaches the caller
-  // before we start writing files. The resolver throws NoMultiplexerAvailableError
-  // with a setup hint if neither backend is usable.
-  let mux;
-  let muxContext: MuxLaunchContext;
-  try {
-    const resolved = resolveMux({ preference: params.muxPreference });
-    mux = resolved.adapter;
-    muxContext = resolved.context;
-  } catch (err) {
-    reportSpawnFailure("mux_resolution", undefined, "mux_resolution");
-    if (err instanceof NoMultiplexerAvailableError) {
-      throw new Error(`${err.message}\n${tmuxSetupHint()}`);
-    }
-    throw err;
-  }
   const telemetry = liveScope?.telemetry;
   let telemetryMetadata:
     | {
@@ -974,8 +999,9 @@ export function launchInteractiveSubagent(params: {
   let windowName: string | undefined;
   let muxSession: string | undefined;
   let muxServer: string | undefined;
+  let waitedForAllocation = false;
   try {
-    const created = mux.createPane({
+    const allocation = mux.createPane({
       name: params.name,
       cwd,
       background,
@@ -983,6 +1009,9 @@ export function launchInteractiveSubagent(params: {
       windowName: safeSegment(params.name),
       id,
     });
+    waitedForAllocation = allocation instanceof Promise;
+    const created =
+      allocation instanceof Promise ? await allocation : allocation;
     paneId = created.paneId;
     muxTerminalId = created.muxTerminalId;
     windowName = created.windowName;
@@ -995,6 +1024,19 @@ export function launchInteractiveSubagent(params: {
   if (typeof paneId !== "string" || paneId.length === 0) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     throw new Error("multiplexer returned an invalid pane id");
+  }
+  if (waitedForAllocation) {
+    try {
+      assertLaunchCurrent(mux.name);
+      ensureLineageCapacity();
+    } catch (error) {
+      try {
+        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      } catch {
+        /* Best effort for a verified pane. Preserve the admission error. */
+      }
+      throw error;
+    }
   }
   let persistedState = false;
   let lineageManifestPath: string | undefined;
@@ -1186,18 +1228,44 @@ export function launchInteractiveSubagent(params: {
     cleanupFailedSpawn();
     throw err;
   }
+  let releasePendingLaunch: (() => void) | undefined;
   try {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
     // These app terminals do not source the parent's shell startup files.
     const bash =
       mux.name === "herdr-core" || mux.name === "cmux" ? "/bin/bash" : "bash";
-    submitMuxCommand(
-      mux,
-      paneId,
-      `exec ${bash} ${escape(paths.launchScriptFile)}`,
-      muxSession,
-      ...muxServerArgs(muxServer),
-    );
+    const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
+    if (mux.sendLaunchCommand) {
+      const pending = trackPendingInteractiveLaunch(id);
+      releasePendingLaunch = pending.release;
+      const assertCurrent = () => {
+        assertLaunchCurrent(mux.name);
+        // The local supervisor may cancel before registration. A different
+        // process can signal the same intent with the durable marker.
+        if (
+          pending.isCancelled() ||
+          existsSync(join(paths.artifactDir, ".cancelled"))
+        )
+          throw new Error("Interactive launch cancelled");
+      };
+      // Wait for the reply even if cancelled: the command might have reached
+      // the terminal. Never resubmit it, and clean up only the known pane.
+      await mux.sendLaunchCommand(
+        paneId,
+        launchCommand,
+        muxServer,
+        assertCurrent,
+      );
+      assertCurrent();
+    } else {
+      submitMuxCommand(
+        mux,
+        paneId,
+        launchCommand,
+        muxSession,
+        ...muxServerArgs(muxServer),
+      );
+    }
     attach = mux.buildAttachCommands({
       paneId,
       terminalId: muxTerminalId,
@@ -1209,6 +1277,8 @@ export function launchInteractiveSubagent(params: {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     cleanupFailedSpawn();
     throw err;
+  } finally {
+    releasePendingLaunch?.();
   }
 
   const state: InteractiveSubagentState = {
@@ -1577,6 +1647,7 @@ function cancelInteractivePane(
   state: InteractiveSubagentState,
   context: ParentCancellationContext,
 ): void {
+  markPendingInteractiveLaunchCancelled(state.id);
   const marker = join(state.artifactDir, ".cancelled");
   const mux = getMuxForState(state);
   const { paneId, muxSession, muxServer } = state;

@@ -6,7 +6,12 @@
  * artifact imports makes that boundary explicit and prevents a runtime cycle.
  */
 
-import { execFileSync, spawn, type ExecSyncOptions } from "node:child_process";
+import {
+  execFile,
+  execFileSync,
+  spawn,
+  type ExecSyncOptions,
+} from "node:child_process";
 import type { MuxTerminalId } from "./identifier-types";
 
 /** Names of the supported multiplexer backends. Kept narrow on purpose. */
@@ -198,6 +203,9 @@ export interface PaneRef {
   readonly server?: string;
 }
 
+/** The backend may have allocated a pane, but its identity was not confirmed. */
+export class UnconfirmedPaneAllocationError extends Error {}
+
 /**
  * Optional transport features supported by a multiplexer backend.
  *
@@ -344,6 +352,7 @@ export interface Multiplexer {
    *                           window/tab. Backends are free to ignore this
    *                           and generate their own (zellij requires unique
    *                           tab names per session).
+   * The returned reference, or resolved promise, must identify a verified pane.
    * @returns paneId           String id usable in subsequent `sendKeys` /
    *                           `getPaneLiveness` / `killPane` calls. The string
    *                           format is backend-specific (tmux uses `%N`,
@@ -370,13 +379,7 @@ export interface Multiplexer {
     windowName?: string;
     /** Unique id (8 hex) for naming the new session when parent is not in a mux. */
     id?: string;
-  }): {
-    paneId: string;
-    muxTerminalId?: string;
-    windowName?: string;
-    session?: string;
-    server?: string;
-  };
+  }): PaneRef | Promise<PaneRef>;
 
   /**
    * Probe whether the pane is still known to the backend.
@@ -515,6 +518,13 @@ export interface Multiplexer {
     session?: string,
     server?: string,
   ): void;
+  /** Launch-only submission for backends with an asynchronous transport. */
+  sendLaunchCommand?(
+    paneId: string,
+    text: string,
+    server: string | undefined,
+    assertCurrent: () => void,
+  ): Promise<void>;
 }
 
 /**
@@ -536,6 +546,21 @@ export function commandExists(command: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function commandExistsAsync(
+  command: string,
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      "/bin/sh",
+      ["-c", `command -v ${shellEscape(command)}`],
+      { timeout: 5_000, maxBuffer: 64 * 1024, env },
+      (error) => resolve(!error),
+    );
+    child.stdin?.end();
+  });
 }
 
 /**
@@ -681,33 +706,43 @@ export function execMuxOrThrow(
   try {
     const result = execFileSync(cmd, args, options);
     return typeof result === "string" ? result : result.toString();
-  } catch (err) {
-    const execErr = err as Error & {
-      stderr?: Buffer | string;
-      stdout?: Buffer | string;
-      status?: number;
-    };
-    const details: string[] = [];
-    if (execErr.status != null) {
-      details.push(`exit code ${execErr.status}`);
-    }
-    const stderrStr =
-      execErr.stderr != null ? String(execErr.stderr).trim() : "";
-    if (stderrStr) {
-      details.push(`stderr: ${stderrStr}`);
-    }
-    const stdoutStr =
-      execErr.stdout != null ? String(execErr.stdout).trim() : "";
-    if (stdoutStr && stdoutStr.length <= 200) {
-      details.push(`stdout: ${stdoutStr}`);
-    } else if (stdoutStr) {
-      details.push(`stdout: <${stdoutStr.length} bytes>`);
-    }
-    const suffix = details.length > 0 ? ": " + details.join(", ") : "";
-    throw new Error(`[${muxName}] ${operation} failed${suffix}`, {
-      cause: err,
-    });
+  } catch (error) {
+    throw muxCommandError(muxName, operation, error);
   }
+}
+
+export function muxCommandError(
+  muxName: string,
+  operation: string,
+  error: unknown,
+  output?: { stdout: string; stderr: string },
+): Error {
+  const failure = error as
+    | {
+        stderr?: Buffer | string;
+        stdout?: Buffer | string;
+        status?: number;
+        code?: string | number;
+      }
+    | null
+    | undefined;
+  const details: string[] = [];
+  const status = failure?.status ?? failure?.code;
+  if (typeof status === "number") details.push(`exit code ${status}`);
+  const stderr = String(output?.stderr ?? failure?.stderr ?? "").trim();
+  if (stderr) details.push(`stderr: ${stderr}`);
+  const stdout = String(output?.stdout ?? failure?.stdout ?? "").trim();
+  if (stdout) {
+    details.push(
+      stdout.length <= 200
+        ? `stdout: ${stdout}`
+        : `stdout: <${stdout.length} bytes>`,
+    );
+  }
+  const suffix = details.length > 0 ? ": " + details.join(", ") : "";
+  return new Error(`[${muxName}] ${operation} failed${suffix}`, {
+    cause: error,
+  });
 }
 
 /** Maximum subprocess output read for bounded pane capture. */

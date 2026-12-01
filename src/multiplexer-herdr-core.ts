@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import {
   boundCaptureOutput,
   execMuxOrThrow,
@@ -8,6 +9,7 @@ import {
   isMuxSocketPath,
   MAX_CAPTURE_READ_BYTES,
   MUX_CAPABILITIES,
+  muxCommandError,
   shellEscape,
   validateMuxLaunchContext,
   type CapturePaneOptions,
@@ -22,6 +24,18 @@ import { parseJsonRecord } from "./json-input";
 const TIMEOUT_MS = 5_000;
 const MAX_READ_LINES = 4096;
 
+function coreSocketEnvironment(
+  server: string,
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  return {
+    ...env,
+    HC_SOCKET: server,
+    HC_TERMINAL_SOCKET: server,
+    HC_TERMINAL_ID: undefined,
+  };
+}
+
 export function herdrCoreEnv(
   server: unknown,
   env = process.env,
@@ -32,12 +46,27 @@ export function herdrCoreEnv(
   ) {
     throw new Error("Herdr Core terminal socket is unavailable");
   }
-  return {
-    ...env,
-    HC_SOCKET: server,
-    HC_TERMINAL_SOCKET: server,
-    HC_TERMINAL_ID: undefined,
-  };
+  return coreSocketEnvironment(server, env);
+}
+
+export async function herdrCoreEnvAsync(
+  server: unknown,
+  env = process.env,
+): Promise<NodeJS.ProcessEnv> {
+  if (!isMuxSocketPath(server))
+    throw new Error("Herdr Core terminal socket is unavailable");
+  const info = await stat(server).catch((error: unknown) => {
+    if (
+      !(error instanceof Error) ||
+      !("code" in error) ||
+      error.code !== "ENOENT"
+    )
+      throw error;
+    return undefined;
+  });
+  if (!info?.isSocket())
+    throw new Error("Herdr Core terminal socket is unavailable");
+  return coreSocketEnvironment(server, env);
 }
 
 export function parseHerdrCoreTerminal(
@@ -55,29 +84,56 @@ function requireTerminal(id: string) {
     throw new Error("Invalid Herdr Core terminal ID");
   return id;
 }
-function options(server: unknown) {
+function commandOptions(env: NodeJS.ProcessEnv) {
   return {
     encoding: "utf8" as const,
     timeout: TIMEOUT_MS,
     maxBuffer: 64 * 1024,
-    env: herdrCoreEnv(server),
+    env,
   };
 }
 
-function runAsync(
+function options(server: unknown) {
+  return commandOptions(herdrCoreEnv(server));
+}
+
+async function runAsync(
   args: string[],
   server: unknown,
-  maxBuffer?: number,
+  {
+    maxBuffer,
+    operation,
+    assertLaunchCurrent,
+  }: {
+    maxBuffer?: number;
+    operation?: string;
+    assertLaunchCurrent?: () => void;
+  } = {},
 ): Promise<string> {
+  const opts = assertLaunchCurrent
+    ? commandOptions(await herdrCoreEnvAsync(server))
+    : options(server);
+  assertLaunchCurrent?.();
   return new Promise((resolve, reject) => {
-    const opts = options(server);
     const child = execFile(
       "hc",
       args,
-      { ...opts, maxBuffer: maxBuffer ?? opts.maxBuffer },
-      (error, output) => {
-        if (error) reject(error);
-        else resolve(output);
+      {
+        ...opts,
+        maxBuffer: maxBuffer ?? opts.maxBuffer,
+        ...(assertLaunchCurrent ? { killSignal: "SIGKILL" as const } : {}),
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(
+            operation
+              ? muxCommandError("herdr-core", operation, error, {
+                  stdout,
+                  stderr,
+                })
+              : error,
+          );
+        } else resolve(stdout);
       },
     );
     child.stdin?.end();
@@ -112,7 +168,11 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     );
   }
 
-  createPane({ context, name, cwd }: Parameters<Multiplexer["createPane"]>[0]) {
+  async createPane({
+    context,
+    name,
+    cwd,
+  }: Parameters<Multiplexer["createPane"]>[0]) {
     validateMuxLaunchContext(this.name, context);
     if (context?.kind !== "attached" || context.mux !== this.name) {
       throw new Error(
@@ -127,10 +187,7 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     const windowName = `${label}-${randomBytes(4).toString("hex")}`;
     // Core has independent terminals, not splits. Retain them across parent exit
     // so Subagentura can rehydrate and cancel them using the recorded identity.
-    const output = execMuxOrThrow(
-      this.name,
-      "run",
-      "hc",
+    const output = await runAsync(
       [
         "run",
         "--bg",
@@ -149,7 +206,8 @@ export class HerdrCoreMultiplexer implements Multiplexer {
         "--norc",
         "-i",
       ],
-      options(context.server),
+      context.server,
+      { operation: "run" },
     );
     const paneId: unknown = parseJsonRecord(output)?.address;
     if (!isHerdrCoreTerminalId(paneId) || paneId === context.paneId) {
@@ -209,6 +267,19 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     );
   }
 
+  async sendLaunchCommand(
+    paneId: string,
+    text: string,
+    server: string | undefined,
+    assertLaunchCurrent: () => void,
+  ): Promise<void> {
+    await runAsync(
+      ["send", "--json", requireTerminal(paneId), "--", text],
+      server,
+      { operation: "send", assertLaunchCurrent },
+    );
+  }
+
   killPane(paneId: string, _session?: string, server?: string): void {
     try {
       execFileSync(
@@ -238,7 +309,7 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     const output = await runAsync(
       ["read", "--json", "--lines", String(lines), requireTerminal(ref.paneId)],
       ref.server,
-      6 * MAX_CAPTURE_READ_BYTES,
+      { maxBuffer: 6 * MAX_CAPTURE_READ_BYTES },
     );
     const result = parseJsonRecord(output);
     if (

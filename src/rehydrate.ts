@@ -34,6 +34,7 @@ import {
   type InteractiveSubagentState,
 } from "./interactive-tmux";
 import {
+  isPendingInteractiveLaunch,
   sessionOwner,
   type SessionOwnerToken,
   type SessionScope,
@@ -230,7 +231,10 @@ export function rehydrateInteractiveSubagents(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
       }
     }
-    if (scope.interactiveStates.has(entry.id)) {
+    if (
+      scope.interactiveStates.has(entry.id) ||
+      isPendingInteractiveLaunch(entry.id)
+    ) {
       continue;
     }
 

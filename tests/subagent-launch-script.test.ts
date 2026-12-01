@@ -345,7 +345,7 @@ function installTmuxMock(options: TmuxMockOptions = {}): string[][] {
   vi.resetModules();
   // Persistence tests need deterministic ownership, not live process discovery.
   vi.doMock("../src/multiplexer-current-context", () => ({
-    resolveCurrentMuxContext: () => ({
+    resolveCurrentMuxContextAsync: async () => ({
       kind: "ready",
       target: {
         mux: "tmux",
@@ -474,7 +474,7 @@ describe("spawn-time state persistence", () => {
     const { launchInteractiveSubagent } = await importFresh<
       typeof import("../src/interactive-tmux")
     >("../src/interactive-tmux");
-    const state = launchInteractiveSubagent({
+    const state = await launchInteractiveSubagent({
       name: "Demo",
       task: "t",
       cwd,
@@ -529,7 +529,7 @@ describe("spawn-time state persistence", () => {
       typeof import("../src/interactive-tmux")
     >("../src/interactive-tmux");
 
-    const state = launchInteractiveSubagent({
+    const state = await launchInteractiveSubagent({
       name: "Demo",
       task: "never sent to telemetry",
       cwd,
@@ -590,7 +590,7 @@ describe("spawn-time state persistence", () => {
       "../src/interactive-tmux",
     );
 
-    const state = mod.launchInteractiveSubagent({
+    const state = await mod.launchInteractiveSubagent({
       name: "Deferred",
       task: "never sent to telemetry",
       cwd,
@@ -655,7 +655,7 @@ describe("spawn-time state persistence", () => {
       "../src/interactive-tmux",
     );
 
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         name: "Lineage failure",
         task: "not sent to telemetry",
@@ -666,7 +666,7 @@ describe("spawn-time state persistence", () => {
         telemetryInvocationSource: "interactive",
         telemetryAsync: true,
       }),
-    ).toThrow(/lineage persistence failed/);
+    ).rejects.toThrow(/lineage persistence failed/);
     expect(payloads).toHaveLength(1);
     expect(payloads[0]).toMatchObject({
       event: "pi_subagentura_agent_spawn_failed",
@@ -713,7 +713,7 @@ describe("spawn-time state persistence", () => {
       "../src/interactive-tmux",
     );
 
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         name: "Mux failure",
         task: "not sent to telemetry",
@@ -723,7 +723,7 @@ describe("spawn-time state persistence", () => {
         telemetryInvocationSource: "interactive",
         telemetryAsync: true,
       }),
-    ).toThrow(new RegExp(testCase.message));
+    ).rejects.toThrow(new RegExp(testCase.message));
     expect(payloads).toHaveLength(1);
     expect(payloads[0]).toMatchObject({
       event: "pi_subagentura_agent_spawn_failed",
@@ -736,7 +736,7 @@ describe("spawn-time state persistence", () => {
     const { launchInteractiveSubagent } = await importFresh<
       typeof import("../src/interactive-tmux")
     >("../src/interactive-tmux");
-    launchInteractiveSubagent({
+    await launchInteractiveSubagent({
       name: "Demo",
       task: "t",
       cwd,
@@ -749,7 +749,7 @@ describe("spawn-time state persistence", () => {
     const { launchInteractiveSubagent } = await importFresh<
       typeof import("../src/interactive-tmux")
     >("../src/interactive-tmux");
-    launchInteractiveSubagent({
+    await launchInteractiveSubagent({
       name: "Demo",
       task: "t",
       cwd,
@@ -766,7 +766,7 @@ describe("spawn-time state persistence", () => {
       typeof import("../src/interactive-tmux")
     >("../src/interactive-tmux");
     process.env.PI_SUBAGENTURA_ROOT_ID = "ambient-live-root";
-    const state = launchInteractiveSubagent({
+    const state = await launchInteractiveSubagent({
       name: "Demo",
       task: "t",
       cwd,
@@ -811,7 +811,7 @@ describe("spawn-time state persistence", () => {
     const { launchInteractiveSubagent } = await importFresh<
       typeof import("../src/interactive-tmux")
     >("../src/interactive-tmux");
-    const state = launchInteractiveSubagent({
+    const state = await launchInteractiveSubagent({
       name: "Demo",
       task: "t",
       cwd,
@@ -839,7 +839,7 @@ describe("spawn-time state persistence", () => {
       }),
     );
     scope.telemetry = createTelemetrySession(true);
-    const state = launchInteractiveSubagent({
+    const state = await launchInteractiveSubagent({
       name: "Demo",
       task: "t",
       cwd,
@@ -860,7 +860,7 @@ describe("spawn-time state persistence", () => {
     const { launchInteractiveSubagent } = await importFresh<
       typeof import("../src/interactive-tmux")
     >("../src/interactive-tmux");
-    const state = launchInteractiveSubagent({
+    const state = await launchInteractiveSubagent({
       name: "Demo",
       task: "t",
       cwd,

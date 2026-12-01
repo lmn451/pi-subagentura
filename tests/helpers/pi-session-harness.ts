@@ -5,6 +5,7 @@ import {
   SessionManager,
   SettingsManager,
   type AgentSession,
+  type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -126,6 +127,8 @@ export async function createPiSessionHarness(
     bindExtensionLifecycle?: boolean;
     extensionFlags?: Record<string, boolean | string>;
     extensionRoot?: string;
+    inlineExtensions?: ExtensionFactory[];
+    extensionBindings?: Parameters<AgentSession["bindExtensions"]>[0];
     appendSystemPrompt?: string;
     includeTools?: boolean;
     sessionManager?: SessionManager;
@@ -231,10 +234,13 @@ export async function createPiSessionHarness(
     cwd,
     agentDir,
     settingsManager,
-    additionalExtensionPaths: [
-      join(options.extensionRoot ?? cwd, "src/subagent.ts"),
+    additionalExtensionPaths: options.inlineExtensions
+      ? []
+      : [join(options.extensionRoot ?? cwd, "src/subagent.ts")],
+    extensionFactories: [
+      ...extensionFactories,
+      ...(options.inlineExtensions ?? []),
     ],
-    extensionFactories,
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
@@ -284,8 +290,11 @@ export async function createPiSessionHarness(
     noTools: options.includeTools ? undefined : "all",
   };
   const { session } = await createAgentSession(sessionOptions);
-  if (options.bindExtensionLifecycle) {
-    await session.bindExtensions({ shutdownHandler: async () => {} });
+  if (options.bindExtensionLifecycle || options.extensionBindings) {
+    await session.bindExtensions({
+      shutdownHandler: async () => {},
+      ...options.extensionBindings,
+    });
   }
   return {
     session,

@@ -19,16 +19,16 @@ result. Add `--recursive-split` as well to consider smaller parts at each
 level. Shared host-aware parent prompt guidance applies in ordinary sessions
 and both orchestration modes; see
 [host-aware interactive agent spawning](#host-aware-interactive-agent-spawning).
-The detailed Orca guide is supplied only to matching Orca parent roots, not
-interactive children or unrelated hosts. Compatibility workflow and in-process
-tools remain registered.
+Pi adds the detailed Orca guide only to parent sessions in the matching Orca
+context. It does not add the guide to child sessions or other hosts.
 
 To opt into reusable workflow orchestration, start Pi with the workflow-oriented
 `--orchestrator` mode or explicitly ask for a workflow (for example, with
 `/workflow`). General tasks are not routed to the workflow tool automatically
 when no workflow mode is selected and the user has not asked for one.
 
-See [request flows by mode](FLOWS.md) to compare delegation, split decisions, handoffs, and completion.
+Read the [flow guide](https://github.com/lmn451/pi-subagentura/blob/master/FLOWS.md)
+to compare the modes and run two Pi sessions in one checkout.
 
 ## Demo
 
@@ -148,6 +148,9 @@ See the [workflow guide](./docs/workflows.md) and
 ## Why use it?
 
 - Route work to attachable interactive specialists with `--orchestratorv2`
+- **Let Jev help choose the right agent.** The [optional classifier](#enable-the-optional-classifier-advisor)
+  can recommend an existing specialist. In split mode, it can also suggest
+  dividing a task. The parent agent decides where to send the work.
 - Resume interactive artifacts, routing state, pending deliveries, and receipts
   within the matching parent session; delivery is bounded and at-least-once,
   while in-process jobs and background workflows remain session-scoped
@@ -303,14 +306,15 @@ Enable the separate prompt-directed thin router with:
 pi --orchestratorv2
 ```
 
-This flag appends `ORCHESTRATOR_V2_SYSTEM_PROMPT.md`; it does not select or
-verify the parent model and does not enforce a host-level tool allowlist. Select
-the intended lightweight model separately, and do not enable
-`--orchestrator` and `--orchestratorv2` together. Normal workflow and in-process
-tools remain registered for compatibility. When no verified host-managed
-surface is selected, Orchestratorv2 directs delegation through native attachable
-specialists using its parent-session authority ledger; the project-local routing
-cache is only an untrusted lookup aid.
+This flag adds `ORCHESTRATOR_V2_SYSTEM_PROMPT.md` to the parent prompt. Select
+the parent model separately. Do not use `--orchestrator` and
+`--orchestratorv2` in the same Pi session.
+
+The prompt tells the parent to use interactive specialists, not workflows or
+in-process sub-agents. The flag does not remove those tools. If no verified
+host-managed surface applies, the parent uses native interactive specialists.
+It uses its own session records to check which children it can use. The project
+routing cache does not give it authority to use a child.
 
 ### Split mode: automatic task decomposition
 
@@ -347,7 +351,6 @@ A weak split recommendation calls for “Should this work be split?” If only
 ownership is uncertain, consult current authority and ask “Which owner?” if
 the choice remains unresolved. The advisor never dispatches work. The parent
 makes each authorized handoff, reads the reports, and combines the results.
-See the [routing decision flow](FLOWS.md).
 
 ### Host-aware interactive agent spawning
 
@@ -765,6 +768,13 @@ Parameters:
 - `completionPolicy` — `"each"` (default) or `"group"`; group errors are eligible before the named barrier, while success and cancellation wait for it
 - `completionGroupId` — caller-declared named group ID required with `completionPolicy: "group"`; safe 1–128 character ID shared by related agents (max 32 members per group, 512 groups per parent session)
 
+When an interactive Pi session starts, pi-subagentura checks native pane
+ownership in the background, without Intercom. The agent's startup guidance
+distinguishes detected candidates from a verified mux and pane. This check does
+not measure focus and does not select a launch target. If automatic selection
+fails before creating a pane, use `get_current_pane_activity` for a fresh check
+instead of forcing a backend or repeating the failed launch.
+
 **Example inside cmux.** In the parent Pi, ask: “Start an interactive child to
 review the diff against `master`. Report findings only.” Leave `mux` unset. If
 Pi can verify the caller's surface, the child opens in the same cmux workspace,
@@ -805,10 +815,10 @@ Standalone interactive registry state and panes behave across these lifecycle ac
 > the state-file lock, preserving unrelated rows and shared routing metadata.
 > Both transitions can only stop panes known to active in-memory registries;
 > children hidden by an unreadable or unsupported state file may remain alive.
-> These are destructive transitions, not recovery steps. If you do `/new` and
-> then `/resume` the old session, its retired records will not reappear. `/reload`
-> or restarting with the same session can preserve and rehydrate only state
-> supported by the loaded version.
+>
+> These are destructive transitions, not recovery steps. Use `/reload` or reopen
+> the same saved parent to recover supported records that still exist. If you do
+> `/new` and then `/resume` the old session, its retired records will not reappear.
 
 On `/reload` and `/resume`, the `session_start` handler rehydrates
 the in-memory registry, filtering by `parentSessionId` so only subagents

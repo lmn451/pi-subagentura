@@ -4,6 +4,7 @@ import {
   isRexSessionId,
   isMuxSocketPath,
   validateMuxLaunchContext,
+  type MuxName,
   type MuxTarget,
   isZellijSessionName,
   isHerdrCoreTerminalId,
@@ -26,12 +27,27 @@ import {
   readProcessContext,
   readProcessContextAsync,
   type ProcessContext,
+  type ProcessInspectionFailure,
 } from "./multiplexer-process-context";
 
 export type CurrentMuxContext =
   | { readonly kind: "absent" }
   | { readonly kind: "ready"; readonly target: MuxTarget }
-  | { readonly kind: "unavailable"; readonly message: string };
+  | {
+      readonly kind: "unavailable";
+      readonly candidates: readonly MuxName[];
+      readonly message: string;
+    };
+
+const MUX_LABELS: Record<MuxName, string> = {
+  tmux: "tmux",
+  zellij: "Zellij",
+  herdr: "Herdr",
+  rex: "Rex",
+  "herdr-core": "Herdr Core",
+  wezterm: "WezTerm",
+  cmux: "cmux",
+};
 
 function safeSelector(value: string | undefined): value is string {
   return (
@@ -44,11 +60,11 @@ function safeSelector(value: string | undefined): value is string {
 }
 
 function contextCandidates(env: NodeJS.ProcessEnv): {
-  names: string[];
+  names: MuxName[];
   targets: LiveMuxTarget[];
   cmux: CmuxTarget | undefined;
 } {
-  const names: string[] = [];
+  const names: MuxName[] = [];
   const targets: LiveMuxTarget[] = [];
   if (env.TMUX !== undefined || env.TMUX_PANE !== undefined) {
     names.push("tmux");
@@ -67,7 +83,7 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
     env.ZELLIJ_SESSION_NAME !== undefined ||
     env.ZELLIJ_PANE_ID !== undefined
   ) {
-    names.push("Zellij");
+    names.push("zellij");
     if (
       isZellijSessionName(env.ZELLIJ_SESSION_NAME) &&
       /^\d+$/.test(env.ZELLIJ_PANE_ID ?? "")
@@ -80,7 +96,7 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
     }
   }
   if (env.HERDR_ENV === "1" || env.HERDR_PANE_ID !== undefined) {
-    names.push("Herdr");
+    names.push("herdr");
     if (
       env.HERDR_ENV === "1" &&
       isMuxSocketPath(env.HERDR_SOCKET_PATH) &&
@@ -98,7 +114,7 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
     env.REX_BLOCK !== undefined ||
     env.TERM_PROGRAM?.trim().toLowerCase() === "rex"
   ) {
-    names.push("Rex");
+    names.push("rex");
     if (
       isRexSessionId(env.REX_SESSION) &&
       isRexBlockId(env.REX_BLOCK) &&
@@ -116,7 +132,7 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
     env.HC_TERMINAL_ID !== undefined ||
     env.HC_TERMINAL_SOCKET !== undefined
   ) {
-    names.push("Herdr Core");
+    names.push("herdr-core");
     if (
       isHerdrCoreTerminalId(env.HC_TERMINAL_ID) &&
       isMuxSocketPath(env.HC_TERMINAL_SOCKET)
@@ -129,7 +145,7 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
     }
   }
   if (env.WEZTERM_PANE !== undefined || env.WEZTERM_UNIX_SOCKET !== undefined) {
-    names.push("WezTerm");
+    names.push("wezterm");
     if (
       /^\d+$/.test(env.WEZTERM_PANE ?? "") &&
       isMuxSocketPath(env.WEZTERM_UNIX_SOCKET)
@@ -180,11 +196,13 @@ function probeCmux(target: CmuxTarget, context: ProcessContext): LiveMuxProbe {
 async function probeCmuxAsync(
   target: CmuxTarget,
   context: ProcessContext,
+  signal?: AbortSignal,
 ): Promise<LiveMuxProbe> {
   try {
     await verifyCmuxTargetAsync(
       target,
       context.processes.get(context.pid)?.tty,
+      signal,
     );
     return cmuxMatch(target);
   } catch {
@@ -199,9 +217,17 @@ export function resolveCurrentMuxContext(
 ): CurrentMuxContext {
   const { names, targets, cmux } = contextCandidates(env);
   if (names.length === 0) return { kind: "absent" };
-  const context = readProcessContext(process.pid, inspectionScope(targets));
+  let failure: ProcessInspectionFailure | undefined;
+  const recordFailure = (value: ProcessInspectionFailure) => {
+    failure = value;
+  };
+  const context = readProcessContext(
+    process.pid,
+    inspectionScope(targets),
+    recordFailure,
+  );
   if (!context)
-    return unavailableContext(names, "process ancestry unavailable");
+    return unavailableContext(names, "process ancestry unavailable", failure);
   const probes = targets.map((target) =>
     probeLiveMuxTarget(target, context, env),
   );
@@ -212,35 +238,51 @@ export function resolveCurrentMuxContext(
 /** Advisory status checks must not block Pi while host commands are pending. */
 export async function resolveCurrentMuxContextAsync(
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<CurrentMuxContext> {
+  signal?.throwIfAborted();
   const observation = { ...env };
   const { names, targets, cmux } = contextCandidates(observation);
   if (names.length === 0) return { kind: "absent" };
+  let failure: ProcessInspectionFailure | undefined;
+  const recordFailure = (value: ProcessInspectionFailure) => {
+    failure = value;
+  };
   const context = await readProcessContextAsync(
     process.pid,
     inspectionScope(targets),
+    signal,
+    recordFailure,
   );
+  signal?.throwIfAborted();
   if (!context)
-    return unavailableContext(names, "process ancestry unavailable");
+    return unavailableContext(names, "process ancestry unavailable", failure);
   const probes = targets.map((target) =>
-    probeLiveMuxTargetAsync(target, context, observation),
+    probeLiveMuxTargetAsync(target, context, observation, signal),
   );
-  if (cmux) probes.push(probeCmuxAsync(cmux, context));
-  return selectCurrentMuxContext(names, context, await Promise.all(probes));
+  if (cmux) probes.push(probeCmuxAsync(cmux, context, signal));
+  const results = await Promise.all(probes);
+  signal?.throwIfAborted();
+  return selectCurrentMuxContext(names, context, results);
 }
 
 function unavailableContext(
-  names: string[],
+  names: MuxName[],
   reason: "process ancestry unavailable" | "host ownership not verified",
+  failure?: ProcessInspectionFailure,
 ): CurrentMuxContext {
+  const detail = failure
+    ? ` (stage=${failure.stage}, reason=${failure.reason}, elapsed=${failure.elapsedMs} ms)`
+    : "";
   return {
     kind: "unavailable",
-    message: `${names.join("/")} context is unavailable: ${reason}; refusing to guess. Use an explicit mux preference to override.`,
+    candidates: names,
+    message: `${names.map((name) => MUX_LABELS[name]).join("/")} context is unavailable: ${reason}${detail}; refusing to guess.`,
   };
 }
 
 function selectCurrentMuxContext(
-  names: string[],
+  names: MuxName[],
   context: ProcessContext,
   probes: LiveMuxProbe[],
 ): CurrentMuxContext {

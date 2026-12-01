@@ -159,6 +159,7 @@ function startFixture(root: string, paths: ReturnType<typeof prepareFixture>) {
   const requestLog = join(root, "socket-requests.ndjson");
   const config = {
     executeCommands: true,
+    hideChildForLists: 1,
     workspaceId: WORKSPACE_ID,
     surfaceId: PARENT_SURFACE_ID,
     paneId: PARENT_PANE_ID,
@@ -301,7 +302,7 @@ function assertTurn(
   );
 }
 
-it("runs the installed cmux tools through the first turn and one multiline follow-up", async () => {
+it("runs the installed cmux tools after delayed child visibility through one multiline follow-up", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-cmux-package-"));
   let fixture: ReturnType<typeof startFixture> | undefined;
   try {
@@ -327,6 +328,28 @@ it("runs the installed cmux tools through the first turn and one multiline follo
         : undefined;
     });
     assertTurn(state, 1, first);
+    const methods = readEvents(fixture.requestLog).map(({ method }) => method);
+    expect(
+      methods.filter(
+        (method) => method === "surface.create" || method === "surface.split",
+      ),
+    ).toEqual(["surface.create"]);
+    expect(
+      methods.slice(
+        methods.indexOf("surface.create") + 1,
+        methods.indexOf("terminal.paste"),
+      ),
+    ).toEqual([
+      "surface.list", // Initially absent.
+      "surface.list", // Exact terminal becomes visible.
+      "surface.list", // Revalidate before input.
+    ]);
+    expect(
+      methods.filter((method) => method === "terminal.paste"),
+    ).toHaveLength(1);
+    expect(
+      methods.filter((method) => method === "surface.send_key"),
+    ).toHaveLength(1);
     expect(readFileSync(paths.piArgsLog, "utf8")).toContain("--session");
     expect(
       readFileSync(

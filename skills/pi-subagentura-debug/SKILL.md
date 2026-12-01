@@ -62,9 +62,19 @@ Herdr, or other terminal.
    name. On macOS with a valid Herdr Core candidate, the selector first reads
    `ps -axo pid=,ppid=`, then reads TTY and command names only for Pi and its
    ancestors. The links must agree in both snapshots within one 1.5-second
-   process-inspection budget. Other macOS and Linux paths use
-   `ps -axo pid=,ppid=,tty=,comm=`. An ancestry failure stops the selector
-   before host verification; it does not establish a host CLI failure.
+   process-inspection budget. Async Core ancestry reads share two slots per
+   Pi process. Each admitted read starts a fresh budget. A full queue, expired
+   wait, or failed inspection cannot authorize a launch. Other macOS and
+   Linux paths use `ps -axo pid=,ppid=,tty=,comm=`. An ancestry failure stops
+   the selector before host verification; it does not establish a host CLI
+   failure. For any failed mux process read, save `stage`, `reason`, and
+   `elapsed` from the tool result. `process_table` is the single full-table
+   read. On the two-read macOS Core path, `links` is the first read and
+   `details` is the second. Elapsed time excludes any queue wait. `ps_timeout` means
+   the command timed out; `deadline_elapsed` means the inspection used its
+   budget without a command timeout. `invalid_table`, `invalid_chain`, and
+   `chain_mismatch` identify rejected process evidence. `ps_failed` means a
+   different command error. Do not infer a timeout from elapsed time alone.
    Keep raw output private. Check optional host markers by presence only, not
    by value: for example `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`, `HERDR_ENV` /
    `HERDR_SOCKET_PATH` / `HERDR_PANE_ID`, and relevant `TMUX*`, `ZELLIJ*`,

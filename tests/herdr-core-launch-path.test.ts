@@ -66,7 +66,7 @@ beforeEach(() => {
       );
     return {
       ...actual,
-      resolveMux: () => ({
+      resolveMuxForLaunch: () => ({
         adapter: mux,
         context: {
           kind: "attached",
@@ -98,7 +98,7 @@ it("runs Pi and the artifact CLI from a Core-restricted PATH", async () => {
   const piArgsFile = join(root, "pi args.txt");
   const nodeArgsFile = join(root, "node args.txt");
 
-  const state = launchInteractiveSubagent({
+  const state = await launchInteractiveSubagent({
     name: "Core worker's test",
     task: "Run with a restricted PATH",
     cwd: root,
@@ -139,7 +139,7 @@ it("does not copy the parent PATH into non-Core launch scripts", async () => {
     typeof import("../src/interactive-tmux")
   >("../src/interactive-tmux");
   const { createTestSessionScope } = await import("./session-scope-fixture");
-  const state = launchInteractiveSubagent({
+  const state = await launchInteractiveSubagent({
     name: "Other backend",
     task: "Keep existing PATH behavior",
     cwd: root,

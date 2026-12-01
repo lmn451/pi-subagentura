@@ -27,6 +27,7 @@ published injector.
 | Doc                                                                                     | Purpose                                                                             |
 | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | [README.md](../README.md)                                                               | Installation, configuration, tools, and user-facing behavior                        |
+| [Two Pi sessions in one checkout][two-pi-sessions]                                      | Compare parent modes and collect child results from the correct session             |
 | [Host-aware interactive delegation](../README.md#host-aware-interactive-agent-spawning) | Conditional parent-only Orca/Agterm/Rex guidance and native mux boundary            |
 | [architecture.md](../architecture.md)                                                   | Runtime boundaries, ownership, completion, and persistence contracts                |
 | [CONTRIBUTING.md](../CONTRIBUTING.md)                                                   | Development checks, CI, and release procedure                                       |
@@ -41,6 +42,8 @@ published injector.
 | [interactive-subagent-test-isolation.md](./interactive-subagent-test-isolation.md)      | Isolating test sessions, artifacts, environment, and terminal adapters              |
 | [ownership.md](./ownership.md)                                                          | Interactive child artifact identity, completion investigation, and ownership limits |
 | [protocol-v1-compatibility.md](./protocol-v1-compatibility.md)                          | Protocol-v1 compatibility removal status and user-data behavior                     |
+
+[two-pi-sessions]: ../FLOWS.md#run-two-independent-pi-sessions-in-one-checkout
 
 ## Known limitations
 

@@ -8,8 +8,9 @@ import type {
   ProcessContext,
   ProcessIdentity,
 } from "../src/multiplexer-process-context";
-import { statSync } from "node:fs";
-vi.mock("node:fs", () => ({ statSync: vi.fn() }));
+import type { BigIntStats } from "node:fs";
+import { stat } from "node:fs/promises";
+vi.mock("node:fs/promises", () => ({ stat: vi.fn() }));
 
 const { exec, sync } = vi.hoisted(() => ({
   exec: vi.fn<
@@ -380,9 +381,7 @@ describe("asynchronous read-only live mux ownership probes", () => {
 });
 
 it("proves Herdr Core ownership using its exact socket and root PID", async () => {
-  vi.mocked(statSync).mockReturnValue({ isSocket: () => true } as ReturnType<
-    typeof statSync
-  >);
+  vi.mocked(stat).mockResolvedValue({ isSocket: () => true } as BigIntStats);
   const target = { mux: "herdr-core", paneId: "t4", server: socket } as const;
   respond(output(target.mux));
   await expect(
@@ -402,7 +401,7 @@ it("proves Herdr Core ownership using its exact socket and root PID", async () =
   await expect(probeLiveMuxTargetAsync(target, context())).resolves.toEqual({
     kind: "mismatch",
   });
-  vi.mocked(statSync).mockReturnValue(undefined);
+  vi.mocked(stat).mockRejectedValue(new Error("socket missing"));
   exec.mockClear();
   await expect(probeLiveMuxTargetAsync(target, context())).resolves.toEqual({
     kind: "unknown",

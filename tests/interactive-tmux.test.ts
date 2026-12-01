@@ -128,7 +128,7 @@ describe("interactive-tmux", () => {
     scope = createTestSessionScope();
     // Launch fixtures exercise the real resolver with synthetic ownership proof.
     vi.doMock("../src/multiplexer-current-context", () => ({
-      resolveCurrentMuxContext: vi.fn(() => ({
+      resolveCurrentMuxContextAsync: vi.fn(async () => ({
         kind: "ready",
         target: {
           mux: "tmux",
@@ -216,13 +216,13 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
 
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         name: "Ownerless",
         task: "must not borrow the peer",
         cwd: tmp,
       }),
-    ).toThrow(/requires a live session scope/);
+    ).rejects.toThrow(/requires a live session scope/);
     expect(scope.lifecycle).toBe("started");
     expect(scope.interactiveStates.size).toBe(0);
     expect(
@@ -251,7 +251,7 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
     // No `background` flag — should default to true (hidden).
-    const state = mod.launchInteractiveSubagent({
+    const state = await mod.launchInteractiveSubagent({
       name: "Demo",
       task: "Run tests",
       persona: "You are a tester",
@@ -415,9 +415,9 @@ describe("interactive-tmux", () => {
       );
 
       expect(result.isError).not.toBe(true);
-      const { resolveCurrentMuxContext } =
+      const { resolveCurrentMuxContextAsync } =
         await import("../src/multiplexer-current-context");
-      expect(resolveCurrentMuxContext).toHaveBeenCalled();
+      expect(resolveCurrentMuxContextAsync).toHaveBeenCalledTimes(1);
       expect(result.details).toMatchObject({
         status: "started",
         mux: "tmux",
@@ -461,7 +461,7 @@ describe("interactive-tmux", () => {
 
     let thrown: unknown;
     try {
-      mod.launchInteractiveSubagent({
+      await mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "Missing cwd",
         task: "should fail before pane creation",
@@ -492,7 +492,7 @@ describe("interactive-tmux", () => {
     const mod = await importFresh<typeof import("../src/interactive-tmux")>(
       "../src/interactive-tmux",
     );
-    const state = mod.launchInteractiveSubagent({
+    const state = await mod.launchInteractiveSubagent({
       sessionScope: scope,
       name: "Custom cwd",
       task: "work elsewhere",
@@ -531,7 +531,7 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
 
-    const state = mod.launchInteractiveSubagent({
+    const state = await mod.launchInteractiveSubagent({
       sessionScope: scope,
       name: "Nested",
       task: "spawn recursively",
@@ -595,7 +595,7 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
 
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "Too deep",
@@ -609,7 +609,7 @@ describe("interactive-tmux", () => {
           maxDepth: 2,
         }),
       }),
-    ).toThrow(/depth 3 exceeds max 2/);
+    ).rejects.toThrow(/depth 3 exceeds max 2/);
     expect(calls.some((args) => args[0] === "new-window")).toBe(false);
   });
 
@@ -637,7 +637,7 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
 
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "Too many",
@@ -646,7 +646,7 @@ describe("interactive-tmux", () => {
         parentSessionId: "owner-session",
         spawnTreeContext: syntheticSpawnTreeContext(tmp, { maxNodes: 1 }),
       }),
-    ).toThrow(/reached max nodes 1/);
+    ).rejects.toThrow(/reached max nodes 1/);
     expect(calls.some((args) => args[0] === "new-window")).toBe(false);
   });
 
@@ -672,7 +672,7 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
 
-    const state = mod.launchInteractiveSubagent({
+    const state = await mod.launchInteractiveSubagent({
       sessionScope: scope,
       name: "Revived",
       task: "spawn after the tree filled up with dead nodes",
@@ -710,7 +710,7 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
 
-    const state = mod.launchInteractiveSubagent({
+    const state = await mod.launchInteractiveSubagent({
       sessionScope: scope,
       name: "Within active cap",
       task: "spawn while a stale ancestor preserves lineage",
@@ -751,7 +751,7 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
 
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "Unknown capacity",
@@ -760,7 +760,7 @@ describe("interactive-tmux", () => {
         parentSessionId: "owner-session",
         spawnTreeContext: syntheticSpawnTreeContext(tmp, { maxNodes: 1 }),
       }),
-    ).toThrow(/reached max nodes 1/);
+    ).rejects.toThrow(/reached max nodes 1/);
     expect(calls.some((args) => args[0] === "new-window")).toBe(false);
     expect(readdirSync(nodesDir)).toEqual(["unknown.json"]);
   });
@@ -804,7 +804,7 @@ describe("interactive-tmux", () => {
             cwd: tmp,
             spawnTreeContext: context,
           });
-          const state = mod.launchInteractiveSubagent({
+          const state = await mod.launchInteractiveSubagent({
             name: `level${depth}`,
             task: "Complete the delegated scope",
             cwd: tmp,
@@ -851,7 +851,7 @@ describe("interactive-tmux", () => {
         const launches = calls.filter(
           (args) => args[0] === "new-window",
         ).length;
-        expect(() =>
+        await expect(
           mod.launchInteractiveSubagent({
             name: "over-limit",
             task: "Do not launch",
@@ -859,7 +859,7 @@ describe("interactive-tmux", () => {
             spawnTreeContext: context,
             sessionScope: scope,
           }),
-        ).toThrow(/exceeds max/);
+        ).rejects.toThrow(/exceeds max/);
         expect(calls.filter((args) => args[0] === "new-window")).toHaveLength(
           launches,
         );
@@ -890,7 +890,7 @@ describe("interactive-tmux", () => {
         cwd: tmp,
         spawnTreeContext: context,
       });
-      const state = mod.launchInteractiveSubagent({
+      const state = await mod.launchInteractiveSubagent({
         name: "ordinary-child",
         task: "Complete the delegated scope",
         cwd: tmp,
@@ -938,7 +938,7 @@ describe("interactive-tmux", () => {
       "../src/interactive-tmux",
     );
 
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "Too many",
@@ -947,7 +947,7 @@ describe("interactive-tmux", () => {
         parentSessionId: "owner-session",
         spawnTreeContext: syntheticSpawnTreeContext(tmp, { maxNodes: 4 }),
       }),
-    ).toThrow(/reached max nodes 4/);
+    ).rejects.toThrow(/reached max nodes 4/);
     expect(calls.some((args) => args[0] === "new-window")).toBe(false);
     expect(
       readdirSync(nodesDir).filter((entry) => entry.endsWith(".json")),
@@ -971,7 +971,7 @@ describe("interactive-tmux", () => {
     const mod = await importFresh<typeof import("../src/interactive-tmux")>(
       "../src/interactive-tmux",
     );
-    const state = mod.launchInteractiveSubagent({
+    const state = await mod.launchInteractiveSubagent({
       sessionScope: scope,
       name: "Demo",
       task: "Run tests",
@@ -1026,14 +1026,14 @@ describe("interactive-tmux", () => {
     const mod = await importFresh<typeof import("../src/interactive-tmux")>(
       "../src/interactive-tmux",
     );
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         name: "Demo",
         task: "Run tests",
         cwd: tmp,
         sessionScope: scope,
       }),
-    ).toThrow(/simulated disk full/);
+    ).rejects.toThrow(/simulated disk full/);
 
     // F2 fix: the pane should have been killed (no orphan left in tmux).
     const killedPane = calls.some(
@@ -1079,7 +1079,7 @@ describe("interactive-tmux", () => {
     const mod = await importFresh<typeof import("../src/interactive-tmux")>(
       "../src/interactive-tmux",
     );
-    expect(() =>
+    await expect(
       mod.launchInteractiveSubagent({
         name: "Demo",
         task: "Run tests",
@@ -1087,7 +1087,7 @@ describe("interactive-tmux", () => {
         parentSessionId: "parent-session",
         sessionScope: scope,
       }),
-    ).toThrow(/state write failed/);
+    ).rejects.toThrow(/state write failed/);
 
     const killedPane = calls.some(
       (args) =>
@@ -1560,7 +1560,7 @@ describe("interactive-tmux", () => {
       const { buildChildSubagentProtocol } = await importFresh<
         typeof import("../src/interactive-tmux")
       >("../src/interactive-tmux");
-      const state = mod.launchInteractiveSubagent({
+      const state = await mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "NoPersona",
         task: "x",
@@ -1600,7 +1600,7 @@ describe("interactive-tmux", () => {
       const { buildChildSubagentProtocol } = await importFresh<
         typeof import("../src/interactive-tmux")
       >("../src/interactive-tmux");
-      const state = mod.launchInteractiveSubagent({
+      const state = await mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "Orchestrated",
         task: "x",
@@ -1630,7 +1630,7 @@ describe("interactive-tmux", () => {
       const mod = await importFresh<typeof import("../src/interactive-tmux")>(
         "../src/interactive-tmux",
       );
-      const state = mod.launchInteractiveSubagent({
+      const state = await mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "WithPersona",
         task: "x",
@@ -1662,7 +1662,7 @@ describe("interactive-tmux", () => {
       const tooBig = "x".repeat(64 * 1024 + 1);
       let threw = false;
       try {
-        mod.launchInteractiveSubagent({
+        await mod.launchInteractiveSubagent({
           sessionScope: scope,
           name: "BigPersona",
           task: "x",
@@ -1699,7 +1699,7 @@ describe("interactive-tmux", () => {
       const mod = await importFresh<typeof import("../src/interactive-tmux")>(
         "../src/interactive-tmux",
       );
-      const state = mod.launchInteractiveSubagent({
+      const state = await mod.launchInteractiveSubagent({
         sessionScope: scope,
         name: "Wire",
         task: "x",
