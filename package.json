@@ -104,6 +104,7 @@
     "src/spawn-tree-context.ts",
     "src/multiplexer.ts",
     "src/multiplexer-cmux.ts",
+    "src/multiplexer-core-inspection-queue.ts",
     "src/multiplexer-current-context.ts",
     "src/multiplexer-live-probes.ts",
     "src/multiplexer-process-context.ts",

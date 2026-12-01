@@ -843,9 +843,10 @@ export async function launchInteractiveSubagent(params: {
   let mux: Multiplexer;
   let muxContext: MuxLaunchContext;
   try {
-    const resolution = resolveMuxForLaunch({
-      preference: params.muxPreference,
-    });
+    const resolution = resolveMuxForLaunch(
+      { preference: params.muxPreference },
+      params.signal,
+    );
     const resolved =
       resolution instanceof Promise ? await resolution : resolution;
     mux = resolved.adapter;
