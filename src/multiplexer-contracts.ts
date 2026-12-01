@@ -379,6 +379,8 @@ export interface Multiplexer {
     windowName?: string;
     /** Unique id (8 hex) for naming the new session when parent is not in a mux. */
     id?: string;
+    /** Recheck launch authority immediately before a delayed allocation write. */
+    assertCurrent?: () => void;
   }): PaneRef | Promise<PaneRef>;
 
   /**
@@ -459,6 +461,8 @@ export interface Multiplexer {
    *                 tmux ignores it).
    */
   killPane(paneId: string, session?: string, server?: string): void;
+  /** Asynchronous best-effort rollback of a verified launch allocation. */
+  closeLaunchPane?(ref: PaneRef): Promise<void>;
 
   /** `killPane` throws unless the backend accepts the stop or the pane is gone. */
   readonly confirmsPaneStop?: true;
@@ -524,6 +528,7 @@ export interface Multiplexer {
     text: string,
     server: string | undefined,
     assertCurrent: () => void,
+    session?: string,
   ): Promise<void>;
 }
 

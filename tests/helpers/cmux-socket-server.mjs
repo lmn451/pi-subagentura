@@ -1,5 +1,11 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, closeSync, openSync, readFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -236,6 +242,20 @@ async function handle({ method, params }) {
   }
 }
 
+const requestCounts = new Map();
+async function waitForReplyGate(method) {
+  const count = (requestCounts.get(method) ?? 0) + 1;
+  requestCounts.set(method, count);
+  const gate = `${method}:${count}`;
+  if (!fixture.replyGates?.includes(gate)) return;
+  const deadline = performance.now() + 1_000;
+  while (!existsSync(join(root, `release-${gate}`))) {
+    if (performance.now() >= deadline)
+      throw new Error(`Parent timer did not release ${gate}`);
+    await delay(5);
+  }
+}
+
 const server = createServer((socket) => {
   let buffered = "";
   socket.setEncoding("utf8");
@@ -248,6 +268,11 @@ const server = createServer((socket) => {
     appendFileSync(logPath, `${JSON.stringify(request)}\n`);
     try {
       const result = await handle(request);
+      if (fixture.dropReplies?.includes(request.method)) {
+        socket.end();
+        return;
+      }
+      await waitForReplyGate(request.method);
       socket.end(`${JSON.stringify({ id: request.id, ok: true, result })}\n`);
     } catch (error) {
       socket.end(

@@ -1,3 +1,4 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   existsSync,
@@ -10,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadInteractiveStates } from "../src/artifact";
 import { CmuxMultiplexer, cmuxLaunchContext } from "../src/multiplexer-cmux";
 import * as cmuxModule from "../src/multiplexer-cmux";
 import {
@@ -22,6 +24,7 @@ import {
 import { resolveMux } from "../src/multiplexer";
 import { resolveCurrentMuxContextAsync } from "../src/multiplexer-current-context";
 import type { ProcessIdentity } from "../src/multiplexer-process-context";
+import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createTestSessionScope } from "./session-scope-fixture";
 
 const controllingTTY = vi.hoisted(() => ({ value: "ttys172" }));
@@ -53,11 +56,30 @@ vi.mock("../src/multiplexer-process-context", async (importOriginal) => {
     readProcessContextAsync: async () => read(),
   };
 });
+const tmuxAsyncProbe = vi.fn();
+const synchronousCommand = vi.fn();
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
+    execFile: (...args: Parameters<typeof actual.execFile>) => {
+      const [file, , , reply] = args;
+      if (file === "/bin/ps") {
+        queueMicrotask(() => reply?.(null, `${controllingTTY.value}\n`, ""));
+        return {};
+      }
+      if (file === "tmux") {
+        tmuxAsyncProbe();
+        const error = Object.assign(new Error("stale tmux selector"), {
+          cmd: "tmux",
+        });
+        queueMicrotask(() => reply?.(error, "", ""));
+        return {};
+      }
+      return Reflect.apply(actual.execFile, undefined, args);
+    },
     execFileSync: (...args: Parameters<typeof execFileSync>) => {
+      synchronousCommand(args[0]);
       if (args[0] === "/bin/ps") return `${controllingTTY.value}\n`;
       if (args[0] === "tmux") return tmuxProbe();
       if (
@@ -133,6 +155,8 @@ function baseFixture(methods = SOCKET_METHODS) {
 async function startSocketServer(
   methods = SOCKET_METHODS,
   options: {
+    replyGates?: string[];
+    dropReplies?: string[];
     rejectClose?: boolean;
     surfaceListDelayMs?: number;
     hideChildForLists?: number;
@@ -171,6 +195,7 @@ async function startSocketServer(
 }
 
 function requests(): Record<string, unknown>[] {
+  if (!existsSync(requestLog)) return [];
   return readFileSync(requestLog, "utf8")
     .trim()
     .split("\n")
@@ -178,11 +203,56 @@ function requests(): Record<string, unknown>[] {
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+function launchRegisteredTool(mux?: "cmux", background = true) {
+  const controller = new AbortController();
+  const tools: Parameters<ExtensionAPI["registerTool"]>[0][] = [];
+  const pi = {
+    getFlag: () => false,
+    registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
+  } as unknown as ExtensionAPI;
+  const scope = createTestSessionScope({ pi });
+  registerInteractiveSubagentTools(pi, scope);
+  process.env.PI_CODING_AGENT_SESSION_DIR = rootDir;
+  const tool = tools.find(({ name }) => name === "subagent_interactive")!;
+  const launch = tool.execute(
+    "cmux-launch",
+    { name: "child", task: "Check launch responsiveness", background, mux },
+    controller.signal,
+    undefined,
+    {
+      cwd: rootDir,
+      ui: { setStatus: vi.fn() },
+      sessionManager: { getSessionId: () => `test-session-${scope.id}` },
+    } as unknown as Parameters<typeof tool.execute>[4],
+  );
+  return { launch, scope, controller };
+}
+
+async function awaitGate(gate: string) {
+  const [method, count] = gate.split(":");
+  await vi.waitFor(
+    () =>
+      expect(requests().filter((r) => r.method === method)).toHaveLength(
+        Number(count),
+      ),
+    { interval: 5, timeout: 2_000 },
+  );
+}
+
+async function releaseGate(gate: string, change?: () => void) {
+  // Only a real parent event-loop timer can acknowledge this test request.
+  await delay(0);
+  change?.();
+  writeFileSync(join(rootDir, `release-${gate}`), "");
+}
+
 beforeEach(() => {
   controllingTTY.value = "ttys172";
   ancestry.length = 0;
   tmuxProbe.mockClear();
   checkTmuxAvailability.mockClear();
+  tmuxAsyncProbe.mockClear();
+  synchronousCommand.mockClear();
   originalEnv = { ...process.env };
   for (const key of [
     "CMUX_SOCKET_PATH",
@@ -513,8 +583,206 @@ describe("cmux local-socket backend", () => {
     ]);
   });
 
+  it.each([
+    ["explicit cmux", "system.capabilities:1", "cmux"],
+    ["parent re-verification", "system.identify:2"],
+    ["parent listing", "surface.list:1"],
+    ["create", "surface.create:1"],
+    ["child verification", "surface.list:2"],
+    ["paste", "terminal.paste:1"],
+    ["Enter acknowledgement", "surface.send_key:1"],
+  ] as const)(
+    "lets a parent timer run during %s",
+    async (_stage, gate, mux?: "cmux") => {
+      await startSocketServer(SOCKET_METHODS, { replyGates: [gate] });
+      const { launch, scope } = launchRegisteredTool(mux);
+      await awaitGate(gate);
+      expect(scope.interactiveStates.size).toBe(0);
+      if (gate === "terminal.paste:1" || gate === "surface.send_key:1") {
+        expect(
+          Object.values(loadInteractiveStates(rootDir)?.states ?? {}),
+        ).toMatchObject([
+          {
+            paneId: CHILD_SURFACE_ID,
+            muxServer: socketPath,
+            muxSession: WORKSPACE_ID,
+          },
+        ]);
+      }
+      await releaseGate(gate);
+      await expect(launch).resolves.toMatchObject({
+        details: { status: "started", mux: "cmux", paneId: CHILD_SURFACE_ID },
+      });
+      expect(requests().map(({ method }) => method)).toEqual([
+        "system.capabilities",
+        "system.identify",
+        "system.capabilities",
+        "system.identify",
+        "surface.list",
+        "surface.create",
+        "surface.list",
+        "surface.list",
+        "terminal.paste",
+        "surface.list",
+        "surface.send_key",
+      ]);
+      expect(scope.interactiveStates.size).toBe(1);
+      expect(synchronousCommand).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses only the verified cmux workspace even with stale tmux markers", async () => {
+    const gate = "surface.split:1";
+    await startSocketServer(SOCKET_METHODS, { replyGates: [gate] });
+    process.env.TMUX = `${rootDir}/stale-tmux.sock,1,0`;
+    process.env.TMUX_PANE = "%404";
+    const { launch } = launchRegisteredTool(undefined, false);
+    await awaitGate(gate);
+    await releaseGate(gate);
+    await expect(launch).resolves.toMatchObject({
+      details: { status: "started", mux: "cmux", paneId: CHILD_SURFACE_ID },
+    });
+    expect(tmuxAsyncProbe).toHaveBeenCalledTimes(1);
+    expect(tmuxProbe).not.toHaveBeenCalled();
+    expect(
+      requests().filter(({ method }) => method === "surface.split"),
+    ).toEqual([
+      expect.objectContaining({
+        params: expect.objectContaining({
+          workspace_id: WORKSPACE_ID,
+          surface_id: PARENT_SURFACE_ID,
+        }),
+      }),
+    ]);
+  });
+
+  it("does not create if the caller TTY no longer matches after selection", async () => {
+    const gate = "system.identify:1";
+    await startSocketServer(SOCKET_METHODS, { replyGates: [gate] });
+    const { launch, scope } = launchRegisteredTool();
+    await awaitGate(gate);
+    await releaseGate(gate, () => {
+      controllingTTY.value = "ttys173";
+    });
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: {
+        error:
+          "cmux could not verify this process belongs to its marked surface",
+      },
+    });
+    expect(requests().map(({ method }) => method)).toEqual([
+      "system.capabilities",
+      "system.identify",
+      "system.capabilities",
+      "system.identify",
+    ]);
+    expect(scope.interactiveStates.size).toBe(0);
+  });
+
+  it.each([
+    ["abort before create", "surface.list:1", []],
+    [
+      "abort during create",
+      "surface.create:1",
+      ["surface.create", "surface.close"],
+    ],
+    [
+      "abort during paste",
+      "terminal.paste:1",
+      ["surface.create", "terminal.paste", "surface.close"],
+    ],
+    [
+      "abort during the pre-Enter surface check",
+      "surface.list:4",
+      ["surface.create", "terminal.paste", "surface.close"],
+    ],
+    [
+      "generation changes during Enter",
+      "surface.send_key:1",
+      ["surface.create", "terminal.paste", "surface.send_key", "surface.close"],
+    ],
+  ] as const)("cleans up safely after %s", async (_change, gate, expected) => {
+    const close = "surface.close:1";
+    await startSocketServer(SOCKET_METHODS, { replyGates: [gate, close] });
+    const { launch, scope, controller } = launchRegisteredTool();
+    await awaitGate(gate);
+    await releaseGate(gate, () => {
+      if (gate === "surface.send_key:1") scope.generation++;
+      else controller.abort();
+    });
+    if (expected.length > 0) {
+      await awaitGate(close);
+      await releaseGate(close);
+    }
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: {
+        error: expect.stringContaining("Interactive launch cancelled"),
+      },
+    });
+    const mutations = requests().filter(({ method }) =>
+      [
+        "surface.create",
+        "terminal.paste",
+        "surface.send_key",
+        "surface.close",
+      ].includes(String(method)),
+    );
+    expect(mutations.map(({ method }) => method)).toEqual(expected);
+    for (const mutation of mutations.slice(1)) {
+      expect(mutation.params).toMatchObject({
+        workspace_id: WORKSPACE_ID,
+        surface_id: CHILD_SURFACE_ID,
+      });
+    }
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(Object.values(loadInteractiveStates(rootDir)?.states ?? {})).toEqual(
+      [],
+    );
+  });
+
+  it.each([
+    ["surface.create", ["surface.create"]],
+    ["terminal.paste", ["surface.create", "terminal.paste", "surface.close"]],
+    [
+      "surface.send_key",
+      ["surface.create", "terminal.paste", "surface.send_key", "surface.close"],
+    ],
+  ])(
+    "never repeats a mutation if %s loses its reply",
+    async (method, expected) => {
+      await startSocketServer(SOCKET_METHODS, { dropReplies: [method] });
+      const { launch, scope } = launchRegisteredTool();
+      await expect(launch).resolves.toMatchObject({
+        isError: true,
+        details: { error: "cmux socket closed without a complete response" },
+      });
+      expect(
+        requests()
+          .map(({ method }) => method)
+          .filter((method) =>
+            [
+              "surface.create",
+              "terminal.paste",
+              "surface.send_key",
+              "surface.close",
+            ].includes(String(method)),
+          ),
+      ).toEqual(expected);
+      expect(scope.interactiveStates.size).toBe(0);
+      expect(
+        Object.values(loadInteractiveStates(rootDir)?.states ?? {}),
+      ).toEqual([]);
+    },
+  );
+
   it("does not launch when the parent's generation changes during verification", async () => {
-    await startSocketServer(SOCKET_METHODS, { hideChildForLists: 1 });
+    const gate = "surface.list:2";
+    await startSocketServer(SOCKET_METHODS, {
+      hideChildForLists: 1,
+      replyGates: [gate],
+    });
     process.env.PI_CODING_AGENT_SESSION_DIR = rootDir;
     const scope = createTestSessionScope();
     const creation = launchInteractiveSubagent({
@@ -525,7 +793,8 @@ describe("cmux local-socket backend", () => {
       parentSessionId: "test-parent",
       sessionScope: scope,
     });
-    scope.generation++;
+    await awaitGate(gate);
+    await releaseGate(gate, () => scope.generation++);
     await expect(creation).rejects.toThrow(/parent session is no longer live/);
     const mutations = requests().filter(
       ({ method }) =>
