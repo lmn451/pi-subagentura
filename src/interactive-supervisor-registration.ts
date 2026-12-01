@@ -51,6 +51,10 @@ import {
   type SessionOwnerToken,
   type SessionScope,
 } from "./session-scope";
+import {
+  hasPendingLaunchFence,
+  hasPendingLaunchFenceAsync,
+} from "./pending-launch-fence";
 
 const SUPERVISOR_CAPTURE_MAX_BYTES = 16 * 1024;
 const SUPERVISOR_CAPTURE_MAX_LINES = 200;
@@ -254,13 +258,16 @@ function stateForNode(
   node: ProjectedLineageNode,
   interactiveStates: ReadonlyMap<string, InteractiveSubagentState>,
   paneLivenessById?: Map<string, PaneLiveness>,
+  pendingLaunch = hasPendingLaunchFence(node.manifest.artifactDir),
 ): InteractiveSubagentState | undefined {
   const manifest = node.manifest;
   const mux = muxNameForManifest(manifest);
   if (!mux) return undefined;
   const existing = interactiveStates.get(manifest.agentId);
   if (existing) return existing;
-  const paneLiveness = paneLivenessById?.get(manifest.agentId);
+  const paneLiveness = pendingLaunch
+    ? "unknown"
+    : paneLivenessById?.get(manifest.agentId);
   // tmux's buildAttachCommands resolves the pane's window via execMuxOrThrow,
   // which THROWS for a dead pane. It runs for every projected node, so one
   // finished tmux agent used to make the whole projection reject and the overlay
@@ -271,6 +278,10 @@ function stateForNode(
   // `ATTACH_UNAVAILABLE` in `rehydrate.ts`. The old `unavailable (<detail>)`
   // shape led with a bare word that read as the command itself.
   const attach = (() => {
+    if (pendingLaunch) {
+      const unavailable = "(pane unavailable - pending launch is unverified)";
+      return { attachCommand: unavailable, focusCommand: unavailable };
+    }
     try {
       return getMux({ preference: mux }).buildAttachCommands({
         terminalId: manifest.pane.muxTerminalId,
@@ -352,9 +363,15 @@ async function loadSupervisorProjection(
   // Reused across the projection AND the prune sweep so no manifest is probed
   // twice per refresh.
   const paneLivenessById = new Map<string, PaneLiveness>();
+  const fenced = new Set<string>();
   const isNodeStale = async (manifest: LineageManifest): Promise<boolean> => {
     const cached = paneLivenessById.get(manifest.agentId);
     if (cached !== undefined) return cached === "dead";
+    if (await hasPendingLaunchFenceAsync(manifest.artifactDir)) {
+      fenced.add(manifest.agentId);
+      paneLivenessById.set(manifest.agentId, "unknown");
+      return false;
+    }
     if (
       manifest.pane.backend !== "tmux" &&
       manifest.pane.backend !== "zellij" &&
@@ -405,15 +422,24 @@ async function loadSupervisorProjection(
     }
   }
   const items = flattened.flatMap((node): InteractiveSupervisorItem[] => {
-    const state = stateForNode(node, interactiveStates, paneLivenessById);
+    const pendingLaunch = fenced.has(node.manifest.agentId);
+    const state = stateForNode(
+      node,
+      interactiveStates,
+      paneLivenessById,
+      pendingLaunch,
+    );
     if (!state) return [];
     if (!interactiveStateBelongsToOwner(state, owner, sessionId)) return [];
     return [
       {
         state,
         depth: node.depth,
+        pendingLaunch,
         actionable:
-          node.state === "actionable" && isInteractiveStateActionable(state),
+          !pendingLaunch &&
+          node.state === "actionable" &&
+          isInteractiveStateActionable(state),
         origin: {
           source: "lineage",
           rootId: node.manifest.rootId,
@@ -581,15 +607,20 @@ export function registerInteractiveSupervisor(
           const item = projection?.items.find(
             (candidate) => candidate.state.id === id,
           );
-          if (!item?.actionable) return undefined;
+          if (!item || (!item.actionable && !item.pendingLaunch))
+            return undefined;
           const direct = supervisorInteractiveStates(activeOwner).get(id);
-          if (direct === item.state) {
-            cancelInteractiveSubagent(id, "supervisor", direct);
-          } else {
-            cancelInteractiveDescendantByState(item.state);
-          }
-          updateRunningSubagentFooter(ctx.ui, owner());
-          return item.state;
+          const result =
+            direct === item.state
+              ? cancelInteractiveSubagent(id, "supervisor", direct)
+              : cancelInteractiveDescendantByState(item.state);
+          const refresh = (state: typeof item.state | undefined) => {
+            updateRunningSubagentFooter(ctx.ui, owner());
+            return state;
+          };
+          return result instanceof Promise
+            ? result.then(refresh)
+            : refresh(result);
         },
         cancelSubtree: async (state) => {
           // Snapshot the tree BEFORE the confirm blocks for human time. The 1 Hz
@@ -616,7 +647,7 @@ export function registerInteractiveSupervisor(
             if (direct === state) {
               cancelInteractiveSubagent(state.id, "supervisor", direct);
             } else {
-              cancelInteractiveDescendantByState(state);
+              await cancelInteractiveDescendantByState(state);
             }
             updateRunningSubagentFooter(ctx.ui, owner());
             return;
@@ -649,7 +680,7 @@ export function registerInteractiveSupervisor(
               if (direct === nodeState) {
                 cancelInteractiveSubagent(nodeState.id, "supervisor", direct);
               } else {
-                cancelInteractiveDescendantByState(nodeState);
+                await cancelInteractiveDescendantByState(nodeState);
               }
             },
           });
