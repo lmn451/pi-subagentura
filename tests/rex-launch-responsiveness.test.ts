@@ -1,5 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -8,9 +10,9 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { loadInteractiveStates } from "../src/artifact";
+import { cleanupOldArtifacts, loadInteractiveStates } from "../src/artifact";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createTestSessionScope } from "./session-scope-fixture";
@@ -48,8 +50,8 @@ const block = ${JSON.stringify(child)};
   if (operation.startsWith('help:')) console.log('--json --cwd --label --keep-open --focus --split --block --session --trim enter');
   if (operation === 'whoami') output({ session_id: ${JSON.stringify(session)}, block_id: ${JSON.stringify(parent)}, endpoint: process.env.REX_TEST_SERVER });
   if (operation === 'block ls') {
-    const blocks = [{ block_id: ${JSON.stringify(parent)} }];
     const inventory = process.env.REX_TEST_INVENTORY;
+    const blocks = inventory === 'missing-parent' ? [] : [{ block_id: ${JSON.stringify(parent)} }];
     if (inventory === 'alias' && !existsSync(allocated))
       blocks.push({ block_id: 'block:' + block.slice(6).toUpperCase() });
     else if (inventory === 'pre-existing' || (inventory !== 'missing-child' && existsSync(allocated)))
@@ -59,6 +61,7 @@ const block = ${JSON.stringify(child)};
   if (operation === 'block call') output({ child: { pid: Number(process.env.REX_TEST_PID) } });
   if (operation === 'run') {
     writeFileSync(allocated, '');
+    if (process.env.REX_TEST_LOSE_RECEIPT === '1') process.exit(5);
     output({ block_id: process.env.REX_TEST_CHILD_BLOCK });
   }
 })().catch(() => process.exit(4));
@@ -113,6 +116,7 @@ beforeEach(() => {
   vi.stubEnv("REX_TEST_HANG", undefined);
   vi.stubEnv("REX_TEST_CHILD_BLOCK", child);
   vi.stubEnv("REX_TEST_INVENTORY", undefined);
+  vi.stubEnv("REX_TEST_LOSE_RECEIPT", undefined);
   vi.stubEnv("REX_TEST_DELAY", "");
   vi.stubEnv("TERM_PROGRAM", "rex");
   vi.stubEnv("REX_SERVER", selector);
@@ -183,6 +187,33 @@ function mutations(): Request[] {
   return requests().filter(({ operation }) =>
     ["run", "send", "send-key", "block close"].includes(operation),
   );
+}
+
+function assertPendingLaunchPayload(retained: boolean): void {
+  const fences = readdirSync(cwd, {
+    recursive: true,
+    encoding: "utf8",
+  }).filter((path) => path.endsWith("/.pending-launch"));
+  expect(fences).toHaveLength(1);
+  const fence = join(cwd, fences[0]!);
+  const artifactDir = dirname(fence);
+  const prompt = join(artifactDir, "rex-heartbeat-prompt.md");
+  expect(existsSync(prompt)).toBe(true);
+  const payload = join(artifactDir, "output.md");
+  writeFileSync(payload, "Rex fixture payload");
+  const root = dirname(artifactDir);
+  const control = join(root, "unfenced-ttl-control");
+  mkdirSync(control);
+  writeFileSync(join(control, "output.md"), "Unfenced fixture payload");
+
+  const cleanup = cleanupOldArtifacts(root, 1_000, {
+    now: Date.now() + 120_000,
+  });
+  expect(cleanup.errors).toEqual([]);
+  expect(existsSync(control)).toBe(false);
+  expect(existsSync(fence)).toBe(true);
+  expect(existsSync(prompt)).toBe(retained);
+  expect(existsSync(payload)).toBe(retained);
 }
 
 function assertSubmission(targetServer: string) {
@@ -268,7 +299,38 @@ it("does not allocate after cancellation during the fresh Rex inventory", async 
     isError: true,
     details: { error: "Interactive launch cancelled" },
   });
+  expect(existsSync(trace + ".allocated")).toBe(false);
+  assertPendingLaunchPayload(false);
 });
+
+it.each([
+  ["inventory command fails", "block ls", undefined, "Command failed"],
+  [
+    "verified parent disappears",
+    undefined,
+    "missing-parent",
+    "could not be verified before create",
+  ],
+] as const)(
+  "reclaims expired Rex payload without dispatch when %s",
+  async (_reason, fail, inventory, message) => {
+    vi.stubEnv("REX_TEST_FAIL", fail);
+    vi.stubEnv("REX_TEST_INVENTORY", inventory);
+    const { result, scope } = await withRexSocket(() => launch("auto"));
+    expect(result).toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining(message) },
+    });
+    expect(requests().some(({ operation }) => operation === "block ls")).toBe(
+      true,
+    );
+    expect(mutations()).toEqual([]);
+    expect(existsSync(trace + ".allocated")).toBe(false);
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(Object.values(loadInteractiveStates(cwd)?.states ?? {})).toEqual([]);
+    assertPendingLaunchPayload(false);
+  },
+);
 
 it.each(["clean", "polluted"] as const)(
   "keeps verified auto Rex responsive with %s markers",
@@ -360,8 +422,23 @@ it.each([
       "run",
       "run",
     ]);
+    expect(existsSync(trace + ".allocated")).toBe(true);
+    assertPendingLaunchPayload(true);
   },
 );
+
+it("keeps expired Rex payload when a dispatched create loses its receipt", async () => {
+  vi.stubEnv("REX_TEST_LOSE_RECEIPT", "1");
+  const { result, scope } = await launch("rex");
+  expect(result).toMatchObject({
+    isError: true,
+    details: { error: expect.stringContaining("Command failed") },
+  });
+  expect(mutations().map(({ operation }) => operation)).toEqual(["run", "run"]);
+  expect(existsSync(trace + ".allocated")).toBe(true);
+  expect(scope.interactiveStates.size).toBe(0);
+  assertPendingLaunchPayload(true);
+});
 
 it.each([
   ["pre-existing", undefined, "returned an existing block id"],
@@ -383,6 +460,7 @@ it.each([
       details: { error: expect.stringContaining(message) },
     });
     expect(scope.interactiveStates.size).toBe(0);
+    assertPendingLaunchPayload(true);
   },
 );
 
@@ -396,6 +474,7 @@ it("does not press Enter if Rex rejects the literal input", async () => {
       .filter(({ phase }) => phase === "start")
       .map(({ operation }) => operation),
   ).toEqual(["run", "send", "block close"]);
+  assertPendingLaunchPayload(false);
 });
 
 it("times out a hung Enter acknowledgement without blocking or resubmitting", async () => {

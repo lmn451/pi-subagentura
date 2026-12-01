@@ -390,6 +390,59 @@ interface RexCreateOptions {
   windowName?: string;
   assertCurrent?: () => void;
   signal?: AbortSignal;
+  allocationNotDispatched?: (reason: unknown) => never;
+}
+
+function failBeforeRexAllocation(
+  opts: RexCreateOptions,
+  error: unknown,
+): never {
+  opts.allocationNotDispatched?.(error);
+  throw error;
+}
+
+async function prepareRexAllocation(
+  opts: RexCreateOptions,
+  context: RexContext,
+) {
+  const label = opts.windowName ?? safeSegment(opts.name);
+  const args = [
+    "run",
+    "--json",
+    "--session",
+    context.sessionId,
+    "--cwd",
+    opts.cwd,
+    "--label",
+    label,
+    "--keep-open",
+    "--focus=false",
+  ];
+  // Keep Rex's login-shell environment so PATH reaches the child; this Bash
+  // avoids its own startup files while remaining interactive for follow-ups.
+  const parentPane = opts.background
+    ? context.blockId
+    : safePaneId(opts.parentPane ?? context.blockId);
+  if (!opts.background) args.push("--split=right", "--block", parentPane);
+  args.push("--", "/bin/bash", "--noprofile", "--norc", "-i");
+
+  const inventoryArgs = blockListArgs(context);
+  const inventory = await rexExecAsync(inventoryArgs, {
+    signal: opts.signal,
+  }).catch((error: unknown) => {
+    if (opts.signal?.aborted) opts.assertCurrent?.();
+    throw error;
+  });
+  const existing = parseBlockIds(inventory);
+  if (!existing.has(context.blockId) || !existing.has(parentPane))
+    throw new Error("Rex launch parent could not be verified before create");
+  return {
+    runArgs: contextArgs(context, args),
+    inventoryArgs,
+    existing,
+    label,
+    parentPane,
+  };
 }
 
 export class RexMultiplexer implements Multiplexer {
@@ -422,7 +475,11 @@ export class RexMultiplexer implements Multiplexer {
   }
 
   createPane(opts: RexCreateOptions): Promise<PaneRef> {
-    validateMuxLaunchContext(this.name, opts.context);
+    try {
+      validateMuxLaunchContext(this.name, opts.context);
+    } catch (error) {
+      return failBeforeRexAllocation(opts, error);
+    }
     const context = opts.context;
     if (context?.kind === "attached" && context.mux === "rex") {
       return this.createRexPane(opts, {
@@ -431,8 +488,9 @@ export class RexMultiplexer implements Multiplexer {
         server: context.server,
       });
     }
-    return this.requireCurrentContext().then((current) =>
-      this.createRexPane(opts, current),
+    return this.requireCurrentContext().then(
+      (current) => this.createRexPane(opts, current),
+      (error: unknown) => failBeforeRexAllocation(opts, error),
     );
   }
 
@@ -440,43 +498,19 @@ export class RexMultiplexer implements Multiplexer {
     opts: RexCreateOptions,
     context: RexContext,
   ): Promise<PaneRef> {
-    const label = opts.windowName ?? safeSegment(opts.name);
-    const args = [
-      "run",
-      "--json",
-      "--session",
-      context.sessionId,
-      "--cwd",
-      opts.cwd,
-      "--label",
-      label,
-      "--keep-open",
-      "--focus=false",
-    ];
-    // Keep Rex's login-shell environment so PATH reaches the child; this Bash
-    // avoids its own startup files while remaining interactive for follow-ups.
-    const parentPane = opts.background
-      ? context.blockId
-      : safePaneId(opts.parentPane ?? context.blockId);
-    if (!opts.background) args.push("--split=right", "--block", parentPane);
-    args.push("--", "/bin/bash", "--noprofile", "--norc", "-i");
-
-    const inventoryArgs = blockListArgs(context);
-    const inventory = await rexExecAsync(inventoryArgs, {
-      signal: opts.signal,
-    }).catch((error: unknown) => {
-      if (opts.signal?.aborted) opts.assertCurrent?.();
-      throw error;
-    });
-    const existing = parseBlockIds(inventory);
-    if (!existing.has(context.blockId) || !existing.has(parentPane))
-      throw new Error("Rex launch parent could not be verified before create");
-    opts.assertCurrent?.();
-    opts.signal?.throwIfAborted();
+    let prepared: Awaited<ReturnType<typeof prepareRexAllocation>>;
+    try {
+      prepared = await prepareRexAllocation(opts, context);
+      opts.assertCurrent?.();
+      opts.signal?.throwIfAborted();
+    } catch (error) {
+      return failBeforeRexAllocation(opts, error);
+    }
 
     // A timed out create may have reached the server, so never retry it or
     // infer a new block from a listing if the reply doesn't identify it.
-    const output = await rexExecAsync(contextArgs(context, args), {
+    const { runArgs, inventoryArgs, existing, label, parentPane } = prepared;
+    const output = await rexExecAsync(runArgs, {
       timeout: REX_CREATE_TIMEOUT_MS,
     });
     const paneId = parseCreatedBlockId(output);
