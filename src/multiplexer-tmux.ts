@@ -190,9 +190,11 @@ export class TmuxMultiplexer implements Multiplexer {
   }
   private paneListingInFlight?: Promise<ReadonlySet<string> | undefined>;
   private paneListingServer?: string;
+  private paneListingSequence = 0;
   private paneListingCache?: {
     server?: string;
     at: number;
+    sequence: number;
     panes: ReadonlySet<string> | undefined;
   };
 
@@ -477,7 +479,23 @@ export class TmuxMultiplexer implements Multiplexer {
     }
     if (this.paneListingInFlight && this.paneListingServer === server)
       return this.paneListingInFlight;
-    const request = new Promise<ReadonlySet<string> | undefined>((resolve) => {
+    const sequence = ++this.paneListingSequence;
+    const request = this.readPaneListingAsync(server);
+    this.paneListingInFlight = request;
+    this.paneListingServer = server;
+    void request.then((panes) => {
+      this.cachePaneListing(server, sequence, panes);
+      if (this.paneListingInFlight === request) {
+        this.paneListingInFlight = undefined;
+      }
+    });
+    return request;
+  }
+
+  private readPaneListingAsync(
+    server?: string,
+  ): Promise<ReadonlySet<string> | undefined> {
+    return new Promise((resolve) => {
       try {
         execFile(
           "tmux",
@@ -499,15 +517,16 @@ export class TmuxMultiplexer implements Multiplexer {
         resolve(undefined);
       }
     });
-    this.paneListingInFlight = request;
-    this.paneListingServer = server;
-    void request.then((panes) => {
-      this.paneListingCache = { at: Date.now(), panes, server };
-      if (this.paneListingInFlight === request) {
-        this.paneListingInFlight = undefined;
-      }
-    });
-    return request;
+  }
+
+  private cachePaneListing(
+    server: string | undefined,
+    sequence: number,
+    panes: ReadonlySet<string> | undefined,
+  ): void {
+    const cached = this.paneListingCache;
+    if (cached && cached.sequence > sequence) return;
+    this.paneListingCache = { at: Date.now(), panes, server, sequence };
   }
 
   async getPaneLivenessAsync(
@@ -516,6 +535,19 @@ export class TmuxMultiplexer implements Multiplexer {
     server?: string,
   ): Promise<PaneLiveness> {
     if (!/^%\d+$/.test(paneId)) return "unknown";
+    const cached = this.paneListingCache;
+    if (
+      cached &&
+      cached.server === server &&
+      Date.now() - cached.at < PANE_LIVENESS_CACHE_MS &&
+      cached.panes &&
+      !cached.panes.has(paneId)
+    ) {
+      const sequence = ++this.paneListingSequence;
+      const fresh = await this.readPaneListingAsync(server);
+      this.cachePaneListing(server, sequence, fresh);
+      return fresh ? (fresh.has(paneId) ? "alive" : "dead") : "unknown";
+    }
     const panes = await this.listPanesAsync(server);
     return panes ? (panes.has(paneId) ? "alive" : "dead") : "unknown";
   }

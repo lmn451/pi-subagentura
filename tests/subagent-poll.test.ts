@@ -451,6 +451,54 @@ describe("pollArtifactChanges", () => {
     ).toEqual([expect.objectContaining({ turnId: "late-done" })]);
   });
 
+  it("retains a live writer when cached dead liveness precedes a late completion", async () => {
+    let listing = "%1\n";
+    vi.doMock("node:child_process", () => ({
+      execFileSync: vi.fn(),
+      execFile: vi.fn(
+        (
+          _file: string,
+          _args: string[],
+          _options: object,
+          callback: (error: Error | null, stdout: string) => void,
+        ) => callback(null, listing),
+      ),
+    }));
+    const { TmuxMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-tmux")
+    >("../src/multiplexer-tmux");
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    state.parentSessionId = "pi";
+    state.status = "cancelled";
+    state.cancellationSnapshot = { source: "cancel_all" } as any;
+    const art = artifactPath(state.cwd, id);
+    appendFixtureRecoveryRow(state);
+    fixtureScope.interactiveStates.set(id, state);
+    appendTestTurnStarted(art, 1, "late-after-poll");
+    const tmux = new TmuxMultiplexer();
+    const multiplexer = await import("../src/multiplexer");
+    multiplexer.__setTmuxMultiplexer(tmux);
+    await expect(
+      tmux.getPaneLivenessAsync(
+        state.paneId,
+        state.muxSession,
+        state.muxServer,
+      ),
+    ).resolves.toBe("dead");
+    listing = "%1\n%99\n";
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeDefined();
+    expect(state.status).toBe("cancelled");
+    appendTestCompletion(art, 2, "done", "late-after-poll");
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(
+      loadInteractiveStates(state.cwd)?.states[id]?.pendingDeliveries,
+    ).toEqual([expect.objectContaining({ turnId: "late-after-poll" })]);
+  });
+
   it("keeps cancellation terminal when a prefetched running batch commits", async () => {
     const mod =
       await importFresh<typeof import("../src/subagent")>("../src/subagent");
