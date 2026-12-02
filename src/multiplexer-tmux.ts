@@ -578,8 +578,12 @@ export class TmuxMultiplexer implements Multiplexer {
     ]);
   }
 
-  async closeLaunchPane(ref: PaneRef): Promise<void> {
+  async closeLaunchPane(
+    ref: PaneRef,
+    assertCurrent?: () => void,
+  ): Promise<void> {
     const pane = this.launchPane(ref);
+    assertCurrent?.();
     try {
       await this.runForLaunchPane(
         pane,

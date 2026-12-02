@@ -601,6 +601,7 @@ function pendingFromFixture(
   return {
     id,
     paneId: paneId!,
+    parentSessionId: manifest?.ownerSessionId ?? persisted?.parentSessionId,
     mux: "tmux",
     muxServer: manifest?.pane.muxServer ?? persisted?.muxServer,
     muxSession: manifest?.pane.muxSession ?? persisted?.muxSession,
@@ -635,6 +636,26 @@ it("does not close a recycled pane after supervisor cancellation", async () => {
   expect(existsSync(join(cwd, "replacement"))).toBe(true);
   expect(readFileSync(join(cwd, "killed"), "utf8")).toBe("%2\n");
   expect(readFileSync(join(cwd, "close-attempts"), "utf8")).toBe("close\n");
+});
+
+it("rejects a pending state with a different parent-session owner", async () => {
+  vi.stubEnv("TMUX_FIXTURE_PAUSE", "enter");
+  const { launch } = startLaunch();
+  await atPhase("enter");
+  try {
+    const pending = pendingFromFixture();
+    pending.parentSessionId = "different-parent";
+    await expect(cancelInteractiveDescendantByState(pending)).rejects.toThrow(
+      "Pending interactive launch ownership changed",
+    );
+    expect(existsSync(join(cwd, "close-attempts"))).toBe(false);
+  } finally {
+    writeFileSync(join(cwd, "enter.release"), "");
+  }
+  await expect(launch).resolves.toMatchObject({
+    details: { status: "started" },
+  });
+  expect(existsSync(join(cwd, "close-attempts"))).toBe(false);
 });
 
 it("allocates once when last-pane teardown races detached session selection", async () => {
