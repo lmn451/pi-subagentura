@@ -26,6 +26,7 @@
 
 import {
   findSessionScope,
+  isPendingInteractiveLaunch,
   markPendingInteractiveLaunchCancelled,
   sessionOwner,
   resolveLiveSessionScope,
@@ -42,6 +43,7 @@ import {
 } from "./identifier-types";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -65,6 +67,7 @@ import {
   type ParentCancellationLifecycleReason,
   type ParentCancellationOrigin,
   removeInteractiveState,
+  updateInteractiveState,
 } from "./artifact";
 import type { CompletionPolicy } from "./completion-coordinator";
 import { clearRuntimeFailureEpisodes } from "./telemetry-runtime";
@@ -84,7 +87,10 @@ import {
   safeSegment,
   submitMuxCommand,
 } from "./multiplexer";
-import { UnconfirmedPaneStopError } from "./multiplexer-contracts";
+import {
+  InteractiveLaunchCancelledError,
+  UnconfirmedPaneStopError,
+} from "./multiplexer-contracts";
 import { resolveCurrentMuxContextAsync } from "./multiplexer-current-context";
 import {
   snapshotInteractiveContext,
@@ -830,13 +836,13 @@ export async function launchInteractiveSubagent(params: {
   const assertLaunchCurrent = (mux?: MuxName) => {
     if (resolveLiveSessionScope(liveOwner) !== liveScope) {
       reportSpawnFailure("parent_shutdown", mux);
-      throw new Error(
+      throw new InteractiveLaunchCancelledError(
         "Interactive launch cancelled: its parent session is no longer live",
       );
     }
     if (params.signal?.aborted) {
       reportSpawnFailure("pane_launch", mux, "pane_launch");
-      throw new Error("Interactive launch cancelled");
+      throw new InteractiveLaunchCancelledError();
     }
   };
   assertLaunchCurrent();
@@ -909,6 +915,12 @@ export async function launchInteractiveSubagent(params: {
   });
   try {
     mkdirSync(paths.artifactDir, { recursive: true });
+    if (mux.name === "zellij") {
+      writeFileSync(join(paths.artifactDir, ZELLIJ_LAUNCH_FENCE), "", {
+        flag: "wx",
+        mode: 0o600,
+      });
+    }
     if (artifactOwnerSessionId) {
       writeFileSync(
         join(paths.artifactDir, INTERACTIVE_ARTIFACT_OWNER_FILE),
@@ -1077,6 +1089,7 @@ export async function launchInteractiveSubagent(params: {
         pendingDeliveries: [],
         deliveryReceipts: [],
         ...(telemetryMetadata ? { telemetry: telemetryMetadata } : {}),
+        ...(mux.name === "zellij" ? { launchUnconfirmed: true } : {}),
       });
       persistedState = true;
     } catch (err) {
@@ -1248,7 +1261,7 @@ export async function launchInteractiveSubagent(params: {
           pending.isCancelled() ||
           existsSync(join(paths.artifactDir, ".cancelled"))
         )
-          throw new Error("Interactive launch cancelled");
+          throw new InteractiveLaunchCancelledError();
       };
       // Wait for the reply even if cancelled: the command might have reached
       // the terminal. Never resubmit it, and clean up only the known pane.
@@ -1332,6 +1345,14 @@ export async function launchInteractiveSubagent(params: {
   }
   try {
     registerInteractiveSubagentState(state, liveScope);
+    if (mux.name === "zellij") {
+      if (persistedState) {
+        updateInteractiveState(stateCwd, id, (entry) => {
+          delete entry.launchUnconfirmed;
+        });
+      }
+      rmSync(join(paths.artifactDir, ZELLIJ_LAUNCH_FENCE));
+    }
   } catch (err) {
     interactiveCreatedTelemetry.delete(state);
     reportSpawnFailure("registration", mux.name, "completion_registration");
@@ -1401,9 +1422,27 @@ export function paneRefForState(state: InteractiveSubagentState): PaneRef {
   };
 }
 
+const ZELLIJ_LAUNCH_FENCE = ".zellij-launch-unconfirmed";
+
+export function isZellijLaunchFenced(
+  mux: MuxName,
+  artifactDir: string,
+): boolean {
+  if (mux !== "zellij") return false;
+  try {
+    lstatSync(join(artifactDir, ZELLIJ_LAUNCH_FENCE));
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
 export function focusInteractiveSubagent(
   state: InteractiveSubagentState,
 ): Promise<void> {
+  if (isZellijLaunchFenced(state.mux, state.artifactDir)) {
+    return Promise.reject(new Error("Zellij launch is not confirmed"));
+  }
   return getMuxForState(state).focusPane(paneRefForState(state));
 }
 
@@ -1411,6 +1450,9 @@ export function captureInteractiveSubagent(
   state: InteractiveSubagentState,
   options: CapturePaneOptions,
 ): Promise<CapturePaneResult> {
+  if (isZellijLaunchFenced(state.mux, state.artifactDir)) {
+    return Promise.reject(new Error("Zellij launch is not confirmed"));
+  }
   return getMuxForState(state).capturePane(paneRefForState(state), options);
 }
 
@@ -1726,6 +1768,15 @@ function appendCancellation(
 export function cancelInteractiveDescendantByState(
   state: InteractiveSubagentState,
 ): InteractiveSubagentState {
+  if (isZellijLaunchFenced(state.mux, state.artifactDir)) {
+    if (isPendingInteractiveLaunch(state.id)) {
+      // The caller can request cancellation, but only the launcher holds the
+      // verified rollback target. Do not mutate the mux via this projection.
+      markPendingInteractiveLaunchCancelled(state.id);
+      return state;
+    }
+    throw new Error("Zellij launch is not confirmed");
+  }
   state.cancellationSnapshot = snapshotInteractiveContext({
     kind: "interactive",
     id: state.id,

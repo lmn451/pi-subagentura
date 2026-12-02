@@ -14,6 +14,7 @@ import {
   launchInteractiveSubagent,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
+import { InteractiveLaunchCancelledError } from "./multiplexer-contracts";
 import {
   MultiplexerContextUnavailableError,
   UnconfirmedPaneAllocationError,
@@ -449,6 +450,7 @@ export function registerWorkflowTool(
             stage: spawnFailureStage(err) ?? "unknown",
           };
           if (
+            err instanceof InteractiveLaunchCancelledError ||
             signal?.aborted ||
             (supervisorOwner && !isSessionOwnerLive(supervisorOwner))
           ) {

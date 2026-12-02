@@ -53,6 +53,7 @@ import {
   sanitizeViewerTitle,
   shellEscape,
   spawnNativeViewer,
+  UnconfirmedPaneAllocationError,
   UnconfirmedPaneStopError,
 } from "./multiplexer-contracts";
 import { parseJsonValue, parseJsonRecord } from "./json-input";
@@ -403,7 +404,7 @@ export class ZellijMultiplexer implements Multiplexer {
         opts.background || !attached
           ? await this.createLaunchTab(session, opts, before, attached)
           : await this.createLaunchSplit(session, opts, before);
-      if (!attached) this.launchContainers.set(ref, { kind: "detached" });
+      if (!attached) this.detachedLaunchPanes.add(ref);
       return ref;
     } catch (error) {
       if (!attached) await this.deleteLaunchSession(session);
@@ -413,10 +414,7 @@ export class ZellijMultiplexer implements Multiplexer {
 
   // Cleanup can act on a launch-owned container only through the exact
   // returned reference, never by inferring ownership from a session name.
-  private readonly launchContainers = new WeakMap<
-    PaneRef,
-    { kind: "detached" } | { kind: "tab"; id: string }
-  >();
+  private readonly detachedLaunchPanes = new WeakSet<PaneRef>();
 
   private async createLaunchTab(
     session: string,
@@ -442,26 +440,14 @@ export class ZellijMultiplexer implements Multiplexer {
       "new-tab",
       ["--name", windowName],
       10_000,
-    ).catch(async (error: unknown) => {
+    ).catch((error: unknown) => {
       if (attached) {
-        // The request may have created the unique tab without an acknowledgement.
-        const fresh = await readNewTab().catch((queryError: unknown) => {
-          throw new UnconfirmedPaneStopError(
-            `Zellij tab allocation ${windowName} stop unconfirmed`,
-            queryError,
-          );
-        });
-        const id = uniqueTabId(fresh);
-        if (id === undefined) {
-          if (error instanceof Error && error.message.includes("timed out")) {
-            throw new UnconfirmedPaneStopError(
-              `Zellij tab allocation ${windowName} stop unconfirmed`,
-              error,
-            );
-          }
-          throw error;
-        }
-        await this.closeLaunchTab(session, id);
+        // A lost reply can precede publication of the new tab. Its name is
+        // diagnostic evidence, not permission to close other terminals in it.
+        throw new UnconfirmedPaneAllocationError(
+          `Zellij tab allocation ${windowName} in ${session} was not confirmed: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
       }
       throw error;
     });
@@ -476,47 +462,28 @@ export class ZellijMultiplexer implements Multiplexer {
       });
     }
     const replyId = reply.trim();
-    let tabId = /^\d+$/.test(replyId) ? replyId : undefined;
+    const tabId = /^\d+$/.test(replyId) ? replyId : undefined;
     try {
       if (tabId !== undefined && priorTabs.has(tabId)) {
-        tabId = undefined;
         throw new Error("Zellij new-tab returned a pre-existing tab ID");
       }
       const tabPanes = await readNewTab();
       const observedId = uniqueTabId(tabPanes);
-      if (observedId === undefined)
+      if (observedId === undefined) {
         throw new Error("Failed to determine pane ID after creating pane");
-      const contradictory = tabId !== undefined && observedId !== tabId;
-      tabId = observedId;
-      if (contradictory)
+      }
+      if (tabId !== undefined && observedId !== tabId) {
         throw new Error(
           "Zellij new-tab acknowledgement does not match the new tab",
         );
-      const ref = {
-        paneId: freshTerminalId(before, tabPanes),
-        windowName,
-        session,
-      };
-      if (attached) this.launchContainers.set(ref, { kind: "tab", id: tabId });
-      return ref;
+      }
+      return { paneId: freshTerminalId(before, tabPanes), windowName, session };
     } catch (error) {
       if (attached) {
-        if (tabId === undefined) {
-          const fresh = await readNewTab().catch((queryError: unknown) => {
-            throw new UnconfirmedPaneStopError(
-              `Zellij tab allocation ${windowName} stop unconfirmed`,
-              queryError,
-            );
-          });
-          tabId = uniqueTabId(fresh);
-        }
-        if (tabId === undefined) {
-          throw new UnconfirmedPaneStopError(
-            `Zellij tab allocation ${windowName} stop unconfirmed`,
-            error,
-          );
-        }
-        await this.closeLaunchTab(session, tabId);
+        throw new UnconfirmedPaneAllocationError(
+          `Zellij terminal in ${windowName} (${session}) was not confirmed: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
       }
       throw error;
     }
@@ -576,8 +543,13 @@ export class ZellijMultiplexer implements Multiplexer {
       // Recover only by reading and matching the unique title; never allocate again.
       try {
         await this.closeLaunchPane(await resolveSplit());
-      } catch {
-        /* Without a verified new pane, there is nothing safe to close. */
+      } catch (rollbackError) {
+        if (rollbackError instanceof UnconfirmedPaneStopError)
+          throw rollbackError;
+        throw new UnconfirmedPaneAllocationError(
+          `Zellij split ${title} in ${session} was not confirmed`,
+          { cause: rollbackError },
+        );
       }
       throw error;
     }
@@ -648,18 +620,6 @@ export class ZellijMultiplexer implements Multiplexer {
     );
   }
 
-  private async closeLaunchTab(session: string, id: string): Promise<void> {
-    try {
-      await this.launchAction(session, "close-tab", ["--tab-id", id]);
-    } catch (error) {
-      if (!(await this.confirmLaunchTargetAbsent(session, id))) {
-        throw new UnconfirmedPaneStopError(
-          `Zellij tab ${id} stop unconfirmed`,
-          error,
-        );
-      }
-    }
-  }
   private async deleteLaunchSession(session: string): Promise<void> {
     try {
       await runLaunchCli("delete-session", [
@@ -676,10 +636,7 @@ export class ZellijMultiplexer implements Multiplexer {
       }
     }
   }
-  private async confirmLaunchTargetAbsent(
-    session: string,
-    tabId?: string,
-  ): Promise<boolean> {
+  private async confirmLaunchTargetAbsent(session: string): Promise<boolean> {
     try {
       const sessions = await runLaunchCli("list-sessions", [
         "list-sessions",
@@ -694,11 +651,7 @@ export class ZellijMultiplexer implements Multiplexer {
       const sessionRow = parsedRows.find(
         (match) => match?.[1] === session,
       )?.[0];
-      if (!sessionRow || sessionRow.endsWith("[EXITED]")) return true;
-      if (tabId === undefined) return false;
-      const panes = await this.listLaunchPanes(session);
-      if (panes.some((pane) => pane.tab_id === undefined)) return false;
-      return !panes.some((pane) => String(pane.tab_id) === tabId);
+      return !sessionRow || sessionRow.endsWith("[EXITED]");
     } catch {
       return false;
     }
@@ -921,19 +874,25 @@ export class ZellijMultiplexer implements Multiplexer {
     assertCurrent();
     await this.launchAction(session, "write-chars", [...target, text]);
     assertCurrent();
-    await this.launchAction(session, "write", [...target, "13"]);
+    try {
+      await this.launchAction(session, "write", [...target, "13"]);
+    } catch (error) {
+      throw new UnconfirmedPaneAllocationError(
+        error instanceof Error
+          ? error.message
+          : "Zellij Enter was not acknowledged",
+        { cause: error },
+      );
+    }
   }
 
   async closeLaunchPane(ref: PaneRef): Promise<void> {
     if (!isZellijSessionName(ref.session) || !/^\d+$/.test(ref.paneId)) {
       throw new UnconfirmedPaneStopError("Zellij invalid exact pane reference");
     }
-    const container = this.launchContainers.get(ref);
     try {
-      if (container?.kind === "detached") {
+      if (this.detachedLaunchPanes.has(ref)) {
         await this.deleteLaunchSession(ref.session);
-      } else if (container?.kind === "tab") {
-        await this.closeLaunchTab(ref.session, container.id);
       } else {
         try {
           await this.launchAction(ref.session, "close-pane", [
@@ -949,7 +908,7 @@ export class ZellijMultiplexer implements Multiplexer {
           }
         }
       }
-      this.launchContainers.delete(ref);
+      this.detachedLaunchPanes.delete(ref);
     } catch (error) {
       throw new UnconfirmedPaneStopError(
         `Zellij session ${ref.session} stop unconfirmed`,

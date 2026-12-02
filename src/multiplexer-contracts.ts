@@ -206,6 +206,14 @@ export interface PaneRef {
 /** The backend may have allocated a pane, but its identity was not confirmed. */
 export class UnconfirmedPaneAllocationError extends Error {}
 
+/** Interactive launch was cancelled before registration. */
+export class InteractiveLaunchCancelledError extends Error {
+  constructor(message = "Interactive launch cancelled") {
+    super(message);
+    this.name = "InteractiveLaunchCancelledError";
+  }
+}
+
 /** Pane shutdown was attempted, but the backend could not prove it stopped. */
 export class UnconfirmedPaneStopError extends Error {
   constructor(message: string, cause?: unknown) {

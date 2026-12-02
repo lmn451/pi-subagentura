@@ -987,6 +987,46 @@ describe("workflow supervisor integration", () => {
     },
   );
 
+  it("preserves typed interactive supervisor cancellation without fallback", async () => {
+    const payloads = captureTelemetryPayloads();
+    const { context } = liveSessionContext({
+      id: 16,
+      sessionId: "session-a",
+    });
+    context.telemetry = createTelemetrySession(true);
+    const { InteractiveLaunchCancelledError } =
+      await import("../src/multiplexer-contracts");
+    mockLaunch.mockRejectedValueOnce(new InteractiveLaunchCancelledError());
+    const { pi, findTool } = makePi();
+    registerWorkflowTool(pi as never, context);
+    const result = await findTool().execute(
+      "call-cancelled-launch",
+      {
+        script:
+          `export const meta = { name: "cancelled-launch", description: "d" };\n` +
+          `let message; try { await agent("inspect"); } catch (error) { ` +
+          `message = error instanceof Error ? error.message : String(error); } ` +
+          `return message;`,
+        async: false,
+      },
+      undefined,
+      vi.fn(),
+      { cwd: "/tmp", modelRegistry: {} },
+    );
+    expect(result.details).toMatchObject({ status: "done", errorCount: 1 });
+    expect(result.content[0]?.text).toContain("Interactive launch cancelled");
+    expect(mockLaunch).toHaveBeenCalledOnce();
+    expect(mockStartSubagentJob).not.toHaveBeenCalled();
+    const resolution = payloads.find(
+      (payload) => payload.event === "pi_subagentura_agent_launch_resolved",
+    );
+    expect(resolution?.properties).toMatchObject({
+      outcome: "cancelled",
+      requested_execution: "interactive",
+      fallback_attempted: false,
+    });
+  });
+
   it.each(["model_resolution", "session_creation"] as const)(
     "emits one in-process failure when %s preparation rejects",
     async (failureStage) => {

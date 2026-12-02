@@ -9,6 +9,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { loadInteractiveStates } from "../src/artifact";
+import {
+  cancelInteractiveDescendantByState,
+  type InteractiveSubagentState,
+} from "../src/interactive-tmux";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createTestSessionScope } from "./session-scope-fixture";
@@ -64,12 +69,27 @@ case "$phase" in
     if [ -e "$FIXTURE/title" ]; then title=$(cat "$FIXTURE/title"); fi
     tab_name=launch-heartbeat
     if [ -e "$FIXTURE/window-name" ]; then tab_name=$(cat "$FIXTURE/window-name"); fi
-    printf '[{"id":0,"is_plugin":false,"tab_id":0},{"id":8,"is_plugin":false,"tab_name":"%s","tab_id":16,"title":"unrelated"},{"id":9,"is_plugin":true,"tab_id":17,"title":"%s"},{"id":9,"is_plugin":false,"tab_name":"%s","tab_id":17,"title":"%s"}]\\n' "unrelated-new-tab" "$title" "$tab_name" "$title";;
+    if [ -e "$FIXTURE/delay-tab-visibility" ]; then
+      count=$(cat "$FIXTURE/delay-tab-visibility")
+      count=$((count + 1))
+      printf '%s' "$count" > "$FIXTURE/delay-tab-visibility"
+      if [ "$count" -lt 4 ]; then
+        printf '[{"id":0,"is_plugin":false,"tab_id":0}]\\n'
+      else
+        rm "$FIXTURE/delay-tab-visibility"
+        printf '[{"id":0,"is_plugin":false,"tab_id":0},{"id":8,"is_plugin":false,"tab_name":"%s","tab_id":16,"title":"unrelated"},{"id":9,"is_plugin":true,"tab_id":17,"title":"%s"},{"id":9,"is_plugin":false,"tab_name":"%s","tab_id":17,"title":"%s"}]\\n' "unrelated-new-tab" "$title" "$tab_name" "$title"
+      fi
+    else
+      printf '[{"id":0,"is_plugin":false,"tab_id":0},{"id":8,"is_plugin":false,"tab_name":"%s","tab_id":16,"title":"unrelated"},{"id":9,"is_plugin":true,"tab_id":17,"title":"%s"},{"id":9,"is_plugin":false,"tab_name":"%s","tab_id":17,"title":"%s"}]\\n' "unrelated-new-tab" "$title" "$tab_name" "$title"
+    fi;;
   write-chars) [ "$5" = --pane-id ] && [ "$6" = 9 ] && [ "$7" = -- ] && case "$8" in "exec bash "*) true;; *) exit 2;; esac;;
   write)
     [ "$5" = --pane-id ] && [ "$6" = 9 ] && [ "$7" = -- ] && [ "$8" = 13 ] || exit 2
     if [ -e "$FIXTURE/stall-write" ]; then exec /bin/sleep 30; fi;;
-  close-pane) [ "$5" = --pane-id ] && [ "$6" = 9 ];;
+  close-pane)
+    [ "$5" = --pane-id ] && [ "$6" = 9 ] || exit 2
+    printf 'close-pane %s\n' "$6" >> "$FIXTURE/targets"
+    if [ -e "$FIXTURE/fail-close" ]; then echo 'pane still exists' >&2; exit 1; fi;;
   close-tab)
     [ "$5" = --tab-id ] && [ "$6" = 17 ] || exit 2
     printf 'close-tab %s\n' "$6" >> "$FIXTURE/targets"
@@ -247,7 +267,7 @@ it("verifies the new tab by its unique name when the CLI omits the ID", async ()
   }
 });
 
-it("retires the acknowledged tab when the fresh after listing fails", async () => {
+it("does not close an acknowledged tab whose exact terminal is unverified", async () => {
   attachedFixture();
   writeFileSync(join(cwd, "fail-after"), "");
   const phases = [
@@ -256,13 +276,34 @@ it("retires the acknowledged tab when the fresh after listing fails", async () =
     "new-tab",
     "go-to-tab",
     "after",
-    "close-tab",
   ];
   const timer = parentTimer(phases);
   try {
     const { launch, scope } = startLaunch(new AbortController().signal);
-    await expect(launch).resolves.toMatchObject({ isError: true });
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining("was not confirmed") },
+    });
     expect(scope.interactiveStates.size).toBe(0);
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("treats a non-timeout new-tab disconnect with delayed visibility as unconfirmed", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "fail-new-tab"), "");
+  writeFileSync(join(cwd, "delay-tab-visibility"), "0");
+  const phases = ["before", "current-tab-info", "new-tab"];
+  const timer = parentTimer(phases);
+  try {
+    const { launch } = startLaunch(new AbortController().signal);
+    const result = await launch;
+    expect(result).toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining("was not confirmed") },
+    });
     expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
   } finally {
     clearInterval(timer);
@@ -334,7 +375,7 @@ it.each(["before", "new-tab", "write-chars", "write"] as const)(
       phase === "new-tab"
         ? all.slice(0, 5)
         : all.slice(0, all.indexOf(phase) + 1);
-    if (phase !== "before") reached.push("close-tab");
+    if (phase !== "before") reached.push("close-pane");
     const timer = parentTimer(reached, (pending) => {
       if (pending === phase) controller.abort();
     });
@@ -367,7 +408,7 @@ it("bounds a hung Enter acknowledgement and cleans up without resubmitting", asy
     "after",
     "write-chars",
     "write",
-    "close-tab",
+    "close-pane",
   ];
   const timer = parentTimer(phases);
   try {
@@ -414,12 +455,12 @@ it.each(["detached", "attached-tab"] as const)(
           "after",
           "write-chars",
           "write",
-          "close-tab",
-          "confirm-sessions",
+          "close-pane",
+          "after",
         ];
     const timer = parentTimer(phases);
     try {
-      const { launch } = startLaunch(controller.signal);
+      const { launch, scope } = startLaunch(controller.signal);
       const result = await launch;
       const targets = existsSync(join(cwd, "targets"))
         ? readFileSync(join(cwd, "targets"), "utf8").trim()
@@ -427,7 +468,7 @@ it.each(["detached", "attached-tab"] as const)(
       expect(targets).toMatch(
         isDetached
           ? /^delete-session pi-subagent-[a-f0-9]+$/
-          : /^close-tab 17$/,
+          : /^close-pane 9$/,
       );
       expect(result).toMatchObject({
         isError: true,
@@ -439,7 +480,14 @@ it.each(["detached", "attached-tab"] as const)(
       expect(Object.keys(persisted.states)).toHaveLength(1);
       expect(Object.values(persisted.states)[0]).toMatchObject({
         mux: "zellij",
+        launchUnconfirmed: true,
       });
+      {
+        const { rehydrateInteractiveSubagents } =
+          await import("../src/rehydrate");
+        rehydrateInteractiveSubagents(cwd, "zellij-heartbeat-test", [], scope);
+        expect(scope.interactiveStates.size).toBe(0);
+      }
     } finally {
       clearInterval(timer);
     }
@@ -470,24 +518,16 @@ it("rejects an uncertain attached tab after new-tab acknowledgement fails", asyn
   attachedFixture();
   writeFileSync(join(cwd, "fail-new-tab"), "");
   writeFileSync(join(cwd, "fail-close"), "");
-  const phases = [
-    "before",
-    "current-tab-info",
-    "new-tab",
-    "after",
-    "close-tab",
-    "confirm-sessions",
-  ];
+  const phases = ["before", "current-tab-info", "new-tab"];
   const timer = parentTimer(phases);
   try {
     const { launch } = startLaunch(new AbortController().signal);
     await expect(launch).resolves.toMatchObject({
       isError: true,
-      details: { error: expect.stringContaining("stop unconfirmed") },
+      details: { error: expect.stringContaining("was not confirmed") },
     });
-    expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toBe(
-      "close-tab 17",
-    );
+    expect(existsSync(join(cwd, "targets"))).toBe(false);
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
   } finally {
     clearInterval(timer);
   }
@@ -503,20 +543,16 @@ it("rejects an uncertain attached tab after verification fails", async () => {
     "new-tab",
     "go-to-tab",
     "after",
-    "after",
-    "close-tab",
-    "confirm-sessions",
   ];
   const timer = parentTimer(phases);
   try {
     const { launch } = startLaunch(new AbortController().signal);
     await expect(launch).resolves.toMatchObject({
       isError: true,
-      details: { error: expect.stringContaining("stop unconfirmed") },
+      details: { error: expect.stringContaining("was not confirmed") },
     });
-    expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toBe(
-      "close-tab 17",
-    );
+    expect(existsSync(join(cwd, "targets"))).toBe(false);
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
   } finally {
     clearInterval(timer);
   }
@@ -532,8 +568,8 @@ it("surfaces an unconfirmed tab stop after cancellation before registration", as
     "new-tab",
     "go-to-tab",
     "after",
-    "close-tab",
-    "confirm-sessions",
+    "close-pane",
+    "after",
   ];
   const timer = parentTimer(phases, (phase) => {
     if (phase === "after") controller.abort();
@@ -545,7 +581,7 @@ it("surfaces an unconfirmed tab stop after cancellation before registration", as
       details: { error: expect.stringContaining("stop unconfirmed") },
     });
     expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toBe(
-      "close-tab 17",
+      "close-pane 9",
     );
     expect(commands().some((line) => line.includes(" write-chars "))).toBe(
       false,
@@ -581,6 +617,50 @@ it("cancels a visible split after typing but before Enter", async () => {
   try {
     const { launch } = startLaunch(controller.signal, false);
     await expect(launch).resolves.toMatchObject({ isError: true });
+    expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("lets the launch owner handle a supervisor stop, then fences the old projection", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "fail-close"), "");
+  const signal = new AbortController().signal;
+  let projected: InteractiveSubagentState | undefined;
+  const phases = [
+    "before",
+    "current-tab-info",
+    "new-tab",
+    "go-to-tab",
+    "after",
+    "write-chars",
+    "close-pane",
+    "after",
+  ];
+  const timer = parentTimer(phases, (phase) => {
+    if (phase !== "write-chars") return;
+    const entry = Object.values(loadInteractiveStates(cwd)?.states ?? {})[0];
+    if (!entry) return;
+    projected = {
+      ...entry,
+      cwd,
+      status: "running",
+    } as InteractiveSubagentState;
+    cancelInteractiveDescendantByState(projected);
+  });
+  try {
+    const { launch, scope } = startLaunch(signal);
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining("stop unconfirmed") },
+    });
+    expect(signal.aborted).toBe(false);
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(projected).toBeDefined();
+    expect(() => cancelInteractiveDescendantByState(projected!)).toThrow(
+      "Zellij launch is not confirmed",
+    );
     expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
   } finally {
     clearInterval(timer);

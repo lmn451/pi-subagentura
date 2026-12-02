@@ -19,6 +19,7 @@ import {
   captureInteractiveSubagent,
   focusInteractiveSubagent,
   interactiveSubagentHasAttachedClient,
+  isZellijLaunchFenced,
   showInteractiveSubagentNativeViewer,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
@@ -47,6 +48,7 @@ import { updateRunningSubagentFooter } from "./artifact-poller";
 import { cancelWorkflowJob, workflowJobsForOwner } from "./workflow-jobs";
 import {
   interactiveStateBelongsToOwner,
+  isPendingInteractiveLaunch,
   resolveLiveSessionScope,
   type SessionOwnerToken,
   type SessionScope,
@@ -260,6 +262,8 @@ function stateForNode(
   if (!mux) return undefined;
   const existing = interactiveStates.get(manifest.agentId);
   if (existing) return existing;
+  const fenced = isZellijLaunchFenced(mux, manifest.artifactDir ?? "unknown");
+  if (fenced && !isPendingInteractiveLaunch(manifest.agentId)) return undefined;
   const paneLiveness = paneLivenessById?.get(manifest.agentId);
   // tmux's buildAttachCommands resolves the pane's window via execMuxOrThrow,
   // which THROWS for a dead pane. It runs for every projected node, so one
@@ -271,6 +275,10 @@ function stateForNode(
   // `ATTACH_UNAVAILABLE` in `rehydrate.ts`. The old `unavailable (<detail>)`
   // shape led with a bare word that read as the command itself.
   const attach = (() => {
+    if (fenced) {
+      const placeholder = "(attach command unavailable - launch unconfirmed)";
+      return { attachCommand: placeholder, focusCommand: placeholder };
+    }
     try {
       return getMux({ preference: mux }).buildAttachCommands({
         terminalId: manifest.pane.muxTerminalId,

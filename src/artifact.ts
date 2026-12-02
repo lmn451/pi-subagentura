@@ -1506,6 +1506,8 @@ export interface InteractiveSubagentPersistedStateV2 {
   completionPolicy?: "each" | "group";
   completionTombstone?: "failed";
   completionTombstoneAt?: number;
+  /** Zellij allocation is known but the launch did not reach registration. */
+  launchUnconfirmed?: true;
   completionGroupId?: string;
   /** Parent pi session id; only rehydrated when the current session matches. */
   parentSessionId?: string;
@@ -2278,6 +2280,9 @@ function normalizeV2StatePayload(
         ...(workingCwd !== undefined ? { workingCwd } : {}),
         ...(completionPolicy ? { completionPolicy } : {}),
         ...(completionPolicy === "group" ? { completionGroupId } : {}),
+        ...(entry.launchUnconfirmed === true
+          ? { launchUnconfirmed: true as const }
+          : {}),
         ...(entry.completionTombstone === "failed"
           ? { completionTombstone: "failed" as const }
           : {}),
