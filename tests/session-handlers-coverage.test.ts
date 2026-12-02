@@ -1867,6 +1867,14 @@ describe("session handler lifecycle callbacks", () => {
         parentSessionId,
         sessionOwner: sessionOwner(scope),
       } as InteractiveSubagentState;
+      appendInteractiveState(root, {
+        id: state.id,
+        paneId: state.paneId,
+        mux: state.mux,
+        artifactDir: state.artifactDir,
+        sessionFile: state.sessionFile,
+        parentSessionId,
+      });
       registerInteractiveSubagentState(state, scope);
       return state;
     };

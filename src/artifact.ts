@@ -2660,13 +2660,18 @@ export function updateInteractiveState(
 /**
  * Convenience: load + drop entry by id + save. No-op if absent or file missing.
  */
-export function removeInteractiveState(cwd: string, id: string): void {
+export function removeInteractiveState(
+  cwd: string,
+  id: string,
+  shouldRemove?: (entry: InteractiveSubagentPersistedStateV2) => boolean,
+): void {
   withInteractiveStateLock(cwd, () => {
     const result = loadInteractiveStatesResult(cwd);
     if (result.kind === "missing") return;
     if (result.kind === "invalid") throw stateLoadError(cwd, result);
     const current = result.payload;
-    if (!(id in current.states)) return;
+    const entry = current.states[id];
+    if (!entry || (shouldRemove && !shouldRemove(entry))) return;
     delete current.states[id];
     writeInteractiveStatesUnlocked(cwd, current);
   });

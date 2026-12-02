@@ -31,6 +31,7 @@ import {
   MAX_EVENT_RECORD_BYTES,
   writeOutput,
 } from "../src/artifact";
+import type { InteractiveSubagentState } from "../src/interactive-tmux";
 import type { Multiplexer } from "../src/multiplexer";
 import type { PaneLivenessDiagnostic } from "../src/multiplexer-contracts";
 import { importFresh } from "./test-utils";
@@ -121,6 +122,17 @@ function makeState(): {
     artifactDir,
   };
   return { id, artifactDir, state };
+}
+
+function appendFixtureRecoveryRow(state: InteractiveSubagentState): void {
+  appendInteractiveState(state.cwd, {
+    id: state.id,
+    paneId: state.paneId,
+    mux: state.mux,
+    artifactDir: state.artifactDir,
+    sessionFile: state.sessionFile,
+    parentSessionId: state.parentSessionId,
+  });
 }
 
 function installDeliverySpies() {
@@ -303,6 +315,142 @@ describe("pollArtifactChanges", () => {
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
+  it("cancelled stays terminal behind a multi-batch backlog", async () => {
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    const art = artifactPath(state.cwd, id);
+    fixtureScope.interactiveStates.set(id, state);
+    const mux = await import("../src/multiplexer");
+    mux.__setTmuxMultiplexer({
+      getPaneLivenessAsync: async () => "alive",
+    } as unknown as Multiplexer);
+    for (let i = 0; i < 4; i++) {
+      appendEvent(art, {
+        version: 2,
+        type: "tool_activity",
+        ts: 1,
+        eventId: `tool-${i}`,
+        turnId: "turn-1",
+        phase: "start",
+        status: "running",
+        tool: "bash",
+        summary: "x".repeat(MAX_EVENT_BATCH_BYTES / 2),
+      });
+    }
+    state.status = "cancelled";
+    state.cancellationSnapshot = { source: "cancel_all" } as any;
+    appendCompletionEvent(art, {
+      turnId: "turn-1",
+      outcome: "cancelled",
+      source: "parent",
+      cancellationOrigin: "cancel_all",
+    });
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(state.eventByteCursor).toBeLessThan(eventLogEndOffset(art));
+    expect(state.status).toBe("cancelled");
+  });
+
+  it("an uncheckpointed result must not be published by next flush", async () => {
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const artifact = await import("../src/artifact");
+    const delivery = await import("../src/delivery");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    state.parentSessionId = "pi";
+    const art = artifactPath(state.cwd, id);
+    artifact.appendInteractiveState(state.cwd, {
+      id,
+      paneId: state.paneId,
+      mux: state.mux,
+      artifactDir,
+      sessionFile: state.sessionFile,
+      parentSessionId: "pi",
+    });
+    fixtureScope.interactiveStates.set(id, state);
+    const mux = await import("../src/multiplexer");
+    mux.__setTmuxMultiplexer({
+      getPaneLivenessAsync: async () => "alive",
+    } as unknown as Multiplexer);
+    const checkpoint = vi
+      .spyOn(artifact, "updateInteractiveStates")
+      .mockImplementation(() => {
+        throw new Error("fixture checkpoint failure");
+      });
+    const coordinator = await import("../src/completion-coordinator");
+    const publish = vi.spyOn(coordinator, "publishCompletion");
+    appendTestTurnStarted(art, 1, "uncommitted");
+    appendTestCompletion(art, 2, "done", "uncommitted");
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(checkpoint).toHaveBeenCalled();
+    expect(state.eventByteCursor ?? 0).toBe(0);
+    expect(state.lifecycle).toBeUndefined();
+    expect(state.pendingDeliveries ?? []).toEqual([]);
+    expect(publish).not.toHaveBeenCalled();
+    expect(
+      artifact.loadInteractiveStates(state.cwd)?.states[id]?.eventByteCursor ??
+        0,
+    ).toBe(0);
+    delivery.flushDeliveries(
+      fixtureScope.pi,
+      fixtureScope.ui,
+      sessionOwner(fixtureScope),
+    );
+    expect(
+      artifact.loadInteractiveStates(state.cwd)?.states[id]?.eventByteCursor ??
+        0,
+    ).toBe(0);
+    expect(publish).not.toHaveBeenCalled();
+    checkpoint.mockRestore();
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(state.eventByteCursor).toBe(eventLogEndOffset(art));
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it("an append after prefetched EOF must keep the recovery row", async () => {
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const artifact = await import("../src/artifact");
+    const reader = await import("../src/artifact-event-reader");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    state.parentSessionId = "pi";
+    const art = artifactPath(state.cwd, id);
+    artifact.appendInteractiveState(state.cwd, {
+      id,
+      paneId: state.paneId,
+      mux: state.mux,
+      artifactDir,
+      sessionFile: state.sessionFile,
+      parentSessionId: "pi",
+    });
+    fixtureScope.interactiveStates.set(id, state);
+    const mux = await import("../src/multiplexer");
+    mux.__setTmuxMultiplexer({
+      getPaneLivenessAsync: async () => "dead",
+    } as unknown as Multiplexer);
+    appendTestTurnStarted(art, 1, "late-done");
+    const original = reader.readArtifactEventBatch;
+    vi.spyOn(reader, "readArtifactEventBatch").mockImplementationOnce(
+      async (...args) => {
+        const batch = await original(...args);
+        expect(batch.moreAvailable).toBe(false);
+        appendTestCompletion(art, 2, "done", "late-done");
+        return batch;
+      },
+    );
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(state.eventByteCursor).toBeLessThan(eventLogEndOffset(art));
+    expect(artifact.loadInteractiveStates(state.cwd)?.states[id]).toBeDefined();
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(state.eventByteCursor).toBe(eventLogEndOffset(art));
+    expect(
+      artifact.loadInteractiveStates(state.cwd)?.states[id]?.pendingDeliveries,
+    ).toEqual([expect.objectContaining({ turnId: "late-done" })]);
+  });
+
   it("keeps cancellation terminal when a prefetched running batch commits", async () => {
     const mod =
       await importFresh<typeof import("../src/subagent")>("../src/subagent");
@@ -322,6 +470,7 @@ describe("pollArtifactChanges", () => {
     });
     scope.interactiveStates.set(item.id, item.state);
     const art = artifactPath(item.state.cwd, item.id);
+    appendFixtureRecoveryRow(item.state);
     const readStarted = Promise.withResolvers<void>();
     const releaseRead = Promise.withResolvers<void>();
     const originalRead = artifact.readArtifactEventBatch;
@@ -844,6 +993,7 @@ describe("pollArtifactChanges", () => {
     const item = makeState();
     item.state.parentSessionId = "session-aborted";
     item.state.cwd = join(item.artifactDir, "..");
+    appendFixtureRecoveryRow(item.state);
     const art = artifactPath(item.state.cwd, item.id);
     appendCompletionEvent(art, {
       turnId: "aborted-turn",
@@ -920,6 +1070,7 @@ describe("pollArtifactChanges", () => {
     b.state.parentSessionId = "session-b";
     for (const item of [a, b]) {
       item.state.cwd = join(item.artifactDir, "..");
+      appendFixtureRecoveryRow(item.state);
       const art = artifactPath(item.state.cwd, item.id);
       writeOutput(art, item.id);
       appendCompletionEvent(art, {
@@ -973,6 +1124,7 @@ describe("pollArtifactChanges", () => {
     b.state.paneId = "%b";
     for (const item of [a, b]) {
       item.state.cwd = join(item.artifactDir, "..");
+      appendFixtureRecoveryRow(item.state);
       const art = artifactPath(item.state.cwd, item.id);
       appendTestTurnStarted(art, 1, `turn-${item.id}`);
     }
@@ -1490,6 +1642,7 @@ describe("pollArtifactChanges", () => {
     const item = makeState();
     item.state.parentSessionId = "session-same";
     item.state.cwd = join(item.artifactDir, "..");
+    appendFixtureRecoveryRow(item.state);
     const art = artifactPath(item.state.cwd, item.id);
     appendCompletionEvent(art, {
       turnId: `turn-${item.id}`,
@@ -2926,6 +3079,31 @@ describe("pollArtifactChanges — terminal cleanup of state.json", () => {
       ),
     ).toBe(false);
   });
+
+  it.each(["missing", "partial", "not a file"] as const)(
+    "keeps a terminal recovery row when its event log is %s",
+    async (logKind) => {
+      const mod =
+        await importFresh<typeof import("../src/subagent")>("../src/subagent");
+      const mux = await import("../src/multiplexer");
+      mux.__setTmuxMultiplexer({
+        getPaneLivenessAsync: async () => "dead",
+      } as unknown as Multiplexer);
+      const { cwd, id, state } = makePersistedState();
+      fixtureScope.interactiveStates.set(id, state);
+      const art = artifactPath(cwd, id);
+      if (logKind === "partial") {
+        mkdirSync(art.dir, { recursive: true });
+        writeFileSync(art.statusFile, '{"type":"completion"');
+      } else if (logKind === "not a file") {
+        mkdirSync(art.statusFile, { recursive: true });
+      }
+      await pollFixture(mod, { sendMessage: vi.fn() } as any);
+      expect(state.status).toBe("exited");
+      expect(state.eventByteCursor).toBe(0);
+      expect(loadInteractiveStates(cwd)?.states[id]).toBeDefined();
+    },
+  );
 
   it("removes state after process_exited even if pane liveness reports true", async () => {
     vi.resetModules();

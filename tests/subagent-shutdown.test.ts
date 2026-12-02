@@ -779,10 +779,19 @@ describe("session_shutdown handler", () => {
       "done-child",
       "running",
       {
+        cwd: tmpRoot,
         artifactDir: join(tmpRoot, "done-child"),
         parentSessionId: "session-a",
       },
     );
+    appendInteractiveState(tmpRoot, {
+      id: state.id,
+      paneId: state.paneId,
+      mux: state.mux,
+      artifactDir: state.artifactDir,
+      sessionFile: state.sessionFile,
+      parentSessionId: state.parentSessionId,
+    });
     appendCompletionEvent(artifactPath(tmpRoot, state.id), {
       turnId: "done-turn",
       outcome: "done",

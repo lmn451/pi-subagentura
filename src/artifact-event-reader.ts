@@ -1,4 +1,4 @@
-import { constants, type Stats } from "node:fs";
+import { constants, lstatSync, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import {
   MAX_EVENT_BATCH_BYTES,
@@ -42,6 +42,26 @@ interface EventBatch extends DecodedChunk {
 
 function position(cursor: ArtifactEventCursor): number {
   return cursor.pending?.scannedTo ?? cursor.offset;
+}
+
+/** Check physical EOF at retirement, while the recovery row is locked. */
+export function artifactLogIsAtCommittedEnd(
+  artifact: SubagentArtifact,
+  cursor: ArtifactEventCursor,
+): boolean {
+  if (!cursor.file || cursor.pending) return false;
+  try {
+    const stat = lstatSync(artifact.statusFile);
+    return (
+      stat.isFile() &&
+      stat.dev === cursor.file.dev &&
+      stat.ino === cursor.file.ino &&
+      stat.size === cursor.offset
+    );
+  } catch {
+    // An unreadable or missing log does not prove retirement is safe.
+    return false;
+  }
 }
 
 export async function artifactLogPrefixIsCurrent(

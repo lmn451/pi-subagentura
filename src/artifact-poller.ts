@@ -28,6 +28,7 @@ import {
   type InteractiveSubagentPersistedStateV2,
 } from "./artifact";
 import {
+  artifactLogIsAtCommittedEnd,
   readArtifactEventBatch,
   type ArtifactEventCursor,
 } from "./artifact-event-reader";
@@ -803,23 +804,94 @@ function persistPolledState(
   }
 }
 
-function persistPolledStates(
-  states: readonly InteractiveSubagentState[],
+type PolledProjection = {
+  current: InteractiveSubagentState;
+  draft: InteractiveSubagentState;
+  scan?: { dir: string; cursor: ArtifactEventCursor };
+  retirementCandidate: boolean;
+  telemetry: Parameters<typeof captureTelemetry>[];
+};
+
+function beginPolledProjection(
+  current: InteractiveSubagentState,
+): PolledProjection {
+  // Queue bounds may rewrite existing intents, so copy the entries too.
+  const draft: InteractiveSubagentState = {
+    ...current,
+    lifecycle: { ...current.lifecycle },
+    pendingDeliveries: current.pendingDeliveries?.map((intent) => ({
+      ...intent,
+    })),
+    deliveryReceipts: current.deliveryReceipts?.slice(),
+    telemetryTurnMessageCounts: current.telemetryTurnMessageCounts
+      ? new Map(current.telemetryTurnMessageCounts)
+      : undefined,
+  };
+  return { current, draft, retirementCandidate: false, telemetry: [] };
+}
+
+function promotePolledProjection(projection: PolledProjection): void {
+  const { current, draft, scan, telemetry } = projection;
+  Object.assign(current, draft);
+  if (scan) eventScans.set(current, scan);
+  for (const capture of telemetry) captureTelemetry(...capture);
+}
+
+function commitPolledProjections(
+  projections: readonly PolledProjection[],
 ): void {
-  const statesByCwd = new Map<string, InteractiveSubagentState[]>();
-  for (const state of states) {
-    const grouped = statesByCwd.get(state.cwd) ?? [];
-    grouped.push(state);
-    statesByCwd.set(state.cwd, grouped);
+  const byCwd = new Map<string, PolledProjection[]>();
+  for (const projection of projections) {
+    const { current } = projection;
+    if (!current.parentSessionId) {
+      promotePolledProjection(projection);
+      continue;
+    }
+    const group = byCwd.get(current.cwd) ?? [];
+    group.push(projection);
+    byCwd.set(current.cwd, group);
   }
-  for (const [cwd, grouped] of statesByCwd) {
+  for (const [cwd, group] of byCwd) {
+    const updated: PolledProjection[] = [];
     updateInteractiveStates(
       cwd,
-      grouped.map((state) => ({
-        id: state.id,
-        update: (entry) => persistPolledState(state, entry),
+      group.map((projection) => ({
+        id: projection.current.id,
+        update: (entry) => {
+          persistPolledState(projection.draft, entry);
+          updated.push(projection);
+        },
       })),
     );
+    // A missing row did not checkpoint; a failed write throws before here.
+    for (const projection of updated) promotePolledProjection(projection);
+  }
+}
+
+function retirePolledProjection(projection: PolledProjection): void {
+  const { current, scan, retirementCandidate } = projection;
+  if (
+    !retirementCandidate ||
+    !scan ||
+    !current.parentSessionId ||
+    (current.status !== "cancelled" && current.status !== "exited") ||
+    current.eventByteCursor !== scan.cursor.offset ||
+    (current.pendingDeliveries?.length ?? 0) !== 0
+  )
+    return;
+  const art = artifactPath(dirname(scan.dir), basename(scan.dir));
+  try {
+    removeInteractiveState(
+      current.cwd,
+      current.id,
+      (entry) =>
+        entry.artifactDir === scan.dir &&
+        entry.eventByteCursor === scan.cursor.offset &&
+        (entry.pendingDeliveries?.length ?? 0) === 0 &&
+        artifactLogIsAtCommittedEnd(art, scan.cursor),
+    );
+  } catch {
+    // Retry cleanup on the next poll.
   }
 }
 
@@ -900,8 +972,7 @@ async function runPollArtifactChanges(
       ownerContext.interactiveStates === stateMap;
     if (!isCurrentOwner()) return;
     const ui = ownerContext.ui;
-    const persistedStates: InteractiveSubagentState[] = [];
-    const retirementEligible = new Set<InteractiveSubagentState>();
+    const projections: PolledProjection[] = [];
     const prefetch = await readPolledArtifactBatches(
       stateMap,
       liveness,
@@ -912,7 +983,7 @@ async function runPollArtifactChanges(
     if (!prefetch || !isCurrentOwner()) return;
     nextArtifactIndex.set(stateMap, prefetch.nextIndex);
     for (const {
-      state,
+      state: current,
       livenessDiagnostic,
       artifactDir,
       cursor,
@@ -920,19 +991,21 @@ async function runPollArtifactChanges(
       batch,
     } of prefetch.batches) {
       if (
-        stateMap.get(state.id) !== state ||
-        state.artifactDir !== artifactDir ||
-        (state.eventByteCursor ?? 0) !== cursor ||
-        state.cancellationSnapshot !== cancellationSnapshot
+        stateMap.get(current.id) !== current ||
+        current.artifactDir !== artifactDir ||
+        (current.eventByteCursor ?? 0) !== cursor ||
+        current.cancellationSnapshot !== cancellationSnapshot
       )
         continue;
       const paneLiveness = livenessDiagnostic.liveness;
       if (paneLiveness === "unknown") {
-        logMuxProbeUnknown(state, livenessDiagnostic.failureReason);
+        logMuxProbeUnknown(current, livenessDiagnostic.failureReason);
       } else {
-        clearRuntimeFailureEpisodeForState(state, "mux_probe");
+        clearRuntimeFailureEpisodeForState(current, "mux_probe");
       }
-      reportArtifactReadIssues(state, ownerContext?.telemetry, batch.issues);
+      reportArtifactReadIssues(current, ownerContext.telemetry, batch.issues);
+      const projection = beginPolledProjection(current);
+      const state = projection.draft;
       const records = batch.records;
       const lifecycle = (state.lifecycle ??= {});
       let nextCursor = cursor;
@@ -947,11 +1020,8 @@ async function runPollArtifactChanges(
           queuesCompletion &&
           (state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS
         ) {
-          flushDeliveries(interactivePi, ui, owner);
-          if ((state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS) {
-            queueBlocked = true;
-            break;
-          }
+          queueBlocked = true;
+          break;
         }
         nextCursor = record.endOffset;
         foldInteractiveLifecycle(lifecycle, ev);
@@ -988,7 +1058,7 @@ async function runPollArtifactChanges(
               state.telemetryActiveTurnId = ev.turnId;
               state.telemetryTurnStartedAt = ev.ts;
               state.telemetryMessageTurnId = ev.turnId;
-              captureTelemetry(
+              projection.telemetry.push([
                 ownerContext?.telemetry,
                 {
                   event: "task_started",
@@ -1006,7 +1076,7 @@ async function runPollArtifactChanges(
                 {
                   dedupeKey: `task-started:interactive:${state.id}:${ev.eventId}`,
                 },
-              );
+              ]);
             }
           }
         }
@@ -1049,7 +1119,7 @@ async function runPollArtifactChanges(
           );
           const agentStopReason = taskAgentStopReason(ev, status);
           const exitCodeBucket = taskExitCodeBucket(ev);
-          captureTelemetry(
+          projection.telemetry.push([
             ownerContext?.telemetry,
             {
               event: "task_completed",
@@ -1084,7 +1154,7 @@ async function runPollArtifactChanges(
             {
               dedupeKey: `task-completed:interactive:${state.id}:${terminalTurnId}:${ev.type}:${record.startOffset}`,
             },
-          );
+          ]);
           state.telemetryActiveTurnId = undefined;
           state.telemetryTurnStartedAt = undefined;
           if (directMessageCount !== undefined) {
@@ -1145,13 +1215,8 @@ async function runPollArtifactChanges(
           if (state.completionOwner === "workflow") continue;
           const identity = `record-overflow-${issue.startOffset}`;
           if ((state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS) {
-            flushDeliveries(interactivePi, ui, owner);
-            if (
-              (state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS
-            ) {
-              queueBlocked = true;
-              break;
-            }
+            queueBlocked = true;
+            break;
           }
           enqueueDelivery(
             state,
@@ -1179,14 +1244,19 @@ async function runPollArtifactChanges(
       }
       if (!queueBlocked) {
         nextCursor = batch.cursor.offset;
-        eventScans.set(state, { dir: artifactDir, cursor: batch.cursor });
+        projection.scan = { dir: artifactDir, cursor: batch.cursor };
       }
       state.eventByteCursor = nextCursor;
-      const next = deriveInteractiveSubagentStatusFromLifecycle(
-        lifecycle,
-        paneLiveness,
-      );
-      if (next !== state.status) state.status = next;
+      // A locally recorded parent cancellation can sit beyond this batch.
+      // The snapshot alone is not proof: a stop attempt can fail before cancellation.
+      const next =
+        current.status === "cancelled" && cancellationSnapshot
+          ? "cancelled"
+          : deriveInteractiveSubagentStatusFromLifecycle(
+              lifecycle,
+              paneLiveness,
+            );
+      state.status = next;
       if (next === "exited") {
         if (lifecycle.processExitCode !== undefined) {
           state.exitCode = lifecycle.processExitCode;
@@ -1194,35 +1264,32 @@ async function runPollArtifactChanges(
           state.exitCode = lifecycle.completionExitCode;
         }
       }
-      if (state.parentSessionId) persistedStates.push(state);
-      if (!queueBlocked && !batch.moreAvailable) retirementEligible.add(state);
+      projection.retirementCandidate =
+        (paneLiveness === "dead" ||
+          (next === "exited" && lifecycle.processStatus !== undefined)) &&
+        !queueBlocked &&
+        !batch.moreAvailable &&
+        !batch.issues.some((issue) => issue.kind === "artifact_unreadable");
+      projections.push(projection);
     }
     if (!isCurrentOwner()) return;
-    // Queue state and its advanced byte cursor reach disk atomically. A crash
-    // before this write replays the old cursor; deterministic delivery ids dedupe it.
-    persistPolledStates(
-      persistedStates.filter((state) => stateMap.get(state.id) === state),
+    // A failed checkpoint leaves the old cursor and live queue untouched.
+    commitPolledProjections(
+      projections.filter(({ current }) => stateMap.get(current.id) === current),
     );
     // One clock for both widgets so their coarse elapsed buckets stay aligned.
     const now = Date.now();
     const widgetRows = projectActivityWidgetRows(ui, owner, now);
     flushDeliveries(interactivePi, ui, owner);
-    for (const state of states) {
-      if (stateMap.get(state.id) !== state) continue;
-      const terminal =
-        state.status === "cancelled" || state.status === "exited";
+    for (const projection of projections) {
+      const { current, scan } = projection;
       if (
-        terminal &&
-        retirementEligible.has(state) &&
-        state.parentSessionId &&
-        (state.pendingDeliveries?.length ?? 0) === 0
-      ) {
-        try {
-          removeInteractiveState(state.cwd, state.id);
-        } catch {
-          /* retry cleanup on the next poll */
-        }
-      }
+        stateMap.get(current.id) !== current ||
+        !scan ||
+        eventScans.get(current) !== scan
+      )
+        continue;
+      retirePolledProjection(projection);
     }
 
     // Cap widget rows to prevent TUI overflow.
