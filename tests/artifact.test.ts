@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -831,6 +832,33 @@ describe("artifact", () => {
       // old dirs are deleted
       expect(existsSync(old1dir)).toBe(false);
       expect(existsSync(old2dir)).toBe(false);
+    });
+
+    it("retains aged artifacts with an unconfirmed Zellij launch fence", () => {
+      const dir = makeArtifact("unconfirmed-zellij", 200_000);
+      const fence = join(dir, ".zellij-launch-unconfirmed");
+      writeFileSync(fence, "");
+      setDirMtime(dir, 200_000);
+      const result = cleanupOldArtifacts(root, 100_000, {
+        now: Date.now() + 1_000_000,
+      });
+      expect(result.removed).toBe(0);
+      expect(result.skipped).toBe(1);
+      expect(existsSync(dir)).toBe(true);
+      expect(existsSync(fence)).toBe(true);
+    });
+
+    it("fails closed on a dangling unconfirmed Zellij fence symlink", () => {
+      const dir = makeArtifact("unconfirmed-zellij-dangling", 200_000);
+      const fence = join(dir, ".zellij-launch-unconfirmed");
+      symlinkSync(join(root, "missing-fence-target"), fence);
+      setDirMtime(dir, 200_000);
+      const result = cleanupOldArtifacts(root, 100_000, {
+        now: Date.now() + 1_000_000,
+      });
+      expect(result.removed).toBe(0);
+      expect(result.skipped).toBe(1);
+      expect(() => lstatSync(fence)).not.toThrow();
     });
 
     it("preserves artifact dirs with activeIds", () => {

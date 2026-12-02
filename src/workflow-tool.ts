@@ -14,7 +14,10 @@ import {
   launchInteractiveSubagent,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
-import { InteractiveLaunchCancelledError } from "./multiplexer-contracts";
+import {
+  InteractiveLaunchCancelledError,
+  InteractiveLaunchSubmittedError,
+} from "./multiplexer-contracts";
 import {
   MultiplexerContextUnavailableError,
   UnconfirmedPaneAllocationError,
@@ -460,6 +463,7 @@ export function registerWorkflowTool(
           if (
             err instanceof MultiplexerContextUnavailableError ||
             err instanceof UnconfirmedPaneAllocationError ||
+            err instanceof InteractiveLaunchSubmittedError ||
             err instanceof UnconfirmedPaneStopError
           ) {
             resolveFailedLaunch("rejected");

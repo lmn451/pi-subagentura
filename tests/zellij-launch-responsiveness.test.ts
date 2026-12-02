@@ -9,14 +9,30 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as fs from "node:fs";
+import * as artifact from "../src/artifact";
 import { loadInteractiveStates } from "../src/artifact";
+import * as interactive from "../src/interactive-tmux";
 import {
   cancelInteractiveDescendantByState,
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
+import { registerWorkflowTool } from "../src/workflow-tool";
 import { createTestSessionScope } from "./session-scope-fixture";
+
+const { startFallback } = vi.hoisted(() => ({ startFallback: vi.fn() }));
+
+vi.mock("../src/helpers", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/helpers")>()),
+  startSubagentJob: startFallback,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, rmSync: vi.fn(actual.rmSync) };
+});
 
 // This executable runs outside the parent. Every command independently waits
 // for a parent timer tick, then records whether it happened before CLI exit.
@@ -82,10 +98,14 @@ case "$phase" in
     else
       printf '[{"id":0,"is_plugin":false,"tab_id":0},{"id":8,"is_plugin":false,"tab_name":"%s","tab_id":16,"title":"unrelated"},{"id":9,"is_plugin":true,"tab_id":17,"title":"%s"},{"id":9,"is_plugin":false,"tab_name":"%s","tab_id":17,"title":"%s"}]\\n' "unrelated-new-tab" "$title" "$tab_name" "$title"
     fi;;
-  write-chars) [ "$5" = --pane-id ] && [ "$6" = 9 ] && [ "$7" = -- ] && case "$8" in "exec bash "*) true;; *) exit 2;; esac;;
+  write-chars)
+    [ "$5" = --pane-id ] && [ "$6" = 9 ] && [ "$7" = -- ] || exit 2
+    case "$8" in "exec bash "*) true;; *) exit 2;; esac
+    if [ -e "$FIXTURE/fail-write-chars" ]; then echo 'paste rejected' >&2; exit 1; fi;;
   write)
     [ "$5" = --pane-id ] && [ "$6" = 9 ] && [ "$7" = -- ] && [ "$8" = 13 ] || exit 2
-    if [ -e "$FIXTURE/stall-write" ]; then exec /bin/sleep 30; fi;;
+    if [ -e "$FIXTURE/stall-write" ]; then exec /bin/sleep 30; fi
+    printf 'interactive\\n' >> "$FIXTURE/executions";;
   close-pane)
     [ "$5" = --pane-id ] && [ "$6" = 9 ] || exit 2
     printf 'close-pane %s\n' "$6" >> "$FIXTURE/targets"
@@ -127,9 +147,15 @@ beforeEach(() => {
   ])
     vi.stubEnv(key, undefined);
   writeFileSync(join(cwd, "zellij"), cli, { mode: 0o700 });
+  startFallback.mockReset().mockImplementation(() => {
+    fs.appendFileSync(join(cwd, "executions"), "in-process\n");
+    throw new Error("test fallback entered");
+  });
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.mocked(fs.rmSync).mockReset();
   vi.unstubAllEnvs();
   clearSessionScopes();
   rmSync(cwd, { force: true, recursive: true });
@@ -187,6 +213,46 @@ function attachedFixture() {
   vi.stubEnv("TMUX", "/tmp/not-a-real-server,1,2");
   vi.stubEnv("TMUX_PANE", "%8");
   vi.stubEnv("WEZTERM_PANE", "60");
+}
+
+function runLaunchWorkflow(signal: AbortSignal, persist = false) {
+  // Keep the real launcher and backend, but select the stubbed CLI explicitly
+  // to avoid host discovery. Only the injected persistence case needs a row.
+  const launch = interactive.launchInteractiveSubagent;
+  vi.spyOn(interactive, "launchInteractiveSubagent").mockImplementationOnce(
+    (params) =>
+      launch({
+        ...params,
+        muxPreference: "zellij",
+        ...(persist ? { parentSessionId: "workflow-test" } : {}),
+      }),
+  );
+  const tools: Parameters<ExtensionAPI["registerTool"]>[0][] = [];
+  const pi = {
+    getFlag: () => false,
+    registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
+  } as unknown as ExtensionAPI;
+  const scope = createTestSessionScope({ pi });
+  registerWorkflowTool(pi, scope);
+  const tool = tools.find((item) => item.name === "workflow")!;
+  const run = tool.execute(
+    "workflow-zellij-launch",
+    {
+      async: false,
+      script:
+        'export const meta = { name: "zellij-launch", description: "test" };\n' +
+        'return await agent("Check launch", { isolation: "process" });',
+    },
+    signal,
+    undefined,
+    { cwd, modelRegistry: {} } as Parameters<typeof tool.execute>[4],
+  );
+  return { run, scope };
+}
+
+function executedLaunchCommands(): string[] {
+  const path = join(cwd, "executions");
+  return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n") : [];
 }
 
 it.each(["detached", "attached-tab", "attached-split"] as const)(
@@ -666,3 +732,108 @@ it("lets the launch owner handle a supervisor stop, then fences the old projecti
     clearInterval(timer);
   }
 });
+
+const workflowAllocationPhases = [
+  "before",
+  "current-tab-info",
+  "new-tab",
+  "go-to-tab",
+  "after",
+  "write-chars",
+];
+
+it.each([true, false])(
+  "handles rejected workflow write-chars with supervisor stop=%s",
+  async (stop) => {
+    attachedFixture();
+    writeFileSync(join(cwd, "fail-write-chars"), "");
+    const signal = new AbortController().signal;
+    let stopped = false;
+    const phases = [...workflowAllocationPhases, "close-pane"];
+    const timer = parentTimer(phases, (phase) => {
+      if (phase !== "write-chars" || !stop) return;
+      const entry = Object.values(loadInteractiveStates(cwd)?.states ?? {})[0];
+      if (!entry) return;
+      cancelInteractiveDescendantByState({
+        ...entry,
+        cwd,
+        status: "running",
+      } as InteractiveSubagentState);
+      stopped = true;
+    });
+    try {
+      const { run, scope } = runLaunchWorkflow(signal, true);
+      const result = await run;
+      expect(stopped, JSON.stringify(result.content)).toBe(stop);
+      expect(signal.aborted).toBe(false);
+      expect(scope.interactiveStates.size).toBe(0);
+      expect(loadInteractiveStates(cwd)?.states).toEqual({});
+      expect(commands()).toEqual(
+        phases.map((op) => `${op} yes zellij-fixture`),
+      );
+      expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toBe(
+        "close-pane 9",
+      );
+      expect(result).toMatchObject({
+        isError: true,
+        details: { status: "error" },
+      });
+      expect(executedLaunchCommands()).toEqual(stop ? [] : ["in-process"]);
+      expect(startFallback).toHaveBeenCalledTimes(stop ? 0 : 1);
+      expect(JSON.stringify(result.content)).toContain(
+        stop ? "Interactive launch cancelled" : "test fallback entered",
+      );
+    } finally {
+      clearInterval(timer);
+    }
+  },
+);
+
+it.each(["state flag", "fence unlink"] as const)(
+  "does not retry a workflow after acknowledged Enter and failed %s",
+  async (failure) => {
+    attachedFixture();
+    let faults = 0;
+    const fail = () => {
+      faults++;
+      throw new Error(`injected ${failure} failure`);
+    };
+    if (failure === "state flag") {
+      vi.spyOn(artifact, "updateInteractiveState").mockImplementationOnce(fail);
+    } else {
+      const remove = vi.mocked(fs.rmSync).getMockImplementation()!;
+      vi.mocked(fs.rmSync).mockImplementation((path, options) => {
+        if (String(path).endsWith("/.zellij-launch-unconfirmed")) fail();
+        return remove(path, options);
+      });
+    }
+    const phases = [...workflowAllocationPhases, "write", "close-pane"];
+    const timer = parentTimer(phases);
+    try {
+      const { run, scope } = runLaunchWorkflow(
+        new AbortController().signal,
+        failure === "state flag",
+      );
+      const result = await run;
+      expect(faults, JSON.stringify(result.content)).toBe(1);
+      expect(scope.interactiveStates.size).toBe(0);
+      expect(commands()).toEqual(
+        phases.map((op) => `${op} yes zellij-fixture`),
+      );
+      expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toBe(
+        "close-pane 9",
+      );
+      expect(result).toMatchObject({
+        isError: true,
+        details: { status: "error" },
+      });
+      expect(executedLaunchCommands()).toEqual(["interactive"]);
+      expect(startFallback).not.toHaveBeenCalled();
+      expect(JSON.stringify(result.content)).toContain(
+        `injected ${failure} failure`,
+      );
+    } finally {
+      clearInterval(timer);
+    }
+  },
+);

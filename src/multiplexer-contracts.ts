@@ -214,6 +214,15 @@ export class InteractiveLaunchCancelledError extends Error {
   }
 }
 
+/** The terminal acknowledged submission; another launch could repeat work. */
+export class InteractiveLaunchSubmittedError extends Error {
+  constructor(cause: unknown) {
+    const detail = cause instanceof Error ? `: ${cause.message}` : "";
+    super(`Interactive launch failed after submission${detail}`, { cause });
+    this.name = "InteractiveLaunchSubmittedError";
+  }
+}
+
 /** Pane shutdown was attempted, but the backend could not prove it stopped. */
 export class UnconfirmedPaneStopError extends Error {
   constructor(message: string, cause?: unknown) {

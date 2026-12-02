@@ -872,7 +872,13 @@ export class ZellijMultiplexer implements Multiplexer {
     }
     const target = ["--pane-id", paneId, "--"];
     assertCurrent();
-    await this.launchAction(session, "write-chars", [...target, text]);
+    try {
+      await this.launchAction(session, "write-chars", [...target, text]);
+    } catch (error) {
+      // A stop can arrive while the paste is pending, even if it is rejected.
+      assertCurrent();
+      throw error;
+    }
     assertCurrent();
     try {
       await this.launchAction(session, "write", [...target, "13"]);

@@ -43,7 +43,6 @@ import {
 } from "./identifier-types";
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -57,6 +56,8 @@ import {
   appendCompletionEvent,
   artifactPath,
   INTERACTIVE_ARTIFACT_OWNER_FILE,
+  hasUnconfirmedZellijLaunchFence,
+  ZELLIJ_LAUNCH_UNCONFIRMED_FILE as ZELLIJ_LAUNCH_FENCE,
   assertNever,
   MAX_PERSISTED_WORKING_CWD_BYTES,
   newEventId,
@@ -89,6 +90,7 @@ import {
 } from "./multiplexer";
 import {
   InteractiveLaunchCancelledError,
+  InteractiveLaunchSubmittedError,
   UnconfirmedPaneStopError,
 } from "./multiplexer-contracts";
 import { resolveCurrentMuxContextAsync } from "./multiplexer-current-context";
@@ -1244,6 +1246,7 @@ export async function launchInteractiveSubagent(params: {
     throw err;
   }
   let releasePendingLaunch: (() => void) | undefined;
+  let zellijEnterAcknowledged = false;
   try {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
     // These app terminals do not source the parent's shell startup files.
@@ -1272,6 +1275,7 @@ export async function launchInteractiveSubagent(params: {
         assertCurrent,
         muxSession,
       );
+      zellijEnterAcknowledged = mux.name === "zellij";
       assertCurrent();
     } else {
       submitMuxCommand(
@@ -1292,6 +1296,12 @@ export async function launchInteractiveSubagent(params: {
   } catch (err) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     await cleanupFailedSpawn();
+    if (
+      zellijEnterAcknowledged &&
+      !(err instanceof InteractiveLaunchCancelledError)
+    ) {
+      throw new InteractiveLaunchSubmittedError(err);
+    }
     throw err;
   } finally {
     releasePendingLaunch?.();
@@ -1358,6 +1368,8 @@ export async function launchInteractiveSubagent(params: {
     reportSpawnFailure("registration", mux.name, "completion_registration");
     removeInteractiveSubagentState(state);
     await cleanupFailedSpawn();
+    // Even a confirmed close does not undo work after Zellij accepted Enter.
+    if (zellijEnterAcknowledged) throw new InteractiveLaunchSubmittedError(err);
     throw err;
   }
   if (telemetryMetadata && !params.deferAgentCreatedTelemetry) {
@@ -1422,19 +1434,11 @@ export function paneRefForState(state: InteractiveSubagentState): PaneRef {
   };
 }
 
-const ZELLIJ_LAUNCH_FENCE = ".zellij-launch-unconfirmed";
-
 export function isZellijLaunchFenced(
   mux: MuxName,
   artifactDir: string,
 ): boolean {
-  if (mux !== "zellij") return false;
-  try {
-    lstatSync(join(artifactDir, ZELLIJ_LAUNCH_FENCE));
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ENOENT";
-  }
+  return mux === "zellij" && hasUnconfirmedZellijLaunchFence(artifactDir);
 }
 
 export function focusInteractiveSubagent(
