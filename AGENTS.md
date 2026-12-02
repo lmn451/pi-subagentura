@@ -291,7 +291,7 @@ When Pi exposes the repository's `pi-subagentura-debug` skill, explicitly load i
 - **One concern per commit.** Bug fixes and the tests that prove them go in the same commit. A doc clarification of a previous fix is a separate commit.
 - **Never force-push to `master`.** Feature branches are disposable; the trunk is not.
 - **Branch naming**: `feat/<short-desc>`, `fix/<short-desc>`, `chore/<short-desc>`. No ticket numbers unless the repo uses them (it doesn't, yet).
-- **Releases**: see [CONTRIBUTING.md](./CONTRIBUTING.md#release-flow) for the full release flow and version/tag collision recovery. The `publish.yml` workflow uses OIDC trusted publishing — no `NPM_TOKEN` secret exists or should exist.
+- **Releases**: see [Publishing](./docs/publish.md) for the full release flow and version/tag collision recovery. The `publish.yml` workflow uses OIDC trusted publishing — no `NPM_TOKEN` secret exists or should exist.
 
 ## Workflow
 
@@ -349,4 +349,4 @@ docs/                              # Repository-owned documentation source; pi-d
 
 - The existing tests in the same directory are the best documentation of intended behavior.
 - `tests/completion-coordinator.test.ts`, `tests/artifact-delivery.integration.test.ts`, `tests/pi-session-delivery.integration.test.ts`, `tests/subagent-notify.test.ts`, and the rehydrate tests together define coordinated completion and protocol-v2 delivery.
-- The release flow is in `CONTRIBUTING.md`. The dev loop (typecheck + test + format) is above. If a step seems to be missing from this file, it probably is — add it.
+- The release flow is in [Publishing](./docs/publish.md). The dev loop (typecheck + test + format) is above. If a step seems to be missing from this file, it probably is — add it.
