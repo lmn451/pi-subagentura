@@ -36,6 +36,7 @@ import type {
   Multiplexer,
   PaneActivity,
   PaneLiveness,
+  PaneLivenessDiagnostic,
   PaneRef,
 } from "./multiplexer-contracts";
 import {
@@ -248,15 +249,22 @@ class BoundedByteTail {
   }
 }
 
+interface ZellijPaneListing {
+  at: number;
+  panes: readonly ZellijPaneRow[] | undefined;
+  isCurrent(): boolean;
+}
+
 interface ZellijPaneListingProbe {
-  cachedAt?: number;
-  panes?: readonly ZellijPaneRow[];
-  inFlight?: Promise<readonly ZellijPaneRow[] | undefined>;
+  token?: object;
+  cached?: ZellijPaneListing;
+  inFlight?: Promise<ZellijPaneListing>;
 }
 
 export class ZellijMultiplexer implements Multiplexer {
   readonly name = "zellij" as const;
   readonly capabilities = MUX_CAPABILITIES.zellij;
+  private static readonly MAX_LIVENESS_ROUTES = 128;
   private readonly paneListingProbes = new Map<
     string,
     ZellijPaneListingProbe
@@ -515,24 +523,41 @@ export class ZellijMultiplexer implements Multiplexer {
 
   private listPanesAsync(
     session?: string,
-  ): Promise<readonly ZellijPaneRow[] | undefined> {
+    fresh = false,
+  ): Promise<ZellijPaneListing> {
     const key = session ?? "";
     const probe = this.paneListingProbes.get(key) ?? {};
+    this.paneListingProbes.delete(key);
     this.paneListingProbes.set(key, probe);
-    if (
-      probe.cachedAt !== undefined &&
-      Date.now() - probe.cachedAt < PANE_LIVENESS_CACHE_MS
-    ) {
-      return Promise.resolve(probe.panes);
+    if (this.paneListingProbes.size > ZellijMultiplexer.MAX_LIVENESS_ROUTES) {
+      const oldest = this.paneListingProbes.keys().next();
+      if (!oldest.done) this.paneListingProbes.delete(oldest.value);
     }
-    if (probe.inFlight) return probe.inFlight;
-    const request = this.readPaneListingAsync(session);
-    probe.inFlight = request;
-    void request.then((panes) => {
-      probe.cachedAt = Date.now();
-      probe.panes = panes;
-      if (probe.inFlight === request) probe.inFlight = undefined;
+    if (!fresh) {
+      if (probe.inFlight) return probe.inFlight;
+      if (
+        probe.cached &&
+        Date.now() - probe.cached.at < PANE_LIVENESS_CACHE_MS
+      ) {
+        return Promise.resolve(probe.cached);
+      }
+    }
+
+    // A newer listing supersedes earlier results, including absence already
+    // handed to the poller while it waits for other routes.
+    const token = {};
+    probe.token = token;
+    const isCurrent = () =>
+      this.paneListingProbes.get(key) === probe && probe.token === token;
+    const request = this.readPaneListingAsync(session).then((panes) => {
+      const listing = { at: Date.now(), panes, isCurrent };
+      if (isCurrent()) {
+        probe.cached = listing;
+        probe.inFlight = undefined;
+      }
+      return listing;
     });
+    probe.inFlight = request;
     return request;
   }
 
@@ -567,24 +592,35 @@ export class ZellijMultiplexer implements Multiplexer {
     paneId: string,
     session?: string,
   ): Promise<PaneLiveness> {
+    const diagnostic = await this.getPaneLivenessDiagnosticAsync(
+      paneId,
+      session,
+    );
+    return diagnostic.isCurrent?.() === false ? "unknown" : diagnostic.liveness;
+  }
+
+  async getPaneLivenessDiagnosticAsync(
+    paneId: string,
+    session?: string,
+  ): Promise<PaneLivenessDiagnostic> {
     const target = normalizePaneId(paneId);
-    if (!/^\d+$/.test(target)) return "unknown";
-    const panes = await this.listPanesAsync(session);
-    if (!panes) return "unknown";
+    if (!/^\d+$/.test(target)) return { liveness: "unknown" };
+    const { panes, isCurrent } = await this.listPanesAsync(session);
+    if (!panes || !isCurrent()) return { liveness: "unknown" };
     return panes.some((pane) => this.paneRowMatches(pane, target))
-      ? "alive"
-      : "dead";
+      ? { liveness: "alive" }
+      : { liveness: "dead", isCurrent };
   }
 
   async getPaneLivenessSnapshotAsync(session?: string) {
-    const panes = await this.readPaneListingAsync(session);
-    if (!panes) return (): PaneLiveness => "unknown";
+    const { panes, isCurrent } = await this.listPanesAsync(session, true);
+    if (!panes || !isCurrent()) return (): PaneLiveness => "unknown";
     const ids = new Set(
       panes.filter(isLiveTerminalPane).map((pane) => String(pane.id)),
     );
     return (paneId: string): PaneLiveness => {
       const target = normalizePaneId(paneId);
-      if (!/^\d+$/.test(target)) return "unknown";
+      if (!isCurrent() || !/^\d+$/.test(target)) return "unknown";
       return ids.has(target) ? "alive" : "dead";
     };
   }

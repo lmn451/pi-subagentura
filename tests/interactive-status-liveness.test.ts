@@ -26,8 +26,13 @@ import {
 } from "../src/artifact";
 import { pollArtifactChanges } from "../src/artifact-poller";
 import type { InteractiveSubagentState } from "../src/interactive-tmux";
-import { __setTmuxMultiplexer, type PaneLiveness } from "../src/multiplexer";
+import {
+  __setTmuxMultiplexer,
+  __setZellijMultiplexer,
+  type PaneLiveness,
+} from "../src/multiplexer";
 import { TmuxMultiplexer } from "../src/multiplexer-tmux";
+import { ZellijMultiplexer } from "../src/multiplexer-zellij";
 import {
   advanceSessionScopeGeneration,
   clearSessionScopes,
@@ -111,20 +116,26 @@ esac
     tools.clear();
     clearSessionScopes();
     __setTmuxMultiplexer(undefined);
+    __setZellijMultiplexer(undefined);
     vi.mocked(stat).mockReset();
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
 
-  function track(id: string, paneId: string, endpoint: string) {
+  function track(
+    id: string,
+    paneId: string,
+    endpoint: string,
+    mux: "tmux" | "zellij" = "tmux",
+  ) {
     const state: InteractiveSubagentState = {
       id,
       name: id,
       task: "Fixture",
       paneId,
-      mux: "tmux",
-      muxSession: "owned",
-      muxServer: join(root, `${endpoint}.sock`),
+      mux,
+      muxSession: mux === "tmux" ? "owned" : endpoint,
+      ...(mux === "tmux" ? { muxServer: join(root, `${endpoint}.sock`) } : {}),
       sessionFile: join(root, `${id}.jsonl`),
       cwd: root,
       startedAt: Date.now(),
@@ -562,8 +573,8 @@ esac
     expect(pending).toHaveLength(2);
   });
 
-  function trackPersisted() {
-    const state = track("persisted", "%1", "b");
+  function trackPersisted(mux: "tmux" | "zellij" = "tmux") {
+    const state = track("persisted", mux === "tmux" ? "%1" : "1", "b", mux);
     state.parentSessionId = scope.sessionManager!.getSessionId!();
     state.eventByteCursor = 0;
     state.lifecycle = {};
@@ -746,6 +757,111 @@ esac
       await poll;
     }
     expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
+  });
+
+  function installZellijListings() {
+    const mux = new ZellijMultiplexer();
+    __setZellijMultiplexer(mux);
+    writeFileSync(
+      join(root, "zellij"),
+      `#!/bin/sh
+[ "$1" = --session ] && [ "$3" = action ] && [ "$4" = list-panes ] || exit 2
+if [ "$2" = slow ]; then
+  : > "$FIXTURE/slow-held"
+  while [ ! -e "$FIXTURE/slow-release" ]; do /bin/sleep 0.02; done
+  printf '[{"id":4}]\\n'
+elif [ -e "$FIXTURE/hold-next-list" ]; then
+  /bin/rm "$FIXTURE/hold-next-list"
+  : > "$FIXTURE/held-list"
+  while [ ! -e "$FIXTURE/release-list" ]; do /bin/sleep 0.02; done
+  printf '[]\\n'
+elif [ -e "$FIXTURE/now-live" ]; then
+  printf '[{"id":1},{"id":2}]\\n'
+else
+  printf '[]\\n'
+fi
+`,
+      { mode: 0o700 },
+    );
+    return mux;
+  }
+
+  it("replaces cached Zellij absence with a fresh live status listing", async () => {
+    const state = trackPersisted("zellij");
+    const mux = installZellijListings();
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await expect(mux.getPaneLivenessAsync("1", "b")).resolves.toBe("dead");
+      writeFileSync(join(root, "now-live"), "");
+      await execute(statusTool, state.id);
+      expect(state.status).toBe("running");
+      await pollArtifactChanges(scope.pi, sessionOwner(scope));
+      expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
+      expect(state.status).toBe("running");
+
+      rmSync(join(root, "now-live"));
+      now.mockReturnValue(Date.now() + 10_000);
+      await pollArtifactChanges(scope.pi, sessionOwner(scope));
+      expect(state.status).toBe("exited");
+      expect(loadInteractiveStates(root)?.states[state.id]).toBeUndefined();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each(["pending listing", "completed listing"] as const)(
+    "does not retire Zellij from a superseded %s after sibling status",
+    async (schedule) => {
+      const state = trackPersisted("zellij");
+      const sibling = track("sibling", "2", "b", "zellij");
+      const mux = installZellijListings();
+      const pending = schedule === "pending listing";
+      if (pending) writeFileSync(join(root, "hold-next-list"), "");
+      else track("slow", "4", "slow", "zellij");
+      const first = mux.getPaneLivenessAsync("1", "b");
+      const poll = pollArtifactChanges(scope.pi, sessionOwner(scope));
+      try {
+        if (!pending) await expect(first).resolves.toBe("dead");
+        await vi.waitFor(() =>
+          expect(
+            existsSync(join(root, pending ? "held-list" : "slow-held")),
+          ).toBe(true),
+        );
+        writeFileSync(join(root, "now-live"), "");
+        await execute(statusTool, sibling.id);
+        expect(sibling.status).toBe("running");
+      } finally {
+        writeFileSync(
+          join(root, pending ? "release-list" : "slow-release"),
+          "",
+        );
+        await Promise.all([first, poll]);
+      }
+      expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
+      expect(state.status).not.toBe("exited");
+      await pollArtifactChanges(scope.pi, sessionOwner(scope));
+      expect(state.status).toBe("running");
+      expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
+    },
+  );
+
+  it("keeps a newer live Zellij snapshot when an older snapshot finishes late", async () => {
+    const mux = installZellijListings();
+    writeFileSync(join(root, "hold-next-list"), "");
+    const older = mux.getPaneLivenessSnapshotAsync("b");
+    try {
+      await vi.waitFor(() =>
+        expect(existsSync(join(root, "held-list"))).toBe(true),
+      );
+      writeFileSync(join(root, "now-live"), "");
+      const newer = await mux.getPaneLivenessSnapshotAsync("b");
+      expect(newer("1")).toBe("alive");
+    } finally {
+      writeFileSync(join(root, "release-list"), "");
+      await older;
+    }
+    expect((await older)("1")).toBe("unknown");
+    await expect(mux.getPaneLivenessAsync("1", "b")).resolves.toBe("alive");
   });
 
   it.each([true, false])(
