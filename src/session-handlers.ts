@@ -846,9 +846,20 @@ export function registerSessionHandlers(
     advanceSessionScopeGeneration(scope.id);
     removeSessionScope(scope.id);
 
+    const remainingScopes = getStartedSessionScopes();
     if (event?.reason === "new" && ctx?.cwd) {
       const parentSessionId = sessionIdForScope(scope, ctx.sessionManager);
-      if (parentSessionId) {
+      // Exact outgoing rows were removed above. A saved ID alone cannot
+      // attribute the remaining rows when a live peer may share that ID.
+      const canSweep =
+        parentSessionId &&
+        remainingScopes.every((peer) => {
+          const peerSessionId = sessionIdForScope(peer);
+          return (
+            peerSessionId !== undefined && peerSessionId !== parentSessionId
+          );
+        });
+      if (canSweep) {
         try {
           removeInteractiveStatesForParent(ctx.cwd, parentSessionId);
         } catch {
@@ -857,7 +868,6 @@ export function registerSessionHandlers(
       }
     }
 
-    const remainingScopes = getStartedSessionScopes();
     if (remainingScopes.length > 0) return;
 
     const handle = globalState.__piSubagenturaInteractivePollerHandle;

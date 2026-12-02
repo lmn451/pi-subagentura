@@ -227,42 +227,48 @@ function stagedFiles(cwd: string): string[] {
   return readdirSync(join(cwd, ".pi")).filter((file) => file.endsWith(".tmp"));
 }
 
-it("delivers peer completion after another parent starts /new", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "subagentura-peer-cleanup-"));
-  roots.push(cwd);
-  const outgoing = registerParent(cwd, "session-owner");
-  const peer = registerParent(cwd, "session-peer");
-  const ownerChild = registerChild(
-    outgoing,
-    cwd,
-    "owner-child",
-    "session-owner",
-  );
-  const child = registerChild(peer, cwd, "peer-child", "session-peer");
-  appendCompletionEvent(child.art, {
-    turnId: "turn-1",
-    outcome: "done",
-    source: "agent_settled",
-  });
-  const completionId = deliveryIdFor({
-    parentSessionId: "session-peer",
-    subagentId: child.state.id,
-    turnId: "turn-1",
-  });
+it.each(["session-peer", "session-owner"])(
+  "delivers peer completion after /new with peer saved ID %s",
+  async (peerSessionId) => {
+    const cwd = mkdtempSync(join(tmpdir(), "subagentura-peer-cleanup-"));
+    roots.push(cwd);
+    const outgoing = registerParent(cwd, "session-owner");
+    const peer = registerParent(cwd, peerSessionId);
+    expect(peer.scope.id).not.toBe(outgoing.scope.id);
+    const ownerChild = registerChild(
+      outgoing,
+      cwd,
+      "owner-child",
+      "session-owner",
+    );
+    const child = registerChild(peer, cwd, "peer-child", peerSessionId);
+    expect(ownerChild.entry()).toBeDefined();
+    expect(child.entry()).toBeDefined();
 
-  outgoing.shutdown("new");
+    outgoing.shutdown("new");
 
-  expect(
-    loadInteractiveStates(cwd)?.states[ownerChild.state.id],
-  ).toBeUndefined();
-  expect(loadInteractiveStates(cwd)?.states[child.state.id]).toBeDefined();
-  await registeredTick(peer);
+    expect(ownerChild.entry()).toBeUndefined();
+    expect(child.entry()).toBeDefined();
+    appendCompletionEvent(child.art, {
+      turnId: "turn-1",
+      outcome: "done",
+      source: "agent_settled",
+    });
+    await registeredTick(peer);
 
-  const delivery = peer.pi.appendEntry.mock.calls.find(
-    ([type]) => type === COMPLETION_ENTRY_TYPE,
-  );
-  expect(delivery?.[1]).toMatchObject({ completionId });
-});
+    expect(child.entry()?.eventByteCursor).toBe(eventLogEndOffset(child.art));
+    const delivery = peer.pi.appendEntry.mock.calls.find(
+      ([type]) => type === COMPLETION_ENTRY_TYPE,
+    );
+    expect(delivery?.[1]).toMatchObject({
+      completionId: deliveryIdFor({
+        parentSessionId: peerSessionId,
+        subagentId: child.state.id,
+        turnId: "turn-1",
+      }),
+    });
+  },
+);
 
 it("does not replace recovery state when the registered poller has no new bytes", async () => {
   const child = fixture("stable-child");
