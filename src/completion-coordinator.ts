@@ -169,6 +169,8 @@ interface CompletionCoordinatorState {
   manifestRetryTimer?: ReturnType<typeof setTimeout>;
   consumptionRecoveryPrepared: boolean;
   consumptionRecoveryPromise?: Promise<void>;
+  consumptionRecoveryRetryAttempt: number;
+  consumptionRecoveryRetryTimer?: ReturnType<typeof setTimeout>;
   consumptionRecoveryRevision: number;
   consumptionAppendTail: Promise<void>;
   pendingConsumptionWrites: number;
@@ -1244,6 +1246,7 @@ function getState(
     manifestRetryExhausted: false,
     consumptionRecoveryPrepared: false,
     consumptionRecoveryRevision: 0,
+    consumptionRecoveryRetryAttempt: 0,
     consumptionAppendTail: Promise.resolve(),
     pendingConsumptionWrites: 0,
   };
@@ -1484,6 +1487,11 @@ export async function prepareCompletionRecovery(
       if (verificationToken !== undefined) {
         queues.unverified.delete(state.consumptionLedgerPath);
       }
+      if (state.consumptionRecoveryRetryTimer) {
+        clearTimeout(state.consumptionRecoveryRetryTimer);
+        state.consumptionRecoveryRetryTimer = undefined;
+      }
+      state.consumptionRecoveryRetryAttempt = 0;
       state.consumptionRecoveryPrepared = true;
       state.consumptionRecoveryRevision = verificationRevision;
       reconcileState(state);
@@ -1632,6 +1640,30 @@ function scheduleFlush(state: CompletionCoordinatorState): void {
     if (coordinatorRegistry().get(ownerKey(state.owner)) !== state) return;
     flushCompletionManifests(state.owner);
   });
+}
+
+const MAX_CONSUMPTION_RECOVERY_RETRIES = 3;
+
+function scheduleConsumptionRecoveryRetry(
+  state: CompletionCoordinatorState,
+): void {
+  if (state.consumptionRecoveryRetryTimer) return;
+  if (
+    state.consumptionRecoveryRetryAttempt >= MAX_CONSUMPTION_RECOVERY_RETRIES
+  ) {
+    return;
+  }
+  const delay = 50 * 2 ** state.consumptionRecoveryRetryAttempt++;
+  state.consumptionRecoveryRetryTimer = setTimeout(() => {
+    state.consumptionRecoveryRetryTimer = undefined;
+    if (coordinatorRegistry().get(ownerKey(state.owner)) !== state) return;
+    void prepareCompletionRecovery(state.owner)
+      .then(() => {
+        state.consumptionRecoveryRetryAttempt = 0;
+        scheduleFlush(state);
+      })
+      .catch(() => scheduleConsumptionRecoveryRetry(state));
+  }, delay);
 }
 
 function scheduleManifestRetry(state: CompletionCoordinatorState): void {
@@ -2087,6 +2119,7 @@ export async function consumeCompletionSource(
       error: error instanceof Error ? error.message : String(error),
     });
     reportCompletionDeliveryFailure(state, "consumption_persistence", 0);
+    scheduleConsumptionRecoveryRetry(state);
     throw new Error(
       "Could not persist the result consumption receipt. The result is retained; retry collection when storage is available.",
       { cause: error },

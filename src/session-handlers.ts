@@ -391,7 +391,8 @@ function cleanupScopeGeneration(
       destroysPane &&
       (state.status === "running" ||
         state.status === "idle" ||
-        state.status === "unknown");
+        state.status === "unknown" ||
+        state.stopUnverified === true);
     if (destroysPane) {
       captureInteractiveLifecycleCancellation(
         scope,
@@ -414,6 +415,19 @@ function cleanupScopeGeneration(
       }
     }
     if (destroysStandalonePanes && !stopped) {
+      state.stopUnverified = true;
+      try {
+        updateInteractiveStates(state.cwd, [
+          {
+            id: state.id,
+            update: (entry) => {
+              entry.stopUnverified = true;
+            },
+          },
+        ]);
+      } catch {
+        stateCleanupComplete = false;
+      }
       stateCleanupComplete = false;
       continue;
     }

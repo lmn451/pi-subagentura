@@ -686,6 +686,8 @@ function persistPolledState(
   entry.activeTurnId = state.activeTurnId;
   entry.pendingDeliveries = state.pendingDeliveries ?? [];
   entry.deliveryReceipts = state.deliveryReceipts ?? [];
+  if (state.stopUnverified) entry.stopUnverified = true;
+  else delete entry.stopUnverified;
   entry.lifecycle = state.lifecycle;
   if (
     entry.telemetry &&
@@ -1110,7 +1112,8 @@ async function runPollArtifactChanges(
       if (
         terminal &&
         state.parentSessionId &&
-        (state.pendingDeliveries?.length ?? 0) === 0
+        (state.pendingDeliveries?.length ?? 0) === 0 &&
+        state.stopUnverified !== true
       ) {
         try {
           removeInteractiveState(state.cwd, state.id);

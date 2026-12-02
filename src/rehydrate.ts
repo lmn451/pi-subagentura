@@ -298,6 +298,7 @@ function recoveredState(
     activeTurnId: entry.activeTurnId,
     pendingDeliveries: [...(entry.pendingDeliveries ?? [])],
     deliveryReceipts: [...(entry.deliveryReceipts ?? [])],
+    stopUnverified: entry.stopUnverified === true,
     lifecycle: entry.lifecycle ? { ...entry.lifecycle } : {},
     telemetryCorrelationId: entry.telemetry?.correlationId,
     telemetryEligible,

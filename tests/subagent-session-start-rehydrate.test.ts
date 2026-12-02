@@ -228,6 +228,7 @@ describe("session_start rehydrate integration", () => {
     await shutdown({ type: "session_shutdown", reason: "new" }, ctx);
     expect(scope.interactiveStates.has(id)).toBe(true);
     expect(loadInteractiveStates(cwd)?.states[id]).toBeDefined();
+    expect(loadInteractiveStates(cwd)?.states[id]?.stopUnverified).toBe(true);
   });
 
   it("preserves the state file when recovery failed before owner rows were verified", async () => {

@@ -299,6 +299,8 @@ export interface InteractiveSubagentState {
   status: InteractiveSubagentStatus;
   /** Receipt for the latest parent cancellation snapshot. */
   cancellationSnapshot?: CancellationSnapshotReceipt;
+  /** Persisted proof that a parent stop was attempted but not verified. */
+  stopUnverified?: boolean;
   /** Captured child pi exit code (0 = success). Undefined while still running. */
   exitCode?: number;
   attachCommand: string;
@@ -1853,6 +1855,7 @@ export function cancelInteractiveSubagentByState(
       /* an unavailable mux cannot prove that the child stopped */
     }
   }
+  state.stopUnverified = !stopped;
   return stopped;
 }
 

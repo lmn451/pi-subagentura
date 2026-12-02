@@ -1516,6 +1516,7 @@ export interface InteractiveSubagentPersistedStateV2 {
   activeTurnId?: string;
   pendingDeliveries?: PersistedDeliveryIntent[];
   deliveryReceipts?: string[];
+  stopUnverified?: boolean;
   lifecycle?: PersistedLifecycleFold;
 }
 
@@ -2323,6 +2324,7 @@ function normalizeV2StatePayload(
           : {}),
         pendingDeliveries,
         deliveryReceipts,
+        ...(entry.stopUnverified === true ? { stopUnverified: true } : {}),
         ...(lifecycle ? { lifecycle } : {}),
         ...(entryTelemetry ? { telemetry: entryTelemetry } : {}),
       };
