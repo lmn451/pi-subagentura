@@ -652,13 +652,15 @@ fi
     expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
   });
 
-  it("does not reuse an in-flight listing started before a live status", async () => {
-    const state = trackPersisted();
-    const mux = new TmuxMultiplexer();
-    __setTmuxMultiplexer(mux);
-    writeFileSync(
-      join(root, "tmux"),
-      `#!/bin/sh
+  it.each(["one server", "cache displacement", "sibling status"] as const)(
+    "does not retire from an older in-flight listing after %s",
+    async (schedule) => {
+      const state = trackPersisted();
+      const mux = new TmuxMultiplexer();
+      __setTmuxMultiplexer(mux);
+      writeFileSync(
+        join(root, "tmux"),
+        `#!/bin/sh
 printf '%s\\n' "$2" >> "$FIXTURE/calls"
 if [ -e "$FIXTURE/hold-next-list" ]; then
   /bin/rm "$FIXTURE/hold-next-list"
@@ -666,31 +668,43 @@ if [ -e "$FIXTURE/hold-next-list" ]; then
   while [ ! -e "$FIXTURE/release-list" ]; do /bin/sleep 0.02; done
   printf '%%9\\n'
 else
-  printf '%%1\\n'
+  printf '%%1\\n%%2\\n'
 fi
 `,
-      { mode: 0o700 },
-    );
-    writeFileSync(join(root, "hold-next-list"), "");
-    const older = mux.getPaneLivenessAsync(
-      state.paneId,
-      state.muxSession,
-      state.muxServer,
-    );
-    let poll: Promise<void> | undefined;
-    try {
-      await vi.waitFor(() =>
-        expect(existsSync(join(root, "held-list"))).toBe(true),
+        { mode: 0o700 },
       );
-      await execute(statusTool, state.id);
-      expect(state.status).toBe("running");
-      poll = pollArtifactChanges(scope.pi, sessionOwner(scope));
-    } finally {
-      writeFileSync(join(root, "release-list"), "");
-      await Promise.all([older, poll]);
-    }
-    expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
-  });
+      writeFileSync(join(root, "hold-next-list"), "");
+      const older = mux.getPaneLivenessAsync(
+        state.paneId,
+        state.muxSession,
+        state.muxServer,
+      );
+      let poll: Promise<void> | undefined;
+      try {
+        await vi.waitFor(() =>
+          expect(existsSync(join(root, "held-list"))).toBe(true),
+        );
+        const selected =
+          schedule === "sibling status" ? track("sibling", "%2", "b") : state;
+        if (selected !== state) {
+          poll = pollArtifactChanges(scope.pi, sessionOwner(scope));
+        }
+        await execute(statusTool, selected.id);
+        expect(selected.status).toBe("running");
+        if (schedule !== "one server") {
+          await mux.getPaneLivenessSnapshotAsync(
+            undefined,
+            join(root, "other-tmux.sock"),
+          );
+        }
+        poll ??= pollArtifactChanges(scope.pi, sessionOwner(scope));
+      } finally {
+        writeFileSync(join(root, "release-list"), "");
+        await Promise.all([older, poll]);
+      }
+      expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
+    },
+  );
 
   it.each([true, false])(
     "folds the artifact on an older dead poll (confirmed alive by newer status: %s)",

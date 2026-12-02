@@ -190,7 +190,11 @@ export class TmuxMultiplexer implements Multiplexer {
   }
   private readonly paneListingsInFlight = new Map<
     string | undefined,
-    { sequence: number; request: Promise<ReadonlySet<string> | undefined> }
+    {
+      sequence: number;
+      request: Promise<ReadonlySet<string> | undefined>;
+      invalidate: () => void;
+    }
   >();
   private paneListingSequence = 0;
   private paneListingCache?: {
@@ -488,14 +492,23 @@ export class TmuxMultiplexer implements Multiplexer {
     if (inFlight && inFlight.sequence > (cached?.sequence ?? 0)) {
       return inFlight.request;
     }
+    inFlight?.invalidate();
     const sequence = ++this.paneListingSequence;
-    const request = this.readPaneListingAsync(server);
-    this.paneListingsInFlight.set(server, { sequence, request });
-    void request.then((panes) => {
+    let superseded = false;
+    const request = this.readPaneListingAsync(server).then((panes) => {
+      if (superseded) return undefined;
       this.cachePaneListing(server, sequence, panes);
-      if (this.paneListingsInFlight.get(server)?.request === request) {
+      if (this.paneListingsInFlight.get(server)?.sequence === sequence) {
         this.paneListingsInFlight.delete(server);
       }
+      return panes;
+    });
+    this.paneListingsInFlight.set(server, {
+      sequence,
+      request,
+      invalidate: () => {
+        superseded = true;
+      },
     });
     return request;
   }
@@ -548,6 +561,10 @@ export class TmuxMultiplexer implements Multiplexer {
   }
 
   async getPaneLivenessSnapshotAsync(_session?: string, server?: string) {
+    // A fresh status snapshot supersedes older same-server poll requests.
+    // Existing waiters must not treat those superseded results as absence.
+    this.paneListingsInFlight.get(server)?.invalidate();
+    this.paneListingsInFlight.delete(server);
     const sequence = ++this.paneListingSequence;
     const panes = await this.readPaneListingAsync(server);
     this.cachePaneListing(server, sequence, panes);
