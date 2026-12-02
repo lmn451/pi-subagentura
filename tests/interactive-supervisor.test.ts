@@ -226,7 +226,11 @@ async function lineageHarness(rootId: string) {
         return [];
       }
     },
-    async open(drive?: (component: InteractiveSupervisorComponent) => void) {
+    async open(
+      drive?: (
+        component: InteractiveSupervisorComponent,
+      ) => void | Promise<void>,
+    ) {
       const confirm = vi.fn().mockResolvedValue(true);
       const notify = vi.fn();
       let rendered = "";
@@ -238,7 +242,7 @@ async function lineageHarness(rootId: string) {
           vi.fn(),
         ) as InteractiveSupervisorComponent;
         rendered = component.render(200).join("\n");
-        drive?.(component);
+        await drive?.(component);
         return { kind: "close" };
       });
       await commandHandler?.("", {
@@ -2417,7 +2421,54 @@ describe("interactive supervisor", () => {
     }
   });
 
-  it("confirms the subtree the user saw, with its descendant count", async () => {
+  it.each([
+    "selector reused",
+    "direct authority lost",
+    "generation replaced",
+  ] as const)(
+    "does not act on a stale supervisor projection: %s",
+    async (kind) => {
+      const root = "stale-supervisor";
+      const harness = await lineageHarness(root);
+      await harness.writeNode("old-child", { paneId: "%42" });
+      if (kind === "direct authority lost") {
+        harness.scope.interactiveStates.set(
+          "old-child",
+          state("old-child", { paneId: "%42", parentSessionId: root }),
+        );
+      }
+      const killPane = vi.fn();
+      __setTmuxMultiplexer({
+        getPaneLiveness: () => "alive",
+        getPaneLivenessAsync: async () => "alive",
+        buildAttachCommands: () => ({
+          attachCommand: "attach",
+          focusCommand: "focus",
+        }),
+        killPane,
+      } as never);
+      const { rendered, notify } = await harness.open(async (component) => {
+        if (kind === "selector reused") {
+          rmSync(join(harness.paths.nodesDir, "old-child.json"));
+          await harness.writeNode("replacement", { paneId: "%42" });
+        } else if (kind === "direct authority lost") {
+          harness.scope.interactiveStates.delete("old-child");
+          harness.scope.interactiveStates.set(
+            "replacement",
+            state("replacement", { paneId: "%42", parentSessionId: root }),
+          );
+        } else {
+          harness.scope.generation++;
+        }
+        component.handleInput("x");
+      });
+      expect(rendered).toContain("agent-old-child");
+      await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+      expect(killPane).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requires process ownership proof before cancelling lineage-only subtree nodes", async () => {
     const harness = await lineageHarness("subtree-root");
     await harness.writeNode("parent", { paneId: "%parent" });
     await harness.writeNode("kid-a", {
@@ -2458,7 +2509,8 @@ describe("interactive supervisor", () => {
     expect(confirm.mock.calls[0][1]).toContain("2 descendants");
     await vi.waitFor(() => expect(notify).toHaveBeenCalled());
     expect(notify.mock.calls.at(-1)?.[0]).toContain("Subtree cancellation:");
-    expect(killed.sort()).toEqual(["%kid-a", "%kid-b", "%parent"]);
+    expect(killed).toEqual([]);
+    expect(notify.mock.calls.at(-1)?.[0]).toContain("3 failed");
   });
 
   it("reports subtree skip reasons in their own buckets", () => {

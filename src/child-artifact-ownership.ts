@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseJsonValue } from "./json-input";
+import { recordInteractiveChildProcess } from "./interactive-child-process";
 
 export const CHILD_ARTIFACT_BOOTSTRAP_ENV = "PI_SUBAGENTURA_ARTIFACT_BOOTSTRAP";
 
@@ -199,6 +200,7 @@ export function acquireRuntimeChildArtifactOwnership():
       [ownershipBrand]: true as const,
     });
     runtimeOwners().set(artifactRoot, ownership);
+    recordInteractiveChildProcess(artifactRoot);
     return ownership;
   } catch (error) {
     cleanupClaim(claimPath);

@@ -77,12 +77,22 @@ export interface SessionToolToken {
   id: number;
 }
 
+interface PendingInteractiveLaunch {
+  owner: SessionOwnerToken;
+  scope: SessionScope;
+  sessionId: string | undefined;
+  cancel: (
+    state: InteractiveSubagentState,
+    assertCurrent?: () => void,
+  ) => Promise<InteractiveSubagentState>;
+}
+
 interface SessionScopeGlobalState {
   __piSubagenturaSessionScopes?: Map<number, SessionScope>;
   __piSubagenturaSessionScopeIdCounter?: number;
   __piSubagenturaPendingInteractiveLaunches?: Map<
     string,
-    (state: InteractiveSubagentState) => Promise<InteractiveSubagentState>
+    PendingInteractiveLaunch
   >;
 }
 
@@ -98,30 +108,54 @@ function getSessionScopeRegistry(): Map<number, SessionScope> {
 /** A persisted pane still belongs to its launcher until submission settles. */
 export function trackPendingInteractiveLaunch(
   id: string,
-  cancel: (
-    state: InteractiveSubagentState,
-  ) => Promise<InteractiveSubagentState>,
-): () => void {
+  entry: PendingInteractiveLaunch,
+): { release: () => void; assertCurrent: () => void } {
   const pending =
     (getGlobalState().__piSubagenturaPendingInteractiveLaunches ??= new Map());
-  pending.set(id, cancel);
-  return () => {
-    if (pending.get(id) === cancel) pending.delete(id);
+  pending.set(id, entry);
+  return {
+    release: () => {
+      if (pending.get(id) === entry) pending.delete(id);
+    },
+    assertCurrent: () => {
+      if (pending.get(id) !== entry || !pendingOwnerIsLive(entry)) {
+        throw new Error(
+          "Pending interactive launch owner or attempt is no longer current",
+        );
+      }
+    },
   };
+}
+
+function pendingOwnerIsLive(entry: PendingInteractiveLaunch): boolean {
+  return (
+    resolveLiveSessionScope(entry.owner) === entry.scope &&
+    sessionIdForOwner(entry.owner) === entry.sessionId
+  );
+}
+
+function currentPendingInteractiveLaunch(id: string) {
+  const pending = getGlobalState().__piSubagenturaPendingInteractiveLaunches;
+  const entry = pending?.get(id);
+  if (entry && !pendingOwnerIsLive(entry)) {
+    pending?.delete(id);
+    return undefined;
+  }
+  return entry;
 }
 
 export function cancelPendingInteractiveLaunch(
   state: InteractiveSubagentState,
+  assertCurrent?: () => void,
 ) {
-  return getGlobalState().__piSubagenturaPendingInteractiveLaunches?.get(
-    state.id,
-  )?.(state);
+  return currentPendingInteractiveLaunch(state.id)?.cancel(
+    state,
+    assertCurrent,
+  );
 }
 
 export function isPendingInteractiveLaunch(id: string): boolean {
-  return (
-    getGlobalState().__piSubagenturaPendingInteractiveLaunches?.has(id) ?? false
-  );
+  return currentPendingInteractiveLaunch(id) !== undefined;
 }
 
 export function getSessionScopes(): SessionScope[] {
@@ -129,6 +163,7 @@ export function getSessionScopes(): SessionScope[] {
 }
 export function clearSessionScopes(): void {
   getSessionScopeRegistry().clear();
+  getGlobalState().__piSubagenturaPendingInteractiveLaunches?.clear();
   const state = getGlobalState();
   state[SESSION_SCOPE_ID_COUNTER_KEY] = 0;
 }
@@ -258,11 +293,20 @@ export function findSessionScope(id: number): SessionScope | undefined {
   return getSessionScopeRegistry().get(id);
 }
 
+function forgetPendingLaunchesOfScope(scope: SessionScope): void {
+  const pending = getGlobalState().__piSubagenturaPendingInteractiveLaunches;
+  if (!pending) return;
+  for (const [id, attempt] of pending) {
+    if (attempt.scope === scope) pending.delete(id);
+  }
+}
+
 export function removeSessionScope(id: number): SessionScope | undefined {
   const registry = getSessionScopeRegistry();
   const removed = registry.get(id);
   if (!removed) return undefined;
   registry.delete(id);
+  if (removed) forgetPendingLaunchesOfScope(removed);
   return removed;
 }
 
@@ -271,6 +315,7 @@ export function advanceSessionScopeGeneration(id: number): number {
   const scope = findSessionScope(id);
   if (!scope) return 0;
   scope.generation++;
+  forgetPendingLaunchesOfScope(scope);
   return scope.generation;
 }
 
