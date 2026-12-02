@@ -54,6 +54,10 @@ import {
   appendInteractiveState,
   appendCompletionEvent,
   artifactPath,
+  clearPendingCancellationWriteMarker,
+  loadInteractiveStates,
+  PENDING_CANCELLATION_WRITE_FILE,
+  readPendingCancellationWriteId,
   INTERACTIVE_ARTIFACT_OWNER_FILE,
   assertNever,
   MAX_PERSISTED_WORKING_CWD_BYTES,
@@ -65,6 +69,7 @@ import {
   type ParentCancellationLifecycleReason,
   type ParentCancellationOrigin,
   removeInteractiveState,
+  withInteractiveStateLock,
 } from "./artifact";
 import type { CompletionPolicy } from "./completion-coordinator";
 import { clearRuntimeFailureEpisodes } from "./telemetry-runtime";
@@ -261,6 +266,8 @@ export interface InteractiveSubagentState {
    * session_start. Optional for tests that don't care about reload semantics.
    */
   parentSessionId?: string;
+  /** Runtime-only proof that this target has a recovery-file row. */
+  recoveryStatePersisted?: boolean;
   /** Live supervisor owner; intentionally not persisted for workflow children. */
   supervisorOwner?: SessionOwnerToken;
   /** Exact runtime session generation that owns this state; never persisted. */
@@ -1304,6 +1311,7 @@ export async function launchInteractiveSubagent(params: {
     completionPolicy,
     completionGroupId: params.completionGroupId,
     parentSessionId: params.parentSessionId,
+    recoveryStatePersisted: persistedState,
     supervisorOwner: params.supervisorOwner,
     workflowId: params.workflowId,
     completionOwner: params.completionOwner,
@@ -1614,6 +1622,41 @@ interface ParentCancellationContext {
   lifecycleReason?: ParentCancellationLifecycleReason;
 }
 
+function claimCancellationWriteMarker(
+  state: InteractiveSubagentState,
+  attemptId: string,
+): boolean {
+  const claim = () => {
+    if (state.recoveryStatePersisted === true) {
+      const entry = loadInteractiveStates(state.cwd)?.states[state.id];
+      if (
+        !entry ||
+        entry.parentSessionId !== state.parentSessionId ||
+        entry.artifactDir !== state.artifactDir ||
+        entry.mux !== state.mux ||
+        entry.muxTerminalId !== state.muxTerminalId ||
+        entry.windowName !== state.windowName ||
+        entry.paneId !== state.paneId ||
+        entry.muxSession !== state.muxSession ||
+        entry.muxServer !== state.muxServer ||
+        entry.sessionFile !== state.sessionFile
+      ) {
+        return false;
+      }
+    }
+    const marker = join(state.artifactDir, PENDING_CANCELLATION_WRITE_FILE);
+    try {
+      writeFileSync(marker, attemptId, { mode: 0o600, flag: "wx" });
+    } catch {
+      // Existing or unreadable pending markers must not authorize another stop.
+    }
+    return readPendingCancellationWriteId(state.artifactDir) === attemptId;
+  };
+  return state.recoveryStatePersisted === true
+    ? withInteractiveStateLock(state.cwd, claim)
+    : claim();
+}
+
 export function cancelInteractiveSubagent(
   id: string,
   source: CancellationSnapshotSource = "cancel_interactive_subagent",
@@ -1635,18 +1678,18 @@ export function cancelInteractiveSubagent(
     source: snapshotSource,
     cancellationOrigin: source,
   });
-  state.cancellationSnapshot = snapshot;
 
-  cancelInteractivePane(state, { origin: source });
+  cancelInteractivePane(state, { origin: source }, snapshot);
   return state;
 }
 
 function cancelInteractivePane(
   state: InteractiveSubagentState,
   context: ParentCancellationContext,
+  snapshot: NonNullable<InteractiveSubagentState["cancellationSnapshot"]>,
 ): void {
   markPendingInteractiveLaunchCancelled(state.id);
-  const marker = join(state.artifactDir, ".cancelled");
+  const attemptId = newEventId();
   const mux = getMuxForState(state);
   const { paneId, muxSession, muxServer } = state;
   const serverArgs = muxServerArgs(muxServer);
@@ -1655,49 +1698,61 @@ function cancelInteractivePane(
       mux.killPane(paneId, muxSession, ...serverArgs);
     }
   };
-  let createdMarker = false;
-  // The wrapper must see the marker if it exits as the pane is being closed.
+  if (!claimCancellationWriteMarker(state, attemptId)) {
+    throw new Error(
+      "Refusing to stop the pane without an attempt-specific durable cancellation marker",
+    );
+  }
+  const previousSnapshot = state.cancellationSnapshot;
+  state.cancellationSnapshot = snapshot;
+  const childMarker = join(state.artifactDir, ".cancelled");
+  let createdChildMarker = false;
   try {
-    writeFileSync(marker, "", {
-      mode: 0o600,
-      flag: mux.confirmsPaneStop ? "wx" : "w",
-    });
-    createdMarker = true;
+    writeFileSync(childMarker, "", { mode: 0o600, flag: "wx" });
+    createdChildMarker = true;
   } catch {
-    // The artifact directory may be unavailable, or already marked.
+    // The attempt-specific marker still fences poller retirement.
   }
   if (mux.confirmsPaneStop) {
     try {
       stop();
     } catch (error) {
-      if (createdMarker) {
-        try {
-          rmSync(marker, { force: true });
-        } catch (cleanupError) {
-          throw new AggregateError(
-            [error, cleanupError],
-            "Pane close and cancellation rollback failed",
-            { cause: error },
-          );
-        }
+      try {
+        if (createdChildMarker) rmSync(childMarker, { force: true });
+      } catch (cleanupError) {
+        state.cancellationSnapshot = previousSnapshot;
+        throw new AggregateError(
+          [error, cleanupError],
+          "Ambiguous pane close and wrapper-marker cleanup failed",
+          { cause: error },
+        );
       }
+      state.cancellationSnapshot = previousSnapshot;
       throw error;
     }
   }
   retireLineageBootstraps(state.artifactDir);
+  let cancellationWritten = false;
   try {
-    appendCancellation(state, context);
+    cancellationWritten = appendCancellation(state, context, attemptId);
   } finally {
     state.status = "cancelled";
-    // Keep the durable intent before teardown on best-effort backends.
     if (!mux.confirmsPaneStop) stop();
+  }
+  if (cancellationWritten) {
+    try {
+      clearPendingCancellationWriteMarker(state.artifactDir, attemptId);
+    } catch {
+      // The exact event ID lets polling reconcile a leftover marker.
+    }
   }
 }
 
 function appendCancellation(
   state: InteractiveSubagentState,
   context: ParentCancellationContext,
-): void {
+  eventId: string,
+): boolean {
   let turnId = "process";
   try {
     const active = parseJsonRecord(
@@ -1711,24 +1766,18 @@ function appendCancellation(
     dirname(state.artifactDir),
     basename(state.artifactDir),
   );
-  let completion = appendCompletionEvent(art, {
-    turnId,
-    outcome: "cancelled",
-    source: "parent",
-    cancellationOrigin: context.origin,
-    cancellationLifecycleReason: context.lifecycleReason,
-  });
-  if (!completion) {
-    turnId = `process-cancel-${newEventId()}`;
-    completion = appendCompletionEvent(art, {
-      turnId,
+  const append = (completionTurnId: string) =>
+    appendCompletionEvent(art, {
+      turnId: completionTurnId,
       outcome: "cancelled",
       source: "parent",
       cancellationOrigin: context.origin,
       cancellationLifecycleReason: context.lifecycleReason,
+      eventId,
     });
-  }
-  if (!completion) return;
+  if (append(turnId)) return true;
+  turnId = `process-cancel-${newEventId()}`;
+  return append(turnId) !== null;
 }
 
 /**
@@ -1739,7 +1788,7 @@ function appendCancellation(
 export function cancelInteractiveDescendantByState(
   state: InteractiveSubagentState,
 ): InteractiveSubagentState {
-  state.cancellationSnapshot = snapshotInteractiveContext({
+  const snapshot = snapshotInteractiveContext({
     kind: "interactive",
     id: state.id,
     parentSessionId: state.parentSessionId,
@@ -1750,7 +1799,7 @@ export function cancelInteractiveDescendantByState(
     source: "cancel_interactive_subagent",
     cancellationOrigin: "supervisor_descendant",
   });
-  cancelInteractivePane(state, { origin: "supervisor_descendant" });
+  cancelInteractivePane(state, { origin: "supervisor_descendant" }, snapshot);
   return state;
 }
 
@@ -1793,17 +1842,24 @@ export function cancelInteractiveSubagentByState(
     cancellationOrigin: context.origin,
     cancellationLifecycleReason: context.lifecycleReason,
   });
-  state.cancellationSnapshot = snapshot;
 
-  // 1. Write .cancelled flag (best-effort)
+  const attemptId = newEventId();
+  if (!claimCancellationWriteMarker(state, attemptId)) {
+    throw new Error(
+      "Refusing to stop the pane without an attempt-specific durable cancellation marker",
+    );
+  }
+  state.cancellationSnapshot = snapshot;
+  const childMarker = join(state.artifactDir, ".cancelled");
   try {
-    writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
+    writeFileSync(childMarker, "", { mode: 0o600, flag: "wx" });
   } catch {
-    /* best-effort */
+    // The attempt-specific marker still fences poller retirement.
   }
   retireLineageBootstraps(state.artifactDir);
+  let cancellationWritten = false;
   try {
-    appendCancellation(state, context);
+    cancellationWritten = appendCancellation(state, context, attemptId);
   } finally {
     // Teardown must outlive artifact failures during destructive transitions.
     const mux = getMuxForState(state);
@@ -1823,6 +1879,13 @@ export function cancelInteractiveSubagentByState(
       } catch {
         /* best-effort */
       }
+    }
+  }
+  if (cancellationWritten) {
+    try {
+      clearPendingCancellationWriteMarker(state.artifactDir, attemptId);
+    } catch {
+      // The exact event ID lets polling reconcile a leftover marker.
     }
   }
   // Does NOT update state.status — see JSDoc point 2.
@@ -1879,6 +1942,7 @@ export function foldInteractiveLifecycle(
     case "completion": {
       if (event.outcome === "cancelled" && event.source === "parent") {
         lifecycle.parentCancelled = true;
+        lifecycle.parentCancellationEventId = event.eventId;
       }
       if (
         !lifecycle.currentTurnId ||

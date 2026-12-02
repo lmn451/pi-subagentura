@@ -125,10 +125,15 @@ function makeState(): {
 }
 
 function appendFixtureRecoveryRow(state: InteractiveSubagentState): void {
+  state.recoveryStatePersisted = true;
   appendInteractiveState(state.cwd, {
     id: state.id,
     paneId: state.paneId,
     mux: state.mux,
+    muxTerminalId: state.muxTerminalId,
+    windowName: state.windowName,
+    muxSession: state.muxSession,
+    muxServer: state.muxServer,
     artifactDir: state.artifactDir,
     sessionFile: state.sessionFile,
     parentSessionId: state.parentSessionId,
@@ -548,6 +553,304 @@ describe("pollArtifactChanges", () => {
     expect(
       loadInteractiveStates(state.cwd)?.states[id]?.pendingDeliveries,
     ).toEqual([expect.objectContaining({ turnId: "late-after-poll" })]);
+  });
+
+  it("preserves a stop-before-append cancellation across EOF ticks and delivers it later", async () => {
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const artifact = await import("../src/artifact");
+    const delivery = await import("../src/delivery");
+    const coordinator = await import("../src/completion-coordinator");
+    const interactive = await import("../src/interactive-tmux");
+    const multiplexer = await import("../src/multiplexer");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    state.parentSessionId = "pi";
+    const art = artifactPath(state.cwd, id);
+    appendFixtureRecoveryRow(state);
+    fixtureScope.interactiveStates.set(id, state);
+    let paneAlive = true;
+    const killPane = vi.fn(() => {
+      paneAlive = false;
+    });
+    multiplexer.__setTmuxMultiplexer({
+      confirmsPaneStop: true,
+      getPaneLiveness: () => (paneAlive ? "alive" : "dead"),
+      getPaneLivenessAsync: async () => (paneAlive ? "alive" : "dead"),
+      killPane,
+    } as unknown as Multiplexer);
+
+    appendTestTurnStarted(art, 1, "prior-turn");
+    appendTestCompletion(art, 2, "done", "prior-turn");
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    const priorIntent = state.pendingDeliveries?.find(
+      ({ turnId }) => turnId === "prior-turn",
+    );
+    expect(priorIntent).toBeDefined();
+    delivery.acknowledgeDeliveryWithoutDispatch(state, priorIntent!.deliveryId);
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    appendTestTurnStarted(art, 3, "stop-gap");
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    const oldParentCancellation = artifact.appendCompletionEvent(art, {
+      turnId: "stop-gap",
+      outcome: "cancelled",
+      source: "parent",
+      cancellationOrigin: "cancel_all",
+      eventId: "old-parent-cancellation",
+    });
+    expect(oldParentCancellation).not.toBeNull();
+
+    expect(existsSync(artifactDir)).toBe(true);
+    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
+    const append = vi
+      .spyOn(artifact, "appendCompletionEvent")
+      .mockReturnValue(null);
+    const projectedState = { ...state };
+    interactive.cancelInteractiveDescendantByState(projectedState);
+    const fallbackTurnId = append.mock.calls[1]![1].turnId;
+    const attemptId = readFileSync(
+      join(artifactDir, ".cancellation-write-pending"),
+      "utf8",
+    );
+    expect(state.cancellationSnapshot).toBeUndefined();
+    expect(projectedState.cancellationSnapshot).toBeDefined();
+    expect(paneAlive).toBe(false);
+    expect(killPane).toHaveBeenCalledOnce();
+    expect(append).toHaveBeenCalledTimes(2);
+    append.mockRestore();
+    appendEvent(art, {
+      version: 2,
+      eventId: "wrapper-exit-during-gap",
+      turnId: "stop-gap",
+      ts: 4,
+      type: "process_exited",
+      status: "error",
+      exitCode: 1,
+    });
+
+    const stoppedCursor = eventLogEndOffset(art);
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(state.eventByteCursor).toBe(stoppedCursor);
+    expect(state.lifecycle?.parentCancellationEventId).toBe(
+      "old-parent-cancellation",
+    );
+    expect(state.status).toBe("cancelled");
+    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(true);
+    expect(existsSync(join(artifactDir, ".cancellation-write-pending"))).toBe(
+      true,
+    );
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeDefined();
+    const oldIntent = state.pendingDeliveries?.find(
+      ({ turnId }) => turnId === "stop-gap",
+    );
+    expect(oldIntent).toBeDefined();
+    delivery.acknowledgeDeliveryWithoutDispatch(state, oldIntent!.deliveryId);
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    const persistedState = loadInteractiveStates(state.cwd)!.states[id]!;
+    const reloadedState = {
+      ...state,
+      ...persistedState,
+      cancellationSnapshot: undefined,
+      recoveryStatePersisted: true,
+    } as InteractiveSubagentState;
+    fixtureScope.interactiveStates.set(id, reloadedState);
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeDefined();
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeDefined();
+
+    const publish = vi.spyOn(coordinator, "publishCompletion");
+    const cancellation = artifact.appendCompletionEvent(art, {
+      turnId: fallbackTurnId,
+      outcome: "cancelled",
+      source: "parent",
+      cancellationOrigin: "supervisor_descendant",
+      eventId: attemptId,
+    });
+    expect(cancellation).not.toBeNull();
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(publish).toHaveBeenCalledOnce();
+    const intent = reloadedState.pendingDeliveries?.find(
+      ({ turnId }) => turnId === fallbackTurnId,
+    );
+    expect(intent).toBeDefined();
+    delivery.acknowledgeDeliveryWithoutDispatch(
+      reloadedState,
+      intent!.deliveryId,
+    );
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeUndefined();
+  });
+
+  it("reconciles a crash-left marker after a matching completion and later turn", async () => {
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const artifact = await import("../src/artifact");
+    const delivery = await import("../src/delivery");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    state.parentSessionId = "pi";
+    appendFixtureRecoveryRow(state);
+    fixtureScope.interactiveStates.set(id, state);
+    mkdirSync(artifactDir, { recursive: true });
+    const art = artifactPath(state.cwd, id);
+    const attemptId = "f4f3f6f1-7b4e-4f87-a52e-335671ec5901";
+    writeFileSync(join(artifactDir, ".cancellation-write-pending"), attemptId, {
+      mode: 0o600,
+    });
+    appendTestTurnStarted(art, 1, "cancelled-turn");
+    const cancellation = artifact.appendCompletionEvent(art, {
+      turnId: "cancelled-turn",
+      outcome: "cancelled",
+      source: "parent",
+      cancellationOrigin: "cancel_all",
+      eventId: attemptId,
+    });
+    expect(cancellation).not.toBeNull();
+    appendTestTurnStarted(art, 3, "later-turn");
+    appendEvent(art, {
+      version: 2,
+      eventId: "later-process-exit",
+      turnId: "later-turn",
+      ts: 4,
+      type: "process_exited",
+      status: "error",
+      exitCode: 1,
+    });
+    const multiplexer = await import("../src/multiplexer");
+    multiplexer.__setTmuxMultiplexer({
+      getPaneLiveness: () => "dead",
+      getPaneLivenessAsync: async () => "dead",
+    } as unknown as Multiplexer);
+
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(state.lifecycle?.parentCancellationEventId).toBe(attemptId);
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeDefined();
+    const intent = state.pendingDeliveries?.find(
+      ({ turnId }) => turnId === "cancelled-turn",
+    );
+    expect(intent).toBeDefined();
+    delivery.acknowledgeDeliveryWithoutDispatch(state, intent!.deliveryId);
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeUndefined();
+  });
+
+  it("does not stop a confirmed backend before a cancellation marker is durable", async () => {
+    const interactive = await import("../src/interactive-tmux");
+    const multiplexer = await import("../src/multiplexer");
+    const { state, id } = makeState();
+    const blockedArtifactDir = join(makeTmp(), "artifact-file");
+    writeFileSync(blockedArtifactDir, "not a directory");
+    state.artifactDir = blockedArtifactDir;
+    const previousSnapshot = { kind: "interactive", source: "older" } as any;
+    state.cancellationSnapshot = previousSnapshot;
+    const killPane = vi.fn();
+    multiplexer.__setTmuxMultiplexer({
+      confirmsPaneStop: true,
+      getPaneLiveness: () => "alive",
+      getPaneLivenessAsync: async () => "alive",
+      killPane,
+    } as unknown as Multiplexer);
+
+    expect(() =>
+      interactive.cancelInteractiveSubagent(id, "cancel_all", state),
+    ).toThrow(
+      "Refusing to stop the pane without an attempt-specific durable cancellation marker",
+    );
+    expect(killPane).not.toHaveBeenCalled();
+    expect(state.cancellationSnapshot).toBe(previousSnapshot);
+  });
+
+  it("retains the attempt fence after an ambiguous close despite an alive probe", async () => {
+    const interactive = await import("../src/interactive-tmux");
+    const multiplexer = await import("../src/multiplexer");
+    const { state, id, artifactDir } = makeState();
+    mkdirSync(artifactDir, { recursive: true });
+    const previousSnapshot = { kind: "interactive", source: "older" } as any;
+    state.cancellationSnapshot = previousSnapshot;
+    const getPaneLiveness = vi.fn(() => "alive");
+    const killPane = vi.fn(() => {
+      throw new Error("close reply was ambiguous");
+    });
+    multiplexer.__setTmuxMultiplexer({
+      confirmsPaneStop: true,
+      getPaneLiveness,
+      getPaneLivenessAsync: async () => "alive",
+      killPane,
+    } as unknown as Multiplexer);
+
+    expect(() =>
+      interactive.cancelInteractiveSubagent(id, "cancel_all", state),
+    ).toThrow("close reply was ambiguous");
+    expect(killPane).toHaveBeenCalledOnce();
+    expect(getPaneLiveness).toHaveBeenCalledOnce();
+    expect(state.cancellationSnapshot).toBe(previousSnapshot);
+    expect(existsSync(join(artifactDir, ".cancellation-write-pending"))).toBe(
+      true,
+    );
+    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
+  });
+
+  it("allows a parent-session in-memory-only cancellation without a recovery row", async () => {
+    const interactive = await importFresh<
+      typeof import("../src/interactive-tmux")
+    >("../src/interactive-tmux");
+    const multiplexer = await import("../src/multiplexer");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    state.parentSessionId = "pi";
+    state.recoveryStatePersisted = false;
+    mkdirSync(artifactDir, { recursive: true });
+    let paneAlive = true;
+    const killPane = vi.fn(() => {
+      paneAlive = false;
+    });
+    multiplexer.__setTmuxMultiplexer({
+      confirmsPaneStop: true,
+      getPaneLiveness: () => (paneAlive ? "alive" : "dead"),
+      getPaneLivenessAsync: async () => (paneAlive ? "alive" : "dead"),
+      killPane,
+    } as unknown as Multiplexer);
+
+    interactive.cancelInteractiveSubagent(id, "cancel_all", state);
+
+    expect(killPane).toHaveBeenCalledOnce();
+    expect(state.cancellationSnapshot).toBeDefined();
+    expect(existsSync(join(artifactDir, ".cancellation-write-pending"))).toBe(
+      false,
+    );
+  });
+
+  it("retires a legacy snapshot when no cancellation-write marker exists", async () => {
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    state.parentSessionId = "pi";
+    state.cancellationSnapshot = {
+      kind: "interactive",
+      id,
+      source: "cancel_interactive_subagent",
+    } as any;
+    appendFixtureRecoveryRow(state);
+    fixtureScope.interactiveStates.set(id, state);
+    const art = artifactPath(state.cwd, id);
+    appendEvent(art, {
+      version: 2,
+      eventId: "legacy-process-exit",
+      turnId: "process",
+      ts: 1,
+      type: "process_exited",
+      status: "error",
+      exitCode: 1,
+    });
+    const multiplexer = await import("../src/multiplexer");
+    multiplexer.__setTmuxMultiplexer({
+      getPaneLiveness: () => "dead",
+      getPaneLivenessAsync: async () => "dead",
+    } as unknown as Multiplexer);
+
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeUndefined();
   });
 
   it("keeps cancellation terminal when a prefetched running batch commits", async () => {

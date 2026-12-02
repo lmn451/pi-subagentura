@@ -9,6 +9,7 @@ import {
 } from "vitest";
 import {
   mkdtempSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   rmSync,
@@ -193,6 +194,8 @@ async function lineageHarness(rootId: string) {
         backend?: string;
       },
     ) {
+      const artifactDir = join(sessionRoot, "artifacts", agentId);
+      mkdirSync(artifactDir, { recursive: true });
       await writeLineageManifestAtomic(paths.nodesDir, {
         schemaVersion: LINEAGE_SCHEMA_VERSION,
         agentId,
@@ -210,7 +213,7 @@ async function lineageHarness(rootId: string) {
           backend: options.backend ?? "tmux",
           paneId: options.paneId,
         },
-        artifactDir: join(sessionRoot, "artifacts", agentId),
+        artifactDir,
       });
     },
     async writeBroken(name: string) {
@@ -2370,6 +2373,9 @@ describe("interactive supervisor", () => {
     await vi.waitFor(() => expect(notify).toHaveBeenCalled());
     expect(notify.mock.calls.at(-1)?.[0]).toContain("Subtree cancellation:");
     expect(killed.sort()).toEqual(["%kid-a", "%kid-b", "%parent"]);
+    expect(
+      existsSync(join(harness.sessionRoot, ".pi", "subagentura-state.json")),
+    ).toBe(false);
   });
 
   it("reports subtree skip reasons in their own buckets", () => {

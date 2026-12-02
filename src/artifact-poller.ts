@@ -15,6 +15,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   artifactPath,
+  readPendingCancellationWriteId,
   assertNever,
   isCompletionEvent,
   MAX_EVENT_BATCH_BYTES,
@@ -869,6 +870,16 @@ function commitPolledProjections(
   }
 }
 
+function hasUnresolvedCancellation(state: InteractiveSubagentState): boolean {
+  const pendingId = readPendingCancellationWriteId(state.artifactDir);
+  if (pendingId === undefined) {
+    return false;
+  }
+  if (pendingId === null) return true;
+  const lifecycle = state.lifecycle;
+  return lifecycle?.parentCancellationEventId !== pendingId;
+}
+
 function retirePolledProjection(projection: PolledProjection): void {
   const { current, scan, retirementCandidate, retirementLivenessCurrent } =
     projection;
@@ -876,6 +887,7 @@ function retirePolledProjection(projection: PolledProjection): void {
     !retirementCandidate ||
     !scan ||
     !current.parentSessionId ||
+    hasUnresolvedCancellation(current) ||
     (current.status !== "cancelled" && current.status !== "exited") ||
     current.eventByteCursor !== scan.cursor.offset ||
     (current.pendingDeliveries?.length ?? 0) !== 0
@@ -890,6 +902,7 @@ function retirePolledProjection(projection: PolledProjection): void {
         entry.artifactDir === scan.dir &&
         entry.eventByteCursor === scan.cursor.offset &&
         (entry.pendingDeliveries?.length ?? 0) === 0 &&
+        !hasUnresolvedCancellation(current) &&
         retirementLivenessCurrent?.() !== false &&
         artifactLogIsAtCommittedEnd(art, scan.cursor),
     );

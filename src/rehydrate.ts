@@ -300,6 +300,7 @@ export function rehydrateInteractiveSubagents(
       completionPolicy: entry.completionPolicy,
       completionGroupId: entry.completionGroupId,
       parentSessionId: entry.parentSessionId ?? "pi",
+      recoveryStatePersisted: true,
       eventByteCursor: entry.eventByteCursor ?? 0,
       activeTurnId: entry.activeTurnId,
       pendingDeliveries: [...(entry.pendingDeliveries ?? [])],
