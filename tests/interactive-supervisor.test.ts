@@ -8,6 +8,7 @@ import {
   vi,
 } from "vitest";
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readdirSync,
@@ -39,6 +40,8 @@ import {
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
 import { __resetMuxInstances, __setTmuxMultiplexer } from "../src/multiplexer";
+import { UnconfirmedPaneStopError } from "../src/multiplexer-contracts";
+import * as pendingLaunchFence from "../src/pending-launch-fence";
 import {
   buildAsyncSupervisorItems,
   directSupervisorItems,
@@ -2467,6 +2470,141 @@ describe("interactive supervisor", () => {
       expect(killPane).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps a direct child actionable until a best-effort stop is dispatched", async () => {
+    const root = "direct-best-effort-cancel";
+    const harness = await lineageHarness(root);
+    const artifactDir = join(harness.sessionRoot, "direct-artifact");
+    mkdirSync(artifactDir, { recursive: true });
+    const direct = state("direct-child", {
+      artifactDir,
+      parentSessionId: root,
+    });
+    harness.scope.interactiveStates.set(direct.id, direct);
+    const killPane = vi.fn();
+    __setTmuxMultiplexer({
+      confirmsPaneStop: false,
+      getPaneLiveness: () => "alive",
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+      killPane,
+    } as never);
+
+    const { notify } = await harness.open((component) =>
+      component.handleInput("x"),
+    );
+    await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+    expect(killPane).toHaveBeenCalledOnce();
+    expect(direct.status).toBe("cancelled");
+  });
+
+  it("does not persist cancellation on an unconfirmed guarded best-effort stop", async () => {
+    const root = "direct-unconfirmed-cancel";
+    const harness = await lineageHarness(root);
+    const artifactDir = join(harness.sessionRoot, "direct-artifact");
+    mkdirSync(artifactDir, { recursive: true });
+    const bootstrap = join(
+      artifactDir,
+      ".lineage-bootstrap-0123456789abcdef.json",
+    );
+    writeFileSync(bootstrap, "{}", { mode: 0o600 });
+    const direct = state("direct-child", {
+      artifactDir,
+      parentSessionId: root,
+    });
+    harness.scope.interactiveStates.set(direct.id, direct);
+    const killPane = vi.fn(() => {
+      throw new UnconfirmedPaneStopError("stop acknowledgement lost");
+    });
+    __setTmuxMultiplexer({
+      confirmsPaneStop: false,
+      getPaneLiveness: () => "alive",
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+      killPane,
+    } as never);
+
+    const { notify } = await harness.open((component) =>
+      component.handleInput("x"),
+    );
+    await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+    expect(killPane).toHaveBeenCalledOnce();
+    expect(existsSync(join(artifactDir, "events.ndjson"))).toBe(false);
+    expect(existsSync(bootstrap)).toBe(true);
+    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
+    expect(direct.status).toBe("running");
+  });
+
+  it("restores the marker when owner generation changes before stop dispatch", async () => {
+    const root = "direct-cancel-generation";
+    const harness = await lineageHarness(root);
+    const artifactDir = join(harness.sessionRoot, "direct-artifact");
+    mkdirSync(artifactDir, { recursive: true });
+    const direct = state("direct-child", {
+      artifactDir,
+      parentSessionId: root,
+    });
+    harness.scope.interactiveStates.set(direct.id, direct);
+    const killPane = vi.fn();
+    __setTmuxMultiplexer({
+      confirmsPaneStop: false,
+      getPaneLiveness: () => {
+        harness.scope.generation++;
+        return "alive";
+      },
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+      killPane,
+    } as never);
+
+    const { notify } = await harness.open((component) =>
+      component.handleInput("x"),
+    );
+    await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+    expect(killPane).not.toHaveBeenCalled();
+    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
+    expect(direct.status).toBe("running");
+  });
+
+  it("rechecks process identity if a cross-process launch fence clears before stop", async () => {
+    const root = "cross-process-fence-transition";
+    const harness = await lineageHarness(root);
+    await harness.writeNode("child", { paneId: "%42" });
+    const artifactDir = join(harness.sessionRoot, "artifacts", "child");
+    mkdirSync(artifactDir, { recursive: true });
+    const killPane = vi.fn();
+    __setTmuxMultiplexer({
+      confirmsPaneStop: false,
+      getPaneLiveness: () => "alive",
+      getPaneLivenessAsync: async () => "alive",
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+      killPane,
+    } as never);
+    const hasFence = vi.spyOn(pendingLaunchFence, "hasPendingLaunchFence");
+    let priorCalls = 0;
+
+    try {
+      const { notify } = await harness.open((component) => {
+        priorCalls = hasFence.mock.calls.length;
+        hasFence.mockReturnValueOnce(true).mockReturnValueOnce(false);
+        component.handleInput("x");
+      });
+      await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+      expect(hasFence.mock.calls.length - priorCalls).toBeGreaterThanOrEqual(2);
+      expect(killPane).not.toHaveBeenCalled();
+    } finally {
+      hasFence.mockRestore();
+    }
+  });
 
   it("requires process ownership proof before cancelling lineage-only subtree nodes", async () => {
     const harness = await lineageHarness("subtree-root");
