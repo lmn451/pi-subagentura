@@ -8,7 +8,10 @@
  * focused when Pi restarts.
  */
 
-import { validateMuxLaunchContext } from "./multiplexer-contracts";
+import {
+  UnconfirmedPaneStopError,
+  validateMuxLaunchContext,
+} from "./multiplexer-contracts";
 import { execFile, execFileSync } from "node:child_process";
 import { createConnection, type Socket } from "node:net";
 import { asStringIdentifier, type HerdrRequestId } from "./identifier-types";
@@ -656,7 +659,17 @@ export class HerdrMultiplexer implements Multiplexer {
     const paneId = requirePaneId(ref.paneId);
     const session = requireLaunchSocket(ref.session);
     // Close only the exact identity returned by create, not an alias.
-    await this.runAsync(["pane", "close", paneId], session);
+    try {
+      await this.runLaunchCommand(["pane", "close", paneId], session);
+    } catch (error) {
+      const absence = await this.lookupPaneAsync(paneId, session);
+      if (absence.kind !== "missing") {
+        throw new UnconfirmedPaneStopError(
+          `Herdr launch pane ${paneId} stop is unconfirmed`,
+          { cause: error },
+        );
+      }
+    }
     this.forgetPane(paneId, paneId, session);
   }
 
