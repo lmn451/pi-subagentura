@@ -281,9 +281,14 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     );
   }
 
-  async closeLaunchPane({ paneId, server }: PaneRef): Promise<void> {
+  async closeLaunchPane(
+    { paneId, server }: PaneRef,
+    assertLaunchCurrent?: () => void,
+  ): Promise<void> {
     try {
-      await runAsync(["kill", "--json", requireTerminal(paneId)], server);
+      await runAsync(["kill", "--json", requireTerminal(paneId)], server, {
+        assertLaunchCurrent,
+      });
     } catch (error) {
       if (failedLiveness(error) !== "dead")
         throw new UnconfirmedPaneStopError(
