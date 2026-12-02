@@ -614,6 +614,38 @@ describe("cmux pending workflow launch cancellation", () => {
     ).toBe("dead");
   });
 
+  it("does not send close when stop authority changes during cmux preflight", async () => {
+    const gate = "surface.list:1";
+    await startCmux({ replyGates: [gate] });
+    const mux = new CmuxMultiplexer();
+    let current = true;
+    const stopping = mux.closeLaunchPane(
+      {
+        paneId: PARENT_SURFACE,
+        windowName: "fixture",
+        session: WORKSPACE,
+        server: socketPath,
+      },
+      () => {
+        if (!current) throw new Error("stop authority changed");
+      },
+    );
+    try {
+      await vi.waitFor(() =>
+        expect(requests().some(({ method }) => method === "surface.list")).toBe(
+          true,
+        ),
+      );
+      current = false;
+    } finally {
+      writeFileSync(join(rootDir, `release-${gate}`), "");
+    }
+    await expect(stopping).rejects.toThrow("stop authority changed");
+    expect(
+      requests().filter(({ method }) => method === "surface.close"),
+    ).toHaveLength(0);
+  });
+
   it.each([
     [
       "rejected",

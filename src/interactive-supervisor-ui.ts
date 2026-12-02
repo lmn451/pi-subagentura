@@ -109,6 +109,7 @@ export interface InteractiveSupervisorOptions {
   requestRender?: () => void;
   notify?: (message: string, level?: "info" | "warning" | "error") => void;
   cancel?: (id: string) => unknown;
+  cancelObserved?: (state: InteractiveSubagentState) => unknown;
   cancelInProcess?: (job: JobState) => boolean;
   cancelWorkflow?: (job: WorkflowJobState) => boolean;
   focus?: (state: InteractiveSubagentState) => void | Promise<void>;
@@ -449,7 +450,9 @@ export class InteractiveSupervisorComponent {
         break;
       case undefined:
       case "interactive": {
-        const result = this.opts.cancel?.(item.state.id);
+        const result = this.opts.cancelObserved
+          ? this.opts.cancelObserved(item.state)
+          : this.opts.cancel?.(item.state.id);
         cancelled =
           result instanceof Promise ? result.then(Boolean) : Boolean(result);
         label = item.state.name;

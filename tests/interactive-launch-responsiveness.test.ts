@@ -7,6 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { loadInteractiveStates } from "../src/artifact";
 import { cancelInteractiveDescendantByState } from "../src/interactive-tmux";
+import { HerdrCoreMultiplexer } from "../src/multiplexer-herdr-core";
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
@@ -23,6 +25,10 @@ vi.mock("node:child_process", () => ({
   execFile: vi.fn(),
   execFileSync: vi.fn(),
 }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof fsPromises>();
+  return { ...actual, stat: vi.fn(actual.stat) };
+});
 
 type Reply = (error: Error | null, output: string, stderr: string) => void;
 type Command = {
@@ -500,6 +506,72 @@ function verifyFailedSendCleanup(artifactDir: string, closeCount: number) {
   ]);
   expect(pending).toEqual([]);
 }
+
+it("does not submit a whole Core command after the supervisor starts a close", async () => {
+  const { launch, scope } = startLaunch("herdr-core");
+  const create = await takeCommand("hc", "run");
+  const release = Promise.withResolvers<void>();
+  const sendPreflight = Promise.withResolvers<void>();
+  const { stat } = await vi.importActual<typeof fsPromises>("node:fs/promises");
+  const originalSend = HerdrCoreMultiplexer.prototype.sendLaunchCommand;
+  let settled = false;
+  vi.spyOn(
+    HerdrCoreMultiplexer.prototype,
+    "sendLaunchCommand",
+  ).mockImplementation(async function (this: HerdrCoreMultiplexer, ...args) {
+    vi.mocked(fsPromises.stat).mockImplementationOnce((async (
+      ...statArgs: Parameters<typeof stat>
+    ) => {
+      sendPreflight.resolve();
+      await release.promise;
+      return stat(...statArgs);
+    }) as typeof stat);
+    try {
+      await originalSend.apply(this, args);
+    } finally {
+      settled = true;
+    }
+  });
+  create.reply(null, JSON.stringify({ address: child }), "");
+  let stopping: Promise<unknown> | undefined;
+  let close: Awaited<ReturnType<typeof takeCommand>> | undefined;
+  try {
+    await sendPreflight.promise;
+    const [record] = Object.values(loadInteractiveStates(cwd)?.states ?? {});
+    expect(record?.paneId).toBe(child);
+    stopping = Promise.resolve(
+      cancelInteractiveDescendantByState({
+        ...record!,
+        name: "Core command",
+        task: "check close ordering",
+        cwd,
+        startedAt: Date.now(),
+        status: "running",
+        attachCommand: "",
+        selectPaneCommand: "",
+        launchScriptFile: "",
+      }),
+    );
+    close = await takeCommand("hc", "kill");
+    release.resolve();
+    await vi.waitFor(() =>
+      expect(settled || pending.some(({ args }) => args[0] === "send")).toBe(
+        true,
+      ),
+    );
+    expect(pending.filter(({ args }) => args[0] === "send")).toHaveLength(0);
+  } finally {
+    release.resolve();
+    for (const send of takePending("hc", "send")) send.reply(null, "", "");
+    close?.reply(null, "", "");
+    await Promise.all([stopping, launch]);
+  }
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(await launch).toMatchObject({
+    isError: true,
+    details: { error: expect.stringContaining("Interactive launch cancelled") },
+  });
+});
 
 it.each([
   "abort",

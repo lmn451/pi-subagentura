@@ -702,12 +702,18 @@ export class CmuxMultiplexer implements Multiplexer {
     }
   }
 
-  async closeLaunchPane({ paneId, session, server }: PaneRef): Promise<void> {
+  async closeLaunchPane(
+    { paneId, session, server }: PaneRef,
+    assertCurrent?: () => void,
+  ): Promise<void> {
     if (!isCmuxId(paneId) || !isCmuxId(session)) {
       throw new Error("Invalid cmux surface identity");
     }
+    assertCurrent?.();
     const path = await cmuxSocketPathAsync(server);
-    if (!terminalSurface(await listSurfacesAsync(path, session), paneId)) {
+    const surfaces = await listSurfacesAsync(path, session);
+    assertCurrent?.();
+    if (!terminalSurface(surfaces, paneId)) {
       // Absence from this workspace is not proof the surface stopped: cmux
       // can move a live surface to another workspace.
       throw new UnconfirmedPaneStopError(
@@ -715,11 +721,14 @@ export class CmuxMultiplexer implements Multiplexer {
       );
     }
     try {
-      const result = await cmuxRequestAsync(path, "surface.close", {
-        workspace_id: session,
-        surface_id: paneId,
-        force: true,
-      });
+      const result = await cmuxRequestAsync(
+        path,
+        "surface.close",
+        { workspace_id: session, surface_id: paneId, force: true },
+        SOCKET_TIMEOUT_MS,
+        undefined,
+        assertCurrent,
+      );
       requireClosedSurface(result, paneId, session);
     } catch (error) {
       const liveness = await this.getPaneLivenessAsync(paneId, session, path);
