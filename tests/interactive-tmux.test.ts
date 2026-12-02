@@ -115,6 +115,7 @@ function writeLineageNode(
   agentId: string,
   paneId: string,
   parentAgentId?: string,
+  artifactDir?: string,
 ): void {
   writeFileSync(
     join(nodesDir, `${agentId}.json`),
@@ -129,6 +130,7 @@ function writeLineageNode(
       taskPreview: "task",
       startedAt: "2026-07-25T10:00:00.000Z",
       cwd: "/repo",
+      artifactDir,
       pane: { backend: "tmux", paneId },
     }) + "\n",
   );
@@ -752,6 +754,49 @@ describe("interactive-tmux", () => {
         `${state.id}.json`,
       ]),
     );
+  });
+
+  it("reclaims a durably retired launch slot without probing its pane", async () => {
+    const tmp = makeTmp();
+    process.env.PI_CODING_AGENT_SESSION_DIR = tmp;
+    process.env.TMUX = makeArgs().TMUX;
+    const nodesDir = lineageNodesDir(tmp, "root-session");
+    const artifactDir = join(tmp, "artifacts", "retired");
+    mkdirSync(nodesDir, { recursive: true });
+    mkdirSync(artifactDir, { recursive: true });
+    for (const marker of [".pending-launch", ".pending-launch-retired"]) {
+      writeFileSync(join(artifactDir, marker), "");
+    }
+    writeLineageNode(nodesDir, "retired", "%32", undefined, artifactDir);
+    const calls: string[][] = [];
+    installMockExec((_file, args) => {
+      calls.push(args);
+      if (args[0] === "new-window") return `${MOCK_PANE_ID}\n`;
+      if (args[0] === "list-panes") return "%32\n";
+      if (args[0] === "display-message") return MOCK_LOCATION;
+      if (args[0] === "show-options") return "0\n";
+      return "";
+    });
+    const mod = await importFresh<typeof import("../src/interactive-tmux")>(
+      "../src/interactive-tmux",
+    );
+
+    const state = await mod.launchInteractiveSubagent({
+      sessionScope: scope,
+      name: "Reclaimed slot",
+      task: "Use the free node slot",
+      cwd: tmp,
+      parentSessionId: "owner-session",
+      parentCwd: tmp,
+      spawnTreeContext: syntheticSpawnTreeContext(tmp, { maxNodes: 1 }),
+    });
+
+    expect(readdirSync(nodesDir)).toEqual([`${state.id}.json`]);
+    expect(calls.some((args) => args[0] === "list-panes")).toBe(false);
+    expect(readdirSync(artifactDir).sort()).toEqual([
+      ".pending-launch",
+      ".pending-launch-retired",
+    ]);
   });
 
   it("counts unknown panes against spawn admission", async () => {

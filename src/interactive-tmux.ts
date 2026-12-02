@@ -143,6 +143,7 @@ import {
   clearPendingLaunchFence,
   hasPendingLaunchFence,
   hasPendingLaunchFenceAsync,
+  isRetiredPendingLaunch,
   retirePendingLaunchFence,
   writePendingLaunchFence,
 } from "./pending-launch-fence";
@@ -1011,7 +1012,9 @@ export async function launchInteractiveSubagent(params: {
       count >= maxNodes
         ? pruneTerminalLineageNodesSync(
             lineageStore.nodesDir,
-            (manifest) => getLineagePaneLiveness(manifest) === "dead",
+            (manifest) =>
+              isRetiredPendingLaunch(manifest.artifactDir) ||
+              getLineagePaneLiveness(manifest) === "dead",
           ).active
         : count;
     assertWithinLineageCapacity(activeCount);
@@ -1773,6 +1776,7 @@ function createTmuxLineageAdmission(nodesDir: string, maxNodes: number) {
     return physical < maxNodes
       ? physical
       : pruneTerminalLineageNodesSync(nodesDir, (manifest) => {
+          if (isRetiredPendingLaunch(manifest.artifactDir)) return true;
           if (
             dead.has(lineageAdmissionKey(manifest)) &&
             !hasPendingLaunchFence(manifest.artifactDir)
