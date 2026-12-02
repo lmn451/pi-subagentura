@@ -63,7 +63,10 @@ import {
 } from "../completion-coordinator";
 
 import { renderSubagentCall, renderSubagentResult } from "../rendering";
-import { registerToolWithDefaultGuidance } from "../tool-guidance";
+import {
+  DELEGATION_MODEL_GUIDANCE,
+  registerToolWithDefaultGuidance,
+} from "../tool-guidance";
 import {
   BaseParams,
   CancelParams,
@@ -603,11 +606,8 @@ function registerSubagentWithContextTool(
       "3. Consider summarizing the context before passing to subagent",
       "",
       "The sub-agent sees everything discussed so far plus the new task.",
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-      "For example, 'anthropic/claude-sonnet-4-5'.",
-      "Use list_available_models to see which models have configured auth before setting model.",
+      ...DELEGATION_MODEL_GUIDANCE,
+      "Use list_available_models to confirm that an explicit model has configured auth before launching.",
       "Use thinkingLevel to control reasoning depth (off|minimal|low|medium|high|xhigh|max). Higher levels use more tokens.",
       "Streams output in real-time when sync.",
       "",
@@ -1039,11 +1039,8 @@ function registerSubagentIsolatedTool(
     description: [
       "Spawn an in-process sub-agent with a fresh, empty context window.",
       "Only receives the task and optional persona. No conversation history.",
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-      "For example, 'anthropic/claude-sonnet-4-5'.",
-      "Use list_available_models to see which models have configured auth before setting model.",
+      ...DELEGATION_MODEL_GUIDANCE,
+      "Use list_available_models to confirm that an explicit model has configured auth before launching.",
       "Use thinkingLevel to control reasoning depth (off|minimal|low|medium|high|xhigh|max). Higher levels use more tokens.",
       "Streams output in real-time when sync.",
       "",

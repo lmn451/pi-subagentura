@@ -16,6 +16,18 @@ Use Orca only after current-session/runtime evidence verifies the caller and ter
 
 If positively outside Orca and the user has not explicitly selected Orca, do not use Orca skills/tools; keep the supported native Subagentura path. If host/surface evidence is ambiguous, ask before launch rather than silently switching or falling back. Every explicit user-selected target still wins, including native `subagent_interactive` or a requested mux. Agterm work remains request-driven.
 
+### Model selection for host-managed launches
+
+Before each spawn, check the conversation for an explicit user provider or model
+choice for that child. Use the host's documented model setting to pass the choice.
+If you cannot set it, report the blocker instead of launching with a fallback.
+After launch, verify the effective provider and model from the host receipt or
+child runtime metadata. Requested arguments and echoed handoff text are not proof.
+If you cannot verify both, report the launch as unverified. If either differs
+from the request, stop the mismatched work using the host's documented controls,
+report the mismatch, and do not rely on its results. Correct the launch with the
+requested choice if possible. Do not silently substitute another provider or model.
+
 ### Agterm
 
 Agterm is a terminal control surface whose installed skill documents

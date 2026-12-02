@@ -72,7 +72,10 @@ import {
   type OrchestratorRoutingEntry,
 } from "../orchestrator-routing";
 import { InteractiveParams, MAX_INTERACTIVE_CONTEXT_BYTES } from "../schemas";
-import { registerToolWithDefaultGuidance } from "../tool-guidance";
+import {
+  DELEGATION_MODEL_GUIDANCE,
+  registerToolWithDefaultGuidance,
+} from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
   findSessionScope,
@@ -582,10 +585,7 @@ export function registerInteractiveSubagentTools(
       "Leave mux unset unless the user selects a backend. Auto uses the verified current terminal (tmux, Zellij, Herdr, Herdr Core, WezTerm, Rex, or cmux); it uses detached tmux only when no current host is detected, not when ownership is unclear.",
       "Use this when the user wants to attach to the sub-agent session and continue follow-ups there.",
       "This is intentionally separate from SDK subagents: it favors observability and attachability over in-process execution.",
-      "By default, prefer the current/parent provider and model.",
-      "Honor any provider or model explicitly requested by the user.",
-      "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
-      "For example, 'anthropic/claude-sonnet-4-5'.",
+      ...DELEGATION_MODEL_GUIDANCE,
       "Completion coordination defaults to each: every terminal turn creates one TUI-only notice, while safely-idle results are coalesced into a compact immutable-reference manifest that resumes the parent.",
       "Use completionPolicy=group with a shared completionGroupId for related agents; the parent resumes once the spawning turn settles and every registered member is terminal.",
     ].join("\n"),

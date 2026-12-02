@@ -16,7 +16,10 @@ Use subagents to widen investigation, reduce context pressure, or get independen
 - Run at most one writer against the active worktree at a time. Feel free to create worktrees.
 - Make reviewers and scouts read-only. In a follow-up, you can ask them to make changes, or the user can ask them to make changes.
 - Ask the user before ambiguous, architectural, security-sensitive, destructive, or irreversible decisions.
-- Only set a child `model` after confirming it exists with `list_available_models`; otherwise inherit the parent model.
+- Before each spawn, apply the spawn tool's explicit-model preflight and
+  post-launch verification. Use `list_available_models` to check a requested
+  model before launching; if it is unavailable, report the blocker. Inherit
+  the parent model only when there is no explicit choice.
 
 ## Async defaults
 

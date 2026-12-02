@@ -20,6 +20,10 @@ yourself where possible or report the concrete blocker to your parent.
 
 You remain responsible for every child you create:
 
+- Before each spawn, check the conversation and the parent handoff for any
+  explicit user model choice that applies to the new child. Apply the spawn
+  tool's model selection and post-launch verification rules. Carry the choice
+  into the handoff if it also applies to further descendants.
 - Reuse an appropriate live direct child for a continuation within its assigned
   scope; do not duplicate work already owned by a child or its descendants.
   Nested children belong to their immediate parent. Use direct-child status and
