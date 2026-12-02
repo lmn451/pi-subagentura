@@ -708,6 +708,7 @@ async function readPolledArtifactBatch(
   const artifactDir = state.artifactDir;
   const art = artifactPath(dirname(artifactDir), basename(artifactDir));
   const cursor = state.eventByteCursor ?? 0;
+  const cancellationSnapshot = state.cancellationSnapshot;
   const cached = eventScans.get(state);
   const batch = await readArtifactEventBatch(
     art,
@@ -715,7 +716,14 @@ async function readPolledArtifactBatch(
       ? cached.cursor
       : { offset: cursor },
   );
-  return { state, livenessDiagnostic, artifactDir, cursor, batch };
+  return {
+    state,
+    livenessDiagnostic,
+    artifactDir,
+    cursor,
+    cancellationSnapshot,
+    batch,
+  };
 }
 
 async function readPolledArtifactBatches(
@@ -908,12 +916,14 @@ async function runPollArtifactChanges(
       livenessDiagnostic,
       artifactDir,
       cursor,
+      cancellationSnapshot,
       batch,
     } of prefetch.batches) {
       if (
         stateMap.get(state.id) !== state ||
         state.artifactDir !== artifactDir ||
-        (state.eventByteCursor ?? 0) !== cursor
+        (state.eventByteCursor ?? 0) !== cursor ||
+        state.cancellationSnapshot !== cancellationSnapshot
       )
         continue;
       const paneLiveness = livenessDiagnostic.liveness;

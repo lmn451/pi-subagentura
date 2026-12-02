@@ -303,6 +303,65 @@ describe("pollArtifactChanges", () => {
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
+  it("keeps cancellation terminal when a prefetched running batch commits", async () => {
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const artifact = await import("../src/artifact-event-reader");
+    const item = makeState();
+    item.state.parentSessionId = "session-a";
+    item.state.cwd = join(item.artifactDir, "..");
+    item.state.artifactDir = join(item.state.cwd, item.id);
+    item.state.eventByteCursor = 0;
+    const owner = { id: 771, generation: 1 };
+    const sendMessage = vi.fn();
+    const scope = registerSessionScope({
+      ...owner,
+      pi: { sendMessage } as any,
+      ui: { notify: vi.fn(), setStatus: vi.fn(), setWidget: vi.fn() } as any,
+      sessionManager: { getSessionId: () => "session-a", getEntries: () => [] },
+    });
+    scope.interactiveStates.set(item.id, item.state);
+    const art = artifactPath(item.state.cwd, item.id);
+    const readStarted = Promise.withResolvers<void>();
+    const releaseRead = Promise.withResolvers<void>();
+    const originalRead = artifact.readArtifactEventBatch;
+    vi.spyOn(artifact, "readArtifactEventBatch").mockImplementation(
+      async (...args) => {
+        const batch = await originalRead(...args);
+        readStarted.resolve();
+        await releaseRead.promise;
+        return batch;
+      },
+    );
+    const multiplexer = await import("../src/multiplexer");
+    multiplexer.__setTmuxMultiplexer({
+      getPaneLivenessAsync: async () => "alive" as const,
+    } as unknown as Multiplexer);
+
+    const polling = mod.pollArtifactChanges({} as any, owner);
+    await readStarted.promise;
+    item.state.status = "cancelled";
+    item.state.cancellationSnapshot = {
+      kind: "interactive",
+      id: item.id,
+      source: "cancel_all",
+    } as any;
+    appendCompletionEvent(art, {
+      turnId: "cancel-turn",
+      outcome: "cancelled",
+      source: "parent",
+      cancellationOrigin: "cancel_all",
+    });
+    releaseRead.resolve();
+    await polling;
+    expect(item.state.status).toBe("cancelled");
+
+    await mod.pollArtifactChanges({} as any, owner);
+    expect(item.state.status).toBe("cancelled");
+    expect(item.state.lifecycle?.completionOutcome).toBe("cancelled");
+    expect(item.state.eventByteCursor).toBe(eventLogEndOffset(art));
+  });
+
   it.each([
     {
       label: "cancel_all",
