@@ -680,6 +680,7 @@ export class CmuxMultiplexer implements Multiplexer {
       assertCurrent,
       signal,
     );
+    let submissionAttempted = false;
     try {
       await cmuxRequestAsync(
         path,
@@ -687,9 +688,13 @@ export class CmuxMultiplexer implements Multiplexer {
         { ...params, key: "enter" },
         SOCKET_TIMEOUT_MS,
         undefined,
-        assertCurrent,
+        () => {
+          assertCurrent();
+          submissionAttempted = true;
+        },
       );
     } catch (error) {
+      if (!submissionAttempted) throw error;
       throw new UnconfirmedPaneAllocationError(
         "cmux launch submission was attempted but not acknowledged",
         { cause: error },
