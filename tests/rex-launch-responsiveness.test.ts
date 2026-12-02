@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanupOldArtifacts, loadInteractiveStates } from "../src/artifact";
 import { clearSessionScopes } from "../src/session-scope";
@@ -480,6 +480,29 @@ it.each([
     });
     expect(scope.interactiveStates.size).toBe(0);
     assertPendingLaunchPayload(true);
+    const paths = readdirSync(cwd, {
+      recursive: true,
+      encoding: "utf8",
+    }).filter((path) => path.endsWith("/allocation-uncertain.json"));
+    expect(paths).toHaveLength(1);
+    const path = join(cwd, paths[0]!);
+    const evidence = JSON.parse(readFileSync(path, "utf8"));
+    expect(evidence).toMatchObject({
+      schemaVersion: 1,
+      attemptId: basename(dirname(path)),
+      backend: "rex",
+      kind: "allocation-uncertain",
+      authority: "none",
+    });
+    if (inventory === "missing-child") {
+      expect(evidence.candidate).toMatchObject({
+        paneId: child,
+        session,
+        server,
+      });
+    } else {
+      expect(evidence.candidate).toBeUndefined();
+    }
   },
 );
 

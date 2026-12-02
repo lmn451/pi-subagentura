@@ -138,7 +138,11 @@ import { debugLog } from "./helpers";
 // event is the source of truth in production.
 import { TmuxMultiplexer } from "./multiplexer-tmux";
 import { parseJsonRecord } from "./json-input";
-import { UnconfirmedPaneStopError } from "./multiplexer-contracts";
+import {
+  UnconfirmedPaneAllocationError,
+  UnconfirmedPaneStopError,
+} from "./multiplexer-contracts";
+import { persistAllocationUncertainty } from "./allocation-uncertain";
 import {
   clearPendingLaunchFence,
   hasPendingLaunchFence,
@@ -1170,6 +1174,15 @@ export async function launchInteractiveSubagent(params: {
       const reason = notDispatched.cause;
       await retireFence();
       throw reason;
+    }
+    if (mux.name === "rex" && error instanceof UnconfirmedPaneAllocationError) {
+      try {
+        await persistAllocationUncertainty(paths.artifactDir, id, error);
+      } catch (evidenceError) {
+        debugLog("warn", "allocation_uncertainty_persistence_failed", {
+          error: String(evidenceError),
+        });
+      }
     }
     throw error;
   }

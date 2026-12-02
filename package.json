@@ -67,6 +67,7 @@
     "src/rendering.ts",
     "src/schemas.ts",
     "src/tool-guidance.ts",
+    "src/allocation-uncertain.ts",
     "src/artifact.ts",
     "src/assert-never.ts",
     "src/artifact-read.ts",
