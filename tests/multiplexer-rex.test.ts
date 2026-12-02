@@ -28,9 +28,20 @@ function setRexEnvironment(): void {
 }
 
 function installRexMock(
-  options: { serverStartCounter?: { value: number }; closeError?: Error } = {},
+  options: {
+    serverStartCounter?: { value: number };
+    closeError?: Error;
+    postCreateInventoryError?: Error;
+    postCreateInventoryPersistent?: boolean;
+    postCreateInventoryWithoutCandidate?: boolean;
+  } = {},
 ): RexCall[] {
-  const { closeError } = options;
+  const { closeError, postCreateInventoryError } = options;
+  let remainingPostCreateInventoryError = postCreateInventoryError;
+  const postCreateInventoryWithoutCandidate =
+    options.postCreateInventoryWithoutCandidate;
+  const persistentPostCreateInventoryFailure =
+    options.postCreateInventoryPersistent;
   const calls: RexCall[] = [];
   let serverStarted = false;
   let launched = false;
@@ -86,11 +97,20 @@ function installRexMock(
       if (args.includes("capture")) {
         callback(captureError ?? null, captureError ? "" : captureOutput, "");
       } else if (args.includes("ls")) {
+        if (launched && remainingPostCreateInventoryError) {
+          const error = remainingPostCreateInventoryError;
+          if (!persistentPostCreateInventoryFailure)
+            remainingPostCreateInventoryError = undefined;
+          callback(error, "", "");
+          return;
+        }
         const listing = launched
           ? {
               blocks: [
                 { block_id: currentBlockId },
-                { block_id: childBlockId },
+                ...(postCreateInventoryWithoutCandidate
+                  ? []
+                  : [{ block_id: childBlockId }]),
               ],
             }
           : blockListing;
@@ -126,6 +146,26 @@ async function loadRex(): Promise<typeof import("../src/multiplexer-rex")> {
 
 beforeEach(() => {
   originalEnvironment = { ...process.env };
+  for (const key of [
+    "TMUX",
+    "TMUX_PANE",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID",
+    "HERDR_ENV",
+    "HERDR_SOCKET_PATH",
+    "HERDR_WORKSPACE_ID",
+    "HERDR_PANE_ID",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "TERM_PROGRAM",
+    "CMUX_SOCKET_PATH",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_SURFACE_ID",
+  ])
+    delete process.env[key];
   setRexEnvironment();
   blockListing = { blocks: [{ block_id: currentBlockId }] };
   createOutput = JSON.stringify({ block_ids: [childBlockId] });
@@ -210,6 +250,84 @@ describe("RexMultiplexer", () => {
       "-i",
     ]);
     expect(run?.options?.timeout).toBe(10_000);
+  });
+  it("reconciles a transient post-create inventory failure without rerunning create", async () => {
+    const inventoryFailure = new Error("temporary Rex inventory failure");
+    const calls = installRexMock({
+      postCreateInventoryError: inventoryFailure,
+    });
+    const { RexMultiplexer } = await loadRex();
+    await expect(
+      new RexMultiplexer().createPane({
+        name: "Review agent",
+        cwd: "/workspace/project",
+        background: true,
+      }),
+    ).resolves.toMatchObject({
+      paneId: childBlockId,
+      session: sessionId,
+      server,
+    });
+    expect(
+      calls.filter((call) => call.args.includes("--keep-open")),
+    ).toHaveLength(1);
+    expect(
+      calls.some(
+        (call) =>
+          call.args.includes("block") &&
+          call.args.includes("close") &&
+          call.args.includes(childBlockId),
+      ),
+    ).toBe(false);
+  });
+  it("keeps an absent create candidate unresolved during inventory lag", async () => {
+    const calls = installRexMock({
+      postCreateInventoryWithoutCandidate: true,
+    });
+    const { RexMultiplexer } = await loadRex();
+    const { UnconfirmedRexPaneAllocationError } =
+      await import("../src/multiplexer-rex");
+    const creation = new RexMultiplexer().createPane({
+      name: "Review agent",
+      cwd: "/workspace/project",
+      background: true,
+    });
+    const failure = await creation.catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(UnconfirmedRexPaneAllocationError);
+    expect(failure).toMatchObject({
+      candidate: { paneId: childBlockId, session: sessionId, server },
+    });
+    expect(failure).toMatchObject({
+      message: expect.stringContaining(childBlockId),
+    });
+    expect(
+      calls.filter((call) => call.args.includes("--keep-open")),
+    ).toHaveLength(1);
+  });
+  it("retains the Rex candidate route after persistent inventory failure", async () => {
+    const inventoryFailure = new Error("persistent Rex inventory failure");
+    const calls = installRexMock({
+      postCreateInventoryError: inventoryFailure,
+      postCreateInventoryPersistent: true,
+    });
+    const { RexMultiplexer } = await loadRex();
+    const { UnconfirmedRexPaneAllocationError } =
+      await import("../src/multiplexer-rex");
+    const failure = await new RexMultiplexer()
+      .createPane({
+        name: "Review agent",
+        cwd: "/workspace/project",
+        background: true,
+      })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(UnconfirmedRexPaneAllocationError);
+    expect(failure).toMatchObject({
+      candidate: { paneId: childBlockId, session: sessionId, server },
+      cause: inventoryFailure,
+    });
+    expect(
+      calls.filter((call) => call.args.includes("--keep-open")),
+    ).toHaveLength(1);
   });
 
   it("anchors visible Rex splits to the exact current block", async () => {

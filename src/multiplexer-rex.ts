@@ -9,6 +9,7 @@ import type {
   PaneRef,
 } from "./multiplexer-contracts";
 import {
+  UnconfirmedPaneAllocationError,
   validateMuxLaunchContext,
   boundCaptureOutput,
   commandExists,
@@ -64,6 +65,18 @@ interface RexTarget {
 
 interface RexContext extends RexTarget {
   readonly blockId: string;
+}
+
+export class UnconfirmedRexPaneAllocationError extends UnconfirmedPaneAllocationError {
+  readonly candidate: PaneRef;
+
+  constructor(candidate: PaneRef, cause?: unknown) {
+    super(
+      `Rex create candidate ${candidate.paneId} could not be verified`,
+      cause === undefined ? undefined : { cause },
+    );
+    this.candidate = candidate;
+  }
 }
 
 export type RexContextProbe =
@@ -519,15 +532,23 @@ export class RexMultiplexer implements Multiplexer {
     const paneKey = paneId.toLowerCase();
     if ([...existing].some((id) => id.toLowerCase() === paneKey))
       throw new Error("Rex create response returned an existing block id");
-    const current = parseBlockIds(await rexExecAsync(inventoryArgs));
-    if (!current.has(paneId))
-      throw new Error("Rex create response's new block could not be verified");
-    return {
+    const candidate: PaneRef = {
       paneId,
       ...(opts.background ? { windowName: label } : {}),
       session: context.sessionId,
       server: context.server,
     };
+    let current: Set<string> | undefined;
+    let inventoryFailure: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        current = parseBlockIds(await rexExecAsync(inventoryArgs));
+      } catch (error) {
+        inventoryFailure = error;
+      }
+      if (current?.has(paneId)) return candidate;
+    }
+    throw new UnconfirmedRexPaneAllocationError(candidate, inventoryFailure);
   }
 
   getPaneLiveness(

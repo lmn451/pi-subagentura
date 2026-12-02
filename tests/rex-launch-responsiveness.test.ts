@@ -444,7 +444,7 @@ it.each([
   ["pre-existing", undefined, "returned an existing block id"],
   ["pre-existing", "send", "returned an existing block id"],
   ["alias", undefined, "returned an existing block id"],
-  ["missing-child", undefined, "new block could not be verified"],
+  ["missing-child", undefined, "could not be verified"],
 ])(
   "does not send or close a Rex block with %s inventory (command rejection: %s)",
   async (inventory, fail, message) => {
