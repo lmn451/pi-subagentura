@@ -589,6 +589,29 @@ esac
     return state;
   }
 
+  it("does not retire a live persisted pane from a cached missing listing", async () => {
+    const state = trackPersisted();
+    state.paneId = "%3";
+    const stored = loadInteractiveStates(root)!;
+    stored.states[state.id]!.paneId = state.paneId;
+    saveInteractiveStates(root, stored);
+    const mux = new TmuxMultiplexer();
+    __setTmuxMultiplexer(mux);
+    writeFileSync(join(root, "listing-changed"), "");
+    expect(
+      await mux.getPaneLivenessAsync(
+        state.paneId,
+        state.muxSession,
+        state.muxServer,
+      ),
+    ).toBe("dead");
+    rmSync(join(root, "listing-changed"));
+    await execute(statusTool, state.id);
+    expect(state.status).toBe("running");
+    await pollArtifactChanges(scope.pi, sessionOwner(scope));
+    expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
+  });
+
   it.each([true, false])(
     "folds the artifact on an older dead poll (confirmed alive by newer status: %s)",
     async (confirmAlive) => {

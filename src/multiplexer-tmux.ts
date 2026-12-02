@@ -522,6 +522,19 @@ export class TmuxMultiplexer implements Multiplexer {
     server?: string,
   ): Promise<PaneLiveness> {
     if (!/^%\d+$/.test(paneId)) return "unknown";
+    const cached = this.paneListingCache;
+    if (
+      cached &&
+      cached.server === server &&
+      Date.now() - cached.at < PANE_LIVENESS_CACHE_MS &&
+      cached.panes &&
+      !cached.panes.has(paneId)
+    ) {
+      // Cached absence is only a hint: a pane may have appeared since the
+      // listing was captured. Confirm absence with a fresh async listing.
+      const fresh = await this.readPaneListingAsync(server);
+      return fresh ? (fresh.has(paneId) ? "alive" : "dead") : "unknown";
+    }
     const panes = await this.listPanesAsync(server);
     return panes ? (panes.has(paneId) ? "alive" : "dead") : "unknown";
   }

@@ -649,6 +649,31 @@ describe("multiplexer-tmux", () => {
     expect(execFile).toHaveBeenCalledTimes(1);
   });
 
+  it("freshly confirms a cached missing pane before returning dead", async () => {
+    vi.resetModules();
+    let listing = "%1\n";
+    const execFile = vi.fn(
+      (
+        _file: string,
+        _args: string[],
+        _options: object,
+        callback: (error: Error | null, stdout: string) => void,
+      ) => callback(null, listing),
+    );
+    vi.doMock("node:child_process", () => ({
+      execFileSync: vi.fn(),
+      execFile,
+    }));
+    const { TmuxMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-tmux")
+    >("../src/multiplexer-tmux");
+    const mux = new TmuxMultiplexer();
+    await expect(mux.getPaneLivenessAsync("%99")).resolves.toBe("dead");
+    listing = "%1\n%99\n";
+    await expect(mux.getPaneLivenessAsync("%99")).resolves.toBe("alive");
+    expect(execFile).toHaveBeenCalledTimes(2);
+  });
+
   it("treats a successful blank listing as dead", async () => {
     vi.resetModules();
     vi.doMock("node:child_process", () => ({
