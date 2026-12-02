@@ -812,7 +812,11 @@ async function runPollArtifactChanges(
           return [
             state,
             observation,
-            { liveness: "unknown" as const, failureReason: undefined },
+            {
+              liveness: "unknown" as const,
+              failureReason: undefined,
+              isCurrent: undefined,
+            },
           ] as const;
         }
       }),
@@ -833,7 +837,9 @@ async function runPollArtifactChanges(
       const pane = selectPaneObservation(
         state,
         observation,
-        livenessDiagnostic.liveness,
+        livenessDiagnostic.isCurrent?.() === false
+          ? "unknown"
+          : livenessDiagnostic.liveness,
       );
       // Always fold artifacts, even when a newer observation supersedes this probe.
       // 'exited' is intentionally not skipped: a follow-up user entry can revive it.
@@ -1127,7 +1133,7 @@ async function runPollArtifactChanges(
     const now = Date.now();
     const widgetRows = projectActivityWidgetRows(ui, owner, now);
     flushDeliveries(interactivePi, ui, owner);
-    for (const state of states) {
+    for (const [state, , livenessDiagnostic] of liveness) {
       if (stateMap.get(state.id) !== state) continue;
       const terminal =
         state.status === "cancelled" || state.status === "exited";
@@ -1136,7 +1142,8 @@ async function runPollArtifactChanges(
       const provisionalExit =
         state.status === "exited" &&
         !state.lifecycle?.processStatus &&
-        hasNewerPendingPaneObservation(state);
+        (hasNewerPendingPaneObservation(state) ||
+          livenessDiagnostic.isCurrent?.() === false);
       if (
         terminal &&
         !provisionalExit &&

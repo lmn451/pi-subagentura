@@ -706,6 +706,48 @@ fi
     },
   );
 
+  it("does not retire from a completed listing superseded during another route probe", async () => {
+    const state = trackPersisted();
+    const sibling = track("sibling", "%2", "b");
+    track("slow", "%4", "slow");
+    const mux = new TmuxMultiplexer();
+    __setTmuxMultiplexer(mux);
+    writeFileSync(
+      join(root, "tmux"),
+      `#!/bin/sh
+case "$2" in
+  */slow.sock)
+    : > "$FIXTURE/slow-held"
+    while [ ! -e "$FIXTURE/slow-release" ]; do /bin/sleep 0.02; done
+    printf '%%4\\n' ;;
+  *)
+    if [ -e "$FIXTURE/now-live" ]; then printf '%%1\\n%%2\\n'
+    else printf '%%9\\n'; fi ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    const old = mux.getPaneLivenessAsync(
+      state.paneId,
+      state.muxSession,
+      state.muxServer,
+    );
+    const poll = pollArtifactChanges(scope.pi, sessionOwner(scope));
+    try {
+      await expect(old).resolves.toBe("dead");
+      await vi.waitFor(() =>
+        expect(existsSync(join(root, "slow-held"))).toBe(true),
+      );
+      writeFileSync(join(root, "now-live"), "");
+      await execute(statusTool, sibling.id);
+      expect(sibling.status).toBe("running");
+    } finally {
+      writeFileSync(join(root, "slow-release"), "");
+      await poll;
+    }
+    expect(loadInteractiveStates(root)?.states[state.id]).toBeDefined();
+  });
+
   it.each([true, false])(
     "folds the artifact on an older dead poll (confirmed alive by newer status: %s)",
     async (confirmAlive) => {

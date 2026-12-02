@@ -1468,20 +1468,18 @@ export async function getInteractivePaneLivenessDiagnosticAsync(
   state: InteractiveSubagentState,
 ): Promise<PaneLivenessDiagnostic> {
   const mux = getMuxForState(state);
-  if (mux.getPaneLivenessDiagnosticAsync) {
-    return mux.getPaneLivenessDiagnosticAsync(
-      state.paneId,
-      state.muxSession,
-      ...muxServerArgs(state.muxServer),
-    );
-  }
-  return {
-    liveness: await mux.getPaneLivenessAsync(
-      state.paneId,
-      state.muxSession,
-      ...muxServerArgs(state.muxServer),
-    ),
-  };
+  const isCurrent = mux.capturePaneLivenessFence?.(state.muxServer);
+  const args: Parameters<typeof mux.getPaneLivenessAsync> = [
+    state.paneId,
+    state.muxSession,
+    ...muxServerArgs(state.muxServer),
+  ];
+  const diagnostic = mux.getPaneLivenessDiagnosticAsync
+    ? await mux.getPaneLivenessDiagnosticAsync(...args)
+    : { liveness: await mux.getPaneLivenessAsync(...args) };
+  return isCurrent && diagnostic.liveness === "dead"
+    ? { ...diagnostic, isCurrent }
+    : diagnostic;
 }
 
 /** Preserve active state unless the async backend explicitly confirms death. */

@@ -196,6 +196,8 @@ export class TmuxMultiplexer implements Multiplexer {
       invalidate: () => void;
     }
   >();
+  private static readonly MAX_LIVENESS_ROUTES = 256;
+  private readonly livenessFences = new Map<string | undefined, object>();
   private paneListingSequence = 0;
   private paneListingCache?: {
     server?: string;
@@ -560,13 +562,26 @@ export class TmuxMultiplexer implements Multiplexer {
     return panes ? (panes.has(paneId) ? "alive" : "dead") : "unknown";
   }
 
+  capturePaneLivenessFence(server?: string): () => boolean {
+    const token = this.livenessFences.get(server) ?? {};
+    this.livenessFences.delete(server);
+    this.livenessFences.set(server, token);
+    if (this.livenessFences.size > TmuxMultiplexer.MAX_LIVENESS_ROUTES) {
+      const oldest = this.livenessFences.keys().next();
+      if (!oldest.done) this.livenessFences.delete(oldest.value);
+    }
+    return () => this.livenessFences.get(server) === token;
+  }
+
   async getPaneLivenessSnapshotAsync(_session?: string, server?: string) {
     // A fresh status snapshot supersedes older same-server poll requests.
     // Existing waiters must not treat those superseded results as absence.
     this.paneListingsInFlight.get(server)?.invalidate();
     this.paneListingsInFlight.delete(server);
+    this.livenessFences.delete(server);
     const sequence = ++this.paneListingSequence;
     const panes = await this.readPaneListingAsync(server);
+    this.livenessFences.delete(server);
     this.cachePaneListing(server, sequence, panes);
     return (paneId: string): PaneLiveness =>
       panes && /^%\d+$/.test(paneId)
