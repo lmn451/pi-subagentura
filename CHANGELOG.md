@@ -7,10 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.1] - 2026-12-02
+
+### Added
+
+- Report verified native pane ownership at Pi session start. This report does
+  not authorize a launch.
+
 ### Changed
 
 - Report the failed `ps` stage, rejection reason, and elapsed inspection time
   when mux discovery cannot verify process ancestry on macOS or Linux.
+
+### Fixed
+
+- Keep Pi responsive during automatic mux discovery and Herdr Core child
+  creation, including command submission.
+- Bound concurrent Herdr Core process ancestry probes.
 
 ## [4.5.0] - 2026-11-30
 
