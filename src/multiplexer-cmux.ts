@@ -680,14 +680,21 @@ export class CmuxMultiplexer implements Multiplexer {
       assertCurrent,
       signal,
     );
-    await cmuxRequestAsync(
-      path,
-      "surface.send_key",
-      { ...params, key: "enter" },
-      SOCKET_TIMEOUT_MS,
-      undefined,
-      assertCurrent,
-    );
+    try {
+      await cmuxRequestAsync(
+        path,
+        "surface.send_key",
+        { ...params, key: "enter" },
+        SOCKET_TIMEOUT_MS,
+        undefined,
+        assertCurrent,
+      );
+    } catch (error) {
+      throw new UnconfirmedPaneAllocationError(
+        "cmux launch submission was attempted but not acknowledged",
+        { cause: error },
+      );
+    }
   }
 
   async closeLaunchPane({ paneId, session, server }: PaneRef): Promise<void> {

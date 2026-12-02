@@ -1000,7 +1000,12 @@ describe("cmux local-socket backend", () => {
       const { launch, scope } = launchRegisteredTool();
       await expect(launch).resolves.toMatchObject({
         isError: true,
-        details: { error: "cmux socket closed without a complete response" },
+        details: {
+          error:
+            method === "surface.send_key"
+              ? "cmux launch submission was attempted but not acknowledged"
+              : "cmux socket closed without a complete response",
+        },
       });
       expect(
         requests()
