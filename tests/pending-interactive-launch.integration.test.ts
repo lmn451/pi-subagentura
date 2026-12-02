@@ -99,11 +99,20 @@ function fakeMux() {
   const ack = Promise.withResolvers<void>();
   const sent = Promise.withResolvers<void>();
   const killPane = vi.fn();
-  const closeLaunchPane = vi.fn(async (_pane: typeof pane) => {});
-  const sendLaunchCommand = vi.fn(async () => {
-    sent.resolve();
-    await ack.promise;
-  });
+  const closeLaunchPane = vi.fn(
+    async (_pane: typeof pane, guard?: () => void) => guard?.(),
+  );
+  const sendLaunchCommand = vi.fn(
+    async (
+      _paneId: string,
+      _text: string,
+      _server: string,
+      _guard: () => void,
+    ) => {
+      sent.resolve();
+      await ack.promise;
+    },
+  );
   __setTmuxMultiplexer({
     name: "tmux",
     isAvailable: () => true,
@@ -173,7 +182,10 @@ it.each(["acknowledged", "close-induced rejection"])(
       expect(abort.signal.aborted).toBe(false);
       expect(scope.interactiveStates.has(state.id)).toBe(false);
       expect(sendLaunchCommand).toHaveBeenCalledOnce();
-      expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(pane);
+      expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(
+        pane,
+        expect.any(Function),
+      );
       expect(closeLaunchPane.mock.calls[0]?.[0]).toBe(pane);
       expect(killPane).not.toHaveBeenCalled();
     } finally {
@@ -197,7 +209,7 @@ it("still falls back once after an ordinary submission failure", async () => {
     });
     expect(startSubagentJob).toHaveBeenCalledOnce();
     expect(sendLaunchCommand).toHaveBeenCalledOnce();
-    expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(pane);
+    expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(pane, undefined);
   } finally {
     ack.resolve();
     await result;
@@ -220,7 +232,10 @@ it("keeps the original authority when an explicit pending stop is rejected", asy
     expect(scope.interactiveStates.has(state.id)).toBe(false);
     ack.reject(new Error("submission failed"));
     expect((await result).details).toMatchObject({ status: "error" });
-    expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(pane);
+    expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(
+      pane,
+      expect.any(Function),
+    );
     expect(await pendingDescendant()).toMatchObject({ id: state.id });
     await cancelInteractiveDescendantByState(state);
     expect(startSubagentJob).not.toHaveBeenCalled();
@@ -299,9 +314,106 @@ it("waits for confirmation while an independent peer continues", async () => {
       errorCount: 0,
     });
     expect(startSubagentJob).toHaveBeenCalledOnce();
-    expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(pane);
+    expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(
+      pane,
+      expect.any(Function),
+    );
   } finally {
     finishClose.resolve();
+    ack.resolve();
+    await result;
+  }
+});
+
+it.each(["split Enter", "whole command"] as const)(
+  "fences %s before the supervisor close reply",
+  async (kind) => {
+    const { ack, sent, closeLaunchPane, sendLaunchCommand } = fakeMux();
+    const finishClose = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    const dispatch = vi.fn();
+    closeLaunchPane.mockImplementationOnce(() => finishClose.promise);
+    sendLaunchCommand.mockImplementationOnce(
+      async (_id, _text, _server, guard) => {
+        sent.resolve();
+        try {
+          await ack.promise;
+          guard();
+          dispatch(kind);
+        } finally {
+          checked.resolve();
+        }
+      },
+    );
+    const { result } = startWorkflow();
+    let stop: ReturnType<typeof cancelInteractiveDescendantByState> | undefined;
+    try {
+      await sent.promise;
+      stop = cancelInteractiveDescendantByState(await pendingDescendant());
+      expect(closeLaunchPane).toHaveBeenCalledOnce();
+      ack.resolve();
+      await checked.promise;
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      ack.resolve();
+      finishClose.resolve();
+      await stop;
+      await result;
+    }
+    expect((await result).details).toMatchObject({ cancelledCount: 1 });
+  },
+);
+
+it("does not reuse a retained failed stop after the owning generation changes", async () => {
+  const { ack, sent, closeLaunchPane, killPane } = fakeMux();
+  closeLaunchPane.mockRejectedValueOnce(
+    new Error("stop refused before dispatch"),
+  );
+  const { scope, result } = startWorkflow();
+  try {
+    await sent.promise;
+    const stale = await pendingDescendant();
+    await expect(cancelInteractiveDescendantByState(stale)).rejects.toThrow(
+      "stop refused",
+    );
+    ack.reject(new Error("submission failed"));
+    await result;
+    scope.generation++;
+    await expect(cancelInteractiveDescendantByState(stale)).rejects.toThrow(
+      /owner|generation|unverified/i,
+    );
+    expect(closeLaunchPane).toHaveBeenCalledOnce();
+    expect(killPane).not.toHaveBeenCalled();
+    expect(existsSync(join(stale.artifactDir, ".pending-launch"))).toBe(true);
+  } finally {
+    ack.resolve();
+    await result;
+  }
+});
+
+it("rechecks the owner after close preflight and before the mux mutation", async () => {
+  const { ack, sent, closeLaunchPane, killPane } = fakeMux();
+  const preflight = Promise.withResolvers<void>();
+  const mutate = vi.fn();
+  closeLaunchPane.mockImplementationOnce(async (_pane, guard) => {
+    await preflight.promise;
+    guard?.();
+    mutate();
+  });
+  const { scope, result } = startWorkflow();
+  try {
+    await sent.promise;
+    const stop = cancelInteractiveDescendantByState(await pendingDescendant());
+    const rejected = expect(stop).rejects.toThrow(/owner|generation/i);
+    scope.generation++;
+    preflight.resolve();
+    ack.resolve();
+    await rejected;
+    expect(mutate).not.toHaveBeenCalled();
+    expect(killPane).not.toHaveBeenCalled();
+    expect(startSubagentJob).not.toHaveBeenCalled();
+  } finally {
+    preflight.resolve();
     ack.resolve();
     await result;
   }
@@ -325,7 +437,10 @@ it("does not repeat a close when its acknowledgement was lost", async () => {
     await expect(cancelInteractiveDescendantByState(state)).rejects.toThrow(
       "lost close acknowledgement",
     );
-    expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(pane);
+    expect(closeLaunchPane).toHaveBeenCalledExactlyOnceWith(
+      pane,
+      expect.any(Function),
+    );
     expect(startSubagentJob).not.toHaveBeenCalled();
     expect(existsSync(join(state.artifactDir, ".cancelled"))).toBe(false);
   } finally {

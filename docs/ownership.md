@@ -61,9 +61,28 @@ lifecycle issue. Do not infer a model failure from an empty snapshot alone.
 
 An asynchronous launch can have a pane before the multiplexer acknowledges the
 child command. The launch owner keeps the allocation reference during this
-interval. A local supervisor can request a stop through that owner; a confirmed
-stop is not sent twice. A rejected or unconfirmed stop does not authorize another
-execution of the task.
+interval. A local supervisor can request a stop through that exact launch owner
+and generation. The request blocks command dispatch before the stop is sent.
+A confirmed stop is not sent twice. A rejected or unconfirmed stop does not
+authorize another execution of the task.
+
+For a lineage-only child, the supervisor rechecks the recorded attempt and
+requires live backend evidence that the child process still owns the pane. It
+does not treat a live selector as ownership. If the child has no process claim,
+the route changed, or the backend cannot provide matching evidence, the
+supervisor does not send a stop. The tracked owner retains its direct controls.
+
+This lineage-only process proof is currently supported only on Linux. It combines
+the recorded PID, `/proc` start ticks, and kernel boot ID. This is a stronger
+process-instance check than second-resolution `ps lstart`, but start ticks have
+kernel granularity and the process can change after a check. The check is neither
+mathematically unique nor atomic with the mux stop: PID reuse within one kernel
+tick, followed by reuse of the same mux selector, can still pass. No supported
+backend provides an atomic process-identity-and-stop operation, so this remains
+a documented residual risk. If proof is unavailable or changes at the stop
+boundary, the supervisor fails closed. Darwin and other unsupported platforms
+cannot use lineage-only stop; direct owner and pending-launch controls remain
+available.
 
 The `.pending-launch` file in the artifact directory prevents recovery of an
 unacknowledged pane as an active child. The launcher creates the file before it
