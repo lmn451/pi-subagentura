@@ -1324,7 +1324,7 @@ describe("completion coordinator", () => {
   });
 
   it("does not accept a visible receipt until disk sync succeeds", async () => {
-    const { pi, scope, ledgerRoot } = setup();
+    const { pi, scope, ledgerRoot, entries } = setup();
     const owner = sessionOwner(scope);
     scope.parentStreaming = true;
     publishCompletion(record("sync-failure"), owner);
@@ -1345,6 +1345,9 @@ describe("completion coordinator", () => {
         "subagentura-completion-consumed",
       );
       expect(readFileSync(path, "utf8")).toContain("sync-failure");
+      publishCompletion(record("pending-receipt-verification"), owner);
+      expect(userCompletions(entries)).toHaveLength(1);
+      expect(prepareCompletionManifest(owner)).toBeUndefined();
       clearCompletionCoordinator(owner);
       await expect(prepareCompletionRecovery(owner)).rejects.toThrow();
       await expect(
@@ -1452,14 +1455,14 @@ describe("completion coordinator", () => {
       }),
     );
     const owner = sessionOwner(scope);
-    await prepareCompletionRecovery(owner);
-    publishCompletion(record("receipt-retry"), owner);
     const ledgerPath = sessionLedgerPath(
       setupResult.ledgerRoot,
       "parent-session",
       "subagentura-completion-consumed",
     );
     mkdirSync(ledgerPath, { recursive: true });
+    await expect(prepareCompletionRecovery(owner)).rejects.toThrow();
+    publishCompletion(record("receipt-retry"), owner);
     let unavailable = true;
     setupResult.pi.appendEntry.mockImplementation((customType, data) => {
       if (unavailable && customType === "subagentura-completion-consumed") {
@@ -1507,6 +1510,32 @@ describe("completion coordinator", () => {
     clearCompletionCoordinator(owner);
     await prepareCompletionRecovery(owner);
     expect(prepareCompletionManifest(owner)).toBeUndefined();
+  });
+
+  it("delivers unrelated completions after a verified receipt append writes no bytes", async () => {
+    const { pi, scope, ledgerRoot, entries } = setup();
+    const owner = sessionOwner(scope);
+    await prepareCompletionRecovery(owner);
+    const path = sessionLedgerPath(
+      ledgerRoot,
+      "parent-session",
+      "subagentura-completion-consumed",
+    );
+    mkdirSync(path, { recursive: true });
+
+    const failed = consumeCompletionSource(
+      pi as never,
+      { source: "interactive", sourceId: "failed", turnId: "turn-failed" },
+      owner,
+    );
+    publishCompletion(record("independent"), owner);
+    expect(userCompletions(entries)).toHaveLength(0);
+    await expect(failed).rejects.toThrow(/persist.*receipt/i);
+
+    await vi.waitFor(() => expect(userCompletions(entries)).toHaveLength(1));
+    expect(manifests(pi)[0]?.[0]).toHaveProperty("details.completionIds", [
+      "completion-independent",
+    ]);
   });
 
   it("ignores forged project-local consumption and overflow ledgers", () => {

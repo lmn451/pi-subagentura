@@ -2057,6 +2057,7 @@ export async function consumeCompletionSource(
     reason: "manual",
   };
   const previous = queues.tails.get(ledgerPath) ?? Promise.resolve();
+  let appendMayHaveWritten = false;
   queues.pending.set(ledgerPath, (queues.pending.get(ledgerPath) ?? 0) + 1);
   state.pendingConsumptionWrites++;
   const operation = previous.then(async () => {
@@ -2068,6 +2069,9 @@ export async function consumeCompletionSource(
     await appendLedgerLineLosslessAsync(
       ledgerPath,
       JSON.stringify(consumption),
+      () => {
+        appendMayHaveWritten = true;
+      },
     );
     const revision = (queues.revisions.get(ledgerPath) ?? 0) + 1;
     queues.revisions.set(ledgerPath, revision);
@@ -2113,13 +2117,18 @@ export async function consumeCompletionSource(
     state.reportedDeliveryFailures?.delete("consumption_persistence");
     return persisted;
   } catch (error) {
-    queues.nextToken++;
-    queues.unverified.set(ledgerPath, queues.nextToken);
+    // A failed preflight left the verified receipt history unchanged.
+    // Failed recovery and any attempted append still need verification.
+    if (appendMayHaveWritten) {
+      queues.unverified.set(ledgerPath, ++queues.nextToken);
+    }
     debugLog("warn", "completion_consumption_ledger_write_failed", {
       error: error instanceof Error ? error.message : String(error),
     });
     reportCompletionDeliveryFailure(state, "consumption_persistence", 0);
-    scheduleConsumptionRecoveryRetry(state);
+    if (queues.unverified.has(ledgerPath)) {
+      scheduleConsumptionRecoveryRetry(state);
+    }
     throw new Error(
       "Could not persist the result consumption receipt. The result is retained; retry collection when storage is available.",
       { cause: error },
@@ -2135,6 +2144,7 @@ export async function consumeCompletionSource(
       0,
       state.pendingConsumptionWrites - 1,
     );
+    if (isCoordinatorOwnerCurrent(state)) scheduleFlush(state);
   }
 }
 

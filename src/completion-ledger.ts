@@ -365,6 +365,7 @@ export function appendLedgerLineLossless(path: string, line: string): void {
 export async function appendLedgerLineLosslessAsync(
   path: string,
   line: string,
+  beforeWrite?: () => void,
 ): Promise<void> {
   await ensureLedgerParentAsync(path);
   try {
@@ -391,8 +392,12 @@ export async function appendLedgerLineLosslessAsync(
       const { bytesRead } = await handle.read(tail, 0, 1, stat.size - 1);
       if (bytesRead !== 1)
         throw new Error(`Ledger tail read made no progress: ${path}`);
-      if (tail[0] !== 0x0a) await handle.writeFile("\n", { encoding: "utf8" });
+      if (tail[0] !== 0x0a) {
+        beforeWrite?.();
+        await handle.writeFile("\n", { encoding: "utf8" });
+      }
     }
+    beforeWrite?.();
     await handle.writeFile(`${line}\n`, { encoding: "utf8" });
     await handle.sync();
     const current = await lstat(path);
