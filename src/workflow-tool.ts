@@ -17,6 +17,7 @@ import {
 import {
   MultiplexerContextUnavailableError,
   UnconfirmedPaneAllocationError,
+  UnconfirmedPaneStopError,
 } from "./multiplexer";
 import {
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
@@ -456,7 +457,8 @@ export function registerWorkflowTool(
           }
           if (
             err instanceof MultiplexerContextUnavailableError ||
-            err instanceof UnconfirmedPaneAllocationError
+            err instanceof UnconfirmedPaneAllocationError ||
+            err instanceof UnconfirmedPaneStopError
           ) {
             resolveFailedLaunch("rejected");
             throw err;

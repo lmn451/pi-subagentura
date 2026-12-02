@@ -84,6 +84,7 @@ import {
   safeSegment,
   submitMuxCommand,
 } from "./multiplexer";
+import { UnconfirmedPaneStopError } from "./multiplexer-contracts";
 import { resolveCurrentMuxContextAsync } from "./multiplexer-current-context";
 import {
   snapshotInteractiveContext,
@@ -1032,8 +1033,12 @@ export async function launchInteractiveSubagent(params: {
     try {
       if (mux.closeLaunchPane) await mux.closeLaunchPane(paneRef);
       else mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
-    } catch {
-      /* Best effort for a verified pane. Preserve the launch error. */
+    } catch (error) {
+      if (error instanceof UnconfirmedPaneStopError) throw error;
+      throw new UnconfirmedPaneStopError(
+        `Interactive launch stop unconfirmed for ${mux.name}`,
+        error,
+      );
     }
   };
   if (waitedForAllocation) {
@@ -1117,24 +1122,27 @@ export async function launchInteractiveSubagent(params: {
         mux.name,
         "lineage_manifest_write",
       );
+      await closeLaunchPane();
       if (persistedState) {
         try {
           removeInteractiveState(stateCwd, id);
+          persistedState = false;
         } catch {
-          /* preserve the lineage error */
+          /* preserve the lineage error and the recovery record */
         }
       }
-      await closeLaunchPane();
       throw err;
     }
   }
   let attach: { attachCommand: string; focusCommand: string };
   const cleanupFailedSpawn = async (): Promise<void> => {
+    await closeLaunchPane();
     if (persistedState && params.parentSessionId) {
       try {
         removeInteractiveState(stateCwd, id);
+        persistedState = false;
       } catch {
-        /* best effort — the pane kill below is the important cleanup */
+        /* Keep the persisted record when its removal cannot be confirmed. */
       }
     }
     if (lineageManifestPath) {
@@ -1148,17 +1156,16 @@ export async function launchInteractiveSubagent(params: {
       try {
         rmSync(lineageBootstrapPath, { force: true });
       } catch {
-        /* best effort — the pane kill below is the important cleanup */
+        /* best effort */
       }
     }
     if (childArtifactBootstrapPath) {
       try {
         rmSync(childArtifactBootstrapPath, { force: true });
       } catch {
-        /* best effort — the pane kill below is the important cleanup */
+        /* best effort */
       }
     }
-    await closeLaunchPane();
   };
   let command: string;
   try {

@@ -906,14 +906,21 @@ describe("workflow supervisor integration", () => {
       "pane_launch",
       "cmux did not verify the created child surface",
     ],
+    [
+      "unconfirmed pane stop",
+      "pane_launch",
+      "Zellij launch stop unconfirmed",
+      "stop",
+    ],
   ] as const)(
     "rejects %s without an in-process retry",
-    async (_scenario, stage, message) => {
+    async (_scenario, stage, message, failureKind = undefined) => {
       const payloads = captureTelemetryPayloads();
       // Use the same cached multiplexer module instance as workflow-tool.
       const {
         MultiplexerContextUnavailableError,
         UnconfirmedPaneAllocationError,
+        UnconfirmedPaneStopError,
       } = await import("../src/multiplexer");
       const { context } = liveSessionContext({
         id: 15,
@@ -931,6 +938,9 @@ describe("workflow supervisor integration", () => {
             operation: stage,
             ...(stage === "pane_launch" ? { mux: "cmux" } : {}),
           });
+          if (failureKind === "stop") {
+            throw new UnconfirmedPaneStopError(message);
+          }
           throw stage === "pane_launch"
             ? new UnconfirmedPaneAllocationError(message)
             : new MultiplexerContextUnavailableError(message);

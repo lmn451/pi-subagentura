@@ -20,9 +20,16 @@ set -eu
 if [ "$1" = attach ]; then
   phase=attach
   session=$3
+  printf '%s\n' "$session" > "$FIXTURE/active-session"
+  if [ -e "$FIXTURE/fail-attach" ]; then echo 'attach acknowledgement lost' >&2; exit 1; fi
+elif [ "$1" = list-sessions ]; then
+  phase=confirm-sessions
+  session=$(cat "$FIXTURE/active-session")
 elif [ "$1" = delete-session ]; then
   phase=$1
   session=$2
+  printf 'delete-session %s\\n' "$2" >> "$FIXTURE/targets"
+  if [ -e "$FIXTURE/fail-delete" ]; then echo 'session still exists' >&2; exit 1; fi
 else
   [ "$1" = --session ] && [ "$3" = action ] || exit 2
   session=$2
@@ -39,6 +46,7 @@ for attempt in $(/usr/bin/seq 1 60); do
 done
 printf '%s %s %s\\n' "$phase" "$observed" "$session" >> "$FIXTURE/commands"
 case "$phase" in
+  confirm-sessions) printf '%s [Created 1s ago]\\n' "$session";;
   before)
     if [ -e "$FIXTURE/starting" ]; then rm "$FIXTURE/starting"; echo "no active session" >&2; exit 1; fi
     if [ -e "$FIXTURE/empty-before" ]; then rm "$FIXTURE/empty-before"; echo '[]'; exit 0; fi
@@ -46,6 +54,8 @@ case "$phase" in
   current-tab-info) printf '{"position":1}\\n';;
   new-tab)
     printf '%s' "$6" > "$FIXTURE/window-name"; touch "$FIXTURE/created"
+    printf '%s\\n' "$session" > "$FIXTURE/active-session"
+    if [ -e "$FIXTURE/fail-new-tab" ]; then echo 'tab acknowledgement lost' >&2; exit 1; fi
     if [ ! -e "$FIXTURE/no-tab-id" ]; then printf '17\\n'; fi;;
   new-pane) printf '%s' "$8" > "$FIXTURE/title"; touch "$FIXTURE/created"; printf 'terminal_73\\n';;
   after)
@@ -60,7 +70,10 @@ case "$phase" in
     [ "$5" = --pane-id ] && [ "$6" = 9 ] && [ "$7" = -- ] && [ "$8" = 13 ] || exit 2
     if [ -e "$FIXTURE/stall-write" ]; then exec /bin/sleep 30; fi;;
   close-pane) [ "$5" = --pane-id ] && [ "$6" = 9 ];;
-  close-tab) [ "$5" = --tab-id ] && [ "$6" = 17 ];;
+  close-tab)
+    [ "$5" = --tab-id ] && [ "$6" = 17 ] || exit 2
+    printf 'close-tab %s\n' "$6" >> "$FIXTURE/targets"
+    if [ -e "$FIXTURE/fail-close" ]; then echo 'tab still exists' >&2; exit 1; fi;;
 esac
 `;
 
@@ -118,6 +131,7 @@ function startLaunch(signal: AbortSignal, background = true) {
       name: "launch-heartbeat",
       mux: "zellij",
       background,
+      parentSessionId: "zellij-rollback-test",
     },
     signal,
     undefined,
@@ -368,6 +382,175 @@ it("bounds a hung Enter acknowledgement and cleans up without resubmitting", asy
     );
     expect(state.states).toEqual({});
     expect(commands()).toEqual(phases.map((op) => `${op} yes zellij-fixture`));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it.each(["detached", "attached-tab"] as const)(
+  "retains exact %s rollback evidence when stop is rejected after failed submit",
+  async (mode) => {
+    if (mode === "attached-tab") attachedFixture();
+    const controller = new AbortController();
+    const isDetached = mode === "detached";
+    writeFileSync(join(cwd, isDetached ? "fail-delete" : "fail-close"), "");
+    writeFileSync(join(cwd, "stall-write"), "");
+    const phases = isDetached
+      ? [
+          "attach",
+          "before",
+          "new-tab",
+          "after",
+          "write-chars",
+          "write",
+          "delete-session",
+          "confirm-sessions",
+        ]
+      : [
+          "before",
+          "current-tab-info",
+          "new-tab",
+          "go-to-tab",
+          "after",
+          "write-chars",
+          "write",
+          "close-tab",
+          "confirm-sessions",
+        ];
+    const timer = parentTimer(phases);
+    try {
+      const { launch } = startLaunch(controller.signal);
+      const result = await launch;
+      const targets = existsSync(join(cwd, "targets"))
+        ? readFileSync(join(cwd, "targets"), "utf8").trim()
+        : `missing; commands=${commands().join(",")}`;
+      expect(targets).toMatch(
+        isDetached
+          ? /^delete-session pi-subagent-[a-f0-9]+$/
+          : /^close-tab 17$/,
+      );
+      expect(result).toMatchObject({
+        isError: true,
+        details: { error: expect.stringContaining("stop unconfirmed") },
+      });
+      const persisted = JSON.parse(
+        readFileSync(join(cwd, ".pi/subagentura-state.json"), "utf8"),
+      );
+      expect(Object.keys(persisted.states)).toHaveLength(1);
+      expect(Object.values(persisted.states)[0]).toMatchObject({
+        mux: "zellij",
+      });
+    } finally {
+      clearInterval(timer);
+    }
+  },
+);
+
+it("rejects an uncertain detached session after attach acknowledgement fails", async () => {
+  writeFileSync(join(cwd, "fail-attach"), "");
+  writeFileSync(join(cwd, "fail-delete"), "");
+  const phases = ["attach", "delete-session", "confirm-sessions"];
+  const timer = parentTimer(phases);
+  try {
+    const { launch, scope } = startLaunch(new AbortController().signal);
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining("stop unconfirmed") },
+    });
+    expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toMatch(
+      /^delete-session pi-subagent-[a-f0-9]+$/,
+    );
+    expect(scope.interactiveStates.size).toBe(0);
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("rejects an uncertain attached tab after new-tab acknowledgement fails", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "fail-new-tab"), "");
+  writeFileSync(join(cwd, "fail-close"), "");
+  const phases = [
+    "before",
+    "current-tab-info",
+    "new-tab",
+    "after",
+    "close-tab",
+    "confirm-sessions",
+  ];
+  const timer = parentTimer(phases);
+  try {
+    const { launch } = startLaunch(new AbortController().signal);
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining("stop unconfirmed") },
+    });
+    expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toBe(
+      "close-tab 17",
+    );
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("rejects an uncertain attached tab after verification fails", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "fail-after"), "");
+  writeFileSync(join(cwd, "fail-close"), "");
+  const phases = [
+    "before",
+    "current-tab-info",
+    "new-tab",
+    "go-to-tab",
+    "after",
+    "after",
+    "close-tab",
+    "confirm-sessions",
+  ];
+  const timer = parentTimer(phases);
+  try {
+    const { launch } = startLaunch(new AbortController().signal);
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining("stop unconfirmed") },
+    });
+    expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toBe(
+      "close-tab 17",
+    );
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+it("surfaces an unconfirmed tab stop after cancellation before registration", async () => {
+  attachedFixture();
+  writeFileSync(join(cwd, "fail-close"), "");
+  const controller = new AbortController();
+  const phases = [
+    "before",
+    "current-tab-info",
+    "new-tab",
+    "go-to-tab",
+    "after",
+    "close-tab",
+    "confirm-sessions",
+  ];
+  const timer = parentTimer(phases, (phase) => {
+    if (phase === "after") controller.abort();
+  });
+  try {
+    const { launch } = startLaunch(controller.signal);
+    await expect(launch).resolves.toMatchObject({
+      isError: true,
+      details: { error: expect.stringContaining("stop unconfirmed") },
+    });
+    expect(readFileSync(join(cwd, "targets"), "utf8").trim()).toBe(
+      "close-tab 17",
+    );
+    expect(commands().some((line) => line.includes(" write-chars "))).toBe(
+      false,
+    );
+    expect(existsSync(join(cwd, ".pi/subagentura-state.json"))).toBe(false);
   } finally {
     clearInterval(timer);
   }

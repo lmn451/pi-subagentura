@@ -206,6 +206,14 @@ export interface PaneRef {
 /** The backend may have allocated a pane, but its identity was not confirmed. */
 export class UnconfirmedPaneAllocationError extends Error {}
 
+/** Pane shutdown was attempted, but the backend could not prove it stopped. */
+export class UnconfirmedPaneStopError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, { cause });
+    this.name = "UnconfirmedPaneStopError";
+  }
+}
+
 /**
  * Optional transport features supported by a multiplexer backend.
  *

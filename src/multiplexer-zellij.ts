@@ -53,6 +53,7 @@ import {
   sanitizeViewerTitle,
   shellEscape,
   spawnNativeViewer,
+  UnconfirmedPaneStopError,
 } from "./multiplexer-contracts";
 import { parseJsonValue, parseJsonRecord } from "./json-input";
 
@@ -378,11 +379,16 @@ export class ZellijMultiplexer implements Multiplexer {
     }
     opts.assertCurrent?.();
     if (!attached) {
-      await runLaunchCli(
-        "attach --create-background",
-        ["attach", "--create-background", session],
-        10_000,
-      );
+      try {
+        await runLaunchCli(
+          "attach --create-background",
+          ["attach", "--create-background", session],
+          10_000,
+        );
+      } catch (error) {
+        await this.deleteLaunchSession(session);
+        throw error;
+      }
     }
     try {
       opts.assertCurrent?.();
@@ -438,10 +444,24 @@ export class ZellijMultiplexer implements Multiplexer {
       10_000,
     ).catch(async (error: unknown) => {
       if (attached) {
-        // A timed-out request may already have created this named tab.
-        const fresh = await readNewTab().catch(() => []);
+        // The request may have created the unique tab without an acknowledgement.
+        const fresh = await readNewTab().catch((queryError: unknown) => {
+          throw new UnconfirmedPaneStopError(
+            `Zellij tab allocation ${windowName} stop unconfirmed`,
+            queryError,
+          );
+        });
         const id = uniqueTabId(fresh);
-        if (id !== undefined) await this.closeLaunchTab(session, id);
+        if (id === undefined) {
+          if (error instanceof Error && error.message.includes("timed out")) {
+            throw new UnconfirmedPaneStopError(
+              `Zellij tab allocation ${windowName} stop unconfirmed`,
+              error,
+            );
+          }
+          throw error;
+        }
+        await this.closeLaunchTab(session, id);
       }
       throw error;
     });
@@ -457,10 +477,11 @@ export class ZellijMultiplexer implements Multiplexer {
     }
     const replyId = reply.trim();
     let tabId = /^\d+$/.test(replyId) ? replyId : undefined;
-    if (tabId !== undefined && priorTabs.has(tabId)) {
-      throw new Error("Zellij new-tab returned a pre-existing tab ID");
-    }
     try {
+      if (tabId !== undefined && priorTabs.has(tabId)) {
+        tabId = undefined;
+        throw new Error("Zellij new-tab returned a pre-existing tab ID");
+      }
       const tabPanes = await readNewTab();
       const observedId = uniqueTabId(tabPanes);
       if (observedId === undefined)
@@ -480,9 +501,22 @@ export class ZellijMultiplexer implements Multiplexer {
       return ref;
     } catch (error) {
       if (attached) {
-        // Use a known acknowledgement or recover a target by the unique name.
-        tabId ??= uniqueTabId(await readNewTab().catch(() => []));
-        if (tabId !== undefined) await this.closeLaunchTab(session, tabId);
+        if (tabId === undefined) {
+          const fresh = await readNewTab().catch((queryError: unknown) => {
+            throw new UnconfirmedPaneStopError(
+              `Zellij tab allocation ${windowName} stop unconfirmed`,
+              queryError,
+            );
+          });
+          tabId = uniqueTabId(fresh);
+        }
+        if (tabId === undefined) {
+          throw new UnconfirmedPaneStopError(
+            `Zellij tab allocation ${windowName} stop unconfirmed`,
+            error,
+          );
+        }
+        await this.closeLaunchTab(session, tabId);
       }
       throw error;
     }
@@ -615,21 +649,73 @@ export class ZellijMultiplexer implements Multiplexer {
   }
 
   private async closeLaunchTab(session: string, id: string): Promise<void> {
-    await this.launchAction(session, "close-tab", ["--tab-id", id]).catch(
-      () => {
-        /* The acknowledged tab may already have ended. */
-      },
-    );
+    try {
+      await this.launchAction(session, "close-tab", ["--tab-id", id]);
+    } catch (error) {
+      if (!(await this.confirmLaunchTargetAbsent(session, id))) {
+        throw new UnconfirmedPaneStopError(
+          `Zellij tab ${id} stop unconfirmed`,
+          error,
+        );
+      }
+    }
+  }
+  private async deleteLaunchSession(session: string): Promise<void> {
+    try {
+      await runLaunchCli("delete-session", [
+        "delete-session",
+        session,
+        "--force",
+      ]);
+    } catch (error) {
+      if (!(await this.confirmLaunchTargetAbsent(session))) {
+        throw new UnconfirmedPaneStopError(
+          `Zellij session ${session} stop unconfirmed`,
+          error,
+        );
+      }
+    }
+  }
+  private async confirmLaunchTargetAbsent(
+    session: string,
+    tabId?: string,
+  ): Promise<boolean> {
+    try {
+      const sessions = await runLaunchCli("list-sessions", [
+        "list-sessions",
+        "--no-formatting",
+      ]);
+      const rows = sessions.split("\n").filter((line) => line.length > 0);
+      if (rows.length === 0) return false;
+      const parsedRows = rows.map((line) =>
+        /^(\S+) \[(?:Created \d+(?:ms|s|m|h|d) ago|EXITED)\]$/.exec(line),
+      );
+      if (parsedRows.some((match) => match === null)) return false;
+      const sessionRow = parsedRows.find(
+        (match) => match?.[1] === session,
+      )?.[0];
+      if (!sessionRow || sessionRow.endsWith("[EXITED]")) return true;
+      if (tabId === undefined) return false;
+      const panes = await this.listLaunchPanes(session);
+      if (panes.some((pane) => pane.tab_id === undefined)) return false;
+      return !panes.some((pane) => String(pane.tab_id) === tabId);
+    } catch {
+      return false;
+    }
   }
 
-  private async deleteLaunchSession(session: string): Promise<void> {
-    await runLaunchCli("delete-session", [
-      "delete-session",
-      session,
-      "--force",
-    ]).catch(() => {
-      /* A just-created session may already have ended. */
-    });
+  private async confirmLaunchPaneAbsent(
+    session: string,
+    paneId: string,
+  ): Promise<boolean> {
+    try {
+      const panes = await this.listLaunchPanes(session);
+      return !panes.some(
+        (pane) => !pane.is_plugin && String(pane.id) === paneId,
+      );
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -839,17 +925,36 @@ export class ZellijMultiplexer implements Multiplexer {
   }
 
   async closeLaunchPane(ref: PaneRef): Promise<void> {
-    if (!isZellijSessionName(ref.session) || !/^\d+$/.test(ref.paneId)) return;
+    if (!isZellijSessionName(ref.session) || !/^\d+$/.test(ref.paneId)) {
+      throw new UnconfirmedPaneStopError("Zellij invalid exact pane reference");
+    }
     const container = this.launchContainers.get(ref);
-    if (container?.kind === "detached") {
-      await this.deleteLaunchSession(ref.session);
-    } else if (container?.kind === "tab") {
-      await this.closeLaunchTab(ref.session, container.id);
-    } else {
-      await this.launchAction(ref.session, "close-pane", [
-        "--pane-id",
-        ref.paneId,
-      ]);
+    try {
+      if (container?.kind === "detached") {
+        await this.deleteLaunchSession(ref.session);
+      } else if (container?.kind === "tab") {
+        await this.closeLaunchTab(ref.session, container.id);
+      } else {
+        try {
+          await this.launchAction(ref.session, "close-pane", [
+            "--pane-id",
+            ref.paneId,
+          ]);
+        } catch (error) {
+          if (!(await this.confirmLaunchPaneAbsent(ref.session, ref.paneId))) {
+            throw new UnconfirmedPaneStopError(
+              `Zellij pane ${ref.paneId} stop unconfirmed`,
+              error,
+            );
+          }
+        }
+      }
+      this.launchContainers.delete(ref);
+    } catch (error) {
+      throw new UnconfirmedPaneStopError(
+        `Zellij session ${ref.session} stop unconfirmed`,
+        error,
+      );
     }
   }
 
