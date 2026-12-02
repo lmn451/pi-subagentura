@@ -50,7 +50,8 @@ export async function retirePendingLaunchFence(
   await syncDirectory(artifactDir);
 }
 
-export function isRetiredPendingLaunch(artifactDir: string): boolean {
+export function isRetiredPendingLaunch(artifactDir?: string): boolean {
+  if (!artifactDir || !isAbsolute(artifactDir)) return false;
   try {
     return (
       lstatSync(join(artifactDir, RETIRED_FILE)).isFile() &&
@@ -58,6 +59,21 @@ export function isRetiredPendingLaunch(artifactDir: string): boolean {
     );
   } catch {
     // An unavailable proof does not authorize payload cleanup.
+    return false;
+  }
+}
+
+export async function isRetiredPendingLaunchAsync(
+  artifactDir?: string,
+): Promise<boolean> {
+  if (!artifactDir || !isAbsolute(artifactDir)) return false;
+  try {
+    return (
+      (await lstat(join(artifactDir, RETIRED_FILE))).isFile() &&
+      (await lstat(join(artifactDir, FENCE_FILE))).isFile()
+    );
+  } catch {
+    // Missing or unreadable proof does not authorize retirement.
     return false;
   }
 }

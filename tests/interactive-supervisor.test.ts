@@ -2254,6 +2254,34 @@ describe("interactive supervisor", () => {
     expect(await harness.nodeFiles()).toEqual(["fenced.json"]);
   });
 
+  it("prunes a durably retired launch without using the old selector", async () => {
+    const harness = await lineageHarness("retired-fence-root");
+    const artifactDir = join(harness.sessionRoot, "artifacts", "retired");
+    mkdirSync(artifactDir, { recursive: true });
+    for (const marker of [".pending-launch", ".pending-launch-retired"]) {
+      writeFileSync(join(artifactDir, marker), "");
+    }
+    await harness.writeNode("retired", { paneId: "%replacement" });
+    const probe = vi.fn().mockReturnValue("alive");
+    const buildAttachCommands = vi.fn();
+    __setTmuxMultiplexer({
+      getPaneLivenessAsync: probe,
+      getPaneLiveness: probe,
+      buildAttachCommands,
+    } as never);
+
+    const { rendered } = await harness.open();
+
+    expect(probe).not.toHaveBeenCalled();
+    expect(buildAttachCommands).not.toHaveBeenCalled();
+    expect(await harness.nodeFiles()).toEqual([]);
+    expect(rendered).not.toContain("agent-retired");
+    expect(readdirSync(artifactDir).sort()).toEqual([
+      ".pending-launch",
+      ".pending-launch-retired",
+    ]);
+  });
+
   it("retains unsupported backends without exposing tmux actions", async () => {
     const harness = await lineageHarness("unsupported-root");
     await harness.writeNode("unsupported", {
