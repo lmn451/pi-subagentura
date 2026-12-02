@@ -93,6 +93,10 @@ if [ "\${TEST_FAIL_STAGE:-}" = "$stage" ]; then
   printf '%s\\n' 'no usable acknowledgement' >&2
   exit 5
 fi
+if [ "$stage" = pane:close ] && [ "\${TEST_REJECT_CLOSE:-}" = 1 ]; then
+  printf '%s\\n' 'close rejected' >&2
+  exit 5
+fi
 case "$stage" in
   pane:process-info)
     printf '{"result":{"process_info":{"shell_pid":%s}}}\\n' "$TEST_PARENT_PID" ;;
@@ -149,6 +153,7 @@ beforeEach(() => {
   vi.stubEnv("TEST_EXPECTED_SOCKET", session);
   vi.stubEnv("TEST_PARENT_PID", String(process.pid));
   vi.stubEnv("TEST_FAIL_STAGE", undefined);
+  vi.stubEnv("TEST_REJECT_CLOSE", undefined);
   vi.stubEnv("TEST_HANG_STAGE", undefined);
   vi.stubEnv("TEST_MALFORM_CREATE", "0");
   vi.stubEnv("TEST_WAIT_STAGES", "");
@@ -654,6 +659,7 @@ const retentionScenarios: {
   reclaim: boolean;
   error?: string;
   cancel?: boolean;
+  rejectClose?: boolean;
   failure?: string;
   malformed?: boolean;
 }[] = [
@@ -695,12 +701,37 @@ const retentionScenarios: {
     commands: ["pane:get", "tab:create", "pane:close"],
     reclaim: true,
   },
+  {
+    name: "unconfirmed stop after failed send",
+    waitAt: "pane:send-text",
+    failure: "pane:send-text",
+    rejectClose: true,
+    error: "pane close could not be confirmed",
+    commands: [
+      "pane:get",
+      "tab:create",
+      "pane:send-text",
+      "pane:close",
+      "pane:get",
+    ],
+    reclaim: false,
+  },
+  {
+    name: "unconfirmed stop after user cancellation",
+    waitAt: "tab:create",
+    cancel: true,
+    rejectClose: true,
+    error: "pane close could not be confirmed",
+    commands: ["pane:get", "tab:create", "pane:close", "pane:get"],
+    reclaim: false,
+  },
 ];
 
 it.each(retentionScenarios)(
   "classic launch retention: $name",
   async (scenario) => {
     if (scenario.failure) vi.stubEnv("TEST_FAIL_STAGE", scenario.failure);
+    if (scenario.rejectClose) vi.stubEnv("TEST_REJECT_CLOSE", "1");
     if (scenario.malformed) vi.stubEnv("TEST_MALFORM_CREATE", "1");
     let launch: ReturnType<typeof startLaunch>;
     const heartbeat = trackHeartbeat([scenario.waitAt], () => {
@@ -715,7 +746,16 @@ it.each(retentionScenarios)(
           details: { error: expect.stringContaining(scenario.error) },
         });
         expect(launch.scope.interactiveStates.size).toBe(0);
-        expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
+        const persisted = Object.values(
+          loadInteractiveStates(cwd)?.states ?? {},
+        );
+        if (scenario.rejectClose && !scenario.cancel) {
+          expect(persisted).toEqual([
+            expect.objectContaining({ paneId: child, muxSession: session }),
+          ]);
+        } else {
+          expect(persisted).toEqual([]);
+        }
       } else {
         expect(result).toMatchObject({ details: { status: "started" } });
         expect(launch.scope.interactiveStates.size).toBe(1);
