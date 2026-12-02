@@ -9,7 +9,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  deleteInteractiveStatesFile,
+  removeInteractiveStatesForParent,
   hasPersistedTelemetryField,
   loadInteractiveStates,
   removeInteractiveState,
@@ -44,10 +44,7 @@ import {
   type ParsedSpawnTreeContext,
 } from "./spawn-tree-context";
 import { rehydrateInteractiveSubagents } from "./rehydrate";
-import {
-  deleteOrchestratorRoutingFile,
-  loadOrchestratorRoutingMetadata,
-} from "./orchestrator-routing";
+import { loadOrchestratorRoutingMetadata } from "./orchestrator-routing";
 import {
   cancelInteractiveSubagentByState,
   removeInteractiveSubagentState,
@@ -849,6 +846,17 @@ export function registerSessionHandlers(
     advanceSessionScopeGeneration(scope.id);
     removeSessionScope(scope.id);
 
+    if (event?.reason === "new" && ctx?.cwd) {
+      const parentSessionId = sessionIdForScope(scope, ctx.sessionManager);
+      if (parentSessionId) {
+        try {
+          removeInteractiveStatesForParent(ctx.cwd, parentSessionId);
+        } catch {
+          /* preserve peer entries when owner cleanup cannot be persisted */
+        }
+      }
+    }
+
     const remainingScopes = getStartedSessionScopes();
     if (remainingScopes.length > 0) return;
 
@@ -860,15 +868,6 @@ export function registerSessionHandlers(
         /* defensive */
       }
       globalState.__piSubagenturaInteractivePollerHandle = undefined;
-    }
-
-    if (event?.reason === "new" && ctx?.cwd) {
-      try {
-        deleteInteractiveStatesFile(ctx.cwd);
-        deleteOrchestratorRoutingFile(ctx.cwd);
-      } catch {
-        /* best effort */
-      }
     }
   });
 

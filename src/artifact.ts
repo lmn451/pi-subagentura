@@ -2869,10 +2869,7 @@ export function removeInteractiveState(cwd: string, id: string): void {
     writeInteractiveStatesUnlocked(cwd, current);
   });
 }
-/**
- * Delete the state file outright. Used on session_shutdown(reason="new") to
- * give the next session a clean slate. No-op if the file doesn't exist.
- */
+/** Delete the state file outright. Retained for explicit maintenance callers. */
 export function deleteInteractiveStatesFile(cwd: string): void {
   withInteractiveStateLock(cwd, () => {
     try {
@@ -2880,5 +2877,30 @@ export function deleteInteractiveStatesFile(cwd: string): void {
     } catch {
       /* best effort — file may not exist */
     }
+  });
+}
+
+/** Remove only recovery rows owned by one outgoing parent session. */
+export function removeInteractiveStatesForParent(
+  cwd: string,
+  parentSessionId: string,
+): void {
+  withInteractiveStateLock(cwd, () => {
+    const result = loadInteractiveStatesResult(cwd);
+    if (result.kind === "missing") return;
+    if (result.kind === "invalid") throw stateLoadError(cwd, result);
+    const current = result.payload;
+    let changed = false;
+    for (const [id, entry] of Object.entries(current.states)) {
+      if (entry.parentSessionId !== parentSessionId) continue;
+      delete current.states[id];
+      changed = true;
+    }
+    if (!changed && Object.keys(current.states).length > 0) return;
+    if (Object.keys(current.states).length === 0 && !current.telemetry) {
+      unlinkSync(stateFilePath(cwd));
+      return;
+    }
+    writeInteractiveStatesUnlocked(cwd, current);
   });
 }

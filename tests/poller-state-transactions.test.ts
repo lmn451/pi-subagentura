@@ -99,10 +99,16 @@ function registerParent(cwd: string, id: string, reason = "startup") {
   };
   for (const start of callbacks.get("session_start") ?? [])
     start({ reason }, ctx);
+  const shutdown = (shutdownReason: string) => {
+    for (const handler of callbacks.get("session_shutdown") ?? []) {
+      handler({ reason: shutdownReason }, ctx);
+    }
+  };
   return {
     pi,
     scope,
     entries,
+    shutdown,
     settle() {
       for (const handler of callbacks.get("agent_settled") ?? [])
         handler({}, ctx);
@@ -220,6 +226,43 @@ function registeredTick(parent: ReturnType<typeof registerParent>) {
 function stagedFiles(cwd: string): string[] {
   return readdirSync(join(cwd, ".pi")).filter((file) => file.endsWith(".tmp"));
 }
+
+it("delivers peer completion after another parent starts /new", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "subagentura-peer-cleanup-"));
+  roots.push(cwd);
+  const outgoing = registerParent(cwd, "session-owner");
+  const peer = registerParent(cwd, "session-peer");
+  const ownerChild = registerChild(
+    outgoing,
+    cwd,
+    "owner-child",
+    "session-owner",
+  );
+  const child = registerChild(peer, cwd, "peer-child", "session-peer");
+  appendCompletionEvent(child.art, {
+    turnId: "turn-1",
+    outcome: "done",
+    source: "agent_settled",
+  });
+  const completionId = deliveryIdFor({
+    parentSessionId: "session-peer",
+    subagentId: child.state.id,
+    turnId: "turn-1",
+  });
+
+  outgoing.shutdown("new");
+
+  expect(
+    loadInteractiveStates(cwd)?.states[ownerChild.state.id],
+  ).toBeUndefined();
+  expect(loadInteractiveStates(cwd)?.states[child.state.id]).toBeDefined();
+  await registeredTick(peer);
+
+  const delivery = peer.pi.appendEntry.mock.calls.find(
+    ([type]) => type === COMPLETION_ENTRY_TYPE,
+  );
+  expect(delivery?.[1]).toMatchObject({ completionId });
+});
 
 it("does not replace recovery state when the registered poller has no new bytes", async () => {
   const child = fixture("stable-child");
