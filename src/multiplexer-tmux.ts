@@ -188,8 +188,10 @@ export class TmuxMultiplexer implements Multiplexer {
       throw error;
     }
   }
-  private paneListingInFlight?: Promise<ReadonlySet<string> | undefined>;
-  private paneListingServer?: string;
+  private readonly paneListingsInFlight = new Map<
+    string | undefined,
+    { sequence: number; request: Promise<ReadonlySet<string> | undefined> }
+  >();
   private paneListingSequence = 0;
   private paneListingCache?: {
     server?: string;
@@ -467,26 +469,32 @@ export class TmuxMultiplexer implements Multiplexer {
   }
 
   private listPanesAsync(
+    paneId: string,
     server?: string,
   ): Promise<ReadonlySet<string> | undefined> {
-    const cached = this.paneListingCache;
+    const cached =
+      this.paneListingCache?.server === server
+        ? this.paneListingCache
+        : undefined;
     if (
       cached &&
-      cached.server === server &&
-      Date.now() - cached.at < PANE_LIVENESS_CACHE_MS
+      Date.now() - cached.at < PANE_LIVENESS_CACHE_MS &&
+      (!cached.panes || cached.panes.has(paneId))
     ) {
       return Promise.resolve(cached.panes);
     }
-    if (this.paneListingInFlight && this.paneListingServer === server)
-      return this.paneListingInFlight;
+    // Confirm cached absence without joining a request older than that sample.
+    const inFlight = this.paneListingsInFlight.get(server);
+    if (inFlight && inFlight.sequence > (cached?.sequence ?? 0)) {
+      return inFlight.request;
+    }
     const sequence = ++this.paneListingSequence;
     const request = this.readPaneListingAsync(server);
-    this.paneListingInFlight = request;
-    this.paneListingServer = server;
+    this.paneListingsInFlight.set(server, { sequence, request });
     void request.then((panes) => {
       this.cachePaneListing(server, sequence, panes);
-      if (this.paneListingInFlight === request) {
-        this.paneListingInFlight = undefined;
+      if (this.paneListingsInFlight.get(server)?.request === request) {
+        this.paneListingsInFlight.delete(server);
       }
     });
     return request;
@@ -535,22 +543,7 @@ export class TmuxMultiplexer implements Multiplexer {
     server?: string,
   ): Promise<PaneLiveness> {
     if (!/^%\d+$/.test(paneId)) return "unknown";
-    const cached = this.paneListingCache;
-    if (
-      cached &&
-      cached.server === server &&
-      Date.now() - cached.at < PANE_LIVENESS_CACHE_MS &&
-      cached.panes &&
-      !cached.panes.has(paneId)
-    ) {
-      // Cached absence is only a hint: a pane may have appeared since the
-      // listing was captured. Confirm absence with a fresh async listing.
-      const sequence = ++this.paneListingSequence;
-      const fresh = await this.readPaneListingAsync(server);
-      this.cachePaneListing(server, sequence, fresh);
-      return fresh ? (fresh.has(paneId) ? "alive" : "dead") : "unknown";
-    }
-    const panes = await this.listPanesAsync(server);
+    const panes = await this.listPanesAsync(paneId, server);
     return panes ? (panes.has(paneId) ? "alive" : "dead") : "unknown";
   }
 

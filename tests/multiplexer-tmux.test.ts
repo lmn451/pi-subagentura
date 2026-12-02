@@ -649,7 +649,7 @@ describe("multiplexer-tmux", () => {
     expect(execFile).toHaveBeenCalledTimes(1);
   });
 
-  it("freshly confirms a cached missing pane before returning dead", async () => {
+  it("coalesces fresh confirmations when a cached listing omits panes", async () => {
     vi.resetModules();
     let listing = "%1\n";
     const execFile = vi.fn(
@@ -670,7 +670,13 @@ describe("multiplexer-tmux", () => {
     const mux = new TmuxMultiplexer();
     await expect(mux.getPaneLivenessAsync("%99")).resolves.toBe("dead");
     listing = "%1\n%99\n";
-    await expect(mux.getPaneLivenessAsync("%99")).resolves.toBe("alive");
+    await expect(
+      Promise.all([
+        mux.getPaneLivenessAsync("%99"),
+        mux.getPaneLivenessAsync("%98"),
+        mux.getPaneLivenessAsync("%97"),
+      ]),
+    ).resolves.toEqual(["alive", "dead", "dead"]);
     expect(execFile).toHaveBeenCalledTimes(2);
   });
 
