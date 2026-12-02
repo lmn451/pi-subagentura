@@ -809,6 +809,7 @@ type PolledProjection = {
   draft: InteractiveSubagentState;
   scan?: { dir: string; cursor: ArtifactEventCursor };
   retirementCandidate: boolean;
+  retirementLivenessCurrent?: () => boolean;
   telemetry: Parameters<typeof captureTelemetry>[];
 };
 
@@ -869,7 +870,8 @@ function commitPolledProjections(
 }
 
 function retirePolledProjection(projection: PolledProjection): void {
-  const { current, scan, retirementCandidate } = projection;
+  const { current, scan, retirementCandidate, retirementLivenessCurrent } =
+    projection;
   if (
     !retirementCandidate ||
     !scan ||
@@ -888,6 +890,7 @@ function retirePolledProjection(projection: PolledProjection): void {
         entry.artifactDir === scan.dir &&
         entry.eventByteCursor === scan.cursor.offset &&
         (entry.pendingDeliveries?.length ?? 0) === 0 &&
+        retirementLivenessCurrent?.() !== false &&
         artifactLogIsAtCommittedEnd(art, scan.cursor),
     );
   } catch {
@@ -997,7 +1000,10 @@ async function runPollArtifactChanges(
         current.cancellationSnapshot !== cancellationSnapshot
       )
         continue;
-      const paneLiveness = livenessDiagnostic.liveness;
+      const paneLiveness =
+        livenessDiagnostic.isCurrent?.() === false
+          ? "unknown"
+          : livenessDiagnostic.liveness;
       if (paneLiveness === "unknown") {
         logMuxProbeUnknown(current, livenessDiagnostic.failureReason);
       } else {
@@ -1264,9 +1270,13 @@ async function runPollArtifactChanges(
           state.exitCode = lifecycle.completionExitCode;
         }
       }
+      const processExited =
+        next === "exited" && lifecycle.processStatus !== undefined;
+      if (!processExited) {
+        projection.retirementLivenessCurrent = livenessDiagnostic.isCurrent;
+      }
       projection.retirementCandidate =
-        (paneLiveness === "dead" ||
-          (next === "exited" && lifecycle.processStatus !== undefined)) &&
+        (paneLiveness === "dead" || processExited) &&
         !queueBlocked &&
         !batch.moreAvailable &&
         !batch.issues.some((issue) => issue.kind === "artifact_unreadable");

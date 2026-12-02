@@ -188,8 +188,16 @@ export class TmuxMultiplexer implements Multiplexer {
       throw error;
     }
   }
-  private paneListingInFlight?: Promise<ReadonlySet<string> | undefined>;
-  private paneListingServer?: string;
+  private readonly paneListingsInFlight = new Map<
+    string | undefined,
+    {
+      sequence: number;
+      request: Promise<ReadonlySet<string> | undefined>;
+      invalidate: () => void;
+    }
+  >();
+  private static readonly MAX_LIVENESS_ROUTES = 256;
+  private readonly livenessFences = new Map<string | undefined, object>();
   private paneListingSequence = 0;
   private paneListingCache?: {
     server?: string;
@@ -467,27 +475,42 @@ export class TmuxMultiplexer implements Multiplexer {
   }
 
   private listPanesAsync(
+    paneId: string,
     server?: string,
   ): Promise<ReadonlySet<string> | undefined> {
-    const cached = this.paneListingCache;
+    const cached =
+      this.paneListingCache?.server === server
+        ? this.paneListingCache
+        : undefined;
     if (
       cached &&
-      cached.server === server &&
-      Date.now() - cached.at < PANE_LIVENESS_CACHE_MS
+      Date.now() - cached.at < PANE_LIVENESS_CACHE_MS &&
+      (!cached.panes || cached.panes.has(paneId))
     ) {
       return Promise.resolve(cached.panes);
     }
-    if (this.paneListingInFlight && this.paneListingServer === server)
-      return this.paneListingInFlight;
+    // Confirm cached absence without joining a request older than that sample.
+    const inFlight = this.paneListingsInFlight.get(server);
+    if (inFlight && inFlight.sequence > (cached?.sequence ?? 0)) {
+      return inFlight.request;
+    }
+    inFlight?.invalidate();
     const sequence = ++this.paneListingSequence;
-    const request = this.readPaneListingAsync(server);
-    this.paneListingInFlight = request;
-    this.paneListingServer = server;
-    void request.then((panes) => {
+    let superseded = false;
+    const request = this.readPaneListingAsync(server).then((panes) => {
+      if (superseded) return undefined;
       this.cachePaneListing(server, sequence, panes);
-      if (this.paneListingInFlight === request) {
-        this.paneListingInFlight = undefined;
+      if (this.paneListingsInFlight.get(server)?.sequence === sequence) {
+        this.paneListingsInFlight.delete(server);
       }
+      return panes;
+    });
+    this.paneListingsInFlight.set(server, {
+      sequence,
+      request,
+      invalidate: () => {
+        superseded = true;
+      },
     });
     return request;
   }
@@ -535,21 +558,37 @@ export class TmuxMultiplexer implements Multiplexer {
     server?: string,
   ): Promise<PaneLiveness> {
     if (!/^%\d+$/.test(paneId)) return "unknown";
-    const cached = this.paneListingCache;
-    if (
-      cached &&
-      cached.server === server &&
-      Date.now() - cached.at < PANE_LIVENESS_CACHE_MS &&
-      cached.panes &&
-      !cached.panes.has(paneId)
-    ) {
-      const sequence = ++this.paneListingSequence;
-      const fresh = await this.readPaneListingAsync(server);
-      this.cachePaneListing(server, sequence, fresh);
-      return fresh ? (fresh.has(paneId) ? "alive" : "dead") : "unknown";
-    }
-    const panes = await this.listPanesAsync(server);
+    const panes = await this.listPanesAsync(paneId, server);
     return panes ? (panes.has(paneId) ? "alive" : "dead") : "unknown";
+  }
+
+  capturePaneLivenessFence(server?: string): () => boolean {
+    const token = this.livenessFences.get(server) ?? {};
+    this.livenessFences.delete(server);
+    this.livenessFences.set(server, token);
+    if (this.livenessFences.size > TmuxMultiplexer.MAX_LIVENESS_ROUTES) {
+      const oldest = this.livenessFences.keys().next();
+      if (!oldest.done) this.livenessFences.delete(oldest.value);
+    }
+    return () => this.livenessFences.get(server) === token;
+  }
+
+  async getPaneLivenessSnapshotAsync(_session?: string, server?: string) {
+    // A fresh status snapshot supersedes older same-server poll requests.
+    // Existing waiters must not treat those superseded results as absence.
+    this.paneListingsInFlight.get(server)?.invalidate();
+    this.paneListingsInFlight.delete(server);
+    this.livenessFences.delete(server);
+    const sequence = ++this.paneListingSequence;
+    const panes = await this.readPaneListingAsync(server);
+    this.livenessFences.delete(server);
+    this.cachePaneListing(server, sequence, panes);
+    return (paneId: string): PaneLiveness =>
+      panes && /^%\d+$/.test(paneId)
+        ? panes.has(paneId)
+          ? "alive"
+          : "dead"
+        : "unknown";
   }
 
   /**

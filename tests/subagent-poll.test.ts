@@ -451,6 +451,57 @@ describe("pollArtifactChanges", () => {
     ).toEqual([expect.objectContaining({ turnId: "late-done" })]);
   });
 
+  it("does not retire from tmux absence superseded during artifact prefetch", async () => {
+    let listing = "%1\n";
+    vi.doMock("node:child_process", () => ({
+      execFileSync: vi.fn(),
+      execFile: vi.fn(
+        (
+          _file: string,
+          _args: string[],
+          _options: object,
+          callback: (error: Error | null, stdout: string) => void,
+        ) => callback(null, listing),
+      ),
+    }));
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const reader = await import("../src/artifact-event-reader");
+    const { TmuxMultiplexer } = await import("../src/multiplexer-tmux");
+    const multiplexer = await import("../src/multiplexer");
+    const { state, id, artifactDir } = makeState();
+    state.cwd = join(artifactDir, "..");
+    state.parentSessionId = "pi";
+    const art = artifactPath(state.cwd, id);
+    appendFixtureRecoveryRow(state);
+    fixtureScope.interactiveStates.set(id, state);
+    const tmux = new TmuxMultiplexer();
+    multiplexer.__setTmuxMultiplexer(tmux);
+    appendTestTurnStarted(art, 1, "after-liveness-fence");
+    const original = reader.readArtifactEventBatch;
+    vi.spyOn(reader, "readArtifactEventBatch").mockImplementationOnce(
+      async (...args) => {
+        const batch = await original(...args);
+        expect(batch.moreAvailable).toBe(false);
+        listing = "%1\n%99\n";
+        const snapshot = await tmux.getPaneLivenessSnapshotAsync(
+          state.muxSession,
+          state.muxServer,
+        );
+        expect(snapshot(state.paneId)).toBe("alive");
+        return batch;
+      },
+    );
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(state.eventByteCursor).toBe(eventLogEndOffset(art));
+    expect(loadInteractiveStates(state.cwd)?.states[id]).toBeDefined();
+    appendTestCompletion(art, 2, "done", "after-liveness-fence");
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    expect(
+      loadInteractiveStates(state.cwd)?.states[id]?.pendingDeliveries,
+    ).toEqual([expect.objectContaining({ turnId: "after-liveness-fence" })]);
+  });
+
   it("retains a live writer when cached dead liveness precedes a late completion", async () => {
     let listing = "%1\n";
     vi.doMock("node:child_process", () => ({
