@@ -142,6 +142,7 @@ import { UnconfirmedPaneStopError } from "./multiplexer-contracts";
 import {
   clearPendingLaunchFence,
   hasPendingLaunchFence,
+  isRetiredPendingLaunch,
   retirePendingLaunchFence,
   writePendingLaunchFence,
 } from "./pending-launch-fence";
@@ -997,7 +998,9 @@ export async function launchInteractiveSubagent(params: {
       // active/non-dead count; unknown panes conservatively consume capacity.
       activeCount = pruneTerminalLineageNodesSync(
         lineageStore.nodesDir,
-        (manifest) => getLineagePaneLiveness(manifest) === "dead",
+        (manifest) =>
+          isRetiredPendingLaunch(manifest.artifactDir) ||
+          getLineagePaneLiveness(manifest) === "dead",
       ).active;
     }
     if (activeCount >= maxNodes) {
