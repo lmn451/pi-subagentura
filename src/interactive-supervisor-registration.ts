@@ -54,6 +54,7 @@ import {
 import {
   hasPendingLaunchFence,
   hasPendingLaunchFenceAsync,
+  isRetiredPendingLaunchAsync,
 } from "./pending-launch-fence";
 
 const SUPERVISOR_CAPTURE_MAX_BYTES = 16 * 1024;
@@ -364,11 +365,18 @@ async function loadSupervisorProjection(
   // twice per refresh.
   const paneLivenessById = new Map<string, PaneLiveness>();
   const fenced = new Set<string>();
+  const retired = new Set<string>();
   const isNodeStale = async (manifest: LineageManifest): Promise<boolean> => {
     const cached = paneLivenessById.get(manifest.agentId);
     if (cached !== undefined) return cached === "dead";
     if (await hasPendingLaunchFenceAsync(manifest.artifactDir)) {
       fenced.add(manifest.agentId);
+      // The fence still denies the old selector, even after a confirmed stop.
+      if (await isRetiredPendingLaunchAsync(manifest.artifactDir)) {
+        retired.add(manifest.agentId);
+        paneLivenessById.set(manifest.agentId, "dead");
+        return true;
+      }
       paneLivenessById.set(manifest.agentId, "unknown");
       return false;
     }
@@ -422,6 +430,7 @@ async function loadSupervisorProjection(
     }
   }
   const items = flattened.flatMap((node): InteractiveSupervisorItem[] => {
+    if (retired.has(node.manifest.agentId)) return [];
     const pendingLaunch = fenced.has(node.manifest.agentId);
     const state = stateForNode(
       node,
@@ -451,7 +460,7 @@ async function loadSupervisorProjection(
   });
   for (const state of interactiveStates.values()) {
     if (!interactiveStateBelongsToOwner(state, owner, sessionId)) continue;
-    if (!seen.has(state.id)) {
+    if (!seen.has(state.id) && !retired.has(state.id)) {
       items.push({
         state,
         depth: 0,
