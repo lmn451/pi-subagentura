@@ -370,7 +370,7 @@ function cleanupScopeGeneration(
   event: { reason?: string } | undefined,
   lifecycleOrigin: "session_start" | "session_shutdown",
   ctx?: ExtensionContext,
-): void {
+): boolean {
   const sessionId = sessionIdForScope(scope, ctx?.sessionManager);
   const reason = `${lifecycleOrigin} (${event?.reason ?? "unknown"})`;
   snapshotOwnedJobs(scope, sessionId, ctx?.cwd, reason);
@@ -383,6 +383,7 @@ function cleanupScopeGeneration(
 
   const destroysStandalonePanes =
     event?.reason === "new" || event?.reason === "fork";
+  let stateCleanupComplete = true;
   for (const state of [...scope.interactiveStates.values()]) {
     const destroysPane =
       destroysStandalonePanes || isInMemoryWorkflowPane(state);
@@ -399,11 +400,10 @@ function cleanupScopeGeneration(
         event?.reason,
       );
     }
-    removeInteractiveSubagentState(state);
-    if (destroysStandalonePanes) retireLineageBootstraps(state.artifactDir);
+    let stopped = !cancelsActivePane;
     if (cancelsActivePane) {
       try {
-        cancelInteractiveSubagentByState(state, {
+        stopped = cancelInteractiveSubagentByState(state, {
           origin: lifecycleOrigin,
           lifecycleReason: cancellationLifecycleReason(event?.reason),
         });
@@ -413,11 +413,17 @@ function cleanupScopeGeneration(
         });
       }
     }
+    if (destroysStandalonePanes && !stopped) {
+      stateCleanupComplete = false;
+      continue;
+    }
+    removeInteractiveSubagentState(state);
+    if (destroysStandalonePanes) retireLineageBootstraps(state.artifactDir);
     if (event?.reason === "new" || event?.reason === "fork") {
       try {
         removeInteractiveState(state.cwd, state.id);
       } catch {
-        /* preserve peer entries even when one stale row cannot be removed */
+        stateCleanupComplete = false;
       }
     }
   }
@@ -439,6 +445,7 @@ function cleanupScopeGeneration(
     removeInProcessJob(jobId, owner);
   }
   if (scope.ui) clearSessionScopeUiContributions(scope.ui, owner);
+  return stateCleanupComplete;
 }
 
 const STARTUP_MUX_PREFIX =
@@ -967,7 +974,10 @@ export function registerSessionHandlers(
     });
   });
 
-  pi.on("session_shutdown", (event, ctx) => {
+  const finishSessionShutdown = (
+    event: { reason?: string } | undefined,
+    ctx: ExtensionContext | undefined,
+  ): void => {
     if (scope.lifecycle !== "started") return;
     recoveryActivity?.controller.abort();
     recoveryActivity = undefined;
@@ -981,7 +991,13 @@ export function registerSessionHandlers(
     const owner = sessionOwner(scope);
     retireTelemetrySession(scope.telemetry);
     closeActiveInteractiveSupervisor(owner);
-    cleanupScopeGeneration(scope, owner, event, "session_shutdown", ctx);
+    const stateCleanupComplete = cleanupScopeGeneration(
+      scope,
+      owner,
+      event,
+      "session_shutdown",
+      ctx,
+    );
     clearFreshChildLineage(scope, event?.reason);
     retireSessionScopedCompletions(
       owner,
@@ -1011,12 +1027,26 @@ export function registerSessionHandlers(
 
     if (event?.reason === "new" && ctx?.cwd) {
       try {
-        deleteInteractiveStatesFile(ctx.cwd);
+        // recoveryTask absorbs errors; pending stays true when rows were not verified.
+        if (stateCleanupComplete && !scope.recoveryPending) {
+          deleteInteractiveStatesFile(ctx.cwd);
+        }
         deleteOrchestratorRoutingFile(ctx.cwd);
       } catch {
         /* best effort */
       }
     }
+  };
+  pi.on("session_shutdown", (event, ctx) => {
+    if (scope.lifecycle !== "started") return;
+    const fresh = event?.reason === "new" || event?.reason === "fork";
+    const recoveryTask =
+      fresh && scope.recoveryPending ? scope.recoveryTask : undefined;
+    // Keep the outgoing generation live until rehydrate has built its cleanup inventory.
+    if (recoveryTask) {
+      return recoveryTask.then(() => finishSessionShutdown(event, ctx));
+    }
+    finishSessionShutdown(event, ctx);
   });
 
   return scope;

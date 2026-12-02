@@ -1801,7 +1801,7 @@ export function cancelInteractiveDescendantByState(
 export function cancelInteractiveSubagentByState(
   state: InteractiveSubagentState,
   context: ParentCancellationContext = { origin: "session_shutdown" },
-): void {
+): boolean {
   const snapshot = snapshotInteractiveContext({
     kind: "interactive",
     id: state.id,
@@ -1816,37 +1816,44 @@ export function cancelInteractiveSubagentByState(
   });
   state.cancellationSnapshot = snapshot;
 
-  // 1. Write .cancelled flag (best-effort)
   try {
     writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
   } catch {
     /* best-effort */
   }
   retireLineageBootstraps(state.artifactDir);
+  let stopped = false;
   try {
     appendCancellation(state, context);
   } finally {
-    // Teardown must outlive artifact failures during destructive transitions.
-    const mux = getMuxForState(state);
-    if (
-      mux.getPaneLiveness(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      ) !== "dead"
-    ) {
-      try {
-        mux.killPane(
+    // A destructive lifecycle may forget a child only after the mux confirms it.
+    try {
+      const mux = getMuxForState(state);
+      const liveness = () =>
+        mux.getPaneLiveness(
           state.paneId,
           state.muxSession,
           ...muxServerArgs(state.muxServer),
         );
-      } catch {
-        /* best-effort */
+      if (liveness() === "dead") {
+        stopped = true;
+      } else {
+        try {
+          mux.killPane(
+            state.paneId,
+            state.muxSession,
+            ...muxServerArgs(state.muxServer),
+          );
+        } catch {
+          /* retain persisted tracking if the kill cannot be verified */
+        }
+        stopped = liveness() === "dead";
       }
+    } catch {
+      /* an unavailable mux cannot prove that the child stopped */
     }
   }
-  // Does NOT update state.status — see JSDoc point 2.
+  return stopped;
 }
 
 /** Pure status-decision matrix shared by pruning and the artifact poller. */

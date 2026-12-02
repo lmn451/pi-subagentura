@@ -28,7 +28,7 @@ interface SessionContext {
 type LifecycleHandler = (
   event?: { type?: string; reason?: string },
   ctx?: SessionContext,
-) => void;
+) => void | Promise<void>;
 
 interface ExtensionFixture {
   shutdownHandlers: LifecycleHandler[];
@@ -111,6 +111,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     ownerState.status = "exited";
     const peerState = makeState(cwd, "peer-state");
     peerState.parentSessionId = "session-peer";
+    peerState.status = "exited";
     registerInteractiveSubagentState(ownerState, owner.scope);
     registerInteractiveSubagentState(peerState, peer.scope);
     for (const state of [ownerState, peerState]) {
@@ -124,7 +125,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       });
     }
 
-    owner.shutdownHandlers.at(-1)!(
+    await owner.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "new" },
       ownerCtx,
     );
@@ -135,7 +136,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     expect(owner.scope.interactiveStates.size).toBe(0);
     expect(peer.scope.interactiveStates.get(peerState.id)).toBe(peerState);
 
-    peer.shutdownHandlers.at(-1)!(
+    await peer.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "new" },
       peerCtx,
     );
@@ -154,7 +155,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
 
     const extension = await setupExtension();
     const ctx = await startSession(extension, "new");
-    extension.shutdownHandlers.at(-1)!(
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "new" },
       ctx,
     );
@@ -173,7 +174,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     expect(loadInteractiveStates(cwd)).not.toBeNull();
     const extension = await setupExtension();
     const ctx = await startSession(extension);
-    extension.shutdownHandlers.at(-1)!(
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "quit" },
       ctx,
     );
@@ -197,7 +198,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     const state = makeState(cwd, id);
     state.parentSessionId = sessionId;
     registerInteractiveSubagentState(state, firstExtension.scope);
-    firstExtension.shutdownHandlers.at(-1)!(
+    await firstExtension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "quit" },
       firstCtx,
     );
@@ -221,7 +222,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     });
     const extension = await setupExtension();
     const ctx = await startSession(extension);
-    extension.shutdownHandlers.at(-1)!(
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "reload" },
       ctx,
     );
@@ -238,7 +239,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     });
     const extension = await setupExtension();
     const ctx = await startSession(extension);
-    extension.shutdownHandlers.at(-1)!(
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "resume" },
       ctx,
     );
@@ -259,7 +260,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     state.parentSessionId = "pi";
     registerInteractiveSubagentState(state, extension.scope);
 
-    extension.shutdownHandlers.at(-1)!(
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "reload" },
       ctx,
     );
@@ -282,12 +283,10 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     });
     const extension = await setupExtension();
     await startSession(extension);
-    expect(() =>
-      extension.shutdownHandlers.at(-1)!(
-        { type: "session_shutdown", reason: "new" },
-        undefined,
-      ),
-    ).not.toThrow();
+    await extension.shutdownHandlers.at(-1)!(
+      { type: "session_shutdown", reason: "new" },
+      undefined,
+    );
     // File is unchanged because ctx was undefined — defensive guard.
     expect(loadInteractiveStates(cwd)).not.toBeNull();
   });

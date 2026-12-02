@@ -286,7 +286,7 @@ describe("session_shutdown handler", () => {
       interactiveTmux,
       "cancelInteractiveSubagentByState",
     );
-    cancelByStateSpy.mockImplementation(() => undefined);
+    cancelByStateSpy.mockImplementation(() => true);
   });
 
   afterEach(() => {
@@ -461,15 +461,21 @@ describe("session_shutdown handler", () => {
     ).toBeUndefined();
   });
 
-  it.each(["new", "fork"])(
-    "stops panes on %s even when cancellation persistence fails",
-    (reason) => {
+  it.each([
+    { reason: "new", afterKill: "dead", retained: false },
+    { reason: "fork", afterKill: "unknown", retained: true },
+  ] as const)(
+    "preserves fresh-cleanup tracking only until pane stop is verified (%s)",
+    ({ reason, afterKill, retained }) => {
       cancelByStateSpy.mockRestore();
       tmpRoot = mkdtempSync(join(tmpdir(), "cancel-persistence-"));
-      mkdirSync(join(tmpRoot, "events.ndjson"));
       const killPane = vi.fn();
+      const getPaneLiveness = vi
+        .fn()
+        .mockReturnValueOnce("alive")
+        .mockReturnValueOnce(afterKill);
       __setTmuxMultiplexer({
-        getPaneLiveness: () => "alive",
+        getPaneLiveness,
         killPane,
       } as unknown as Multiplexer);
       const registration = setupExtension({ cwd: tmpRoot });
@@ -481,7 +487,8 @@ describe("session_shutdown handler", () => {
       expect(() => registration.shutdown({ reason })).not.toThrow();
 
       expect(killPane).toHaveBeenCalledWith(state.paneId, state.muxSession);
-      expect(registration.scope.interactiveStates.size).toBe(0);
+      expect(getPaneLiveness).toHaveBeenCalledTimes(2);
+      expect(registration.scope.interactiveStates.has(state.id)).toBe(retained);
     },
   );
 

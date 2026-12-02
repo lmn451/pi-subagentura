@@ -13,7 +13,7 @@ import {
   getSessionScopes,
   type SessionScope,
 } from "../src/session-scope";
-import { appendInteractiveState } from "../src/artifact";
+import { appendInteractiveState, loadInteractiveStates } from "../src/artifact";
 import { sessionLedgerPath } from "../src/completion-ledger";
 import {
   ORCHESTRATOR_V2_WAKE_ENTRY_TYPE,
@@ -70,6 +70,7 @@ describe("session_start rehydrate integration", () => {
     mockDebugLog.mockClear();
     vi.restoreAllMocks();
     vi.doUnmock("node:child_process");
+    vi.doUnmock("../src/artifact");
     vi.doUnmock("../src/interactive-tmux");
   });
 
@@ -129,6 +130,134 @@ describe("session_start rehydrate integration", () => {
         (error: unknown) => String(error),
       );
   }
+
+  it.each([
+    { reason: "new", stage: "state read" },
+    { reason: "fork", stage: "state read" },
+    { reason: "new", stage: "pane probe" },
+    { reason: "fork", stage: "pane probe" },
+  ])(
+    "waits for recovery during /$reason while gated at $stage",
+    async ({ reason, stage }) => {
+      const id = "fresh-race-child";
+      appendInteractiveState(cwd, {
+        id,
+        paneId: "%42",
+        mux: "tmux",
+        artifactDir: join(cwd, id),
+        sessionFile: join(cwd, "child.jsonl"),
+        parentSessionId: "rehydrate-parent",
+      });
+      const gate = Promise.withResolvers<void>();
+      const actualArtifact = await import("../src/artifact");
+      const actualMux = await import("../src/interactive-tmux");
+      if (stage === "state read") {
+        vi.doMock("../src/artifact", async () => ({
+          ...actualArtifact,
+          loadInteractiveRecoverySnapshot: vi.fn(async (path: string) => {
+            await gate.promise;
+            return actualArtifact.loadInteractiveRecoverySnapshot(path);
+          }),
+        }));
+      }
+      vi.doMock("../src/interactive-tmux", async () => ({
+        ...actualMux,
+        cancelInteractiveSubagentByState: vi.fn(() => true),
+        ...(stage === "pane probe"
+          ? {
+              getInteractivePaneLivenessAsync: vi.fn(async () => {
+                await gate.promise;
+                return "dead" as const;
+              }),
+              buildAttachCommandsForStateAsync: vi.fn(async () => ({
+                attachCommand: "unavailable",
+                focusCommand: "unavailable",
+              })),
+            }
+          : {}),
+      }));
+      const { api, startHost } = await setupExtension();
+      const ctx = parentContext(cwd, []);
+      await startHost({ type: "session_start", reason: "reload" }, ctx);
+      await vi.waitFor(() => expect(scope.recoveryTask).toBeDefined());
+      let shutdownFinished = false;
+      const shutdownHandler = api.on.mock.calls.find(
+        ([event]) => event === "session_shutdown",
+      )?.[1] as (event: unknown, context: unknown) => unknown;
+      const teardown = Promise.resolve(
+        shutdownHandler({ type: "session_shutdown", reason }, ctx),
+      ).then(() => {
+        shutdownFinished = true;
+      });
+      await Promise.resolve();
+      expect(shutdownFinished).toBe(false);
+      gate.resolve();
+      await teardown;
+      await scope.recoveryTask;
+      expect(scope.interactiveStates.has(id)).toBe(false);
+    },
+  );
+
+  it("retains tracking when fresh cleanup cannot verify that a child stopped", async () => {
+    const id = "unverified-stop-child";
+    appendInteractiveState(cwd, {
+      id,
+      paneId: "%42",
+      mux: "tmux",
+      artifactDir: join(cwd, id),
+      sessionFile: join(cwd, "child.jsonl"),
+      parentSessionId: "rehydrate-parent",
+    });
+    const actualMux = await import("../src/interactive-tmux");
+    vi.doMock("../src/interactive-tmux", async () => ({
+      ...actualMux,
+      cancelInteractiveSubagentByState: vi.fn(() => false),
+      getInteractivePaneLivenessAsync: vi.fn(async () => "unknown" as const),
+      buildAttachCommandsForStateAsync: vi.fn(async () => ({
+        attachCommand: "unavailable",
+        focusCommand: "unavailable",
+      })),
+    }));
+    const { api, startHost } = await setupExtension();
+    const ctx = parentContext(cwd, []);
+    await startHost({ type: "session_start", reason: "reload" }, ctx);
+    await scope.recoveryTask;
+    const shutdown = api.on.mock.calls.find(
+      ([event]) => event === "session_shutdown",
+    )?.[1] as (event: unknown, context: unknown) => Promise<void>;
+    await shutdown({ type: "session_shutdown", reason: "new" }, ctx);
+    expect(scope.interactiveStates.has(id)).toBe(true);
+    expect(loadInteractiveStates(cwd)?.states[id]).toBeDefined();
+  });
+
+  it("preserves the state file when recovery failed before owner rows were verified", async () => {
+    const id = "failed-read-owner";
+    appendInteractiveState(cwd, {
+      id,
+      paneId: "%42",
+      mux: "tmux",
+      artifactDir: join(cwd, id),
+      sessionFile: join(cwd, "child.jsonl"),
+      parentSessionId: "rehydrate-parent",
+    });
+    const actualArtifact = await import("../src/artifact");
+    vi.doMock("../src/artifact", async () => ({
+      ...actualArtifact,
+      loadInteractiveRecoverySnapshot: vi.fn(async () => {
+        throw new Error("state read failed");
+      }),
+    }));
+    const { api, startHost } = await setupExtension();
+    const ctx = parentContext(cwd, []);
+    await startHost({ type: "session_start", reason: "reload" }, ctx);
+    await scope.recoveryTask;
+    expect(scope.recoveryPending).toBe(true);
+    const shutdown = api.on.mock.calls.find(
+      ([event]) => event === "session_shutdown",
+    )?.[1] as (event: unknown, context: unknown) => unknown;
+    await shutdown({ type: "session_shutdown", reason: "new" }, ctx);
+    expect(loadInteractiveStates(cwd)?.states[id]).toBeDefined();
+  });
 
   it("keeps the registered parent responsive and gates delivery and admission during a slow recovery probe", async () => {
     const id = "abc12345";
