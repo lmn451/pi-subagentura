@@ -1870,42 +1870,50 @@ function cancelInteractivePane(
 ): void {
   assertCurrent?.();
   const marker = join(state.artifactDir, ".cancelled");
+  const markerWasPresent = existsSync(marker);
   const mux = getMuxForState(state);
   const { paneId, muxSession, muxServer } = state;
   const serverArgs = muxServerArgs(muxServer);
+  const guarded = assertCurrent !== undefined;
   const stop = () => {
-    if (mux.getPaneLiveness(paneId, muxSession, ...serverArgs) !== "dead") {
-      assertCurrent?.();
-      mux.killPane(paneId, muxSession, ...serverArgs);
-    }
+    const alive =
+      mux.getPaneLiveness(paneId, muxSession, ...serverArgs) !== "dead";
+    assertCurrent?.();
+    if (alive) mux.killPane(paneId, muxSession, ...serverArgs);
   };
   let createdMarker = false;
-  // The wrapper must see the marker if it exits as the pane is being closed.
+  // A guarded stop never overwrites another cancellation's marker.
   try {
     writeFileSync(marker, "", {
       mode: 0o600,
-      flag: mux.confirmsPaneStop ? "wx" : "w",
+      flag: mux.confirmsPaneStop || guarded ? "wx" : "w",
     });
     createdMarker = true;
   } catch {
     // The artifact directory may be unavailable, or already marked.
   }
-  if (mux.confirmsPaneStop) {
+  const restoreMarkerAndThrow = (error: unknown): never => {
+    if (!createdMarker) throw error;
+    try {
+      if (markerWasPresent) {
+        writeFileSync(marker, "", { mode: 0o600, flag: "w" });
+      } else {
+        rmSync(marker, { force: true });
+      }
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        "Pane close and cancellation rollback failed",
+        { cause: error },
+      );
+    }
+    throw error;
+  };
+  if (mux.confirmsPaneStop || guarded) {
     try {
       stop();
     } catch (error) {
-      if (createdMarker) {
-        try {
-          rmSync(marker, { force: true });
-        } catch (cleanupError) {
-          throw new AggregateError(
-            [error, cleanupError],
-            "Pane close and cancellation rollback failed",
-            { cause: error },
-          );
-        }
-      }
-      throw error;
+      restoreMarkerAndThrow(error);
     }
   }
   retireLineageBootstraps(state.artifactDir);
@@ -1913,8 +1921,8 @@ function cancelInteractivePane(
     appendCancellation(state, context);
   } finally {
     state.status = "cancelled";
-    // Keep the durable intent before teardown on best-effort backends.
-    if (!mux.confirmsPaneStop) stop();
+    // Legacy best-effort callers persist intent before teardown.
+    if (!mux.confirmsPaneStop && !guarded) stop();
   }
 }
 
@@ -1977,6 +1985,7 @@ function snapshotDescendantCancellation(state: InteractiveSubagentState) {
 export function cancelInteractiveDescendantByState(
   state: InteractiveSubagentState,
   assertCurrent?: () => void,
+  assertUnfencedCurrent?: () => void,
 ): InteractiveSubagentState | Promise<InteractiveSubagentState> {
   const pending = cancelPendingInteractiveLaunch(state, assertCurrent);
   if (pending) return pending;
@@ -1985,12 +1994,16 @@ export function cancelInteractiveDescendantByState(
       new Error("Pending launch pane is unverified; no stop was attempted"),
     );
   }
-  assertCurrent?.();
+  const assertStopCurrent = () => {
+    assertCurrent?.();
+    assertUnfencedCurrent?.();
+  };
+  assertStopCurrent();
   state.cancellationSnapshot = snapshotDescendantCancellation(state);
   cancelInteractivePane(
     state,
     { origin: "supervisor_descendant" },
-    assertCurrent,
+    assertStopCurrent,
   );
   return state;
 }
