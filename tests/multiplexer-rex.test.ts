@@ -31,12 +31,13 @@ function installRexMock(
   options: {
     serverStartCounter?: { value: number };
     closeError?: Error;
+    createError?: Error;
     postCreateInventoryError?: Error;
     postCreateInventoryPersistent?: boolean;
     postCreateInventoryWithoutCandidate?: boolean;
   } = {},
 ): RexCall[] {
-  const { closeError, postCreateInventoryError } = options;
+  const { closeError, createError, postCreateInventoryError } = options;
   let remainingPostCreateInventoryError = postCreateInventoryError;
   const postCreateInventoryWithoutCandidate =
     options.postCreateInventoryWithoutCandidate;
@@ -127,7 +128,7 @@ function installRexMock(
         );
       } else if (args.includes("run")) {
         launched = true;
-        callback(null, createOutput, "");
+        callback(createError ?? null, createError ? "" : createOutput, "");
       } else if (args.includes("close")) {
         callback(closeError ?? null, "", "");
       } else {
@@ -279,6 +280,29 @@ describe("RexMultiplexer", () => {
           call.args.includes(childBlockId),
       ),
     ).toBe(false);
+  });
+  it("classifies a lost create response as unconfirmed allocation", async () => {
+    const createError = new Error("Rex run response lost");
+    const calls = installRexMock({ createError });
+    const { RexMultiplexer } = await loadRex();
+    const failure = await new RexMultiplexer()
+      .createPane({
+        name: "Review agent",
+        cwd: "/workspace/project",
+        background: true,
+      })
+      .catch((error: unknown) => error);
+    const { UnconfirmedPaneAllocationError } =
+      await import("../src/multiplexer-contracts");
+    expect(failure).toBeInstanceOf(UnconfirmedPaneAllocationError);
+    expect(failure).toMatchObject({
+      message: "Rex create was dispatched but its response was not confirmed",
+      cause: createError,
+    });
+    expect("candidate" in (failure as object)).toBe(false);
+    expect(
+      calls.filter((call) => call.args.includes("--keep-open")),
+    ).toHaveLength(1);
   });
   it("keeps an absent create candidate unresolved during inventory lag", async () => {
     const calls = installRexMock({

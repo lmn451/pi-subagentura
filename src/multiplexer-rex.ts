@@ -523,9 +523,17 @@ export class RexMultiplexer implements Multiplexer {
     // A timed out create may have reached the server, so never retry it or
     // infer a new block from a listing if the reply doesn't identify it.
     const { runArgs, inventoryArgs, existing, label, parentPane } = prepared;
-    const output = await rexExecAsync(runArgs, {
-      timeout: REX_CREATE_TIMEOUT_MS,
-    });
+    let output: string;
+    try {
+      output = await rexExecAsync(runArgs, {
+        timeout: REX_CREATE_TIMEOUT_MS,
+      });
+    } catch (error) {
+      throw new UnconfirmedPaneAllocationError(
+        "Rex create was dispatched but its response was not confirmed",
+        { cause: error },
+      );
+    }
     const paneId = parseCreatedBlockId(output);
     if (paneId === parentPane || paneId === context.blockId)
       throw new Error("Rex create response returned the parent block id");

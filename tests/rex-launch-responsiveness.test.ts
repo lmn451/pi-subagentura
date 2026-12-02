@@ -432,7 +432,11 @@ it("keeps expired Rex payload when a dispatched create loses its receipt", async
   const { result, scope } = await launch("rex");
   expect(result).toMatchObject({
     isError: true,
-    details: { error: expect.stringContaining("Command failed") },
+    details: {
+      error: expect.stringContaining(
+        "Rex create was dispatched but its response was not confirmed",
+      ),
+    },
   });
   expect(mutations().map(({ operation }) => operation)).toEqual(["run", "run"]);
   expect(existsSync(trace + ".allocated")).toBe(true);
