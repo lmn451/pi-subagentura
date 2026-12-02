@@ -604,6 +604,13 @@ async function cancelProjectedState(
       );
     }
   };
+  const assertUnfencedCurrent = () => {
+    if (!processProofRequired) {
+      throw new Error(
+        "Supervisor cannot verify the child after its pending launch fence changed",
+      );
+    }
+  };
   assertCurrent();
   if (direct)
     return cancelInteractiveSubagent(
@@ -630,7 +637,11 @@ async function cancelProjectedState(
     processProofRequired = true;
     assertCurrent();
   }
-  return cancelInteractiveDescendantByState(state, assertCurrent);
+  return cancelInteractiveDescendantByState(
+    state,
+    assertCurrent,
+    assertUnfencedCurrent,
+  );
 }
 
 export function registerInteractiveSupervisor(
