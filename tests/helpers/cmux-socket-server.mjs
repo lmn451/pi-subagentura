@@ -224,9 +224,18 @@ async function handle({ method, params }) {
     case "terminal.paste":
       writeInput(method, params);
       return {};
-    case "surface.send_key":
+    case "surface.send_key": {
       sendKey(params);
+      const moved = surfaces.find(({ id }) => id === params.surface_id);
+      if (fixture.moveAfterEnter && moved) {
+        surfaces.splice(surfaces.indexOf(moved), 1);
+        writeFileSync(
+          join(root, "moved-surface"),
+          JSON.stringify({ workspace_id: fixture.moveAfterEnter, ...moved }),
+        );
+      }
       return {};
+    }
     case "surface.focus":
       return {};
     case "surface.close": {

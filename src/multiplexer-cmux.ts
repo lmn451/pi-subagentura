@@ -707,8 +707,13 @@ export class CmuxMultiplexer implements Multiplexer {
       throw new Error("Invalid cmux surface identity");
     }
     const path = await cmuxSocketPathAsync(server);
-    if (!terminalSurface(await listSurfacesAsync(path, session), paneId))
-      return;
+    if (!terminalSurface(await listSurfacesAsync(path, session), paneId)) {
+      // Absence from this workspace is not proof the surface stopped: cmux
+      // can move a live surface to another workspace.
+      throw new UnconfirmedPaneStopError(
+        "cmux did not confirm that the child surface closed",
+      );
+    }
     try {
       const result = await cmuxRequestAsync(path, "surface.close", {
         workspace_id: session,
@@ -717,10 +722,8 @@ export class CmuxMultiplexer implements Multiplexer {
       });
       requireClosedSurface(result, paneId, session);
     } catch (error) {
-      resolveCloseFailure(
-        error,
-        await this.getPaneLivenessAsync(paneId, session, path),
-      );
+      const liveness = await this.getPaneLivenessAsync(paneId, session, path);
+      resolveCloseFailure(error, liveness === "alive" ? "alive" : "unknown");
     }
   }
 

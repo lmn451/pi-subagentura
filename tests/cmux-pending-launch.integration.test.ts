@@ -499,6 +499,35 @@ describe("cmux pending workflow launch cancellation", () => {
       ).toBe(expectedLiveness);
     },
   );
+  it("retains recovery when cmux moves a surface and loses the Enter reply", async () => {
+    const destination = "bbbbbbbb-cccc-4ddd-8eee-aaaaaaaaaaaa";
+    await startCmux({
+      replyGates: [],
+      dropReplies: ["surface.send_key"],
+      moveAfterEnter: destination,
+    });
+    const { launch, scope } = launchStandaloneTool();
+    await expect(launch).resolves.toMatchObject({ isError: true });
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(
+      JSON.parse(readFileSync(join(rootDir, "moved-surface"), "utf8")),
+    ).toMatchObject({
+      workspace_id: destination,
+      id: CHILD_SURFACE,
+    });
+    expect(
+      requests().filter(({ method }) => method === "surface.send_key"),
+    ).toHaveLength(1);
+    expect(
+      requests().filter(({ method }) => method === "surface.close"),
+    ).toHaveLength(0);
+    const child = persistedStandaloneState();
+    await expectRetainedStandaloneChild(child);
+    expect(
+      existsSync(join(child.state.artifactDir, ".pending-launch-retired")),
+    ).toBe(false);
+  });
+
   it("keeps the ordinary unavailable-mux fallback", async () => {
     rootDir = mkdtempSync(join(tmpdir(), "cmux-fallback-control-"));
     process.env.PI_CODING_AGENT_SESSION_DIR = rootDir;

@@ -1132,7 +1132,7 @@ describe("cmux local-socket backend", () => {
         "alive",
       ],
       [
-        "lost reply with proven absence",
+        "lost reply with workspace-local absence",
         { dropReplies: ["surface.close"] },
         "dead",
       ],
@@ -1159,7 +1159,7 @@ describe("cmux local-socket backend", () => {
         expect(String(rejection)).toMatch(
           /surface.close failed: terminal close rejected/,
         );
-      } else if (outcome === "ambiguous with live child") {
+      } else if (outcome === "ambiguous with live child" || mode === "async") {
         const rejection = await closed.catch((error: unknown) => error);
         expect(rejection).toBeInstanceOf(Error);
         expect(rejection?.constructor.name).toBe("UnconfirmedPaneStopError");
