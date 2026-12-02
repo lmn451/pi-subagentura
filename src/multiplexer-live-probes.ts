@@ -6,6 +6,8 @@ import {
   isTmuxSocketLabel,
   type MuxName,
   isHerdrCoreTerminalId,
+  isKittyListenAddress,
+  isKittyWindowId,
 } from "./multiplexer-contracts";
 import {
   normalizeProcessTty,
@@ -303,6 +305,51 @@ function weztermProbe(
   };
 }
 
+function kittyListedWindow(
+  output: string,
+): Record<string, unknown> | undefined {
+  const rows: unknown = parseJsonValue(output);
+  if (!Array.isArray(rows)) return undefined;
+  const windows: unknown[] = [];
+  for (const osWindow of rows) {
+    if (!record(osWindow) || !Array.isArray(osWindow.tabs)) return undefined;
+    for (const tab of osWindow.tabs) {
+      if (!record(tab) || !Array.isArray(tab.windows)) return undefined;
+      windows.push(...tab.windows);
+    }
+  }
+  const [window] = windows;
+  return windows.length === 1 && record(window) ? window : undefined;
+}
+
+function kittyProbe(
+  target: LiveMuxTarget,
+  context: ProcessContext,
+  env: NodeJS.ProcessEnv,
+): ProbePlan | LiveMuxProbe {
+  if (!isKittyWindowId(target.paneId) || !isKittyListenAddress(target.server))
+    return UNKNOWN;
+  const probeEnv = { ...env };
+  delete probeEnv.KITTY_RC_PASSWORD;
+  return {
+    command: "kitty",
+    args: [
+      "@",
+      `--to=${target.server}`,
+      "--use-password=never",
+      "ls",
+      `--match=id:${target.paneId}`,
+    ],
+    env: probeEnv,
+    parse(output) {
+      const window = kittyListedWindow(output);
+      if (!window || window.id !== Number(target.paneId) || !pid(window.pid))
+        return UNKNOWN;
+      return matchPids(target, context, [window.pid]);
+    },
+  };
+}
+
 function prepareProbe(
   target: LiveMuxTarget,
   context: ProcessContext,
@@ -325,7 +372,9 @@ function prepareProbe(
             target.mux === "wezterm" ||
             target.mux === "herdr-core"
           ? socket(target.server)
-          : selector(target.server)))
+          : target.mux === "kitty"
+            ? isKittyListenAddress(target.server)
+            : selector(target.server)))
   )
     return UNKNOWN;
   switch (target.mux) {
@@ -341,6 +390,8 @@ function prepareProbe(
       return herdrCoreProbe(target, context, env);
     case "wezterm":
       return weztermProbe(target, context, env);
+    case "kitty":
+      return kittyProbe(target, context, env);
     default:
       return UNKNOWN;
   }

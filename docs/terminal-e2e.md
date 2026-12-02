@@ -1,7 +1,18 @@
 ---
 title: "Terminal E2E Tests"
 keywords:
-  [terminal, e2e, tmux, tui, harness, test:tui, recording, wezterm, determinism]
+  [
+    terminal,
+    e2e,
+    tmux,
+    tui,
+    harness,
+    test:tui,
+    recording,
+    wezterm,
+    kitty,
+    determinism,
+  ]
 ---
 
 # Terminal E2E tests
@@ -40,6 +51,15 @@ Useful environment variables:
 
 Each harness picks its own tmux socket (`pid` + random), so nothing needs a
 socket name from the outside and parallel runs cannot collide.
+
+The harness passes an explicit environment to tmux instead of inheriting the
+caller's. Markers from the terminal that runs the suite, such as kitty's
+`KITTY_WINDOW_ID` and `KITTY_LISTEN_ON` or WezTerm's `WEZTERM_PANE`, therefore
+do not reach Pi in the harness pane, and `mux: "auto"` there sees only the
+harness's tmux. The suite can run from inside kitty or WezTerm without
+contacting that terminal. It does not exercise the kitty backend; see
+[testing.md](./testing.md#kitty-fake-binary-scrubbed-markers-and-a-disposable-instance)
+for the kitty fake binary and the opt-in real kitty suite.
 
 ## Architecture
 

@@ -14,6 +14,11 @@ some schema-v8 builds emitted the new label before the version bump.
 Schema v10 adds cmux to `mux`, `requested_mux`, and `parent_mux`. Earlier
 events cannot distinguish cmux from unknown or unsupported backends; the
 `parent_mux` label remains a marker observation and never selects a target.
+Schema v11 adds kitty to `mux`, `requested_mux`, and `parent_mux`. Earlier
+events cannot distinguish kitty remote-control children from unknown or
+unsupported backends. The kitty `parent_mux` label requires a `unix:`
+`KITTY_LISTEN_ON`, matching the kitty backend's auto detection, and is separate
+from the existing `terminal_program=kitty` observation.
 
 ## Measurement contract
 
@@ -141,6 +146,9 @@ It maps `TERM_PROGRAM` through a closed allowlist: `agterm`, `ghostty`, `iterm2`
 become `unknown`; historical events without the field are also unknown.
 cmux documents `TERM_PROGRAM=ghostty`, so the terminal-program dimension reports
 `ghostty`; it does not add a `cmux` terminal-program label.
+`terminal_program=kitty` only reports the advertised terminal application. It
+is not the schema-v11 kitty `parent_mux` or `mux` label, which requires the
+kitty remote-control markers or a kitty child backend respectively.
 
 Agterm explicitly sets `TERM_PROGRAM=agterm` in its upstream
 [`SurfaceEnvironment`](https://github.com/umputun/agterm/blob/master/agtermCore/Sources/agtermCore/SurfaceEnvironment.swift)
@@ -159,18 +167,24 @@ routing.
 ### Parent multiplexer context
 
 Fresh root `session_started` events include the schema-v6 `parent_mux` dimension,
-with `rex` added as an allowed value in schema v7 and `cmux` in schema v10:
-`tmux`, `zellij`, `herdr`, `herdr-core`, `rex`, `wezterm`, `cmux`, or `unknown`.
+with `rex` added as an allowed value in schema v7, `cmux` in schema v10, and
+`kitty` in schema v11: `tmux`, `zellij`, `herdr`, `herdr-core`, `rex`,
+`wezterm`, `cmux`, `kitty`, or `unknown`.
 This observes the parent Pi environment, not the child execution backend
 (`mux`) or requested backend (`requested_mux`). It uses a
 nonempty, bounded, control-character-free `TMUX` or `ZELLIJ_SESSION_NAME`, exact
 `HERDR_ENV=1`, a complete nonempty `HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET`,
 a complete nonempty `REX_SESSION`/`REX_BLOCK`/`REX_SERVER`, a complete nonempty
 `WEZTERM_PANE`/`WEZTERM_UNIX_SOCKET`, or a complete nonempty
-`CMUX_SOCKET_PATH`/`CMUX_WORKSPACE_ID`/`CMUX_SURFACE_ID` marker set. Exactly
+`CMUX_SOCKET_PATH`/`CMUX_WORKSPACE_ID`/`CMUX_SURFACE_ID` marker set, or a
+complete nonempty `KITTY_WINDOW_ID`/`KITTY_LISTEN_ON` marker set whose
+`KITTY_LISTEN_ON` is a `unix:` remote-control address the kitty backend accepts
+(`tcp:`, `fd:`, and other forms do not count). Exactly
 one recognized marker produces its label. Missing, partial,
 or multiple markers produce `unknown`: nested environments do not reliably
-establish which mux is innermost. Missing historical fields are also unknown, not
+establish which mux is innermost. kitty exports its markers to every window,
+so Pi running in tmux or another multiplexer inside a kitty window with remote
+control enabled reports `parent_mux: unknown`, not `kitty` or the inner mux. Missing historical fields are also unknown, not
 proof that no multiplexer was used.
 
 No command, binary availability check, socket connection, or server probe runs
@@ -198,8 +212,9 @@ Automatic mux candidate selection is not itself a rejected launch attempt.
 
 The event carries `requested_execution` (`in-process` or `interactive`),
 `requested_mux` (`none`, `auto`, `tmux`, `zellij`, `herdr`, `herdr-core`, `rex`,
-`wezterm`, or `cmux`), accepted `execution` when known, and `mux` (`none`,
-`unknown`, `tmux`, `zellij`, `herdr`, `herdr-core`, `rex`, `wezterm`, or `cmux`), `invocation_source`,
+`wezterm`, `cmux`, or `kitty`), accepted `execution` when known, and `mux`
+(`none`, `unknown`, `tmux`, `zellij`, `herdr`, `herdr-core`, `rex`, `wezterm`,
+`cmux`, or `kitty`), `invocation_source`,
 `async`, bounded depth/bucket, `completion_policy`, and
 `fallback_attempted`. An unresolved interactive backend is `unknown`, not
 `none`; an in-process path needs no mux and uses `none`. Optional

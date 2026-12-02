@@ -8,6 +8,8 @@ import {
   type MuxTarget,
   isZellijSessionName,
   isHerdrCoreTerminalId,
+  isKittyListenAddress,
+  isKittyWindowId,
 } from "./multiplexer-contracts";
 import {
   CMUX_DISCOVERY_TIMEOUT_MS,
@@ -47,6 +49,7 @@ const MUX_LABELS: Record<MuxName, string> = {
   "herdr-core": "Herdr Core",
   wezterm: "WezTerm",
   cmux: "cmux",
+  kitty: "kitty",
 };
 
 function safeSelector(value: string | undefined): value is string {
@@ -154,6 +157,16 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
         mux: "wezterm",
         paneId: env.WEZTERM_PANE!,
         server: env.WEZTERM_UNIX_SOCKET,
+      });
+    }
+  }
+  if (isKittyListenAddress(env.KITTY_LISTEN_ON)) {
+    names.push("kitty");
+    if (isKittyWindowId(env.KITTY_WINDOW_ID)) {
+      targets.push({
+        mux: "kitty",
+        paneId: env.KITTY_WINDOW_ID,
+        server: env.KITTY_LISTEN_ON,
       });
     }
   }

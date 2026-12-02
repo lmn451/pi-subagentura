@@ -9,7 +9,7 @@
 Give the parent Pi agent one task and let it build the team. pi-subagentura adds
 reusable multi-agent workflows, lightweight background delegation, and real
 child Pi sessions you can watch, attach to, and continue in tmux, Zellij, Herdr,
-Herdr Core, WezTerm, cmux, or a verified live Superlogical Rex block.
+Herdr Core, WezTerm, cmux, kitty, or a verified live Superlogical Rex block.
 
 For routing-first delegation, start Pi with `--orchestratorv2`. The prompt
 guides the parent to route clear work to attachable specialists, ask for
@@ -121,7 +121,7 @@ of injected orchestration primitives:
 Execution is async by default: the tool returns a workflow id while Pi remains
 usable, with status and results available through the UI, slash commands, and
 agent tools. Workflow agents default to separate Pi processes in tmux, Zellij,
-Herdr, WezTerm, or Rex when the current Rex block is verified, so they are observable
+Herdr, WezTerm, kitty, or Rex when the current Rex block is verified, so they are observable
 and attachable; when no multiplexer is
 available, the runtime falls back to in-process execution. Intermediate agent
 results stay in workflow variables outside the parent model context. Only the
@@ -154,7 +154,7 @@ See the [workflow guide](./docs/workflows.md) and
 - Resume interactive artifacts, routing state, pending deliveries, and receipts
   within the matching parent session; delivery is bounded and at-least-once,
   while in-process jobs and background workflows remain session-scoped
-- Watch a real child Pi session and its tool activity live in tmux, Zellij, Herdr, WezTerm, cmux, or a verified Rex block
+- Watch a real child Pi session and its tool activity live in tmux, Zellij, Herdr, WezTerm, cmux, kitty, or a verified Rex block
 - Supervise a bounded recursive tree of interactive children and grandchildren
 - Focus or capture a descendant pane locally, or attach from another terminal
 - Inspect bounded lifecycle, recent-event, and output previews without leaving Pi
@@ -185,32 +185,32 @@ These commands are intended for people at the Pi prompt.
 
 The extension registers these public tools for parent agents.
 
-| Tool                                    | Purpose                                                                 |
-| --------------------------------------- | ----------------------------------------------------------------------- |
-| `workflow`                              | Run a trusted workflow script or saved workflow                         |
-| `save_workflow`                         | Validate and save a reusable workflow                                   |
-| `list_workflows`                        | List saved workflows                                                    |
-| `delete_workflow`                       | Delete a saved workflow                                                 |
-| `get_workflow_status`                   | Inspect a background workflow                                           |
-| `get_workflow_result`                   | Wait for and return a workflow result                                   |
-| `cancel_workflow`                       | Cancel a background workflow                                            |
-| `subagent_with_context`                 | Delegate with the parent conversation                                   |
-| `subagent_isolated`                     | Delegate with a fresh context                                           |
-| `get_subagent_status`                   | Inspect an async in-process job                                         |
-| `get_subagent_result`                   | Retrieve current or final async job output                              |
-| `cancel_subagent`                       | Cancel an async job                                                     |
-| `prune_subagent_jobs`                   | Remove completed and failed jobs                                        |
-| `list_available_models`                 | List configured model identifiers                                       |
-| `get_current_pane_activity`             | Check current pane activity when the mux can verify user focus          |
-| `list_orchestrator_agents`              | List bounded Orchestratorv2 routing metadata and runtime pointers       |
-| `update_orchestrator_agent_description` | Update a child's confirmed routing description and aliases              |
-| `subagent_interactive`                  | Launch an attachable Pi child in the verified terminal, including cmux. |
-| `get_interactive_subagent_status`       | Inspect attachable child sessions                                       |
-| `cancel_interactive_subagent`           | Kill an attachable child pane                                           |
-| `send_interactive_subagent_message`     | Send a follow-up while preserving child context                         |
-| `list_subagent_artifacts`               | List durable interactive-agent artifacts                                |
-| `read_subagent_artifact`                | Read lifecycle events and output snapshots                              |
-| `cleanup_subagent_artifacts`            | Remove expired artifact directories and stale registry entries          |
+| Tool                                    | Purpose                                                                           |
+| --------------------------------------- | --------------------------------------------------------------------------------- |
+| `workflow`                              | Run a trusted workflow script or saved workflow                                   |
+| `save_workflow`                         | Validate and save a reusable workflow                                             |
+| `list_workflows`                        | List saved workflows                                                              |
+| `delete_workflow`                       | Delete a saved workflow                                                           |
+| `get_workflow_status`                   | Inspect a background workflow                                                     |
+| `get_workflow_result`                   | Wait for and return a workflow result                                             |
+| `cancel_workflow`                       | Cancel a background workflow                                                      |
+| `subagent_with_context`                 | Delegate with the parent conversation                                             |
+| `subagent_isolated`                     | Delegate with a fresh context                                                     |
+| `get_subagent_status`                   | Inspect an async in-process job                                                   |
+| `get_subagent_result`                   | Retrieve current or final async job output                                        |
+| `cancel_subagent`                       | Cancel an async job                                                               |
+| `prune_subagent_jobs`                   | Remove completed and failed jobs                                                  |
+| `list_available_models`                 | List configured model identifiers                                                 |
+| `get_current_pane_activity`             | Check current pane activity when the mux can verify user focus                    |
+| `list_orchestrator_agents`              | List bounded Orchestratorv2 routing metadata and runtime pointers                 |
+| `update_orchestrator_agent_description` | Update a child's confirmed routing description and aliases                        |
+| `subagent_interactive`                  | Launch an attachable Pi child in the verified terminal, including cmux and kitty. |
+| `get_interactive_subagent_status`       | Inspect attachable child sessions                                                 |
+| `cancel_interactive_subagent`           | Kill an attachable child pane                                                     |
+| `send_interactive_subagent_message`     | Send a follow-up while preserving child context                                   |
+| `list_subagent_artifacts`               | List durable interactive-agent artifacts                                          |
+| `read_subagent_artifact`                | Read lifecycle events and output snapshots                                        |
+| `cleanup_subagent_artifacts`            | Remove expired artifact directories and stale registry entries                    |
 
 ### Structured results
 
@@ -242,13 +242,13 @@ There is no single best extension; the useful distinction is what kind of
 control you want after delegation. This table compares the most widely used Pi
 sub-agent extensions as of July 2026, based on their published documentation.
 
-| Extension                                                                                | Strongest fit                                                        | Pros                                                                                                                                                                                                                                                                                               | Cons / tradeoffs                                                                                                                                                                                                                                                                                                 |
-| ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **pi-subagentura**                                                                       | Work you may want to watch, attach to, or continue interactively     | Combines lightweight in-process jobs with real child Pi sessions; recursive supervisor with focus, bounded capture, and subtree cancellation; attach in tmux/Zellij/Herdr/Herdr Core/WezTerm/Rex/cmux; follow-ups; durable per-turn artifacts; reload/restart rehydration; bounded workflow runner | Interactive mode uses a verified terminal or detached tmux when no current host is recognized. It starts a separate process; in-process jobs and workflows do not survive parent-session replacement; workflow JavaScript is trusted code, not a security sandbox; smaller community than the alternatives below |
-| [`@adamjen/pi-interactive-subagents`](https://github.com/HazAT/pi-interactive-subagents) | Fully asynchronous, multiplexer-native agent workflows               | Dedicated panes in cmux, tmux, Zellij, or WezTerm; live status widget; interruption and session resume; custom agents; child-to-parent help requests; bundled `/plan` and `/iterate` workflows                                                                                                     | Child-process/multiplexer-only design with no lightweight in-process path; its help-request flow exits and later resumes the child; no documented immutable per-turn output and durable delivery-receipt protocol comparable to pi-subagentura's                                                                 |
-| [`pi-subagents`](https://github.com/nicobailon/pi-subagents)                             | Feature-rich orchestration and automated multi-step coding workflows | Large built-in agent/workflow set; foreground and background runs; chains, parallel groups, worktrees, lifecycle artifacts, fleet UI, watchdog review, supervisor messaging, and nested delegation                                                                                                 | Much larger configuration and tool surface; more concepts to learn; does not provide an attachable terminal session—the fleet view is an inspector inside Pi                                                                                                                                                     |
-| [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents)                   | Claude Code-style sub-agents inside Pi                               | Polished live widget and FleetView; foreground/background execution; steering and resume; custom agent definitions; worktree isolation; scheduling; model/tool/extension controls                                                                                                                  | Broad feature/configuration surface; UI and control stay inside the parent Pi experience rather than exposing a normal attachable child terminal; persistent sessions/artifacts are optional rather than the default source of truth                                                                             |
-| [`@mjakl/pi-subagent`](https://github.com/mjakl/pi-subagent)                             | A small, predictable delegation primitive                            | Simple tool shape; fresh or parent-seeded context; parallel calls; named persistent sessions; depth/cycle guards; rich streaming TUI                                                                                                                                                               | Fewer orchestration features; no background job manager or durable event protocol; no live attachable pane; a stale persistent-session lock can require manual cleanup after a killed process                                                                                                                    |
+| Extension                                                                                | Strongest fit                                                        | Pros                                                                                                                                                                                                                                                                                                     | Cons / tradeoffs                                                                                                                                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **pi-subagentura**                                                                       | Work you may want to watch, attach to, or continue interactively     | Combines lightweight in-process jobs with real child Pi sessions; recursive supervisor with focus, bounded capture, and subtree cancellation; attach in tmux/Zellij/Herdr/Herdr Core/WezTerm/Rex/cmux/kitty; follow-ups; durable per-turn artifacts; reload/restart rehydration; bounded workflow runner | Interactive mode uses a verified terminal or detached tmux when no current host is recognized. It starts a separate process; in-process jobs and workflows do not survive parent-session replacement; workflow JavaScript is trusted code, not a security sandbox; smaller community than the alternatives below |
+| [`@adamjen/pi-interactive-subagents`](https://github.com/HazAT/pi-interactive-subagents) | Fully asynchronous, multiplexer-native agent workflows               | Dedicated panes in cmux, tmux, Zellij, or WezTerm; live status widget; interruption and session resume; custom agents; child-to-parent help requests; bundled `/plan` and `/iterate` workflows                                                                                                           | Child-process/multiplexer-only design with no lightweight in-process path; its help-request flow exits and later resumes the child; no documented immutable per-turn output and durable delivery-receipt protocol comparable to pi-subagentura's                                                                 |
+| [`pi-subagents`](https://github.com/nicobailon/pi-subagents)                             | Feature-rich orchestration and automated multi-step coding workflows | Large built-in agent/workflow set; foreground and background runs; chains, parallel groups, worktrees, lifecycle artifacts, fleet UI, watchdog review, supervisor messaging, and nested delegation                                                                                                       | Much larger configuration and tool surface; more concepts to learn; does not provide an attachable terminal session—the fleet view is an inspector inside Pi                                                                                                                                                     |
+| [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents)                   | Claude Code-style sub-agents inside Pi                               | Polished live widget and FleetView; foreground/background execution; steering and resume; custom agent definitions; worktree isolation; scheduling; model/tool/extension controls                                                                                                                        | Broad feature/configuration surface; UI and control stay inside the parent Pi experience rather than exposing a normal attachable child terminal; persistent sessions/artifacts are optional rather than the default source of truth                                                                             |
+| [`@mjakl/pi-subagent`](https://github.com/mjakl/pi-subagent)                             | A small, predictable delegation primitive                            | Simple tool shape; fresh or parent-seeded context; parallel calls; named persistent sessions; depth/cycle guards; rich streaming TUI                                                                                                                                                                     | Fewer orchestration features; no background job manager or durable event protocol; no live attachable pane; a stale persistent-session lock can require manual cleanup after a killed process                                                                                                                    |
 
 If you want multiplexer-native async agents with broader terminal support, try
 `@adamjen/pi-interactive-subagents`. If you want the broadest orchestration
@@ -726,8 +726,8 @@ Remove all completed and failed subagent jobs from the registry. Running and can
 
 Observability and attachability are the primary design goals of interactive
 sub-agents—not debugging afterthoughts. Each child is a separate Pi process in a
-tmux, Zellij, Herdr, WezTerm, or cmux pane, a Herdr Core terminal, or a verified
-Rex block. You can watch it live, attach to it, or send follow-ups through the
+tmux, Zellij, Herdr, WezTerm, or cmux pane, a kitty window, a Herdr Core
+terminal, or a verified Rex block. You can watch it live, attach to it, or send follow-ups through the
 parent without losing the child's context. The pane is the live view; durable
 artifacts are the source of truth.
 
@@ -736,7 +736,7 @@ artifacts are the source of truth.
 Starts a separate interactive `pi` process in the selected multiplexer and returns immediately with:
 
 - sub-agent id
-- pane/block id and mux backend (tmux, zellij, herdr, herdr-core, rex, wezterm, or cmux)
+- pane/block id and mux backend (tmux, zellij, herdr, herdr-core, rex, wezterm, cmux, or kitty)
 - `attach` command (works from outside the mux session)
 - `focus` command (works from inside the same mux session)
 - child Pi session file path
@@ -754,13 +754,21 @@ Parameters:
 - `context` — optional explicit handoff when `includeContext: false`; capped at 64 KiB and never concatenated with the parent branch
 - `routingDescription` — bounded responsibility persisted for top-level Orchestratorv2 routing; required by Orchestratorv2 policy and rejected outside that top-level mode
 - `routingAliases` — optional bounded exact aliases for the responsibility; requires `routingDescription`
-- `mux`: optional backend: `"auto"` (default), `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-core"`, `"rex"`, `"wezterm"`, or `"cmux"`. In `auto` mode, environment markers identify candidates. Pi checks the live backend and this process's ancestry or controlling TTY to verify ownership. It uses the nearest verified terminal, not the focused tab. Detached tmux is the fallback only when there is no recognized host evidence. A conflict or unverified ownership blocks the launch. Auto does not switch to an unrelated backend or skip an unverified nearer mux for a verified outer one. An explicit choice overrides auto detection but retains that backend's launch checks. WezTerm requires `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` from an attached pane and persists the socket for later operations. Rex requires a live Rex block and persists its server endpoint, session ID, and block ID for reload/rehydration. See [Rex multiplexer support](docs/rex-multiplexer.md) for capability limits.
+- `mux`: optional backend: `"auto"` (default), `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-core"`, `"rex"`, `"wezterm"`, `"cmux"`, or `"kitty"`. In `auto` mode, environment markers identify candidates. Pi checks the live backend and this process's ancestry or controlling TTY to verify ownership. It uses the nearest verified terminal, not the focused tab. Detached tmux is the fallback only when there is no recognized host evidence. A conflict or unverified ownership blocks the launch. Auto does not switch to an unrelated backend or skip an unverified nearer mux for a verified outer one. An explicit choice overrides auto detection but retains that backend's launch checks. WezTerm requires `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` from an attached pane and persists the socket for later operations. Rex requires a live Rex block and persists its server endpoint, session ID, and block ID for reload/rehydration. kitty requires `KITTY_WINDOW_ID` and a `unix:` `KITTY_LISTEN_ON` from the parent window and persists the remote-control address and a per-child nonce. See [Rex multiplexer support](docs/rex-multiplexer.md) for capability limits.
 
   **Herdr and Herdr Core use different backends.**
 
   - **Herdr (`herdr`)** uses the `herdr` CLI. Start Pi in a Herdr pane. A child opens in a background tab by default, or to the right of the parent pane with `background: false`.
   - **[Herdr Core](https://github.com/herdrdev/herdr-core) (`herdr-core`)** uses the `hc` CLI. On macOS or Linux, start Pi with `hc run --bg pi`, then `hc attach <id>`. The extension verifies `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` and saves the child terminal ID and socket for reattachment. Each child gets an independent terminal, even with `background: false`. Use the returned `hc attach` command to view it and Ctrl+\ to detach. There is no pane split, native focus, or overlay.
   - **cmux (`cmux`)** on macOS requires a local v2 Unix socket with caller TTY lookup and terminal paste. Auto and explicit selection both require cmux to resolve this Pi process's controlling TTY to the workspace and surface named by its `CMUX_*` markers. Background launches create a non-focused surface; `background: false` creates a focused split. Follow-ups, focus, and cancellation target the persisted socket, workspace, and surface. Bounded capture and current-client activity are not supported.
+  - **kitty (`kitty`)** uses kitty remote control (`kitty @`) through the socket named by `KITTY_LISTEN_ON`. Enable remote control on a Unix socket in `kitty.conf`, for example `allow_remote_control socket-only` with `listen_on unix:/tmp/kitty`, and start Pi in a kitty window. pi-subagentura is tested with kitty 0.51.1; the runtime does not check kitty versions. Only `unix:/absolute/path` and Linux abstract `unix:@name` addresses are accepted; `tcp:` and other forms are not.
+    - **Auto selection.** Auto selects kitty when `KITTY_WINDOW_ID` and a `unix:` `KITTY_LISTEN_ON` are set and `kitty @ ls` over that socket lists the window with a process that is Pi or one of its ancestors. `KITTY_WINDOW_ID` without a usable `KITTY_LISTEN_ON` is not host evidence, so auto uses detached tmux. A usable `KITTY_LISTEN_ON` with a missing or invalid window ID, or a window that cannot be verified, blocks the launch. When Pi runs in tmux inside a kitty window, the tmux pane is the nearer verified owner and auto selects tmux. Earlier releases used detached tmux in kitty windows; to keep that, pass `mux: "tmux"` or unset `KITTY_LISTEN_ON` for Pi.
+    - **Password-protected remote control is not supported.** Every command passes `--use-password=never`, and `KITTY_RC_PASSWORD` is removed from the command environment. If remote control requires a password, the ownership probe gets no listing and auto blocks with `host ownership not verified`. Use `mux: "tmux"` in that case.
+    - **Environment.** Children run `/bin/bash --noprofile --norc` in a window kitty launches, so they receive kitty's own environment plus Pi's `PATH`, which the launch wrapper adds. Variables exported only in your shell startup files, such as provider API keys, are not inherited. Herdr Core launches children the same way. Configure credentials through Pi's provider authentication or in the environment kitty starts with.
+    - **Placement.** A background launch opens a new tab in the parent's OS window; `background: false` opens a window in the parent's tab. Both keep focus on the parent. kitty's current layout places the window; pi-subagentura does not change layouts, tab order, or window sizes.
+    - **Identity.** kitty reuses window IDs, so each child gets a random `pi_subagentura` user variable. Follow-ups, focus, capture, and cancellation match both the window ID and that value.
+    - **Liveness.** A child is `dead` only when stat reports its `unix:/` socket path missing, or when a successful `kitty @ ls` does not list the window or lists it with a different or missing `pi_subagentura` value. Command failures, timeouts, malformed or oversized listings, and abstract `unix:@` sockets give `unknown`. WezTerm differs: it reports `dead` only when a successful `wezterm cli list` omits the pane and has no socket-file check. kitty windows exist only as long as the kitty process; there is no detach or reattach.
+    - **Capture and viewer.** Capture reads `get-text --extent=all` under a 1 MiB read limit. If scrollback exceeds it, capture retries with `--extent=screen` and marks the result truncated. The supervisor's native viewer opens a kitty overlay over Pi's own window that closes with Enter; without kitty markers in Pi's environment it falls back to the portable Pi overlay. Attach and focus commands are both `kitty @ --to <socket> focus-window --match 'id:<window> and var:pi_subagentura=<nonce>'`.
 
   Attached Zellij ownership limits are documented in [Rex multiplexer support](docs/rex-multiplexer.md).
 
@@ -789,8 +797,9 @@ The sub-agent's artifact contains protocol-v2 `events.ndjson`, mutable
 protocol-v1 artifacts are left untouched but are not readable by this runtime.
 
 - Interactive children also have `get_current_pane_activity`, which reports
-  whether their tmux, Zellij, or WezTerm pane is active for the user's current client.
-  Herdr, Herdr Core, cmux, and Rex do not expose a verified current-user focused-client probe, so
+  whether their tmux, Zellij, or WezTerm pane is active for the user's current client,
+  or whether their kitty window is focused (its OS window is focused, its tab is
+  the active tab, and the window is that tab's focused window). Herdr, Herdr Core, cmux, and Rex do not expose a verified current-user focused-client probe, so
   their activity result remains neutral `unknown` rather than claiming user
   attention. Only children launched directly by a top-level Orchestratorv2
   session receive protocol guidance to check this before tools or extensions
@@ -870,18 +879,18 @@ descendant past the depth or node cap is still cancelled and reported.
 
 The overlay supports these controls:
 
-| Key                    | Action                                                                                                                                                                            |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `↑`/`↓`, `j`/`k`       | Select an async job, workflow, or interactive lineage node                                                                                                                        |
-| `Enter`/`→`            | Expand type-specific activity, usage, agent records, or bounded artifact details                                                                                                  |
-| `x`                    | Cancel the selected running item; workflow and in-process cancellation propagates to owned agents                                                                                 |
-| `v`                    | For interactive agents, capture a bounded terminal snapshot through tmux/Zellij/Herdr/Herdr Core/Rex/WezTerm; Rex rejects reads beyond its hard 1 MiB buffer                      |
-| `n`                    | For interactive agents, open the optional native tmux popup or Zellij floating viewer; Herdr, Herdr Core, Rex, and WezTerm have no native overlay                                 |
-| `f`                    | For interactive agents, focus the persisted pane/window; Herdr uses native `pane.focus`, Rex its public CLI, and WezTerm `activate-pane`                                          |
-| `a`                    | For interactive agents, show the terminal-scoped attach command; Herdr Core uses `hc attach`, Herdr uses `herdr terminal attach`, Rex its public CLI, and WezTerm `activate-pane` |
-| `X`                    | For interactive agents, confirm and cancel an actionable subtree deepest-first                                                                                                    |
-| `r`                    | Refresh registries, lineage, and pane liveness                                                                                                                                    |
-| `q`/`Esc`/`Ctrl+Alt+A` | Close the overlay without stopping agents                                                                                                                                         |
+| Key                    | Action                                                                                                                                                                                                  |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `↑`/`↓`, `j`/`k`       | Select an async job, workflow, or interactive lineage node                                                                                                                                              |
+| `Enter`/`→`            | Expand type-specific activity, usage, agent records, or bounded artifact details                                                                                                                        |
+| `x`                    | Cancel the selected running item; workflow and in-process cancellation propagates to owned agents                                                                                                       |
+| `v`                    | For interactive agents, capture a bounded terminal snapshot through tmux/Zellij/Herdr/Herdr Core/Rex/WezTerm/kitty; Rex rejects reads beyond its hard 1 MiB buffer                                      |
+| `n`                    | For interactive agents, open the optional native tmux popup, Zellij floating viewer, or kitty overlay; Herdr, Herdr Core, Rex, and WezTerm have no native overlay                                       |
+| `f`                    | For interactive agents, focus the persisted pane/window; Herdr uses native `pane.focus`, Rex its public CLI, WezTerm `activate-pane`, and kitty `focus-window`                                          |
+| `a`                    | For interactive agents, show the terminal-scoped attach command; Herdr Core uses `hc attach`, Herdr uses `herdr terminal attach`, Rex its public CLI, WezTerm `activate-pane`, and kitty `focus-window` |
+| `X`                    | For interactive agents, confirm and cancel an actionable subtree deepest-first                                                                                                                          |
+| `r`                    | Refresh registries, lineage, and pane liveness                                                                                                                                                          |
+| `q`/`Esc`/`Ctrl+Alt+A` | Close the overlay without stopping agents                                                                                                                                                               |
 
 **Known Herdr limitation:** the supervisor's optional `n` action cannot open
 arbitrary content in a Herdr-native overlay. Herdr currently exposes overlay and
@@ -903,6 +912,8 @@ hint. With default keymaps, tmux uses prefix + `;` for a split pane or prefix +
 `herdr terminal attach <terminal-id>` command. Rex focus commands target the persisted
 server, session, and block through the public Rex CLI.
 cmux focus and attach commands name the persisted socket, workspace, and surface.
+kitty focus and attach commands name the persisted socket, window ID, and
+per-child nonce.
 
 Terminal capture is bounded by both bytes and lines. Expanded interactive
 artifact details read only regular files and bound lifecycle-event reads to 8
@@ -1080,7 +1091,8 @@ Parameters:
 
 Sends a follow-up prompt to a running or idle interactive sub-agent by id. The
 message is delivered into the child's existing REPL via the sub-agent's mux
-backend (tmux send-keys or zellij write-chars + write 13), so the child's model
+backend (tmux send-keys, zellij write-chars + write 13, or kitty
+`send-text --bracketed-paste=auto` followed by `send-key enter`), so the child's model
 context is preserved — this is a true follow-up turn, not a fresh spawn.
 
 Every persisted user entry produces a distinct artifact turn and immutable

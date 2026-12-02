@@ -390,7 +390,8 @@ export function tmuxSetupHint(): string {
     "  hc run --bg pi  (then attach to the Herdr Core terminal)\n" +
     "  WezTerm requires a live WEZTERM_PANE/WEZTERM_UNIX_SOCKET context.\n" +
     "  Rex requires a live REX_SESSION/REX_BLOCK/REX_SERVER context.\n" +
-    "  cmux requires a verified terminal surface and a local v2 socket."
+    "  cmux requires a verified terminal surface and a local v2 socket.\n" +
+    "  kitty requires allow_remote_control and a unix: listen_on socket."
   );
 }
 
@@ -1213,7 +1214,9 @@ export async function launchInteractiveSubagent(params: {
       PI_SUBAGENTURA_MUX: mux.name,
       // Independent app terminals may not load the parent's shell startup files.
       // Preserve the parent's executable search path for this local wrapper.
-      ...((mux.name === "herdr-core" || mux.name === "cmux") &&
+      ...((mux.name === "herdr-core" ||
+        mux.name === "cmux" ||
+        mux.name === "kitty") &&
       process.env.PATH !== undefined
         ? { PATH: process.env.PATH }
         : {}),
@@ -1233,7 +1236,9 @@ export async function launchInteractiveSubagent(params: {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
     // These app terminals do not source the parent's shell startup files.
     const bash =
-      mux.name === "herdr-core" || mux.name === "cmux" ? "/bin/bash" : "bash";
+      mux.name === "herdr-core" || mux.name === "cmux" || mux.name === "kitty"
+        ? "/bin/bash"
+        : "bash";
     const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
     if (mux.sendLaunchCommand) {
       const pending = trackPendingInteractiveLaunch(id);
@@ -1255,6 +1260,7 @@ export async function launchInteractiveSubagent(params: {
         launchCommand,
         muxServer,
         assertCurrent,
+        muxSession,
       );
       assertCurrent();
     } else {
@@ -1503,7 +1509,8 @@ export function getLineagePaneLiveness(
     backend !== "rex" &&
     backend !== "wezterm" &&
     backend !== "herdr-core" &&
-    backend !== "cmux"
+    backend !== "cmux" &&
+    backend !== "kitty"
   ) {
     return "unknown";
   }

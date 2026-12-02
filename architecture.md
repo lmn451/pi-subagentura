@@ -5,7 +5,7 @@
 `pi-subagentura` is a Pi extension that runs delegated agents in three execution shapes:
 
 1. an in-process Pi `AgentSession`;
-2. an interactive `pi` process in a tmux, Zellij, Herdr, WezTerm, or Rex pane;
+2. an interactive `pi` process in a tmux, Zellij, Herdr, WezTerm, or Rex pane, or a kitty window;
 3. a workflow `Worker` plus `node:vm` program whose `agent()` calls use either the in-process or process-backed runner.
 
 These shapes share UI and cancellation surfaces, but they do not share an execution protocol.
@@ -17,7 +17,7 @@ In particular, completion and result bytes reach humans and the parent model thr
 - explicit result or artifact retrieval;
 
 The distinction is architectural, not cosmetic.
-A tmux, Zellij, Herdr, or WezTerm screen is not an interactive result store.
+A tmux, Zellij, Herdr, WezTerm, or kitty screen is not an interactive result store.
 A child session JSONL is not a completion receipt.
 A successful `sendMessage` call is not yet durable acknowledgement.
 A timestamp is not an artifact cursor.
@@ -46,7 +46,7 @@ flowchart TB
 
   IntTools[tools/interactive.ts]
   IntKernel[interactive-tmux.ts]
-  Mux[tmux, Zellij, Herdr, WezTerm, or Rex]
+  Mux[tmux, Zellij, Herdr, WezTerm, Rex, or kitty]
   Child[separate child pi process]
   Artifacts[(events.ndjson + output snapshots)]
   IntJobs[(interactive registry + persisted state)]
@@ -99,13 +99,13 @@ flowchart TB
 
 ### 2.1 The three execution shapes
 
-| Shape                    | Execution location                                     | Primary live state                                              | Completion authority                                                          | Default parent-model delivery                                                    |
-| ------------------------ | ------------------------------------------------------ | --------------------------------------------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| In-process, synchronous  | Pi extension process, child `AgentSession`             | Child Pi session and execute callback                           | Returned `SubagentResult`                                                     | Direct final `AgentToolResult`                                                   |
-| In-process, asynchronous | Pi extension process, child `AgentSession`             | Owning `SessionScope.inProcessJobs` map                         | Settled job promise and stored result                                         | Coordinated manifest references `get_subagent_result`                            |
-| Interactive              | Separate `pi` process in tmux/Zellij/Herdr/WezTerm/Rex | Owning `SessionScope.interactiveStates` map plus artifact files | Physical completion event in `events.ndjson`; immutable v2 snapshot for bytes | Coordinated manifest references the immutable snapshot and activity log          |
-| Workflow, foreground     | Worker thread and VM in extension process              | `Engine`, worker RPC state, selected runner                     | Worker terminal result after outstanding agent calls settle                   | Direct final `workflow` tool result                                              |
-| Workflow, background     | Same Worker/VM arrangement                             | Global `workflowJobRegistry`                                    | Settled workflow job promise                                                  | Coordinated manifest references `get_workflow_result`; owned children suppressed |
+| Shape                    | Execution location                                           | Primary live state                                              | Completion authority                                                          | Default parent-model delivery                                                    |
+| ------------------------ | ------------------------------------------------------------ | --------------------------------------------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| In-process, synchronous  | Pi extension process, child `AgentSession`                   | Child Pi session and execute callback                           | Returned `SubagentResult`                                                     | Direct final `AgentToolResult`                                                   |
+| In-process, asynchronous | Pi extension process, child `AgentSession`                   | Owning `SessionScope.inProcessJobs` map                         | Settled job promise and stored result                                         | Coordinated manifest references `get_subagent_result`                            |
+| Interactive              | Separate `pi` process in tmux/Zellij/Herdr/WezTerm/Rex/kitty | Owning `SessionScope.interactiveStates` map plus artifact files | Physical completion event in `events.ndjson`; immutable v2 snapshot for bytes | Coordinated manifest references the immutable snapshot and activity log          |
+| Workflow, foreground     | Worker thread and VM in extension process                    | `Engine`, worker RPC state, selected runner                     | Worker terminal result after outstanding agent calls settle                   | Direct final `workflow` tool result                                              |
+| Workflow, background     | Same Worker/VM arrangement                                   | Global `workflowJobRegistry`                                    | Settled workflow job promise                                                  | Coordinated manifest references `get_workflow_result`; owned children suppressed |
 
 ### 2.2 Mode comparison
 
@@ -498,8 +498,8 @@ Cancelled entries are scheduled for immediate deletion.
 It owns path and prompt construction, launch ordering, registry publication, status folding, follow-up input, cancellation, and mux routing.
 `src/multiplexer-contracts.ts` defines the backend contract.
 `src/multiplexer.ts` selects and caches backend instances.
-The tmux, Zellij, Herdr, Rex, and WezTerm backend modules own transport commands and
-persisted pane identity.
+The tmux, Zellij, Herdr, Rex, WezTerm, and kitty backend modules own transport
+commands and persisted pane identity.
 
 ### 6.2 Crash-safe launch ordering
 
@@ -586,7 +586,14 @@ selectors only. The activation-time prompt/telemetry snapshot is not native mux
 authority. `multiplexer-current-context.ts` combines bounded live backend
 queries with the process ancestry/TTY snapshot from
 `multiplexer-process-context.ts`. cmux verifies the exact socket, workspace, and
-surface with `system.identify` on Pi's controlling TTY. Reachable servers,
+surface with `system.identify` on Pi's controlling TTY. kitty is a candidate
+only when `KITTY_LISTEN_ON` is a `unix:` address; `KITTY_WINDOW_ID` alone is not
+host evidence and leaves detached tmux available. The kitty probe runs
+`kitty @ --to=<address> --use-password=never ls --match=id:<window>` and
+compares the listed window PID with this process's ancestry, as for other
+PID-backed backends. A candidate without a valid window ID, or whose window is
+not listed, fails closed with `host ownership not verified`; this includes
+password-protected remote control, which the backend does not support. Reachable servers,
 inherited markers, and current UI focus are not ownership proof. The nearest
 verified owner wins in nested muxes. Ties, missing
 evidence, stale selectors, and an unverified nearer mux fail closed instead of
@@ -598,13 +605,28 @@ launch validation. Only when no recognized host context is present does auto
 use detached tmux. Current-pane activity uses the same ownership resolution,
 but verified ownership does not prove that a user is looking at the pane.
 This runtime routing is independent of measurement-only parent-mux
-telemetry, which still observes environment markers conservatively.
+telemetry, which still observes environment markers conservatively. For
+example, Pi in a tmux pane inside a kitty window launches into tmux, while
+`parent_mux` is `unknown` because both marker sets are present.
 
 Herdr requires Pi to run inside a Herdr-managed pane and persists the exact
 socket path for later operations and rehydration. WezTerm requires an attached
 pane and persists its Unix socket path for later operations and rehydration;
 pane operations stay pinned to that socket. Rex requires a validated live
 Rex block and persists its canonical server endpoint, session, and block IDs.
+kitty requires an attached window with `KITTY_WINDOW_ID` and a `unix:`
+`KITTY_LISTEN_ON`. It persists the window ID as the pane ID, the exact
+remote-control address as the server, and a random per-child `pi_subagentura`
+user-variable value as the session. Every child operation matches both the
+window ID and that value, because kitty reuses window IDs. A background child is
+a new tab in the parent's OS window and a visible child is a window in the
+parent's tab, both launched with `--keep-focus`; the backend does not manage
+layouts. kitty liveness is `dead` only when stat reports the `unix:/` socket
+path missing or a successful listing lacks the window or its value; command,
+timeout, parse, and buffer-overflow failures and abstract `unix:@` sockets are
+`unknown`. WezTerm has no socket-file check and reports `dead` only from a
+successful listing that omits the pane. kitty windows end with the kitty
+process; there is no detach or reattach.
 Detached tmux children use a dedicated session and later windows.
 Explicit detached Zellij children use a background session/tab because detached splits do not materialize reliably.
 All backends establish a stable identity and route every later operation through
@@ -1150,7 +1172,7 @@ The following table inventories the tracked runtime source modules and companion
 |  13 | `src/interactive-tmux.ts`                    | Backend-neutral interactive launch, registry, lifecycle, follow-up, focus/capture, cancellation and persisted-state bridge      | `subagent-artifact-cli`, `artifact`, `delivery`, `multiplexer`, `cancellation-snapshots`, `child-artifact-ownership`, `interactive-lineage`, `multiplexer-tmux`, `identifier-types`                                                                                                                           |
 |  14 | `src/multiplexer-tmux.ts`                    | tmux implementation of pane/session creation, input, liveness, capture, focus and kill                                          | `multiplexer-contracts`                                                                                                                                                                                                                                                                                       |
 |  15 | `src/multiplexer-zellij.ts`                  | Zellij implementation of pane/tab creation, normalized identity, input, liveness, capture, focus and kill                       | `multiplexer-contracts`                                                                                                                                                                                                                                                                                       |
-|  16 | `src/multiplexer.ts`                         | Multiplexer backend resolver/cache and registry API                                                                             | `multiplexer-contracts`, `multiplexer-tmux`, `multiplexer-zellij`, `multiplexer-herdr`, `multiplexer-rex`, `multiplexer-wezterm`                                                                                                                                                                              |
+|  16 | `src/multiplexer.ts`                         | Multiplexer backend resolver/cache and registry API                                                                             | `multiplexer-contracts`, `multiplexer-tmux`, `multiplexer-zellij`, `multiplexer-herdr`, `multiplexer-rex`, `multiplexer-wezterm`, `multiplexer-kitty`                                                                                                                                                         |
 |  17 | `src/notifications.ts`                       | Shared output sanitization and v2 completion classification                                                                     | `artifact`; type-only `interactive-tmux`                                                                                                                                                                                                                                                                      |
 |  18 | `src/child-artifact-ownership.ts`            | Issues, validates, consumes, and retires one-use per-process artifact ownership bootstrap credentials                           | None                                                                                                                                                                                                                                                                                                          |
 |  19 | `src/orchestration-context.ts`               | Reload-stable `AsyncLocalStorage` lineage/depth propagation and spawn limit                                                     | None                                                                                                                                                                                                                                                                                                          |
@@ -1205,6 +1227,7 @@ The following table inventories the tracked runtime source modules and companion
 |  69 | `src/multiplexer-live-probes.ts`             | Read-only bounded backend queries that verify pane ownership against the current process ancestry                               | `multiplexer-contracts`, `multiplexer-process-context`                                                                                                                                                                                                                                                        |
 |  70 | `src/multiplexer-current-context.ts`         | Shared fail-closed current-pane ownership resolution for auto selection and activity                                            | `multiplexer-contracts`, `multiplexer-live-probes`, `multiplexer-process-context`                                                                                                                                                                                                                             |
 |  71 | `src/multiplexer-wezterm.ts`                 | Native WezTerm CLI pane transport, socket-pinned operations, and bounded screen capture                                         | `multiplexer-contracts`                                                                                                                                                                                                                                                                                       |
+|  72 | `src/multiplexer-kitty.ts`                   | kitty remote-control transport with socket-pinned commands, per-child nonce matching, bounded capture, and an overlay viewer    | `helpers`, `json-input`, `multiplexer-contracts`                                                                                                                                                                                                                                                              |
 
 ---
 
@@ -1212,9 +1235,9 @@ The inventory also includes these worker protocol companions:
 
 | #   | Source                   | Responsibility                                                       | Direct project dependencies                             |
 | --- | ------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------- |
-| 71  | `src/workflow-rpc.ts`    | Discriminated worker request/response contracts and validator bridge | Type-only `workflow-script`; runtime `workflow-rpc.mjs` |
-| 72  | `src/workflow-rpc.mjs`   | Runtime validation of unknown worker and host messages               | Type-only JSDoc `workflow-rpc.ts`                       |
-| 73  | `src/workflow-rpc.d.mts` | Declaration surface for runtime protocol guards                      | Type-only `workflow-rpc`                                |
+| 73  | `src/workflow-rpc.ts`    | Discriminated worker request/response contracts and validator bridge | Type-only `workflow-script`; runtime `workflow-rpc.mjs` |
+| 74  | `src/workflow-rpc.mjs`   | Runtime validation of unknown worker and host messages               | Type-only JSDoc `workflow-rpc.ts`                       |
+| 75  | `src/workflow-rpc.d.mts` | Declaration surface for runtime protocol guards                      | Type-only `workflow-rpc`                                |
 
 Both `workflow-worker.ts` and `workflow-worker-thread.mjs` depend on these
 shared contracts and validators. The worker thread and runtime validators are

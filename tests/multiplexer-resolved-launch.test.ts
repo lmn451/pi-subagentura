@@ -193,6 +193,28 @@ it("carries automatic discovery into createPane without rereading env", () => {
   );
 });
 
+it("attaches automatic kitty discovery without consulting installed tmux", () => {
+  const target = {
+    mux: "kitty",
+    paneId: "7",
+    server: "unix:/tmp/kitty sockets #1/main",
+  };
+  discover.mockReturnValue({ kind: "ready", target });
+  const resolved = resolveMux();
+  expect(resolved.adapter.name).toBe("kitty");
+  expect(resolved.context).toEqual({ ...target, kind: "attached" });
+  expect(Object.isFrozen(resolved.context)).toBe(true);
+  expect(exec).not.toHaveBeenCalled();
+  expect(asyncExec).not.toHaveBeenCalled();
+  discover.mockReturnValue({
+    kind: "unavailable",
+    candidates: ["kitty"],
+    message: "kitty context is unavailable: host ownership not verified",
+  });
+  expect(() => resolveMux()).toThrow(/kitty context is unavailable/);
+  expect(exec).not.toHaveBeenCalled();
+});
+
 it("does not create a background window when its verified parent is gone", () => {
   exec.mockImplementation((command, args) => {
     if (command === "/bin/sh") return "/mock/tmux";

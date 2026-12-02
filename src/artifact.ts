@@ -43,6 +43,9 @@ import {
   isRexServerAddress,
   isRexSessionId,
   isHerdrCoreTerminalId,
+  isKittyListenAddress,
+  isKittyNonce,
+  isKittyWindowId,
 } from "./multiplexer-contracts";
 import { asStringIdentifier, type EventId } from "./identifier-types";
 import {
@@ -1803,9 +1806,9 @@ type PersistedMuxIdentity = Pick<
   "paneId" | "muxTerminalId"
 > &
   (
-    | { mux: "rex"; muxSession: string; muxServer: string }
+    | { mux: "rex" | "kitty"; muxSession: string; muxServer: string }
     | {
-        mux: Exclude<MuxName, "rex">;
+        mux: Exclude<MuxName, "rex" | "kitty">;
         muxSession?: string;
         muxServer?: string;
       }
@@ -1866,6 +1869,22 @@ function normalizePersistedMuxIdentity(
       return {
         ...optional,
         mux: "cmux",
+        paneId,
+        muxSession: session,
+        muxServer: raw.muxServer,
+      };
+    }
+    case "kitty": {
+      const session = raw.muxSession;
+      if (
+        !isKittyWindowId(paneId) ||
+        !isKittyNonce(session) ||
+        !isKittyListenAddress(raw.muxServer)
+      )
+        return null;
+      return {
+        ...optional,
+        mux: "kitty",
         paneId,
         muxSession: session,
         muxServer: raw.muxServer,
@@ -2178,7 +2197,8 @@ function normalizeV2StatePayload(
         rawEntryTelemetry?.mux === "rex" ||
         rawEntryTelemetry?.mux === "wezterm" ||
         rawEntryTelemetry?.mux === "herdr-core" ||
-        rawEntryTelemetry?.mux === "cmux"
+        rawEntryTelemetry?.mux === "cmux" ||
+        rawEntryTelemetry?.mux === "kitty"
           ? rawEntryTelemetry.mux
           : entry.mux === "tmux" ||
               entry.mux === "zellij" ||
@@ -2186,7 +2206,8 @@ function normalizeV2StatePayload(
               entry.mux === "rex" ||
               entry.mux === "wezterm" ||
               entry.mux === "herdr-core" ||
-              entry.mux === "cmux"
+              entry.mux === "cmux" ||
+              entry.mux === "kitty"
             ? entry.mux
             : "none";
       const entryTelemetry: PersistedInteractiveTelemetry | undefined =
