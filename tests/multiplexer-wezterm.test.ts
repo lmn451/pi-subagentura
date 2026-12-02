@@ -118,4 +118,33 @@ describe("WezTermMultiplexer", () => {
       ),
     ).toBe(true);
   });
+  it("rechecks owner authority immediately before dispatching a launch close", async () => {
+    const calls: string[][] = [];
+    vi.resetModules();
+    vi.doMock("node:child_process", () => ({
+      execFileSync: vi.fn(),
+      execFile: (
+        _file: string,
+        args: string[],
+        _options: Record<string, unknown>,
+        callback: (error: Error | null, output: string) => void,
+      ) => {
+        calls.push(args);
+        callback(null, "");
+        return { stdin: { end: () => {} } };
+      },
+    }));
+    const { WezTermMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-wezterm")
+    >("../src/multiplexer-wezterm");
+    const mux = new WezTermMultiplexer();
+    const assertCurrent = vi.fn(() => {
+      throw new Error("owner generation changed");
+    });
+
+    await expect(
+      mux.closeLaunchPane({ paneId: childPane, server: socket }, assertCurrent),
+    ).rejects.toThrow("owner generation changed");
+    expect(calls).toEqual([]);
+  });
 });

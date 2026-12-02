@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -426,6 +431,29 @@ export async function readLineageManifest(
   );
   const parsed = parseJsonValue(data) as unknown;
   return validateLineageManifest(parsed, effectiveBounds);
+}
+
+/** Recheck one projected attempt at the synchronous mutation boundary. */
+export function readLineageManifestSync(filePath: string): LineageManifest {
+  const fd = openSync(
+    filePath,
+    constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+  );
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > DEFAULT_MAX_MANIFEST_BYTES) {
+      throw new Error("lineage manifest is not a bounded file");
+    }
+    const bytes = Buffer.alloc(DEFAULT_MAX_MANIFEST_BYTES + 1);
+    const count = readSync(fd, bytes, 0, bytes.length, 0);
+    if (count !== info.size)
+      throw new Error("lineage manifest changed during read");
+    return validateLineageManifest(
+      parseJsonValue(bytes.subarray(0, count).toString("utf8")),
+    );
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export async function projectLineageStore(

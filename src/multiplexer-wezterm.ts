@@ -245,7 +245,11 @@ export class WezTermMultiplexer implements Multiplexer {
     await runAsync(args, server!, "\r");
   }
 
-  async closeLaunchPane(ref: PaneRef): Promise<void> {
+  async closeLaunchPane(
+    ref: PaneRef,
+    assertCurrent?: () => void,
+  ): Promise<void> {
+    assertCurrent?.();
     try {
       await runAsync(
         ["kill-pane", "--pane-id", paneId(ref.paneId)],

@@ -536,7 +536,7 @@ export interface Multiplexer {
   ): Promise<void>;
 
   /** Close the exact allocation or confirm it is gone. Throw if unconfirmed. */
-  closeLaunchPane?(ref: PaneRef): Promise<void>;
+  closeLaunchPane?(ref: PaneRef, assertCurrent?: () => void): Promise<void>;
 }
 
 /**
