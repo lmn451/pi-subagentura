@@ -13,7 +13,6 @@ function paneScope(state: InteractiveSubagentState) {
     ]),
     cancellation: state.cancellationSnapshot,
     turn: state.activeTurnId,
-    cursor: state.eventByteCursor,
   };
 }
 
@@ -47,8 +46,7 @@ function sameScope(a: PaneScope, b: PaneScope): boolean {
   return (
     a.route === b.route &&
     a.cancellation === b.cancellation &&
-    a.turn === b.turn &&
-    a.cursor === b.cursor
+    a.turn === b.turn
   );
 }
 

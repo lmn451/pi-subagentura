@@ -81,9 +81,23 @@ esac
     );
     vi.stubEnv("PATH", root);
     vi.stubEnv("FIXTURE", root);
-    vi.stubEnv("TMUX", undefined);
-    vi.stubEnv("TMUX_PANE", undefined);
-    vi.stubEnv("PI_SUBAGENTURA_TMUX_SOCKET", undefined);
+    for (const key of [
+      "TMUX",
+      "TMUX_PANE",
+      "PI_SUBAGENTURA_TMUX_SOCKET",
+      "ZELLIJ",
+      "ZELLIJ_SESSION_NAME",
+      "WEZTERM_PANE",
+      "WEZTERM_UNIX_SOCKET",
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_SOCKET_PATH",
+      "HC_SOCKET",
+      "HC_TERMINAL_SOCKET",
+      "HC_TERMINAL_ID",
+    ]) {
+      vi.stubEnv(key, undefined);
+    }
     scope = createTestSessionScope({
       cwd: root,
       pi: {
@@ -490,6 +504,32 @@ esac
       expect(existsSync(state.artifactDir)).toBe(false);
     },
   );
+
+  it("keeps a same-turn probe current after the poll folds tool activity", async () => {
+    const state = track("activity-race", "%1", "b");
+    state.eventByteCursor = 0;
+    state.lifecycle = {};
+    const pending = installOrderedProbes();
+    const poll = pollArtifactChanges(scope.pi, sessionOwner(scope));
+    const status = execute(statusTool, state.id);
+    expect(pending.map((probe) => probe.source)).toEqual(["poll", "status"]);
+    appendEvent(artifactPath(root, state.id), {
+      version: 2,
+      eventId: "activity-race-event",
+      turnId: "turn-1",
+      ts: 1,
+      type: "tool_activity",
+      phase: "start",
+      status: "running",
+      tool: "bash",
+    });
+    pending[0]!.finish("dead");
+    await poll;
+    expect(state.eventByteCursor).toBeGreaterThan(0);
+    pending[1]!.finish("alive");
+    await status;
+    expect(state.status).toBe("running");
+  });
 
   it("accepts a newer status result after an earlier request reports dead", async () => {
     const state = track("temporarily-dead", "%1", "b");
