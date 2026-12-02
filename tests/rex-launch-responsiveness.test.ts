@@ -406,8 +406,11 @@ it.each([
 );
 
 it.each([
-  ["invalid-block", "omitted a valid block id"],
-  [parent, "returned the parent block id"],
+  [
+    "invalid-block",
+    "Rex create was dispatched but its response was not confirmed",
+  ],
+  [parent, "Rex create was dispatched but its response was not confirmed"],
 ])(
   "does not retry or guess a cleanup target after an unusable Rex create reply",
   async (blockId, message) => {
@@ -445,9 +448,21 @@ it("keeps expired Rex payload when a dispatched create loses its receipt", async
 });
 
 it.each([
-  ["pre-existing", undefined, "returned an existing block id"],
-  ["pre-existing", "send", "returned an existing block id"],
-  ["alias", undefined, "returned an existing block id"],
+  [
+    "pre-existing",
+    undefined,
+    "Rex create was dispatched but its response was not confirmed",
+  ],
+  [
+    "pre-existing",
+    "send",
+    "Rex create was dispatched but its response was not confirmed",
+  ],
+  [
+    "alias",
+    undefined,
+    "Rex create was dispatched but its response was not confirmed",
+  ],
   ["missing-child", undefined, "could not be verified"],
 ])(
   "does not send or close a Rex block with %s inventory (command rejection: %s)",

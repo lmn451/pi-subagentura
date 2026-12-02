@@ -534,12 +534,20 @@ export class RexMultiplexer implements Multiplexer {
         { cause: error },
       );
     }
-    const paneId = parseCreatedBlockId(output);
-    if (paneId === parentPane || paneId === context.blockId)
-      throw new Error("Rex create response returned the parent block id");
-    const paneKey = paneId.toLowerCase();
-    if ([...existing].some((id) => id.toLowerCase() === paneKey))
-      throw new Error("Rex create response returned an existing block id");
+    let paneId: string;
+    try {
+      paneId = parseCreatedBlockId(output);
+      if (paneId === parentPane || paneId === context.blockId)
+        throw new Error("Rex create response returned the parent block id");
+      const paneKey = paneId.toLowerCase();
+      if ([...existing].some((id) => id.toLowerCase() === paneKey))
+        throw new Error("Rex create response returned an existing block id");
+    } catch (error) {
+      throw new UnconfirmedPaneAllocationError(
+        "Rex create was dispatched but its response was not confirmed",
+        { cause: error },
+      );
+    }
     const candidate: PaneRef = {
       paneId,
       ...(opts.background ? { windowName: label } : {}),

@@ -304,6 +304,31 @@ describe("RexMultiplexer", () => {
       calls.filter((call) => call.args.includes("--keep-open")),
     ).toHaveLength(1);
   });
+  it.each([
+    ["malformed response", "not-json"],
+    ["parent block response", JSON.stringify({ block_ids: [currentBlockId] })],
+  ])(
+    "classifies a %s after dispatch as uncertain allocation",
+    async (_, output) => {
+      createOutput = output;
+      installRexMock();
+      const { RexMultiplexer } = await loadRex();
+      const failure = await new RexMultiplexer()
+        .createPane({
+          name: "Review agent",
+          cwd: "/workspace/project",
+          background: true,
+        })
+        .catch((error: unknown) => error);
+      const { UnconfirmedPaneAllocationError } =
+        await import("../src/multiplexer-contracts");
+      expect(failure).toBeInstanceOf(UnconfirmedPaneAllocationError);
+      expect(failure).toMatchObject({
+        message: "Rex create was dispatched but its response was not confirmed",
+      });
+      expect("candidate" in (failure as object)).toBe(false);
+    },
+  );
   it("keeps an absent create candidate unresolved during inventory lag", async () => {
     const calls = installRexMock({
       postCreateInventoryWithoutCandidate: true,
