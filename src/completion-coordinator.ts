@@ -1621,12 +1621,28 @@ function persistPendingNotices(state: CompletionCoordinatorState): boolean {
 }
 
 function scheduleFlush(state: CompletionCoordinatorState): void {
+  const queues = consumptionLedgerQueues();
   if (
     state.pendingConsumptionWrites > 0 ||
-    consumptionLedgerQueues().pending.has(state.consumptionLedgerPath) ||
-    consumptionLedgerQueues().unverified.has(state.consumptionLedgerPath) ||
+    queues.pending.has(state.consumptionLedgerPath) ||
+    resolveLiveSessionScope(state.owner)?.recoveryPending
+  ) {
+    return;
+  }
+  if (queues.unverified.has(state.consumptionLedgerPath)) {
+    if (
+      !state.consumptionRecoveryRetryTimer &&
+      !state.consumptionRecoveryPromise &&
+      state.consumptionRecoveryRetryAttempt >= MAX_CONSUMPTION_RECOVERY_RETRIES
+    ) {
+      // A new delivery or settlement can restart one bounded recovery cycle.
+      state.consumptionRecoveryRetryAttempt = 0;
+    }
+    scheduleConsumptionRecoveryRetry(state);
+    return;
+  }
+  if (
     hasStaleConsumptionRevision(state) ||
-    resolveLiveSessionScope(state.owner)?.recoveryPending ||
     state.flushScheduled ||
     state.humanInputPending ||
     state.turnStarting ||
@@ -1647,7 +1663,8 @@ const MAX_CONSUMPTION_RECOVERY_RETRIES = 3;
 function scheduleConsumptionRecoveryRetry(
   state: CompletionCoordinatorState,
 ): void {
-  if (state.consumptionRecoveryRetryTimer) return;
+  if (state.consumptionRecoveryRetryTimer || state.consumptionRecoveryPromise)
+    return;
   if (
     state.consumptionRecoveryRetryAttempt >= MAX_CONSUMPTION_RECOVERY_RETRIES
   ) {
@@ -2174,6 +2191,10 @@ export function settleCompletionParentTurn(
     return;
   }
   state.humanInputPending = false;
+  if (consumptionLedgerQueues().unverified.has(state.consumptionLedgerPath)) {
+    scheduleFlush(state);
+    return;
+  }
   flushCompletionManifests(state.owner);
 }
 
