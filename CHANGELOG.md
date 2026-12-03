@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Scope `new`/`fork` persisted-state retirement to the outgoing parent's exact
+  rows under the state lock, preserving peer recovery and the shared routing
+  cache.
 - Prevent a stale deferred turn bind from failing successful fast `pi --print`
   child runs during shutdown (#277).
 - Improve OrchestratorV2 routing when owner advice is uncertain, and read named

@@ -274,6 +274,14 @@ root telemetry metadata. On recovery, a present current marker overrides stored
 origin; invalid/empty current input becomes `unknown`; an absent marker may reuse
 stored origin. Old schema-v2 state without this optional field remains readable.
 
+Independent Pi parents in one checkout keep separate root correlations in the
+local state file. A root uses only its own record on startup and recovery.
+A descendant restores telemetry for its own child turns only through the exact
+root record named by its verified inherited lineage.
+Opting out or retiring a parent on `new` or `fork` does not clear peer records.
+Existing schema-v2 single-owner records remain readable; older versions do not
+preserve additional parent correlations when they rewrite the shared file.
+
 `telemetry_session_id` and PostHog `distinct_id` are the same random logical
 session/tree UUID. They are not Pi/session/agent/job/workflow IDs or a stable
 installation/user identity. No new per-request identifier is sent. Tasks, prompts,

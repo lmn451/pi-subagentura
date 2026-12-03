@@ -802,27 +802,23 @@ a per-(cwd) state file is written to `<cwd>/.pi/subagentura-state.json`.
 
 Standalone interactive registry state and panes behave across these lifecycle actions as follows:
 
-| Action                                            | State file                   | Panes                   | Rehydrated next start?                       |
-| ------------------------------------------------- | ---------------------------- | ----------------------- | -------------------------------------------- |
-| **Ctrl+D (quit) → restart with `--session`/`-r`** | Kept                         | Preserved               | ✅ Same session, parentSessionId matches     |
-| **Ctrl+D → fresh `pi` (no session)**              | Kept                         | Preserved               | ❌ Different session, no match               |
-| **`/reload`**                                     | Kept                         | Preserved               | ✅ Same session                              |
-| **`/resume`** (switch to another session)         | Kept                         | Preserved               | ✅ If parentSessionId matches                |
-| **`/new`**                                        | **Deleted***                 | Tracked panes targeted* | ❌ Clean slate                               |
-| **`/fork`**                                       | Kept (owned entries removed) | Tracked panes targeted  | ❌ Fresh fork does not rehydrate prior state |
+| Action                                            | State file                                               | Panes                   | Rehydrated next start?                       |
+| ------------------------------------------------- | -------------------------------------------------------- | ----------------------- | -------------------------------------------- |
+| **Ctrl+D (quit) → restart with `--session`/`-r`** | Kept                                                     | Preserved               | ✅ Same session, parentSessionId matches     |
+| **Ctrl+D → fresh `pi` (no session)**              | Kept                                                     | Preserved               | ❌ Different session, no match               |
+| **`/reload`**                                     | Kept                                                     | Preserved               | ✅ Same session                              |
+| **`/resume`** (switch to another session)         | Kept                                                     | Preserved               | ✅ If parentSessionId matches                |
+| **`/new`**                                        | Outgoing parent's rows retired; unrelated rows preserved | Tracked panes targeted* | ❌ Clean slate                               |
+| **`/fork`**                                       | Kept (owned entries removed)                             | Tracked panes targeted  | ❌ Fresh fork does not rehydrate prior state |
 
-> **Note:** `/new` can delete the shared state file if the outgoing session is
-> the only active session in that Pi process. A parent in another process does
-> not prevent this deletion. That parent can lose its child list after `/reload`
-> even if its children stay open.
+> **Note:** `/new` and `/fork` retire only rows owned by the outgoing parent under
+> the state-file lock, preserving unrelated rows and shared routing metadata.
+> Both transitions can only stop panes known to active in-memory registries;
+> children hidden by an unreadable or unsupported state file may remain alive.
 >
-> `/fork` removes records for the outgoing parent's tracked children. It does
-> not delete the shared state file. `/new` and `/fork` can stop only panes in
-> the active registry. For example, a child can stay open if Pi cannot read
-> its record.
->
-> Do not use `/new` or `/fork` to recover a child. Use `/reload` or reopen the
-> same saved parent to recover supported records that still exist.
+> These are destructive transitions, not recovery steps. Use `/reload` or reopen
+> the same saved parent to recover supported records that still exist. If you do
+> `/new` and then `/resume` the old session, its retired records will not reappear.
 
 On `/reload` and `/resume`, the `session_start` handler rehydrates
 the in-memory registry, filtering by `parentSessionId` so only subagents
