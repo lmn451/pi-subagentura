@@ -28,6 +28,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  lstatSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -1304,6 +1305,17 @@ function hasDirectArtifactFiles(dir: string): boolean {
   );
 }
 
+export const ZELLIJ_LAUNCH_UNCONFIRMED_FILE = ".zellij-launch-unconfirmed";
+
+export function hasUnconfirmedZellijLaunchFence(artifactDir: string): boolean {
+  try {
+    lstatSync(join(artifactDir, ZELLIJ_LAUNCH_UNCONFIRMED_FILE));
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
 function discoverArtifactRoots(realRoot: string): string[] {
   const roots = new Set<string>();
   const nestedRoot = join(realRoot, "artifacts");
@@ -1381,6 +1393,12 @@ function cleanupArtifactRoot(
 
       // Only directories that actually look like artifact dirs are eligible.
       if (!hasDirectArtifactFiles(candidate)) continue;
+      // Keep the launch fence for as long as the persisted row can authorize
+      // supervisor actions. TTL expiry must not turn an unknown selector live.
+      if (hasUnconfirmedZellijLaunchFence(candidate)) {
+        result.skipped++;
+        continue;
+      }
       if (options?.ownerSessionId !== undefined) {
         let artifactOwner: string | undefined;
         try {
@@ -1417,6 +1435,11 @@ function cleanupArtifactRoot(
       }
 
       // Past all checks — delete (or dry-run report).
+      // Recheck after all age/ownership tests and immediately before deletion.
+      if (hasUnconfirmedZellijLaunchFence(candidate)) {
+        result.skipped++;
+        continue;
+      }
       if (!options?.dryRun) {
         rmSync(candidate, { recursive: true, force: true });
       }
@@ -1506,6 +1529,8 @@ export interface InteractiveSubagentPersistedStateV2 {
   completionPolicy?: "each" | "group";
   completionTombstone?: "failed";
   completionTombstoneAt?: number;
+  /** Zellij allocation is known but the launch did not reach registration. */
+  launchUnconfirmed?: true;
   completionGroupId?: string;
   /** Parent pi session id; only rehydrated when the current session matches. */
   parentSessionId?: string;
@@ -2278,6 +2303,9 @@ function normalizeV2StatePayload(
         ...(workingCwd !== undefined ? { workingCwd } : {}),
         ...(completionPolicy ? { completionPolicy } : {}),
         ...(completionPolicy === "group" ? { completionGroupId } : {}),
+        ...(entry.launchUnconfirmed === true
+          ? { launchUnconfirmed: true as const }
+          : {}),
         ...(entry.completionTombstone === "failed"
           ? { completionTombstone: "failed" as const }
           : {}),

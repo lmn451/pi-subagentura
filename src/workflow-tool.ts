@@ -15,8 +15,13 @@ import {
   type InteractiveSubagentState,
 } from "./interactive-tmux";
 import {
+  InteractiveLaunchCancelledError,
+  InteractiveLaunchSubmittedError,
+} from "./multiplexer-contracts";
+import {
   MultiplexerContextUnavailableError,
   UnconfirmedPaneAllocationError,
+  UnconfirmedPaneStopError,
 } from "./multiplexer";
 import {
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
@@ -448,6 +453,7 @@ export function registerWorkflowTool(
             stage: spawnFailureStage(err) ?? "unknown",
           };
           if (
+            err instanceof InteractiveLaunchCancelledError ||
             signal?.aborted ||
             (supervisorOwner && !isSessionOwnerLive(supervisorOwner))
           ) {
@@ -456,7 +462,9 @@ export function registerWorkflowTool(
           }
           if (
             err instanceof MultiplexerContextUnavailableError ||
-            err instanceof UnconfirmedPaneAllocationError
+            err instanceof UnconfirmedPaneAllocationError ||
+            err instanceof InteractiveLaunchSubmittedError ||
+            err instanceof UnconfirmedPaneStopError
           ) {
             resolveFailedLaunch("rejected");
             throw err;

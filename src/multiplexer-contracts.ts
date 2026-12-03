@@ -206,6 +206,31 @@ export interface PaneRef {
 /** The backend may have allocated a pane, but its identity was not confirmed. */
 export class UnconfirmedPaneAllocationError extends Error {}
 
+/** Interactive launch was cancelled before registration. */
+export class InteractiveLaunchCancelledError extends Error {
+  constructor(message = "Interactive launch cancelled") {
+    super(message);
+    this.name = "InteractiveLaunchCancelledError";
+  }
+}
+
+/** The terminal acknowledged submission; another launch could repeat work. */
+export class InteractiveLaunchSubmittedError extends Error {
+  constructor(cause: unknown) {
+    const detail = cause instanceof Error ? `: ${cause.message}` : "";
+    super(`Interactive launch failed after submission${detail}`, { cause });
+    this.name = "InteractiveLaunchSubmittedError";
+  }
+}
+
+/** Pane shutdown was attempted, but the backend could not prove it stopped. */
+export class UnconfirmedPaneStopError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, { cause });
+    this.name = "UnconfirmedPaneStopError";
+  }
+}
+
 /**
  * Optional transport features supported by a multiplexer backend.
  *
@@ -379,6 +404,8 @@ export interface Multiplexer {
     windowName?: string;
     /** Unique id (8 hex) for naming the new session when parent is not in a mux. */
     id?: string;
+    /** Recheck launch admission immediately before a deferred allocation. */
+    assertCurrent?: () => void;
   }): PaneRef | Promise<PaneRef>;
 
   /**
@@ -524,7 +551,10 @@ export interface Multiplexer {
     text: string,
     server: string | undefined,
     assertCurrent: () => void,
+    session?: string,
   ): Promise<void>;
+  /** Best-effort cleanup of a verified allocation before launch registration. */
+  closeLaunchPane?(ref: PaneRef): Promise<void>;
 }
 
 /**
