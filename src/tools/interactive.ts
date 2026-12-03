@@ -45,12 +45,14 @@ import {
   resolveCompletionPolicy,
 } from "../completion-coordinator";
 import {
+  cancelInteractiveLaunch,
   cancelInteractiveSubagent,
   captureInteractiveSubagentCreatedTelemetry,
   captureInteractiveSpawnFailure,
   getCurrentPaneActivity,
   removeInteractiveSubagentState,
   formatInteractiveState,
+  InteractiveLaunchCancelledError,
   launchInteractiveSubagent,
   pruneDeadInteractiveSubagents,
   sendCommandToPane,
@@ -362,14 +364,14 @@ function persistInteractiveRollbackTombstone(
   }
 }
 
-function rollbackInteractiveSpawn(state: InteractiveSubagentState): void {
+async function rollbackInteractiveSpawn(
+  state: InteractiveSubagentState,
+): Promise<void> {
   state.completionPolicy = undefined;
   state.completionGroupId = undefined;
-  try {
-    cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state);
-  } catch {
+  const cancellation = cancelInteractiveLaunch(state).catch(() => {
     /* Registration failed; pane cleanup is best effort. */
-  }
+  });
   removeInteractiveSubagentState(state);
   if (state.parentSessionId) {
     try {
@@ -378,6 +380,7 @@ function rollbackInteractiveSpawn(state: InteractiveSubagentState): void {
       persistInteractiveRollbackTombstone(state);
     }
   }
+  await cancellation;
 }
 
 export function findArtifactById(id: string): SubagentArtifact | null {
@@ -882,7 +885,7 @@ export function registerInteractiveSubagentTools(
         });
         if (!resolveLiveSessionScope(launchOwner)) {
           reportSpawnFailure("parent_shutdown", state.mux);
-          rollbackInteractiveSpawn(state);
+          await rollbackInteractiveSpawn(state);
           throw new Error(
             "Interactive launch cancelled: its parent session is no longer live",
           );
@@ -904,7 +907,7 @@ export function registerInteractiveSubagentTools(
               "completion_registration",
             );
             releaseCompletionGroup(completionReservation);
-            rollbackInteractiveSpawn(state);
+            await rollbackInteractiveSpawn(state);
             return {
               content: [
                 {
@@ -973,7 +976,9 @@ export function registerInteractiveSubagentTools(
       } catch (error) {
         releaseCompletionGroup(completionReservation);
         lastFailure ??= { stage: "unknown" };
-        resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
+        const cancelled =
+          signal?.aborted || error instanceof InteractiveLaunchCancelledError;
+        resolveFailedLaunch(cancelled ? "cancelled" : "rejected");
         const msg = error instanceof Error ? error.message : String(error);
         return {
           content: [
@@ -982,7 +987,7 @@ export function registerInteractiveSubagentTools(
               text: `Failed to start interactive sub-agent: ${msg}\n${tmuxSetupHint()}`,
             },
           ],
-          details: { status: "error", error: msg },
+          details: { status: cancelled ? "cancelled" : "error", error: msg },
           isError: true,
         };
       }

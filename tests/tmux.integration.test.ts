@@ -700,3 +700,77 @@ test("detached windows respect base-index and duplicate names remain addressable
     ).toBe(pane.paneId);
   }
 });
+
+test("launch rollback preserves a recycled pane on the same disposable socket", async () => {
+  const binary = execFileSync("/bin/sh", ["-c", "command -v tmux"], {
+    encoding: "utf8",
+  }).trim();
+  const socketRoot = mkdtempSync("/tmp/pi-tmux-recycle-");
+  const shim = join(tempRoot, "bin", "tmux");
+  writeFileSync(
+    shim,
+    `#!/bin/sh\nexport TMUX_TMPDIR=${shellEscape(socketRoot)} SHELL=/bin/sh\nexec ${shellEscape(binary)} -f /dev/null "$@"\n`,
+    { mode: 0o700 },
+  );
+  const fixture = (label: string, ...args: string[]) =>
+    execFileSync(shim, ["-L", label, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  const control = (...args: string[]) => fixture("independent", ...args);
+  const context = {
+    kind: "detached",
+    mux: "tmux",
+    socketName: socket,
+  } as const;
+  const mux = new TmuxMultiplexer().forContext(context);
+  const allocate = (id: string) =>
+    mux.createLaunchPane(
+      { name: id, id, cwd: tempRoot, background: true, context },
+      () => {},
+    );
+  const belowSession = () => {
+    try {
+      fixture(socket, "list-sessions");
+      return false;
+    } catch {
+      // On some platforms tmux leaves a socket inode after server exit.
+      return true;
+    }
+  };
+  try {
+    control("new-session", "-d", "-s", "independent");
+    const original = await allocate("original");
+    const sibling = await allocate("sibling");
+    expect(sibling.session).toBe(original.session);
+    expect(sibling.paneId).not.toBe(original.paneId);
+    await mux.closeLaunchPane(sibling);
+    fixture(socket, "kill-server");
+    await waitFor(belowSession, "old fixture server did not exit");
+    const replacement = await allocate("replacement");
+    expect(replacement).toMatchObject({
+      paneId: original.paneId,
+      server: original.server,
+      session: "pi-subagent-replacement",
+    });
+    await mux.closeLaunchPane(original);
+    expect(tmux(["list-panes", "-a", "-F", "#{pane_id}"]).trim()).toBe(
+      replacement.paneId,
+    );
+    await mux.closeLaunchPane(replacement);
+    await mux.closeLaunchPane(replacement);
+    await waitFor(belowSession, "rollback did not close the actual allocation");
+    expect(control("list-sessions", "-F", "#{session_name}").trim()).toBe(
+      "independent",
+    );
+  } finally {
+    for (const label of [socket, "independent"]) {
+      try {
+        fixture(label, "kill-server");
+      } catch {
+        // The disposable server may already be gone.
+      }
+    }
+    rmSync(socketRoot, { recursive: true, force: true });
+  }
+});
