@@ -53,12 +53,12 @@ child block also requires the already-live parent server.
 
 Automatic detection reads a bounded process snapshot on macOS and Linux, then
 queries candidate backends without creating panes or starting servers.
-Current-pane activity uses asynchronous process inspection and concurrent bounded
-backend queries, so slow inherited backends do not block Pi's event loop.
-Synchronous launch discovery uses the same validation and response parsers. tmux's
-pane PID and TTY, Herdr's shell PID, and a local Rex block's child/foreground PID
-are compared with this process's ancestry. Rex endpoints that do not identify a
-local Unix socket cannot supply comparable local PIDs for automatic detection.
+Current-pane activity and interactive launch discovery use asynchronous process
+inspection and bounded backend queries, so slow inherited backends do not block
+Pi's event loop. tmux's pane PID and TTY, Herdr's shell PID, and a local Rex
+block's child/foreground PID are compared with this process's ancestry. Rex
+endpoints that do not identify a local Unix socket cannot supply comparable
+local PIDs for automatic detection.
 
 For PID-backed ownership, the matched pane-root process remains the anchor when
 descendants allocate another PTY, such as through `script`. tmux's reported TTY
@@ -99,8 +99,13 @@ remain invalid.
 The backend uses documented public CLI operations: `rex run --json`, `rex send`
 (stdin for literal text), `rex send-key enter`, `rex block ls --json`, `rex
 capture --trim`, `rex focus`, and `rex block close`. Arguments are passed as
-argv, with bounded subprocess timeouts. The available command/flag contract is
-checked before auto-selection.
+argv, with bounded subprocess timeouts. For an explicit Rex launch the
+available command/flag contract and live parent context are checked without
+blocking Pi. Initial allocation, literal input and Enter are each attempted
+once. The create reply must name a block that was absent in the fresh
+pre-allocation inventory and is present after allocation, on the same Rex
+endpoint and session. A failed launch can close only that verified new block;
+an existing or unverified reply is never used for input or cleanup.
 
 Rex being the outer terminal host and `mux: "rex"` being the selected child
 backend are distinct observations. Runtime routing never uses telemetry. The

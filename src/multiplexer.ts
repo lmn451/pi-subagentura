@@ -17,7 +17,7 @@
 import { TmuxMultiplexer } from "./multiplexer-tmux";
 import { ZellijMultiplexer } from "./multiplexer-zellij";
 import { HerdrMultiplexer } from "./multiplexer-herdr";
-import { RexMultiplexer } from "./multiplexer-rex";
+import { RexMultiplexer, type RexContextProbe } from "./multiplexer-rex";
 import { WezTermMultiplexer } from "./multiplexer-wezterm";
 import {
   resolveCurrentMuxContext,
@@ -58,18 +58,9 @@ export function resolveMux(opts: GetMuxOptions = {}): ResolvedMux {
     if (adapter.name === "cmux") {
       context = cmuxLaunchContext(env);
     } else if (adapter.name === "rex") {
-      const probe = (adapter as RexMultiplexer).probeContext(env);
-      if (probe.kind !== "ready")
-        throw new MultiplexerContextUnavailableError(
-          "No verified Rex context is available for this launch",
-        );
-      context = {
-        kind: "attached",
-        mux: "rex",
-        paneId: probe.context.blockId,
-        session: probe.context.sessionId,
-        server: probe.context.server,
-      };
+      context = requireRexLaunchContext(
+        (adapter as RexMultiplexer).probeContext(env),
+      );
     } else if (adapter.name === "herdr-core") {
       context = {
         kind: "attached",
@@ -115,14 +106,34 @@ export function resolveMux(opts: GetMuxOptions = {}): ResolvedMux {
   return resolvedMux(adapter, context);
 }
 
-/** Only the launch path waits asynchronously for automatic discovery. */
+/** The launch path waits without blocking for automatic or explicit Rex discovery. */
 export function resolveMuxForLaunch(
   opts: GetMuxOptions = {},
   signal?: AbortSignal,
 ): ResolvedMux | Promise<ResolvedMux> {
+  if (opts.preference === "rex") {
+    const adapter = getMux({ preference: "rex" }) as RexMultiplexer;
+    return adapter
+      .probeContextAsync({ ...process.env }, signal)
+      .then((probe) => resolvedMux(adapter, requireRexLaunchContext(probe)));
+  }
   return opts.preference && opts.preference !== "auto"
     ? resolveMux(opts)
     : resolveAutomaticMuxForLaunch({ ...process.env }, signal);
+}
+
+function requireRexLaunchContext(probe: RexContextProbe): MuxLaunchContext {
+  if (probe.kind !== "ready")
+    throw new MultiplexerContextUnavailableError(
+      "No verified Rex context is available for this launch",
+    );
+  return {
+    kind: "attached",
+    mux: "rex",
+    paneId: probe.context.blockId,
+    session: probe.context.sessionId,
+    server: probe.context.server,
+  };
 }
 
 async function resolveAutomaticMuxForLaunch(

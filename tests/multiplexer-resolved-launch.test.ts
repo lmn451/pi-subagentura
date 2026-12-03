@@ -338,9 +338,10 @@ it.each([true, false])(
   },
 );
 
-it("keeps the captured Rex server, session and block without a second whoami", () => {
+it("keeps the captured Rex server, session and block without a second whoami", async () => {
   const session = "session:01234567-89ab-cdef-0123-456789abcdef";
   const paneId = "block:01234567-89ab-cdef-0123-456789abcdef";
+  const child = "block:11234567-89ab-cdef-0123-456789abcdef";
   const server = "unix:///verified.sock";
   discover.mockReturnValue({
     kind: "ready",
@@ -350,24 +351,64 @@ it("keeps the captured Rex server, session and block without a second whoami", (
   vi.stubEnv("REX_SESSION", "stale");
   vi.stubEnv("REX_SERVER", "unix:///stale.sock");
   vi.stubEnv("REX_BLOCK", "stale");
-  exec.mockImplementation((command, args) => {
-    if (command === "rex" && args.includes("run"))
-      return JSON.stringify({ block_ids: [paneId] });
+  let launched = false;
+  asyncExec.mockImplementation(((
+    command: string,
+    args: string[],
+    _options: unknown,
+    callback: (error: null, output: string) => void,
+  ) => {
+    if (command !== "rex" || args[2] !== server || !args.includes(session))
+      throw new Error(`unexpected boundary ${command} ${args}`);
+    if (args[3] === "run") {
+      launched = true;
+      callback(null, JSON.stringify({ block_ids: [child] }));
+      return;
+    }
+    if (args[3] === "block" && args[4] === "ls") {
+      const ids = launched ? [paneId, child] : [paneId];
+      callback(
+        null,
+        JSON.stringify({ blocks: ids.map((block_id) => ({ block_id })) }),
+      );
+      return;
+    }
     throw new Error(`unexpected boundary ${command} ${args}`);
-  });
-  expect(
+  }) as never);
+  await expect(
     resolved.adapter.createPane({
       name: "child",
       cwd: "/mock",
       background: false,
       context: resolved.context,
     }),
-  ).toMatchObject({ session, server });
-  expect(exec).toHaveBeenCalledOnce();
-  expect(exec).toHaveBeenCalledWith(
+  ).resolves.toMatchObject({ paneId: child, session, server });
+  expect(exec).not.toHaveBeenCalled();
+  expect(asyncExec).toHaveBeenCalledTimes(3);
+  for (const index of [1, 3]) {
+    expect(asyncExec).toHaveBeenNthCalledWith(
+      index,
+      "rex",
+      [
+        "--autostart=false",
+        "--server",
+        server,
+        "block",
+        "ls",
+        "--json",
+        "--session",
+        session,
+      ],
+      expect.anything(),
+      expect.any(Function),
+    );
+  }
+  expect(asyncExec).toHaveBeenNthCalledWith(
+    2,
     "rex",
-    expect.arrayContaining([server, "--session", session, "--block", paneId]),
+    expect.arrayContaining(["run", "--block", paneId]),
     expect.anything(),
+    expect.any(Function),
   );
 });
 
