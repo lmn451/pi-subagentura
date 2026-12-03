@@ -9,7 +9,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import {
   isCurrentChildArtifactOwnership,
   type ChildArtifactOwnership,
@@ -29,6 +32,7 @@ import {
   type SubagentEventV2,
 } from "./artifact";
 import { parseJsonValue } from "./json-input";
+import { assistantEntryUsage } from "./parent-usage";
 
 interface ActiveTool {
   name: string;
@@ -312,6 +316,7 @@ export function registerChildProtocol(
   ownership: ChildArtifactOwnership,
 ): void {
   const art = getArtifact(ownership);
+  const usage = createChildUsagePublisher(art);
   let startupAgentStarted = false;
   let deferredBind: ReturnType<typeof setTimeout> | undefined;
   const cancelDeferredBind = () => {
@@ -319,7 +324,10 @@ export function registerChildProtocol(
     deferredBind = undefined;
   };
 
-  pi.on("session_shutdown", cancelDeferredBind);
+  pi.on("session_shutdown", (_event, ctx) => {
+    cancelDeferredBind();
+    usage.publish(readActiveTurn(art), ctx);
+  });
   pi.on("session_start", (event, ctx) => {
     const model = ctx.model;
     if (event.reason !== "startup" || !model) return;
@@ -438,6 +446,7 @@ export function registerChildProtocol(
   };
   pi.on("before_agent_start", (_event, ctx) => {
     cancelDeferredBind();
+    usage.begin(ctx);
     startupAgentStarted = true;
     const turn: ActiveTurn = {
       turnId: `turn-${newEventId()}`,
@@ -482,6 +491,9 @@ export function registerChildProtocol(
     cancelDeferredBind();
     const active = bindPersistedTurn(ctx, Date.now());
     if (!active) return;
+    // Explicit CLI completion may already exist. Usage must still be published
+    // here, after Pi has finalized the assistant entries and any retries.
+    usage.publish(active, ctx);
     const assistant = [...latestAgentMessages]
       .reverse()
       .find((message: any) => message?.role === "assistant") as any;
@@ -512,4 +524,46 @@ export function registerChildProtocol(
       writeActiveTurn(settled, art);
     }
   });
+}
+
+function createChildUsagePublisher(art: ReturnType<typeof getArtifact>) {
+  let sessionId: string | undefined;
+  let lastEntryId: string | undefined;
+  return {
+    begin(ctx: ExtensionContext) {
+      const currentId = ctx.sessionManager?.getSessionId?.();
+      if (!currentId || currentId === sessionId) return;
+      lastEntryId = ctx.sessionManager.getEntries?.().at(-1)?.id;
+      sessionId = currentId;
+    },
+    publish(active: ActiveTurn | null, ctx: ExtensionContext) {
+      if (!sessionId || !active?.started) return;
+      try {
+        if (ctx.sessionManager.getSessionId() !== sessionId) return;
+        const entries = ctx.sessionManager.getEntries();
+        const index =
+          lastEntryId === undefined
+            ? 0
+            : entries.findIndex(({ id }) => id === lastEntryId) + 1;
+        if (index === 0 && lastEntryId !== undefined) return;
+        for (const { callId, ...sample } of assistantEntryUsage(() =>
+          entries.slice(index),
+        )) {
+          appendEvent(art, {
+            version: 2,
+            eventId: newEventId(),
+            turnId: active.turnId,
+            type: "usage_settled",
+            ts: Date.now(),
+            sample: { ...sample, callId: `${sessionId}:${callId}` },
+          });
+        }
+        lastEntryId = entries.at(-1)?.id;
+      } catch (error) {
+        debugLog("warn", "child_usage_publish_failed", {
+          error: String(error),
+        });
+      }
+    },
+  };
 }

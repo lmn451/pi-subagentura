@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Record finalized sub-agent model usage in the owning parent's Pi session
+  totals when the host supports `pi.appendUsage()`. This leaves existing result
+  and workflow usage reports unchanged.
+
 ## [4.5.1] - 2026-12-02
 
 ### Added

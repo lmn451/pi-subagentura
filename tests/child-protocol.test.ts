@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifactPath, readEvents } from "../src/artifact";
+import { artifactPath, readEvents, type SubagentEvent } from "../src/artifact";
 import { readActiveTurn, registerChildProtocol } from "../src/child-protocol";
 import {
   acquireRuntimeChildArtifactOwnership,
@@ -460,6 +460,75 @@ describe("child protocol lifecycle", () => {
       source: "agent_settled",
       agentStopReason: "aborted",
       errorMessage: "Operation aborted",
+    });
+  });
+
+  it("publishes usage from finalized assistant session entries at settlement", () => {
+    const handlers = registerHandlers();
+    const entries: any[] = [];
+    const ctx = {
+      sessionManager: {
+        getSessionId: () => "child-session",
+        getEntries: () => entries,
+      },
+    };
+
+    handlers.get("before_agent_start")!({}, ctx);
+    entries.push({
+      id: "user-usage",
+      type: "message",
+      message: { role: "user" },
+    });
+    handlers.get("turn_start")!({ timestamp: 100 }, ctx);
+    vi.runAllTimers();
+    handlers.get("before_provider_request")!({}, ctx);
+    entries.push({
+      id: "assistant-usage",
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "openai",
+        model: "test-model",
+        usage: {
+          input: 12,
+          output: 5,
+          cacheRead: 1,
+          cacheWrite: 0,
+          totalTokens: 18,
+          cost: {
+            input: 0.1,
+            output: 0.2,
+            cacheRead: 0,
+            cacheWrite: 0,
+            total: 0.3,
+          },
+        },
+      },
+    });
+    handlers.get("agent_end")!(
+      {
+        messages: [{ role: "assistant", stopReason: "stop" }],
+      },
+      ctx,
+    );
+    handlers.get("agent_settled")!({}, ctx);
+
+    const events = readEvents(artifactPath(root, "child"));
+    const usageEvent = events.find(
+      (event): event is Extract<SubagentEvent, { type: "usage_settled" }> =>
+        event.type === "usage_settled",
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "turn_started", turnId: "user-usage" }),
+    );
+    expect(usageEvent).toMatchObject({
+      turnId: "user-usage",
+      sample: {
+        callId: "child-session:assistant-usage",
+        provider: "openai",
+        model: "test-model",
+        usage: { input: 12, output: 5, totalTokens: 18 },
+      },
     });
   });
 

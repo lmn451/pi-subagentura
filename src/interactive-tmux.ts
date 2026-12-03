@@ -261,6 +261,8 @@ export interface InteractiveSubagentState {
    * session_start. Optional for tests that don't care about reload semantics.
    */
   parentSessionId?: string;
+  /** Parent session identity for accounting on a non-persisted workflow pane. */
+  usageParentSessionId?: string;
   /** Live supervisor owner; intentionally not persisted for workflow children. */
   supervisorOwner?: SessionOwnerToken;
   /** Exact runtime session generation that owns this state; never persisted. */
@@ -805,6 +807,10 @@ export async function launchInteractiveSubagent(params: {
     );
   }
   const liveOwner = sessionOwner(liveScope);
+  const usageParentSessionId =
+    params.completionOwner === "workflow"
+      ? sessionIdForOwner(liveOwner)
+      : undefined;
   if (rootId && nextDepth > effectiveMaxDepth) {
     reportSpawnFailure("depth_limit");
     throw new Error(
@@ -1304,6 +1310,7 @@ export async function launchInteractiveSubagent(params: {
     completionPolicy,
     completionGroupId: params.completionGroupId,
     parentSessionId: params.parentSessionId,
+    usageParentSessionId,
     supervisorOwner: params.supervisorOwner,
     workflowId: params.workflowId,
     completionOwner: params.completionOwner,
@@ -1832,7 +1839,7 @@ export function cancelInteractiveSubagentByState(
 
 /** Pure status-decision matrix shared by pruning and the artifact poller. */
 export function deriveInteractiveSubagentStatus(
-  lastEvent: SubagentEvent | null,
+  lastEvent: Exclude<SubagentEvent, { type: "usage_settled" }> | null,
   paneAlive: boolean,
 ): InteractiveSubagentStatus {
   if (!lastEvent) return paneAlive ? "running" : "unknown";
@@ -1863,6 +1870,7 @@ export function foldInteractiveLifecycle(
   lifecycle: PersistedLifecycleFold,
   event: SubagentEvent,
 ): void {
+  if (event.type === "usage_settled") return;
   lifecycle.startedAt ??= event.ts;
   switch (event.type) {
     case "process_exited": {
