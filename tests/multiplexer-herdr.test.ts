@@ -154,6 +154,7 @@ function installMockExec(
       }
       if (deferExec) pendingExec.push(deliverResult);
       else deliverResult();
+      return {};
     },
   }));
   vi.doMock("node:net", () => ({
@@ -207,6 +208,25 @@ describe("multiplexer-herdr", () => {
     deferExec = false;
     pendingExec.length = 0;
     originalEnv = { ...process.env };
+    for (const key of [
+      "TMUX",
+      "TMUX_PANE",
+      "ZELLIJ",
+      "ZELLIJ_SESSION_NAME",
+      "ZELLIJ_PANE_ID",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+      "REX_SESSION",
+      "REX_BLOCK",
+      "REX_SERVER",
+      "WEZTERM_PANE",
+      "WEZTERM_UNIX_SOCKET",
+      "TERM_PROGRAM",
+      "CMUX_SOCKET_PATH",
+      "CMUX_WORKSPACE_ID",
+      "CMUX_SURFACE_ID",
+    ])
+      delete process.env[key];
     process.env.HERDR_ENV = "1";
     process.env.HERDR_SOCKET_PATH = "/tmp/herdr-test.sock";
     process.env.HERDR_WORKSPACE_ID = "w1";
@@ -251,13 +271,13 @@ describe("multiplexer-herdr", () => {
       typeof import("../src/multiplexer-herdr")
     >("../src/multiplexer-herdr");
 
-    expect(
+    await expect(
       new HerdrMultiplexer().createPane({
         name: "Code Review",
         cwd: "/repo",
         background: true,
       }),
-    ).toEqual({
+    ).resolves.toEqual({
       paneId: "w1:p2",
       muxTerminalId: "terminal-w1:p2",
       windowName: "code-review",
@@ -295,7 +315,7 @@ describe("multiplexer-herdr", () => {
     >("../src/multiplexer-herdr");
 
     // Two agents named "review" must not present as two identical tabs.
-    const created = new HerdrMultiplexer().createPane({
+    const created = await new HerdrMultiplexer().createPane({
       name: "review",
       cwd: "/repo",
       background: true,
@@ -332,7 +352,7 @@ describe("multiplexer-herdr", () => {
       typeof import("../src/multiplexer-herdr")
     >("../src/multiplexer-herdr");
 
-    new HerdrMultiplexer().createPane({
+    await new HerdrMultiplexer().createPane({
       name: "moved",
       cwd: "/repo",
       background: true,
@@ -453,14 +473,14 @@ describe("multiplexer-herdr", () => {
       typeof import("../src/multiplexer-herdr")
     >("../src/multiplexer-herdr");
 
-    expect(
+    await expect(
       new HerdrMultiplexer().createPane({
         name: "review",
         cwd: "/repo",
         background: false,
         parentPane: "w1:p9",
       }),
-    ).toEqual({
+    ).resolves.toEqual({
       paneId: "w1:p3",
       muxTerminalId: "terminal-w1:p3",
       session: "/tmp/herdr-test.sock",
@@ -493,13 +513,13 @@ describe("multiplexer-herdr", () => {
       typeof import("../src/multiplexer-herdr")
     >("../src/multiplexer-herdr");
 
-    expect(() =>
+    await expect(
       new HerdrMultiplexer().createPane({
         name: "missing-terminal",
         cwd: "/repo",
         background: true,
       }),
-    ).toThrow("stable terminal_id");
+    ).rejects.toThrow("stable terminal_id");
     expect(calls).toContainEqual(
       expect.objectContaining({
         args: ["pane", "close", "w1:p2"],
@@ -507,35 +527,45 @@ describe("multiplexer-herdr", () => {
     );
   });
 
-  it("closes a split pane when its terminal identity is malformed", async () => {
-    const calls = installMockExec((call) => {
-      if (isCommandProbe(call.file, call.args)) return "";
-      if (call.args[0] === "pane" && call.args[1] === "split") {
-        return success({
-          pane: { ...pane("w1:p3"), terminal_id: 123 },
-        });
-      }
-      if (call.args[0] === "pane" && call.args[1] === "close") return "";
-      return "";
-    });
-    const { HerdrMultiplexer } = await importFresh<
-      typeof import("../src/multiplexer-herdr")
-    >("../src/multiplexer-herdr");
+  it.each([
+    {
+      returned: "w1:p3",
+      error: "stable terminal_id",
+      close: [["pane", "close", "w1:p3"]],
+    },
+    { returned: "w1:p1", error: "returned the parent pane id", close: [] },
+  ])(
+    "scopes cleanup when split response names $returned without a stable identity",
+    async ({ returned, error, close }) => {
+      const calls = installMockExec((call) => {
+        if (isCommandProbe(call.file, call.args)) return "";
+        if (call.args[0] === "pane" && call.args[1] === "split") {
+          return success({
+            pane: { ...pane(returned), terminal_id: 123 },
+          });
+        }
+        if (call.args[0] === "pane" && call.args[1] === "close") return "";
+        throw new Error(`unexpected command: ${call.args.join(" ")}`);
+      });
+      const { HerdrMultiplexer } = await importFresh<
+        typeof import("../src/multiplexer-herdr")
+      >("../src/multiplexer-herdr");
 
-    expect(() =>
-      new HerdrMultiplexer().createPane({
-        name: "bad-terminal",
-        cwd: "/repo",
-        background: false,
-        parentPane: "w1:p1",
-      }),
-    ).toThrow("stable terminal_id");
-    expect(calls).toContainEqual(
-      expect.objectContaining({
-        args: ["pane", "close", "w1:p3"],
-      }),
-    );
-  });
+      await expect(
+        new HerdrMultiplexer().createPane({
+          name: "bad-terminal",
+          cwd: "/repo",
+          background: false,
+          parentPane: "w1:p1",
+        }),
+      ).rejects.toThrow(error);
+      expect(
+        calls
+          .filter(({ args }) => args[0] === "pane" && args[1] === "close")
+          .map(({ args }) => args),
+      ).toEqual(close);
+    },
+  );
   it("reports tri-state liveness from authoritative pane records", async () => {
     const calls = installMockExec((call) => {
       if (isCommandProbe(call.file, call.args)) return "";
@@ -1375,9 +1405,9 @@ describe("multiplexer-herdr", () => {
     // Env markers alone are not enough — a Herdr-managed pane whose binary is
     // off PATH must fall through to another backend, not throw at spawn time.
     expect(mux.isAvailable()).toBe(false);
-    expect(() =>
+    await expect(
       mux.createPane({ name: "no-binary", cwd: "/repo", background: true }),
-    ).toThrow("Herdr is not available");
+    ).rejects.toThrow("Herdr is not available");
   });
 
   it("enforces an absolute deadline while the Herdr socket stays connected", async () => {
@@ -1772,5 +1802,71 @@ describe("multiplexer-herdr", () => {
         session: "/tmp/herdr.sock",
       }),
     ).toThrow("stable terminal_id");
+  });
+  it("keeps Herdr pane tracking when a resolved close command reports failure", async () => {
+    const calls = installMockExec((call) => {
+      if (isCommandProbe(call.file, call.args)) return "";
+      if (call.args[0] === "pane" && call.args[1] === "close") {
+        throw Object.assign(new Error("close failed"), { code: "EIO" });
+      }
+      if (call.args[0] === "pane" && call.args[1] === "get") {
+        return success({
+          pane: { ...pane("w2:p7"), workspace_id: "w2", tab_id: "w2:t1" },
+        });
+      }
+      return success({ ok: true });
+    });
+    const { HerdrMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-herdr")
+    >("../src/multiplexer-herdr");
+    const { UnconfirmedPaneStopError } =
+      await import("../src/multiplexer-contracts");
+    const mux = new HerdrMultiplexer();
+    expect(mux.getPaneLiveness("w1:p2")).toBe("alive");
+    await expect(
+      mux.closeLaunchPane({ paneId: "w1:p2", session: "/tmp/herdr-test.sock" }),
+    ).rejects.toBeInstanceOf(UnconfirmedPaneStopError);
+    mux.sendKeys("w1:p2", "still tracked");
+    expect(calls.at(-1)?.args).toEqual([
+      "pane",
+      "send-text",
+      "w2:p7",
+      "still tracked",
+    ]);
+  });
+  it("requires fresh exact-pane absence after a failed close", async () => {
+    let paneGets = 0;
+    const calls = installMockExec((call) => {
+      if (isCommandProbe(call.file, call.args)) return "";
+      if (call.args[0] === "pane" && call.args[1] === "close") {
+        throw Object.assign(new Error("close failed"), { code: "EIO" });
+      }
+      if (call.args[0] === "pane" && call.args[1] === "get") {
+        paneGets++;
+        if (paneGets === 1) {
+          throw Object.assign(new Error("pane not found"), {
+            stderr: JSON.stringify({
+              id: "test",
+              error: { code: "pane_not_found", message: "missing" },
+            }),
+          });
+        }
+        return success({ pane: pane("w1:p8") });
+      }
+      return success({ ok: true });
+    });
+    const { HerdrMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-herdr")
+    >("../src/multiplexer-herdr");
+    const { UnconfirmedPaneStopError } =
+      await import("../src/multiplexer-contracts");
+    const mux = new HerdrMultiplexer();
+    expect(mux.getPaneLiveness("w1:p8")).toBe("dead");
+    await expect(
+      mux.closeLaunchPane({ paneId: "w1:p8", session: "/tmp/herdr-test.sock" }),
+    ).rejects.toBeInstanceOf(UnconfirmedPaneStopError);
+    expect(
+      calls.filter((call) => call.args[0] === "pane" && call.args[1] === "get"),
+    ).toHaveLength(2);
   });
 });
