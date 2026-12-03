@@ -133,6 +133,18 @@ Every interval firing calls `pollArtifactChanges` once per live session scope wi
 Neither child Pi, neither mux backend, nor an in-process `AgentSession` owns this timer.
 Workflow process-backed calls have a separate bounded `awaitInteractiveResult` loop in `src/workflow-worker.ts`; that loop waits for one runner call and is not the recurring global scheduler.
 
+An idle tick does not rewrite the recovery index. On progress, the poller stages
+one replacement per working directory, with delivery intents and their advanced
+cursor in the same file. The write uses the existing cross-process lock only
+for the final version and owner-generation check and atomic rename. Lock
+contention yields to the parent event loop. Changes by another writer trigger
+a fresh read rather than overwriting that writer's index. The poller batches
+receipt reconciliation and terminal removal separately, after the enqueue is
+durable. State decode, validation, and serialization remain synchronous and
+bounded by the state-file limits.
+A terminal entry is retained if unseen bytes remain, including a torn tail with
+no complete record. The poller does not repair or truncate the child's log.
+
 **How do subagents communicate?**
 
 - In-process child execution is direct Pi SDK use: `session.prompt`, `session.subscribe`, execute `onUpdate`, and shared memory.
@@ -866,10 +878,12 @@ Shutdown ordering prevents late cross-session delivery:
 4. remove owner-scoped interactive states before killing panes, preserving standalone panes on `reload`, `resume`, or `quit`; workflow-owned panes are cleaned up with their workflow generation;
 5. abort and remove owner-scoped in-process jobs;
 6. mark the scope shut down, advance its generation, and remove it from the session-scope registry;
-7. restore active globals to the latest remaining scope;
-8. if another scope remains, leave the global interval running and return;
-9. on final shutdown, clear the global interval;
-10. delete durable interactive state only for shutdown reason `new`.
+7. on `new`, remove persisted recovery rows whose `parentSessionId` exactly matches the outgoing session; preserve peer-process rows and the shared routing cache, and remove the state file only when no rows or telemetry metadata remain;
+8. restore active globals to the latest remaining scope;
+9. if another scope remains, leave the global interval running and return;
+10. on final shutdown, clear the global interval.
+
+A `new` transition does not blanket-delete the checkout's shared recovery index. A peer process keeps its own in-memory registry and can continue polling its artifacts. `fork` removes only children tracked by the outgoing scope; it does not sweep persisted rows owned by another process.
 
 Shutdown clears the live coordinator after recording lifecycle retirements; it does not truncate or delete consumption receipt ledgers. Replacement sessions therefore leave old private ledger files on disk, but a new owner does not import them because the ledger identity is session-scoped.
 

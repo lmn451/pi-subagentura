@@ -9,7 +9,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  deleteInteractiveStatesFile,
+  removeInteractiveStatesForParent,
   hasPersistedTelemetryField,
   loadInteractiveStates,
   removeInteractiveState,
@@ -44,10 +44,7 @@ import {
   type ParsedSpawnTreeContext,
 } from "./spawn-tree-context";
 import { rehydrateInteractiveSubagents } from "./rehydrate";
-import {
-  deleteOrchestratorRoutingFile,
-  loadOrchestratorRoutingMetadata,
-} from "./orchestrator-routing";
+import { loadOrchestratorRoutingMetadata } from "./orchestrator-routing";
 import {
   cancelInteractiveSubagentByState,
   removeInteractiveSubagentState,
@@ -850,6 +847,27 @@ export function registerSessionHandlers(
     removeSessionScope(scope.id);
 
     const remainingScopes = getStartedSessionScopes();
+    if (event?.reason === "new" && ctx?.cwd) {
+      const parentSessionId = sessionIdForScope(scope, ctx.sessionManager);
+      // Exact outgoing rows were removed above. A saved ID alone cannot
+      // attribute the remaining rows when a live peer may share that ID.
+      const canSweep =
+        parentSessionId &&
+        remainingScopes.every((peer) => {
+          const peerSessionId = sessionIdForScope(peer);
+          return (
+            peerSessionId !== undefined && peerSessionId !== parentSessionId
+          );
+        });
+      if (canSweep) {
+        try {
+          removeInteractiveStatesForParent(ctx.cwd, parentSessionId);
+        } catch {
+          /* preserve peer entries when owner cleanup cannot be persisted */
+        }
+      }
+    }
+
     if (remainingScopes.length > 0) return;
 
     const handle = globalState.__piSubagenturaInteractivePollerHandle;
@@ -860,15 +878,6 @@ export function registerSessionHandlers(
         /* defensive */
       }
       globalState.__piSubagenturaInteractivePollerHandle = undefined;
-    }
-
-    if (event?.reason === "new" && ctx?.cwd) {
-      try {
-        deleteInteractiveStatesFile(ctx.cwd);
-        deleteOrchestratorRoutingFile(ctx.cwd);
-      } catch {
-        /* best effort */
-      }
     }
   });
 
