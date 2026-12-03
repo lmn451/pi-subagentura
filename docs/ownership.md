@@ -57,6 +57,51 @@ context.
 A completion with no matching child turn is evidence of an artifact-identity or
 lifecycle issue. Do not infer a model failure from an empty snapshot alone.
 
+## Pending interactive launches
+
+An asynchronous launch can have a pane before the multiplexer acknowledges the
+child command. The launch owner keeps the allocation reference during this
+interval. A local supervisor can request a stop through that exact launch owner
+and generation. The request blocks command dispatch before the stop is sent.
+A confirmed stop is not sent twice. A rejected or unconfirmed stop does not
+authorize another execution of the task.
+
+For a lineage-only child, the supervisor rechecks the recorded attempt and
+requires live backend evidence that the child process still owns the pane. It
+does not treat a live selector as ownership. If the child has no process claim,
+the route changed, or the backend cannot provide matching evidence, the
+supervisor does not send a stop. The tracked owner retains its direct controls.
+
+This lineage-only process proof is currently supported only on Linux. It combines
+the recorded PID, `/proc` start ticks, and kernel boot ID. This is a stronger
+process-instance check than second-resolution `ps lstart`, but start ticks have
+kernel granularity and the process can change after a check. The check is neither
+mathematically unique nor atomic with the mux stop: PID reuse within one kernel
+tick, followed by reuse of the same mux selector, can still pass. No supported
+backend provides an atomic process-identity-and-stop operation, so this remains
+a documented residual risk. If proof is unavailable or changes at the stop
+boundary, the supervisor fails closed. Darwin and other unsupported platforms
+cannot use lineage-only stop; direct owner and pending-launch controls remain
+available.
+
+The `.pending-launch` file in the artifact directory prevents recovery of an
+unacknowledged pane as an active child. The launcher creates the file before it
+allocates the pane and removes it after acknowledgement and live registration.
+If Pi exits before then, the supervisor can still show the lineage entry, but it
+cannot act on the stored pane label. A `.cancelled` marker from another process
+records cancellation intent, not proof that a stop succeeded.
+
+After a pre-create check rejects without dispatch, or an owned pane stop is
+confirmed, the launcher records retirement. Artifact cleanup can then remove
+the payload after the normal retention period. It keeps the fence and its
+metadata because a reader can still hold an old pane record. Without retirement
+proof, cleanup keeps the entire fenced artifact. Do not remove these markers
+to force recovery.
+
+The recovery guard applies to versions that understand `.pending-launch`. Older
+versions can ignore the marker. It does not reconcile an unconfirmed stop or
+prove that a stored pane selector still refers to the original allocation.
+
 ## Limits
 
 The one-use credential prevents accidental environment inheritance. It is not an
