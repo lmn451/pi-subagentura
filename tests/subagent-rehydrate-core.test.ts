@@ -4,13 +4,14 @@
  * idempotency, runtime cursors, alive/terminal counts, unreachable cwd.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   appendEvent,
   appendInteractiveState,
   artifactPath,
   updateInteractiveState,
+  INTERACTIVE_ARTIFACT_OWNER_FILE,
 } from "../src/artifact";
 import type { InteractiveSubagentState } from "../src/interactive-tmux";
 import {
@@ -44,6 +45,7 @@ describe("rehydrateInteractiveSubagents", () => {
       getMux: () => ({
         name: "tmux",
         getPaneLiveness: () => "dead",
+        getPaneLivenessAsync: async () => "dead",
         buildAttachCommands,
       }),
       NoMultiplexerAvailableError: class extends Error {},
@@ -60,7 +62,12 @@ describe("rehydrateInteractiveSubagents", () => {
   it("returns zero recovery counts when the state file is missing", async () => {
     const mod =
       await importFresh<typeof import("../src/subagent")>("../src/subagent");
-    const result = mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    const result = await mod.rehydrateInteractiveSubagents(
+      cwd,
+      undefined,
+      [],
+      scope,
+    );
     expect(result).toEqual({
       total: 0,
       recovered: 0,
@@ -69,6 +76,36 @@ describe("rehydrateInteractiveSubagents", () => {
       unknown: 0,
     });
   });
+
+  it.each(["byte mismatch", "symlink"] as const)(
+    "rejects a recovered owner marker with a %s",
+    async (kind) => {
+      const { rehydrateInteractiveSubagents } =
+        await import("../src/rehydrate");
+      const state = makeState(cwd, "abc12345");
+      appendInteractiveState(cwd, {
+        id: state.id,
+        paneId: state.paneId,
+        mux: state.mux,
+        artifactDir: state.artifactDir,
+        sessionFile: state.sessionFile,
+        parentSessionId: "pi",
+      });
+      mkdirSync(state.artifactDir);
+      const marker = join(state.artifactDir, INTERACTIVE_ARTIFACT_OWNER_FILE);
+      if (kind === "symlink") {
+        const target = join(cwd, "owner-target");
+        writeFileSync(target, "pi");
+        symlinkSync(target, marker);
+      } else {
+        writeFileSync(marker, "\uFEFFpi");
+      }
+      const result = await rehydrateInteractiveSubagents(cwd, "pi", [], scope);
+      expect(result.total).toBe(1);
+      expect(result.recovered).toBe(0);
+      expect(scope.interactiveStates.has(state.id)).toBe(false);
+    },
+  );
 
   it("populates the registry from a state.json with one entry", async () => {
     const mod =
@@ -85,7 +122,12 @@ describe("rehydrateInteractiveSubagents", () => {
       completionGroupId: "review",
     });
 
-    const result = mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    const result = await mod.rehydrateInteractiveSubagents(
+      cwd,
+      undefined,
+      [],
+      scope,
+    );
 
     expect(result.total).toBe(1);
     const rehydrated = scope.interactiveStates.get("abc12345");
@@ -114,7 +156,7 @@ describe("rehydrateInteractiveSubagents", () => {
       sessionFile: state.sessionFile,
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
 
     expect(scope.interactiveStates.get(state.id)).toMatchObject({
       paneId: rexBlock,
@@ -138,7 +180,7 @@ describe("rehydrateInteractiveSubagents", () => {
       workingCwd: childCwd,
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
 
     const rehydrated = scope.interactiveStates.get(state.id);
     expect(rehydrated?.cwd).toBe(cwd);
@@ -158,7 +200,7 @@ describe("rehydrateInteractiveSubagents", () => {
       sessionFile: state.sessionFile,
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
 
     const rehydrated = scope.interactiveStates.get("abc12345");
     expect(rehydrated?.attachCommand).toContain("tmux attach");
@@ -188,7 +230,8 @@ describe("rehydrateInteractiveSubagents", () => {
     });
 
     expect(
-      mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope).total,
+      (await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope))
+        .total,
     ).toBe(1);
 
     const rehydrated = scope.interactiveStates.get("abc12345");
@@ -217,7 +260,7 @@ describe("rehydrateInteractiveSubagents", () => {
     const older: InteractiveSubagentState = { ...state, paneId: "%OLD" };
     scope.interactiveStates.set("abc12345", older);
 
-    mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
 
     const after = scope.interactiveStates.get("abc12345");
     expect(after?.paneId).toBe("%OLD");
@@ -236,7 +279,7 @@ describe("rehydrateInteractiveSubagents", () => {
       sessionFile: state.sessionFile,
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
 
     const rehydrated = scope.interactiveStates.get("abc12345")!;
     expect(rehydrated.eventByteCursor).toBe(0);
@@ -263,7 +306,12 @@ describe("rehydrateInteractiveSubagents", () => {
       },
     });
 
-    const result = mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    const result = await mod.rehydrateInteractiveSubagents(
+      cwd,
+      undefined,
+      [],
+      scope,
+    );
 
     expect(scope.interactiveStates.get(state.id)?.status).toBe("cancelled");
     expect(result.terminal).toBe(1);
@@ -290,7 +338,7 @@ describe("rehydrateInteractiveSubagents", () => {
       },
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
 
     expect(scope.interactiveStates.get(state.id)?.status).toBe("exited");
     expect(scope.interactiveStates.get(state.id)?.eventByteCursor).toBe(
@@ -341,7 +389,7 @@ describe("rehydrateInteractiveSubagents", () => {
       };
     });
 
-    const result = mod.rehydrateInteractiveSubagents(
+    const result = await mod.rehydrateInteractiveSubagents(
       cwdA,
       undefined,
       [],
@@ -360,21 +408,13 @@ describe("rehydrateInteractiveSubagents", () => {
   it("does not throw when ctx.cwd is unreachable (best-effort recovery)", async () => {
     const mod =
       await importFresh<typeof import("../src/subagent")>("../src/subagent");
-    expect(() =>
+    await expect(
       mod.rehydrateInteractiveSubagents(
         "/nonexistent/path/that/does/not/exist",
         undefined,
         [],
         scope,
       ),
-    ).not.toThrow();
-    expect(() =>
-      mod.rehydrateInteractiveSubagents(
-        "/nonexistent/path/that/does/not/exist",
-        undefined,
-        [],
-        scope,
-      ),
-    ).not.toThrow();
+    ).resolves.toMatchObject({ recovered: 0 });
   });
 });

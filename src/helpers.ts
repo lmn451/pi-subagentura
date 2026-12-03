@@ -910,8 +910,12 @@ export async function startSubagentJob(
     spawnRequestedAt,
   } = params;
 
-  if (!resolveLiveSessionScope(owner)) {
+  const ownerScope = resolveLiveSessionScope(owner);
+  if (!ownerScope) {
     throw new Error("A live session owner is required to start a sub-agent.");
+  }
+  if (ownerScope.recoveryPending) {
+    throw new Error("The parent session is still recovering sub-agents.");
   }
 
   // Enforce the cap within this exact scope; peer sessions never evict each other.

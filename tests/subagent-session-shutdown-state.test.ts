@@ -28,7 +28,7 @@ interface SessionContext {
 type LifecycleHandler = (
   event?: { type?: string; reason?: string },
   ctx?: SessionContext,
-) => void;
+) => void | Promise<void>;
 
 interface ExtensionFixture {
   shutdownHandlers: LifecycleHandler[];
@@ -74,7 +74,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     };
   }
 
-  function startSession(
+  async function startSession(
     extension: ExtensionFixture,
     reason = "new",
     sessionId = "pi",
@@ -83,7 +83,11 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       cwd,
       sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
     };
-    extension.startHandlers.at(-1)!({ type: "session_start", reason }, ctx);
+    await extension.startHandlers.at(-1)!(
+      { type: "session_start", reason },
+      ctx,
+    );
+    await extension.scope.recoveryTask;
     expect(extension.scope.lifecycle).toBe("started");
     return ctx;
   }
@@ -100,13 +104,14 @@ describe("session_shutdown clean-slate on /new and quit", () => {
 
     const owner = await setupExtension();
     const peer = await setupExtension();
-    const ownerCtx = startSession(owner, "new", "session-owner");
-    const peerCtx = startSession(peer, "new", "session-peer");
+    const ownerCtx = await startSession(owner, "new", "session-owner");
+    const peerCtx = await startSession(peer, "new", "session-peer");
     const ownerState = makeState(cwd, "owner-state");
     ownerState.parentSessionId = "session-owner";
     ownerState.status = "exited";
     const peerState = makeState(cwd, "peer-state");
     peerState.parentSessionId = "session-peer";
+    peerState.status = "exited";
     registerInteractiveSubagentState(ownerState, owner.scope);
     registerInteractiveSubagentState(peerState, peer.scope);
     for (const state of [ownerState, peerState]) {
@@ -120,7 +125,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       });
     }
 
-    owner.shutdownHandlers.at(-1)!(
+    await owner.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "new" },
       ownerCtx,
     );
@@ -131,7 +136,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     expect(owner.scope.interactiveStates.size).toBe(0);
     expect(peer.scope.interactiveStates.get(peerState.id)).toBe(peerState);
 
-    peer.shutdownHandlers.at(-1)!(
+    await peer.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "new" },
       peerCtx,
     );
@@ -149,8 +154,8 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     expect(existsSync(routingFile)).toBe(true);
 
     const extension = await setupExtension();
-    const ctx = startSession(extension, "new");
-    extension.shutdownHandlers.at(-1)!(
+    const ctx = await startSession(extension, "new");
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "new" },
       ctx,
     );
@@ -168,8 +173,8 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     });
     expect(loadInteractiveStates(cwd)).not.toBeNull();
     const extension = await setupExtension();
-    const ctx = startSession(extension);
-    extension.shutdownHandlers.at(-1)!(
+    const ctx = await startSession(extension);
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "quit" },
       ctx,
     );
@@ -189,11 +194,11 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     });
 
     const firstExtension = await setupExtension();
-    const firstCtx = startSession(firstExtension, "new", sessionId);
+    const firstCtx = await startSession(firstExtension, "new", sessionId);
     const state = makeState(cwd, id);
     state.parentSessionId = sessionId;
     registerInteractiveSubagentState(state, firstExtension.scope);
-    firstExtension.shutdownHandlers.at(-1)!(
+    await firstExtension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "quit" },
       firstCtx,
     );
@@ -202,7 +207,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     expect(loadInteractiveStates(cwd)?.states[id]).toBeDefined();
 
     const secondExtension = await setupExtension();
-    startSession(secondExtension, "startup", sessionId);
+    await startSession(secondExtension, "startup", sessionId);
 
     expect(secondExtension.scope.interactiveStates.has(id)).toBe(true);
   });
@@ -216,8 +221,8 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       sessionFile: "/tmp/sess.jsonl",
     });
     const extension = await setupExtension();
-    const ctx = startSession(extension);
-    extension.shutdownHandlers.at(-1)!(
+    const ctx = await startSession(extension);
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "reload" },
       ctx,
     );
@@ -233,8 +238,8 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       sessionFile: "/tmp/sess.jsonl",
     });
     const extension = await setupExtension();
-    const ctx = startSession(extension);
-    extension.shutdownHandlers.at(-1)!(
+    const ctx = await startSession(extension);
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "resume" },
       ctx,
     );
@@ -250,12 +255,12 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     vi.doMock("node:child_process", () => ({ execFileSync }));
 
     const extension = await setupExtension();
-    const ctx = startSession(extension);
+    const ctx = await startSession(extension);
     const state = makeState(cwd, "abc12345");
     state.parentSessionId = "pi";
     registerInteractiveSubagentState(state, extension.scope);
 
-    extension.shutdownHandlers.at(-1)!(
+    await extension.shutdownHandlers.at(-1)!(
       { type: "session_shutdown", reason: "reload" },
       ctx,
     );
@@ -277,13 +282,11 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       sessionFile: "/tmp/sess.jsonl",
     });
     const extension = await setupExtension();
-    startSession(extension);
-    expect(() =>
-      extension.shutdownHandlers.at(-1)!(
-        { type: "session_shutdown", reason: "new" },
-        undefined,
-      ),
-    ).not.toThrow();
+    await startSession(extension);
+    await extension.shutdownHandlers.at(-1)!(
+      { type: "session_shutdown", reason: "new" },
+      undefined,
+    );
     // File is unchanged because ctx was undefined — defensive guard.
     expect(loadInteractiveStates(cwd)).not.toBeNull();
   });

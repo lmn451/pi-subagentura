@@ -574,17 +574,18 @@ describe("cancellation snapshots", () => {
     const scope = registerSessionHandlers(captureHandlers(handlers));
     const peerScope = registerSessionHandlers(captureHandlers(peerHandlers));
     const sessionManager = { getSessionId: () => "owner-session" };
-    handlers.session_start.at(-1)!(
+    await handlers.session_start.at(-1)!(
       { reason: "startup" },
       { cwd: root, sessionManager },
     );
-    peerHandlers.session_start.at(-1)!(
+    await peerHandlers.session_start.at(-1)!(
       { reason: "startup" },
       {
         cwd: root,
         sessionManager: { getSessionId: () => "peer-session" },
       },
     );
+    await Promise.all([scope.recoveryTask, peerScope.recoveryTask]);
 
     const input = inProcessInput();
     const abort = vi.fn(() => {

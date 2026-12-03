@@ -16,6 +16,7 @@ import {
 import {
   clearCompletionCoordinator,
   completionLatencyForIds,
+  prepareCompletionRecovery,
   prepareCompletionManifest,
   registerCompletionCoordinator,
   sealCompletionGroups,
@@ -106,7 +107,7 @@ describe("rehydrateInteractiveSubagents", () => {
       exitCode: 0,
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
 
     const rehydrated = scope.interactiveStates.get(id);
     expect(rehydrated).toBeDefined();
@@ -128,7 +129,7 @@ describe("rehydrateInteractiveSubagents", () => {
       sessionFile: "/tmp/sess.jsonl",
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, undefined, [], scope);
 
     const rehydrated = scope.interactiveStates.get(id);
     expect(rehydrated).toBeDefined();
@@ -149,7 +150,7 @@ describe("rehydrateInteractiveSubagents", () => {
       parentSessionId: "reload-parent",
       completionTombstone: "failed",
     });
-    mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
     expect(scope.interactiveStates.has(id)).toBe(true);
   });
 
@@ -169,7 +170,7 @@ describe("rehydrateInteractiveSubagents", () => {
       completionTombstone: "failed",
       completionTombstoneAt: Date.now(),
     });
-    mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
     expect(scope.interactiveStates.has(id)).toBe(false);
   });
 
@@ -187,7 +188,7 @@ describe("rehydrateInteractiveSubagents", () => {
       completionTombstone: "failed",
       completionTombstoneAt: Date.now() - 6 * 60 * 1000,
     });
-    mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
     expect(scope.interactiveStates.has(id)).toBe(true);
   });
 
@@ -213,7 +214,7 @@ describe("rehydrateInteractiveSubagents", () => {
       sessionManager: { getSessionId: () => "reload-parent" },
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
 
     const rehydrated = scope.interactiveStates.get(id);
     expect(rehydrated).toBeDefined();
@@ -277,7 +278,7 @@ describe("rehydrateInteractiveSubagents", () => {
       deliveryReceipts: [],
     });
 
-    mod.rehydrateInteractiveSubagents(
+    await mod.rehydrateInteractiveSubagents(
       cwd,
       "reload-parent",
       entries,
@@ -386,7 +387,12 @@ describe("rehydrateInteractiveSubagents", () => {
       { mode: 0o600 },
     );
 
-    mod.rehydrateInteractiveSubagents(cwd, "reload-parent", entries, testScope);
+    await mod.rehydrateInteractiveSubagents(
+      cwd,
+      "reload-parent",
+      entries,
+      testScope,
+    );
     expect(
       testScope.interactiveStates.get(id)?.pendingDeliveries?.[0],
     ).not.toHaveProperty("completionGroupId");
@@ -508,12 +514,13 @@ describe("rehydrateInteractiveSubagents", () => {
     ).join("\n");
     writeFileSync(ledgerPath, `${receipt}\n${filler}\n`, { mode: 0o600 });
 
-    mod.rehydrateInteractiveSubagents(
+    await mod.rehydrateInteractiveSubagents(
       cwd,
       "reload-parent",
       entries,
       completionScope,
     );
+    await prepareCompletionRecovery(sessionOwner(completionScope));
     flushDeliveries(pi as never, undefined, sessionOwner(completionScope));
 
     expect(
@@ -587,7 +594,7 @@ describe("rehydrateInteractiveSubagents", () => {
       deliveryReceipts: [],
     });
 
-    mod.rehydrateInteractiveSubagents(
+    await mod.rehydrateInteractiveSubagents(
       cwd,
       "reload-parent",
       [],
@@ -669,7 +676,7 @@ describe("rehydrateInteractiveSubagents", () => {
     });
     expect(peer.parentStreaming).toBe(true);
 
-    mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
 
     expect(scope.interactiveStates.get(id)?.pendingDeliveries?.[0]?.state).toBe(
       "queued",
@@ -704,7 +711,7 @@ describe("rehydrateInteractiveSubagents", () => {
     const peer = createTestSessionScope();
     peer.interactiveStates.set(id, stale);
 
-    mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
 
     expect(scope.interactiveStates.get(id)).toBeDefined();
     expect(scope.interactiveStates.get(id)).not.toBe(stale);
@@ -733,7 +740,7 @@ describe("rehydrateInteractiveSubagents", () => {
       sessionManager: { getSessionId: () => "reload-parent" },
     });
 
-    mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
+    await mod.rehydrateInteractiveSubagents(cwd, "reload-parent", [], scope);
 
     expect(scope.interactiveStates.has(id)).toBe(false);
   });

@@ -511,6 +511,10 @@ export interface Multiplexer {
     attachCommand: string;
     focusCommand: string;
   };
+  /** Nonblocking variant for backends that must look up a live target. */
+  buildAttachCommandsAsync?(
+    opts: Parameters<Multiplexer["buildAttachCommands"]>[0],
+  ): Promise<ReturnType<Multiplexer["buildAttachCommands"]>>;
   /** For backends that submit text and Enter atomically instead of separate calls. */
   sendCommand?(
     paneId: string,

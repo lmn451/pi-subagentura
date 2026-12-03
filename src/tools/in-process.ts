@@ -63,7 +63,10 @@ import {
 } from "../completion-coordinator";
 
 import { renderSubagentCall, renderSubagentResult } from "../rendering";
-import { registerToolWithDefaultGuidance } from "../tool-guidance";
+import {
+  registerRecoveryScopedTool,
+  registerToolWithDefaultGuidance,
+} from "../tool-guidance";
 import {
   BaseParams,
   CancelParams,
@@ -589,7 +592,7 @@ function registerSubagentWithContextTool(
   pi: ExtensionAPI,
   toolToken?: SessionToolToken,
 ): void {
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "subagent_with_context",
     label: "Sub-Agent (with context)",
     description: [
@@ -1033,7 +1036,7 @@ function registerSubagentIsolatedTool(
   pi: ExtensionAPI,
   toolToken?: SessionToolToken,
 ): void {
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "subagent_isolated",
     label: "Sub-Agent (isolated)",
     description: [
@@ -1598,11 +1601,21 @@ function registerGetSubagentResultTool(
       }
 
       if (job.status === "cancelled") {
-        consumeCompletionSource(
+        await consumeCompletionSource(
           pi,
           { source: "in-process", sourceId: job.id },
           execution.owner,
         );
+        if (execution.owner && !resolveLiveSessionScope(execution.owner)) {
+          captureInProcessResultRead(job, execution.owner, "unavailable");
+          return {
+            ...unavailableSessionResult(),
+            structuredContent: {
+              status: "session_unavailable",
+              jobId: params.jobId,
+            },
+          };
+        }
         captureInProcessResultRead(job, execution.owner, "cancelled");
         return {
           content: [
@@ -1755,11 +1768,21 @@ function registerGetSubagentResultTool(
         };
       }
       const result = waitResult.value!;
-      consumeCompletionSource(
+      await consumeCompletionSource(
         pi,
         { source: "in-process", sourceId: job.id },
         execution.owner,
       );
+      if (execution.owner && !resolveLiveSessionScope(execution.owner)) {
+        captureInProcessResultRead(job, execution.owner, "unavailable");
+        return {
+          ...unavailableSessionResult(),
+          structuredContent: {
+            status: "session_unavailable",
+            jobId: params.jobId,
+          },
+        };
+      }
       // Failed receipt persistence must leave the result protected for retry.
       const firstResultRead = !job.resultRetrieved;
       job.resultRetrieved = true;
@@ -2153,7 +2176,7 @@ function registerCleanupArtifactsTool(
   const toolToken: SessionToolToken | undefined = registrationScope
     ? { id: registrationScope.id }
     : undefined;
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "cleanup_subagent_artifacts",
     label: "Cleanup Subagent Artifacts",
     description: [

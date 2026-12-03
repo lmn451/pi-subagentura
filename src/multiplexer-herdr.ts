@@ -1076,6 +1076,24 @@ export class HerdrMultiplexer implements Multiplexer {
     return { attachCommand: command, focusCommand: command };
   }
 
+  async buildAttachCommandsAsync(
+    opts: Parameters<Multiplexer["buildAttachCommands"]>[0],
+  ): Promise<ReturnType<Multiplexer["buildAttachCommands"]>> {
+    if (opts.terminalId !== undefined) return this.buildAttachCommands(opts);
+    const target = requirePaneId(
+      this.canonicalPaneId(opts.paneId, opts.session),
+    );
+    const result = await this.probeLivenessAsync(target, opts.session);
+    if (result.kind !== "found") {
+      throw new Error("Unable to resolve Herdr terminal for attachment");
+    }
+    this.rememberPane(opts.paneId, opts.session, result.pane);
+    return this.buildAttachCommands({
+      ...opts,
+      terminalId: result.pane.terminal_id,
+    });
+  }
+
   showNativeViewer(_title: string, _content: string): Promise<boolean> {
     return Promise.resolve(false);
   }

@@ -10,6 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
@@ -23,6 +24,7 @@ import {
 import type { PaneLiveness } from "./multiplexer";
 import { parseJsonValue } from "./json-input";
 import { assertNever } from "./assert-never";
+import { readRecoveryFile } from "./recovery-files";
 
 export const ORCHESTRATOR_ROUTING_SCHEMA_VERSION = 1;
 export const ORCHESTRATOR_ROUTING_AUTHORITY_SCHEMA_VERSION = 1;
@@ -240,7 +242,7 @@ export function deleteOrchestratorRoutingFile(cwd: string): void {
   });
 }
 
-export function routingProjectId(cwd: string): ProjectId {
+function assertRoutingCwd(cwd: string): void {
   if (
     typeof cwd !== "string" ||
     cwd.length === 0 ||
@@ -248,7 +250,14 @@ export function routingProjectId(cwd: string): ProjectId {
   ) {
     throw new Error("project cwd must be a non-empty bounded path");
   }
-  const canonicalCwd = realpathSync(cwd);
+}
+
+export function routingProjectId(cwd: string): ProjectId {
+  assertRoutingCwd(cwd);
+  return canonicalRoutingProjectId(realpathSync(cwd));
+}
+
+function canonicalRoutingProjectId(canonicalCwd: string): ProjectId {
   return asStringIdentifier<"project">(
     createHash("sha256")
       .update(`pi-subagentura-routing\0${canonicalCwd}`)
@@ -326,8 +335,35 @@ export function loadOrchestratorRoutingOverlay(
     };
   }
 
-  const content = readResult.content;
-  const expectedProjectId = routingProjectId(cwd);
+  return parseRoutingOverlay(readResult.content, routingProjectId(cwd));
+}
+
+/** Validate the advisory overlay without holding up parent I/O. */
+export async function validateOrchestratorRoutingRecovery(
+  cwd: string,
+): Promise<void> {
+  const read = await readRecoveryFile(
+    orchestratorRoutingFilePath(cwd),
+    MAX_ORCHESTRATOR_ROUTING_FILE_BYTES,
+  );
+  if (read.kind === "missing") return;
+  if (read.kind === "invalid") {
+    throw new Error(`Cannot read routing metadata: ${read.reason}`);
+  }
+  assertRoutingCwd(cwd);
+  const result = parseRoutingOverlay(
+    read.content,
+    canonicalRoutingProjectId(await realpath(cwd)),
+  );
+  if (result.status === "unsupported" || result.status === "malformed") {
+    throw routingLoadError(result);
+  }
+}
+
+function parseRoutingOverlay(
+  content: string,
+  expectedProjectId: ProjectId,
+): OrchestratorRoutingLoadResult {
   if (content.trim().length === 0) {
     return { status: "empty", overlay: emptyOverlay(expectedProjectId) };
   }

@@ -854,7 +854,26 @@ It:
 9. registers restored interactive group members and publishes reconstructed state;
 10. seals recovered groups before polling begins.
 
-Recovery is complete before the global interval is ensured. The first later tick resumes from durable physical cursors and can drain a persisted completion without rediscovering committed bytes. The consumption receipt ledger is keyed by the matching parent session and stored beneath its Pi session directory, so same-session startup, reload, resume, or restart can reconcile its receipts. A manager without a session directory uses process-private temporary storage and cannot provide restart recovery. Only matching interactive state survives this path: in-process jobs and background workflows are retired on session replacement, while `new` and `fork` do not import prior coordinated work.
+Pi waits for the startup or reload hook, so the hook installs a recovery barrier
+then returns without waiting for background recovery. The barrier closes polling,
+delivery, and tool admission until recovery seals the restored groups and verifies
+consumption receipts. One bounded interactive state snapshot is reused for startup
+recovery. Artifact reads and mux probes are asynchronous; a probe deadline preserves
+unverified panes as unknown. Human input does not wait for recovery or receive an
+unverified manifest. A registered tool that needs recovered state can wait for its
+own generation without starting work. Abort, replacement, or shutdown cancels that
+wait without running the tool in a different generation. An unexpected state recovery
+error or three failed receipt checks leaves the barrier closed until the user fixes
+the problem and reloads.
+
+The first later tick resumes from durable physical cursors and can drain a
+persisted completion without rediscovering committed bytes. The consumption
+receipt ledger is keyed by the matching parent session and stored beneath its Pi
+session directory. Recovery verifies the ledger before accepting receipts; a Pi
+mirror alone does not prove that a manual receipt is durable. A manager without a
+session directory uses process-private temporary storage and cannot provide restart
+recovery. In-process jobs and background workflows are retired on session
+replacement; `new` and `fork` do not import prior coordinated work.
 
 ### 8.6 Shutdown ordering
 

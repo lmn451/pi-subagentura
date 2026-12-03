@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -18,6 +24,7 @@ import {
 import {
   clearCompletionCoordinator,
   prepareCompletionManifest,
+  prepareCompletionRecovery,
   publishCompletion,
   type CompletionSource,
 } from "../src/completion-coordinator";
@@ -29,6 +36,7 @@ import {
 } from "../src/helpers";
 import type { InteractiveSubagentState } from "../src/interactive-tmux";
 import {
+  advanceSessionScopeGeneration,
   clearSessionScopes,
   registerSessionScope,
   sessionOwner,
@@ -42,6 +50,33 @@ import {
   type WorkflowJobState,
 } from "../src/workflow-jobs";
 import { registerWorkflowTool } from "../src/workflow-tool";
+
+const { heldReceipt } = vi.hoisted(() => ({
+  heldReceipt: {
+    wait: undefined as ((path: string) => Promise<void>) | undefined,
+  },
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    async open(...args: Parameters<typeof actual.open>) {
+      const handle = await actual.open(...args);
+      const wait = heldReceipt.wait;
+      const [path, flags] = args;
+      if (wait && typeof flags === "number" && flags & constants.O_APPEND) {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await wait(String(path));
+          await sync();
+        };
+      }
+      return handle;
+    },
+  };
+});
+
 function expectStructuredOutput(
   toolDef: { outputSchema?: TSchema },
   result: unknown,
@@ -152,7 +187,7 @@ describe("result collection during receipt storage failure", () => {
     unavailable = false;
   }
 
-  function expectDurableConsumption(): void {
+  async function expectDurableConsumption(): Promise<void> {
     expect(
       entries.some(
         (entry) =>
@@ -160,56 +195,128 @@ describe("result collection during receipt storage failure", () => {
           entry.customType === "subagentura-completion-consumed",
       ),
     ).toBe(true);
-    clearCompletionCoordinator(sessionOwner(scope));
-    expect(prepareCompletionManifest(sessionOwner(scope))).toBeUndefined();
+    const owner = sessionOwner(scope);
+    clearCompletionCoordinator(owner);
+    await prepareCompletionRecovery(owner);
+    expect(prepareCompletionManifest(owner)).toBeUndefined();
   }
 
-  it("preserves an in-process result and collection cleanup until the receipt succeeds", async () => {
-    const result: SubagentResult = {
-      isError: false,
-      output: "retained result",
-      usage: {
-        input: 1,
-        output: 1,
-        cacheRead: 0,
-        cacheWrite: 0,
-        cost: 0,
-        turns: 1,
-      },
-    };
-    const job: JobState = {
-      id: "receipt-job",
-      status: "done",
-      session: {} as JobState["session"],
-      startedAt: Date.now(),
-      liveStatus: { turn: 1, output: result.output, usage: result.usage },
-      result,
-      promise: Promise.resolve(result),
-      completionPolicy: "each",
-      cleanupAfterCollection: true,
-    };
-    expect(registerInProcessJob(job, sessionOwner(scope))).toBe(true);
-    publish("in-process", job.id);
-    const read = () =>
-      tools.get("get_subagent_result")!.execute("read", { jobId: job.id });
+  it.each([false, true])(
+    "withholds the in-process result until receipt sync (generation replaced=%s)",
+    async (replaceGeneration) => {
+      const result: SubagentResult = {
+        isError: false,
+        output: "retained result",
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cost: 0,
+          turns: 1,
+        },
+      };
+      const job: JobState = {
+        id: "receipt-job",
+        status: "done",
+        session: {} as JobState["session"],
+        startedAt: Date.now(),
+        liveStatus: { turn: 1, output: result.output, usage: result.usage },
+        result,
+        promise: Promise.resolve(result),
+        completionPolicy: "each",
+        cleanupAfterCollection: true,
+      };
+      expect(registerInProcessJob(job, sessionOwner(scope))).toBe(true);
+      publish("in-process", job.id);
+      const read = () =>
+        tools.get("get_subagent_result")!.execute("read", { jobId: job.id });
 
-    await expect(read()).rejects.toThrow(/receipt.*persist|persist.*receipt/i);
-    expect(job.resultRetrieved).not.toBe(true);
-    expect(job.cleanupAfterCollection).toBe(true);
-    expect(scope.inProcessJobs.get(job.id)).toBe(job);
-    restoreStorage();
-    const collected = await read();
-    expect(collected.content[0].text).toBe(result.output);
-    expect(
-      expectStructuredOutput(tools.get("get_subagent_result")!, collected),
-    ).toMatchObject({
-      jobId: job.id,
-      status: "done",
-      output: result.output,
-    });
-    expect(job.resultRetrieved).toBe(true);
-    expectDurableConsumption();
-  });
+      await expect(read()).rejects.toThrow(
+        /receipt.*persist|persist.*receipt/i,
+      );
+      expect(job.resultRetrieved).not.toBe(true);
+      expect(job.cleanupAfterCollection).toBe(true);
+      expect(scope.inProcessJobs.get(job.id)).toBe(job);
+      restoreStorage();
+      const syncEntered = Promise.withResolvers<void>();
+      const releaseSync = Promise.withResolvers<void>();
+      heldReceipt.wait = async (path) => {
+        if (path !== receiptPath) return;
+        syncEntered.resolve();
+        await releaseSync.promise;
+      };
+      let exposed = false;
+      let heartbeats = 0;
+      const heartbeat = setInterval(() => heartbeats++, 5);
+      const pending = read().then((value) => {
+        exposed = true;
+        return value;
+      });
+      let concurrent: ReturnType<typeof read> | undefined;
+      try {
+        await Promise.race([
+          syncEntered.promise,
+          pending.then(() => {
+            throw new Error("Result returned before receipt sync");
+          }),
+        ]);
+        const before = heartbeats;
+        await vi.waitFor(() => expect(heartbeats).toBeGreaterThan(before + 2));
+        expect(exposed).toBe(false);
+        expect(job.resultRetrieved).not.toBe(true);
+        expect(
+          entries.some(
+            (entry) =>
+              entry.type === "custom" &&
+              entry.customType === "subagentura-completion-consumed",
+          ),
+        ).toBe(false);
+        if (replaceGeneration) {
+          clearCompletionCoordinator(sessionOwner(scope));
+          advanceSessionScopeGeneration(scope.id);
+        } else {
+          concurrent = read();
+        }
+      } finally {
+        heldReceipt.wait = undefined;
+        clearInterval(heartbeat);
+        releaseSync.resolve();
+      }
+      const collected = await pending;
+      if (replaceGeneration) {
+        expect(collected.isError).toBe(true);
+        expect(collected.structuredContent).toEqual({
+          status: "session_unavailable",
+          jobId: job.id,
+        });
+        expect(collected.content[0].text).not.toContain(result.output);
+        expect(job.resultRetrieved).not.toBe(true);
+        expect(
+          entries.some(
+            (entry) =>
+              entry.type === "custom" &&
+              entry.customType === "subagentura-completion-consumed",
+          ),
+        ).toBe(false);
+        return;
+      }
+      expect((await concurrent)?.content[0].text).toBe(result.output);
+      expect(
+        readFileSync(receiptPath, "utf8").trimEnd().split("\n"),
+      ).toHaveLength(1);
+      expect(collected.content[0].text).toBe(result.output);
+      expect(
+        expectStructuredOutput(tools.get("get_subagent_result")!, collected),
+      ).toMatchObject({
+        jobId: job.id,
+        status: "done",
+        output: result.output,
+      });
+      expect(job.resultRetrieved).toBe(true);
+      await expectDurableConsumption();
+    },
+  );
 
   it.each([false, true])(
     "preserves a workflow result for retry (error=%s)",
@@ -254,7 +361,7 @@ describe("result collection during receipt storage failure", () => {
         ...(!failed ? { result: "retained result" } : {}),
       });
       expect(job.resultRetrieved).toBe(true);
-      expectDurableConsumption();
+      await expectDurableConsumption();
     },
   );
 
@@ -411,7 +518,7 @@ describe("result collection during receipt storage failure", () => {
         outputState: snapshot.length === 0 ? "empty" : "available",
         output: snapshot,
       });
-      expectDurableConsumption();
+      await expectDurableConsumption();
     },
   );
 

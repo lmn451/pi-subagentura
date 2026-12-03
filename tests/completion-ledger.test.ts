@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -13,8 +14,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   appendLedgerLine,
+  appendLedgerLineLosslessAsync,
   appendLedgerLineLossless,
   readLedgerLines,
+  scanLedgerLinesAsync,
   scanLedgerLines,
   sessionLedgerPath,
 } from "../src/completion-ledger";
@@ -52,7 +55,131 @@ describe("completion ledger", () => {
     expect(statSync(path).mode & 0o777).toBe(0o600);
   });
 
-  it("fails closed on a symlink ledger path", () => {
+  it("appends and reads UTF-8 receipt lines with physical newlines", async () => {
+    root = mkdtempSync(join(tmpdir(), "completion-ledger-async-"));
+    const path = sessionLedgerPath(root, "session-async", "consumed");
+    const first = JSON.stringify({ sourceId: "café 🐈" });
+    const second = JSON.stringify({ sourceId: "東京" });
+    await appendLedgerLineLosslessAsync(path, first);
+    await appendLedgerLineLosslessAsync(path, second);
+
+    expect(readFileSync(path)).toEqual(Buffer.from(`${first}\n${second}\n`));
+    const lines: string[] = [];
+    const result = await scanLedgerLinesAsync(
+      path,
+      4096,
+      (batch) => {
+        lines.push(...batch);
+      },
+      { maxScanBytes: 4096, maxRecords: 512 },
+    );
+    expect(lines).toEqual([first, second]);
+    expect(result?.nextOffset).toBe(readFileSync(path).length);
+  });
+
+  it("continues bounded async scans in physical byte order", async () => {
+    root = mkdtempSync(join(tmpdir(), "completion-ledger-scan-"));
+    const path = sessionLedgerPath(root, "session-scan", "consumed");
+    const lines = Array.from({ length: 600 }, (_, index) =>
+      JSON.stringify({ sourceId: `receipt-${index}` }),
+    );
+    await appendLedgerLineLosslessAsync(path, lines.join("\n"));
+    const batches: string[][] = [];
+    const scan = await scanLedgerLinesAsync(
+      path,
+      1024 * 1024,
+      (batch) => {
+        batches.push(batch);
+      },
+      { maxScanBytes: 256 * 1024, maxRecords: 512 },
+    );
+    expect(batches.map((batch) => batch.length)).toEqual([512, 88]);
+    expect(batches.flat()).toEqual(lines);
+    expect(scan?.nextOffset).toBe(scan?.snapshotSize);
+  });
+
+  it("keeps physical offsets when a line spans batches or contains invalid UTF-8", async () => {
+    root = mkdtempSync(join(tmpdir(), "completion-ledger-bytes-"));
+    const path = join(root, "receipts.ndjson");
+    const carried = JSON.stringify({ id: "東".repeat(20) });
+    const complete = Buffer.concat([
+      Buffer.from([0xff, 0x0a]),
+      Buffer.from(`${carried}\n${"x".repeat(110)}\n{}\n`),
+    ]);
+    const torn = Buffer.from('{"id":"incomplete"}');
+    writeFileSync(path, Buffer.concat([complete, torn]));
+    const lines: string[] = [];
+    const scan = await scanLedgerLinesAsync(
+      path,
+      96,
+      (batch) => {
+        lines.push(...batch);
+      },
+      { maxScanBytes: 16, maxRecords: 512 },
+    );
+    expect(lines).toEqual(["\uFFFD", carried, "{}"]);
+    expect(scan?.nextOffset).toBe(complete.length);
+    expect(scan?.scannedBytes).toBe(complete.length + torn.length);
+  });
+
+  it("rejects a receipt path replaced during a verified scan", async () => {
+    root = mkdtempSync(join(tmpdir(), "completion-ledger-replaced-"));
+    const path = join(root, "receipts.ndjson");
+    writeFileSync(path, "{}\n");
+    await expect(
+      scanLedgerLinesAsync(
+        path,
+        96,
+        () => {
+          renameSync(path, `${path}.old`);
+          writeFileSync(path, "{}\n");
+        },
+        { maxScanBytes: 16, maxRecords: 512 },
+      ),
+    ).rejects.toThrow(/changed during recovery/);
+  });
+
+  it("does not accept rows appended after the fsynced size snapshot", async () => {
+    root = mkdtempSync(join(tmpdir(), "completion-ledger-snapshot-"));
+    const path = join(root, "receipts.ndjson");
+    writeFileSync(path, "{}\n[]\n");
+    const lines: string[] = [];
+    const scan = await scanLedgerLinesAsync(
+      path,
+      96,
+      (batch) => {
+        lines.push(...batch);
+        if (lines.length === 1) appendFileSync(path, "null\n");
+      },
+      { maxScanBytes: 3, maxRecords: 1 },
+    );
+    expect(lines).toEqual(["{}", "[]"]);
+    expect(scan?.snapshotSize).toBe(6);
+    expect(statSync(path).size).toBe(11);
+  });
+
+  it("stops reading when the recovery generation is no longer current", async () => {
+    root = mkdtempSync(join(tmpdir(), "completion-ledger-stale-"));
+    const path = join(root, "receipts.ndjson");
+    writeFileSync(path, "{}\n".repeat(600));
+    const batches: string[][] = [];
+    const scan = await scanLedgerLinesAsync(
+      path,
+      96,
+      (batch) => {
+        batches.push(batch);
+      },
+      {
+        maxScanBytes: 256 * 1024,
+        maxRecords: 512,
+        isCurrent: () => batches.length === 0,
+      },
+    );
+    expect(scan).toBeUndefined();
+    expect(batches.map((batch) => batch.length)).toEqual([512]);
+  });
+
+  it("fails closed on a symlink ledger path", async () => {
     root = mkdtempSync(join(tmpdir(), "completion-ledger-symlink-"));
     const target = join(root, "target.ndjson");
     const path = join(root, "ledger.ndjson");
@@ -65,8 +192,21 @@ describe("completion ledger", () => {
         maxBytes: 100,
       }),
     ).toThrow();
+    await expect(appendLedgerLineLosslessAsync(path, "{}")).rejects.toThrow(
+      /regular file/,
+    );
+    await expect(
+      scanLedgerLinesAsync(
+        path,
+        96,
+        () => {
+          /* no valid records */
+        },
+        { maxScanBytes: 16, maxRecords: 512 },
+      ),
+    ).rejects.toThrow(/regular file/);
   });
-  it("fails closed on a symlinked parent directory", () => {
+  it("fails closed on a symlinked parent directory", async () => {
     root = mkdtempSync(join(tmpdir(), "completion-ledger-parent-symlink-"));
     const linked = join(root, "linked");
     const path = join(linked, ".pi", "ledger.ndjson");
@@ -77,6 +217,19 @@ describe("completion ledger", () => {
         maxBytes: 100,
       }),
     ).toThrow();
+    await expect(appendLedgerLineLosslessAsync(path, "{}")).rejects.toThrow(
+      /parent is not a directory/,
+    );
+    await expect(
+      scanLedgerLinesAsync(
+        path,
+        96,
+        () => {
+          /* no valid records */
+        },
+        { maxScanBytes: 16, maxRecords: 512 },
+      ),
+    ).rejects.toThrow(/parent is not a directory/);
   });
   it("scans a fixed initial snapshot and bounds oversized multi-chunk lines", () => {
     root = mkdtempSync(join(tmpdir(), "completion-ledger-scan-"));

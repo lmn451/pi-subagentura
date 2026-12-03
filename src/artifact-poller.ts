@@ -686,6 +686,8 @@ function persistPolledState(
   entry.activeTurnId = state.activeTurnId;
   entry.pendingDeliveries = state.pendingDeliveries ?? [];
   entry.deliveryReceipts = state.deliveryReceipts ?? [];
+  if (state.stopUnverified) entry.stopUnverified = true;
+  else delete entry.stopUnverified;
   entry.lifecycle = state.lifecycle;
   if (
     entry.telemetry &&
@@ -786,7 +788,7 @@ async function runPollArtifactChanges(
   // pi ctx) try again. A stale extension context after session replacement is the most likely cause.
   try {
     const ownerContext = owner ? resolveLiveSessionScope(owner) : undefined;
-    if (!ownerContext) return;
+    if (!ownerContext || ownerContext.recoveryPending) return;
     const interactivePi = ownerContext.pi;
     const stateMap = ownerContext.interactiveStates;
     const states = [...stateMap.values()];
@@ -1110,7 +1112,8 @@ async function runPollArtifactChanges(
       if (
         terminal &&
         state.parentSessionId &&
-        (state.pendingDeliveries?.length ?? 0) === 0
+        (state.pendingDeliveries?.length ?? 0) === 0 &&
+        state.stopUnverified !== true
       ) {
         try {
           removeInteractiveState(state.cwd, state.id);

@@ -11,12 +11,15 @@
  * the rehydrated states and replays any backlog.
  */
 
-import { readdirSync, readFileSync } from "node:fs";
+import { opendir } from "node:fs/promises";
 import { join } from "node:path";
 import {
   INTERACTIVE_ARTIFACT_OWNER_FILE,
-  loadInteractiveStates,
-  updateInteractiveState,
+  loadInteractiveRecoverySnapshot,
+  type InteractiveSubagentStateFile,
+  MAX_DELIVERY_RECEIPTS,
+  updateInteractiveStates,
+  type InteractiveStateUpdate,
   type InteractiveSubagentPersistedStateV2,
 } from "./artifact";
 import { reconcileDeliveryReceipts } from "./delivery";
@@ -27,21 +30,27 @@ import {
 } from "./completion-coordinator";
 import { debugLog } from "./helpers";
 import {
-  buildAttachCommandsForState,
+  buildAttachCommandsForStateAsync,
+  getInteractivePaneLivenessAsync,
   deriveInteractiveSubagentStatusFromLifecycle,
   registerInteractiveSubagentState,
-  isPaneAlive,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
 import {
   isPendingInteractiveLaunch,
+  resolveLiveSessionScope,
   sessionOwner,
   type SessionOwnerToken,
   type SessionScope,
 } from "./session-scope";
+import { readRecoveryFile } from "./recovery-files";
+import type { PaneLiveness } from "./multiplexer";
 
 export const FAILED_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
-const MAX_RECOVERY_COUNTS = 1_000;
+const RECOVERY_CONCURRENCY = 8;
+const RECOVERY_PROBE_BUDGET_MS = 5_000;
+const MAX_OWNER_MARKER_BYTES = 4096;
+const MAX_ARTIFACT_NAMES = 256;
 
 /**
  * Placeholder for a state whose attach/focus commands cannot be rebuilt —
@@ -108,27 +117,32 @@ function downgradeRecoveredGroupPolicies(
   return changed;
 }
 
-function persistRecoveredGroupSanitization(
-  cwd: string,
+function recoveryRepair(
   entry: InteractiveSubagentPersistedStateV2,
+  confirmed: ReadonlySet<string>,
   failedGroupIds: ReadonlySet<string>,
-): void {
-  try {
-    updateInteractiveState(cwd, entry.id, (persisted) => {
+): InteractiveStateUpdate {
+  return {
+    id: entry.id,
+    update(persisted) {
       if (
         persisted.artifactDir !== entry.artifactDir ||
         persisted.parentSessionId !== entry.parentSessionId
-      ) {
+      )
         return;
-      }
       downgradeRecoveredGroupPolicies(persisted, failedGroupIds);
-    });
-  } catch (error) {
-    debugLog("warn", "rehydrate_group_sanitization_failed", {
-      stateId: entry.id,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
+      if (confirmed.size === 0) return;
+      const receipts = new Set(persisted.deliveryReceipts);
+      persisted.pendingDeliveries = (persisted.pendingDeliveries ?? []).filter(
+        (intent) => {
+          if (!confirmed.has(intent.deliveryId)) return true;
+          receipts.add(intent.deliveryId);
+          return false;
+        },
+      );
+      persisted.deliveryReceipts = [...receipts].slice(-MAX_DELIVERY_RECEIPTS);
+    },
+  };
 }
 
 function registerRecoveredGroups(
@@ -167,176 +181,257 @@ function registerRecoveredGroups(
   return affectedGroupIds;
 }
 
-export function rehydrateInteractiveSubagents(
-  cwd: string,
-  currentSessionId?: string,
-  sessionEntries: unknown[] = [],
-  scope?: SessionScope,
-): {
+interface RecoveryCounts {
   total: number;
   recovered: number;
   alive: number;
   terminal: number;
   unknown: number;
-} {
-  if (!scope) {
-    return { total: 0, recovered: 0, alive: 0, terminal: 0, unknown: 0 };
-  }
-  const payload = loadInteractiveStates(cwd);
-  if (!payload) {
-    return { total: 0, recovered: 0, alive: 0, terminal: 0, unknown: 0 };
-  }
+}
 
-  let recovered = 0;
-  let alive = 0;
-  let terminal = 0;
-  let unknown = 0;
-  const owner: SessionOwnerToken = sessionOwner(scope);
-  const attemptedMemberships = new Set<string>();
-  const failedGroupIds = new Set<string>();
+interface RecoveredChild {
+  entry: InteractiveSubagentPersistedStateV2;
+  state: InteractiveSubagentState;
+}
 
-  // A rejected group is full or closed for this recovery pass; downgrade only
-  // its remaining persisted members and keep recovering unrelated states.
-  const now = Date.now();
-  const recoveredStates: Array<{
-    entry: InteractiveSubagentPersistedStateV2;
-    state: InteractiveSubagentState;
-  }> = [];
-  const expectations: CompletionExpectation[] = [];
-  for (const entry of Object.values(
-    payload.states,
-  ) as Array<InteractiveSubagentPersistedStateV2>) {
-    const tombstoneAt = entry.completionTombstoneAt;
-    const tombstoneExpired =
-      tombstoneAt === undefined ||
-      (typeof tombstoneAt === "number" &&
-        Number.isFinite(tombstoneAt) &&
-        tombstoneAt <= now &&
-        now - tombstoneAt >= FAILED_TOMBSTONE_TTL_MS);
-    if (entry.completionTombstone === "failed" && !tombstoneExpired) {
-      continue;
-    }
-    if (currentSessionId && entry.parentSessionId !== currentSessionId) {
-      continue;
-    }
-    if (currentSessionId) {
-      try {
-        const artifactOwner = readFileSync(
-          join(entry.artifactDir, INTERACTIVE_ARTIFACT_OWNER_FILE),
-          "utf8",
-        );
-        if (artifactOwner !== currentSessionId) continue;
-      } catch (error) {
-        // Missing markers are valid for states without an owner marker; other read failures fail closed.
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
+interface RecoveryOptions {
+  /** Already validated for this lifecycle; null means missing or invalid. */
+  payload: InteractiveSubagentStateFile | null;
+  signal: AbortSignal;
+}
+
+function shouldRecover(
+  entry: InteractiveSubagentPersistedStateV2,
+  scope: SessionScope,
+  currentSessionId?: string,
+): boolean {
+  const tombstoneAt = entry.completionTombstoneAt;
+  const tombstoneExpired =
+    tombstoneAt === undefined ||
+    Date.now() - tombstoneAt >= FAILED_TOMBSTONE_TTL_MS;
+  return (
+    (entry.completionTombstone !== "failed" || tombstoneExpired) &&
+    (!currentSessionId || entry.parentSessionId === currentSessionId) &&
+    !scope.interactiveStates.has(entry.id) &&
+    !isPendingInteractiveLaunch(entry.id)
+  );
+}
+
+async function readArtifactName(
+  entry: InteractiveSubagentPersistedStateV2,
+): Promise<string> {
+  try {
+    const dir = await opendir(entry.artifactDir);
+    let names = 0;
+    for await (const file of dir) {
+      if (file.name.endsWith("-prompt.md")) {
+        return file.name.slice(0, -"-prompt.md".length);
       }
+      // The loop's cap is independent of the number of artifact files.
+      if (++names >= MAX_ARTIFACT_NAMES) break;
     }
-    if (
-      scope.interactiveStates.has(entry.id) ||
-      isPendingInteractiveLaunch(entry.id)
+  } catch {
+    /* Absent or unreadable artifact directories use the persisted ID. */
+  }
+  return entry.id;
+}
+
+async function ownsArtifact(
+  entry: InteractiveSubagentPersistedStateV2,
+  sessionId?: string,
+): Promise<boolean> {
+  if (!sessionId) return true;
+  const marker = await readRecoveryFile(
+    join(entry.artifactDir, INTERACTIVE_ARTIFACT_OWNER_FILE),
+    MAX_OWNER_MARKER_BYTES,
+  );
+  // Earlier protocol-v2 states may not have an owner marker.
+  return (
+    marker.kind === "missing" ||
+    (marker.kind === "ok" && marker.content === sessionId)
+  );
+}
+
+function recoveredState(
+  entry: InteractiveSubagentPersistedStateV2,
+  recoveredName: string,
+  cwd: string,
+  payload: InteractiveSubagentStateFile,
+  scope: SessionScope,
+): InteractiveSubagentState {
+  const startedAt = entry.lifecycle?.startedAt ?? 0;
+  const telemetryEligible =
+    entry.telemetry !== undefined &&
+    payload.telemetry?.correlationId === entry.telemetry.correlationId &&
+    scope?.telemetry?.correlationId === entry.telemetry.correlationId;
+  const telemetryActiveTurnId =
+    telemetryEligible && entry.telemetry?.turnStartedAt !== undefined
+      ? entry.telemetry.activeTurnId
+      : undefined;
+  const telemetryMessageTurnId =
+    telemetryActiveTurnId === undefined
+      ? undefined
+      : (entry.telemetry?.messageTurnId ?? telemetryActiveTurnId);
+  return {
+    id: entry.id,
+    name: recoveredName,
+    task: "",
+    paneId: entry.paneId,
+    ...(entry.muxTerminalId ? { muxTerminalId: entry.muxTerminalId } : {}),
+    windowName: entry.windowName,
+    mux: entry.mux,
+    muxSession: entry.muxSession,
+    ...(entry.muxServer === undefined ? {} : { muxServer: entry.muxServer }),
+    sessionFile: entry.sessionFile,
+    ...(entry.workingCwd !== undefined ? { workingCwd: entry.workingCwd } : {}),
+    cwd,
+    startedAt,
+    status: "unknown",
+    attachCommand: ATTACH_UNAVAILABLE,
+    selectPaneCommand: ATTACH_UNAVAILABLE,
+    launchScriptFile: "",
+    artifactDir: entry.artifactDir,
+    completionPolicy: entry.completionPolicy,
+    completionGroupId: entry.completionGroupId,
+    parentSessionId: entry.parentSessionId ?? "pi",
+    eventByteCursor: entry.eventByteCursor ?? 0,
+    activeTurnId: entry.activeTurnId,
+    pendingDeliveries: [...(entry.pendingDeliveries ?? [])],
+    deliveryReceipts: [...(entry.deliveryReceipts ?? [])],
+    stopUnverified: entry.stopUnverified === true,
+    lifecycle: entry.lifecycle ? { ...entry.lifecycle } : {},
+    telemetryCorrelationId: entry.telemetry?.correlationId,
+    telemetryEligible,
+    telemetryActiveTurnId,
+    telemetryTurnStartedAt: telemetryActiveTurnId
+      ? entry.telemetry?.turnStartedAt
+      : undefined,
+    telemetryTurnMessageCounts: telemetryEligible
+      ? new Map(Object.entries(entry.telemetry?.messageCounts ?? {}))
+      : undefined,
+    telemetryMessageTurnId,
+    telemetryInvocationSource: entry.telemetry?.invocationSource,
+    telemetryCompletionPolicy: entry.telemetry?.completionPolicy,
+    telemetryAsync: entry.telemetry?.async,
+    telemetryDepth: entry.telemetry?.depth,
+    telemetryDepthBucket: entry.telemetry?.depthBucket,
+    telemetryModel: entry.telemetry?.model,
+  };
+}
+
+async function raceProbe(
+  work: Promise<void>,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return;
+  const cancelled = Promise.withResolvers<void>();
+  const abort = () => cancelled.resolve();
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    await Promise.race([work, cancelled.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+async function probeRecoveredState(
+  state: InteractiveSubagentState,
+  signal: AbortSignal,
+): Promise<void> {
+  let liveness: PaneLiveness = "unknown";
+  if (!signal.aborted) {
+    const observations: {
+      liveness: PaneLiveness;
+      attach?: Awaited<ReturnType<typeof buildAttachCommandsForStateAsync>>;
+    } = { liveness };
+    const work = Promise.allSettled([
+      Promise.resolve()
+        .then(() => getInteractivePaneLivenessAsync(state))
+        .then((value) => {
+          observations.liveness = value;
+        }),
+      buildAttachCommandsForStateAsync(state).then((value) => {
+        observations.attach = value;
+      }),
+    ]).then(() => undefined);
+    await raceProbe(work, signal);
+    liveness = observations.liveness;
+    if (observations.attach) {
+      state.attachCommand = observations.attach.attachCommand;
+      state.selectPaneCommand = observations.attach.focusCommand;
+    }
+  }
+  // Preserve the old ambiguous status of a missing pane with no lifecycle.
+  state.status = deriveInteractiveSubagentStatusFromLifecycle(
+    state.lifecycle ?? {},
+    liveness === "dead" ? false : liveness,
+  );
+}
+
+async function mapRecovery<T, U>(
+  values: readonly T[],
+  operation: (value: T) => Promise<U>,
+  signal?: AbortSignal,
+): Promise<U[]> {
+  const result: U[] = [];
+  const run = async (index: number): Promise<void> => {
+    for (
+      ;
+      index < values.length && !signal?.aborted;
+      index += RECOVERY_CONCURRENCY
     ) {
-      continue;
+      result[index] = await operation(values[index]!);
     }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(values.length, RECOVERY_CONCURRENCY) },
+      (_, index) => run(index),
+    ),
+  );
+  return result;
+}
 
-    // Recovery is best-effort and must never throw; on missing files we
-    // fall back to placeholder values (entry.id for name, 0 for startedAt).
-    let recoveredName: string;
-    try {
-      const files = readdirSync(entry.artifactDir);
-      const promptFile = files.find((f) => f.endsWith("-prompt.md"));
-      recoveredName = promptFile
-        ? promptFile.slice(0, -"-prompt.md".length)
-        : entry.id;
-    } catch {
-      recoveredName = entry.id;
-    }
+async function collectRecoveredChildren(
+  cwd: string,
+  currentSessionId: string | undefined,
+  scope: SessionScope,
+  payload: InteractiveSubagentStateFile,
+  signal: AbortSignal,
+): Promise<RecoveredChild[]> {
+  const entries = Object.values(payload.states).filter((entry) =>
+    shouldRecover(entry, scope, currentSessionId),
+  );
+  const candidates = await mapRecovery(
+    entries,
+    async (entry) => {
+      if (!(await ownsArtifact(entry, currentSessionId)) || signal.aborted)
+        return undefined;
+      const name = await readArtifactName(entry);
+      return { entry, state: recoveredState(entry, name, cwd, payload, scope) };
+    },
+    signal,
+  );
+  const recovered = candidates.filter((candidate) => candidate !== undefined);
+  if (signal.aborted) return [];
+  const probeSignal = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(RECOVERY_PROBE_BUDGET_MS),
+  ]);
+  await mapRecovery(
+    recovered,
+    async ({ state }) => probeRecoveredState(state, probeSignal),
+    signal,
+  );
+  return recovered;
+}
 
-    const startedAt = entry.lifecycle?.startedAt ?? 0;
-
-    const attach = (() => {
-      try {
-        return buildAttachCommandsForState(entry);
-      } catch {
-        return {
-          attachCommand: ATTACH_UNAVAILABLE,
-          focusCommand: ATTACH_UNAVAILABLE,
-        };
-      }
-    })();
-
-    const telemetryEligible =
-      entry.telemetry !== undefined &&
-      payload.telemetry?.correlationId === entry.telemetry.correlationId &&
-      scope?.telemetry?.correlationId === entry.telemetry.correlationId;
-    const telemetryActiveTurnId =
-      telemetryEligible && entry.telemetry?.turnStartedAt !== undefined
-        ? entry.telemetry.activeTurnId
-        : undefined;
-    const telemetryMessageTurnId =
-      telemetryActiveTurnId === undefined
-        ? undefined
-        : (entry.telemetry?.messageTurnId ?? telemetryActiveTurnId);
-    const rehydrated: InteractiveSubagentState = {
-      id: entry.id,
-      name: recoveredName,
-      task: "",
-      paneId: entry.paneId,
-      ...(entry.muxTerminalId ? { muxTerminalId: entry.muxTerminalId } : {}),
-      windowName: entry.windowName,
-      mux: entry.mux,
-      muxSession: entry.muxSession,
-      ...(entry.muxServer === undefined ? {} : { muxServer: entry.muxServer }),
-      sessionFile: entry.sessionFile,
-      ...(entry.workingCwd !== undefined
-        ? { workingCwd: entry.workingCwd }
-        : {}),
-      cwd,
-      startedAt,
-      status: "running",
-      attachCommand: attach.attachCommand,
-      selectPaneCommand: attach.focusCommand,
-      launchScriptFile: "",
-      artifactDir: entry.artifactDir,
-      completionPolicy: entry.completionPolicy,
-      completionGroupId: entry.completionGroupId,
-      parentSessionId: entry.parentSessionId ?? "pi",
-      eventByteCursor: entry.eventByteCursor ?? 0,
-      activeTurnId: entry.activeTurnId,
-      pendingDeliveries: [...(entry.pendingDeliveries ?? [])],
-      deliveryReceipts: [...(entry.deliveryReceipts ?? [])],
-      lifecycle: entry.lifecycle ? { ...entry.lifecycle } : {},
-      telemetryCorrelationId: entry.telemetry?.correlationId,
-      telemetryEligible,
-      telemetryActiveTurnId,
-      telemetryTurnStartedAt: telemetryActiveTurnId
-        ? entry.telemetry?.turnStartedAt
-        : undefined,
-      telemetryTurnMessageCounts: telemetryEligible
-        ? new Map(Object.entries(entry.telemetry?.messageCounts ?? {}))
-        : undefined,
-      telemetryMessageTurnId,
-      telemetryInvocationSource: entry.telemetry?.invocationSource,
-      telemetryCompletionPolicy: entry.telemetry?.completionPolicy,
-      telemetryAsync: entry.telemetry?.async,
-      telemetryDepth: entry.telemetry?.depth,
-      telemetryDepthBucket: entry.telemetry?.depthBucket,
-      telemetryModel: entry.telemetry?.model,
-    };
-
-    const paneAlive = isPaneAlive(rehydrated);
-    const next = deriveInteractiveSubagentStatusFromLifecycle(
-      rehydrated.lifecycle ?? {},
-      paneAlive,
-    );
-    rehydrated.status = next;
-    recoveredStates.push({ entry, state: rehydrated });
-    if (recovered < MAX_RECOVERY_COUNTS) {
-      recovered++;
-      if (next === "exited" || next === "cancelled") terminal++;
-      else if (next === "running" || next === "idle") alive++;
-      else unknown++;
-    }
-    for (const intent of rehydrated.pendingDeliveries ?? []) {
+function recoveryExpectations(
+  recovered: RecoveredChild[],
+): CompletionExpectation[] {
+  const expectations: CompletionExpectation[] = [];
+  for (const { state } of recovered) {
+    for (const intent of state.pendingDeliveries ?? []) {
       if (
         !intent.completionPolicy ||
         intent.deliveryId.length === 0 ||
@@ -349,15 +444,65 @@ export function rehydrateInteractiveSubagents(
       expectations.push({
         completionId: intent.deliveryId,
         source: "interactive",
-        sourceId: rehydrated.id,
+        sourceId: state.id,
         turnId: intent.turnId,
       });
     }
   }
+  return expectations;
+}
 
-  // Register every pending coordinated intent before any group registration
-  // or receipt reconciliation can create the coordinator's first ledger scan.
-  if (owner && expectations.length > 0) {
+export async function rehydrateInteractiveSubagents(
+  cwd: string,
+  currentSessionId?: string,
+  sessionEntries: unknown[] | (() => unknown[]) = [],
+  scope?: SessionScope,
+  options?: RecoveryOptions,
+): Promise<RecoveryCounts> {
+  const counts = { total: 0, recovered: 0, alive: 0, terminal: 0, unknown: 0 };
+  if (!scope) return counts;
+  const owner = sessionOwner(scope);
+  const signal = options?.signal ?? new AbortController().signal;
+  const isCurrent = () =>
+    !signal.aborted && resolveLiveSessionScope(owner) === scope;
+  const payload = options
+    ? options.payload
+    : (await loadInteractiveRecoverySnapshot(cwd)).payload;
+  if (!payload || !isCurrent()) return counts;
+  counts.total = Object.keys(payload.states).length;
+  const recovered = await collectRecoveredChildren(
+    cwd,
+    currentSessionId,
+    scope,
+    payload,
+    signal,
+  );
+  if (!isCurrent()) return counts;
+  const eligible = recovered.filter(({ entry }) =>
+    shouldRecover(entry, scope, currentSessionId),
+  );
+  const entries =
+    typeof sessionEntries === "function" ? sessionEntries() : sessionEntries;
+  if (!isCurrent()) return counts;
+  return applyRecoveredChildren(eligible, counts, entries, cwd, scope, owner);
+}
+
+function applyRecoveredChildren(
+  recoveredStates: RecoveredChild[],
+  counts: RecoveryCounts,
+  sessionEntries: unknown[],
+  cwd: string,
+  scope: SessionScope,
+  owner: SessionOwnerToken,
+): RecoveryCounts {
+  const expectations = recoveryExpectations(recoveredStates);
+  const attemptedMemberships = new Set<string>();
+  const failedGroupIds = new Set<string>();
+  const repairs: InteractiveStateUpdate[] = [];
+
+  // Register intents before the coordinator scans durable consumption.
+  // In particular, do not discard identities acknowledged by Pi notices yet.
+  if (expectations.length > 0) {
     try {
       registerCompletionExpectations(expectations, owner);
     } catch (error) {
@@ -368,27 +513,39 @@ export function rehydrateInteractiveSubagents(
   }
 
   for (const { entry, state: rehydrated } of recoveredStates) {
-    reconcileDeliveryReceipts(rehydrated, sessionEntries, owner);
+    const pendingIds = new Set(
+      rehydrated.pendingDeliveries?.map((intent) => intent.deliveryId),
+    );
+    reconcileDeliveryReceipts(rehydrated, sessionEntries, { persist: false });
+    const confirmed = new Set(
+      (rehydrated.deliveryReceipts ?? []).filter((id) => pendingIds.has(id)),
+    );
     const affectedGroupIds = registerRecoveredGroups(
       rehydrated,
       owner,
       attemptedMemberships,
       failedGroupIds,
     );
-    if (
-      affectedGroupIds.size > 0 &&
-      downgradeRecoveredGroupPolicies(rehydrated, affectedGroupIds)
-    ) {
-      persistRecoveredGroupSanitization(cwd, entry, affectedGroupIds);
+    const groupChanged = downgradeRecoveredGroupPolicies(
+      rehydrated,
+      affectedGroupIds,
+    );
+    if (groupChanged || confirmed.size > 0) {
+      repairs.push(recoveryRepair(entry, confirmed, affectedGroupIds));
     }
     registerInteractiveSubagentState(rehydrated, scope);
+    counts.recovered++;
+    const { status } = rehydrated;
+    if (status === "exited" || status === "cancelled") counts.terminal++;
+    else if (status === "running" || status === "idle") counts.alive++;
+    else counts.unknown++;
   }
-
-  return {
-    total: Object.keys(payload.states).length,
-    recovered,
-    alive,
-    terminal,
-    unknown,
-  };
+  try {
+    updateInteractiveStates(cwd, repairs);
+  } catch (error) {
+    debugLog("warn", "rehydrate_state_repair_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return counts;
 }

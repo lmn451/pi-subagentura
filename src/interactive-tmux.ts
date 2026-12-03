@@ -299,6 +299,8 @@ export interface InteractiveSubagentState {
   status: InteractiveSubagentStatus;
   /** Receipt for the latest parent cancellation snapshot. */
   cancellationSnapshot?: CancellationSnapshotReceipt;
+  /** Persisted proof that a parent stop was attempted but not verified. */
+  stopUnverified?: boolean;
   /** Captured child pi exit code (0 = success). Undefined while still running. */
   exitCode?: number;
   attachCommand: string;
@@ -803,6 +805,10 @@ export async function launchInteractiveSubagent(params: {
     throw new Error(
       "interactive sub-agent spawn requires a live session scope",
     );
+  }
+  if (liveScope.recoveryPending) {
+    reportSpawnFailure("registration", undefined, "completion_registration");
+    throw new Error("The parent session is still recovering sub-agents.");
   }
   const liveOwner = sessionOwner(liveScope);
   if (rootId && nextDepth > effectiveMaxDepth) {
@@ -1589,6 +1595,21 @@ export function buildAttachCommandsForState(
   });
 }
 
+/** Recovery must not invoke a blocking mux command. */
+export async function buildAttachCommandsForStateAsync(
+  state: InteractiveSubagentState,
+): Promise<ReturnType<Multiplexer["buildAttachCommands"]>> {
+  const mux = getMuxForState(state);
+  if (!mux.buildAttachCommandsAsync) return buildAttachCommandsForState(state);
+  return mux.buildAttachCommandsAsync({
+    paneId: state.paneId,
+    terminalId: state.muxTerminalId,
+    windowName: state.windowName,
+    session: state.muxSession,
+    server: state.muxServer,
+  });
+}
+
 /**
  * Probe a tmux pane. Kept as a thin helper for the existing call sites in
  * subagent.ts; PR #2 will route through `state.mux` so this becomes mux-agnostic.
@@ -1782,7 +1803,7 @@ export function cancelInteractiveDescendantByState(
 export function cancelInteractiveSubagentByState(
   state: InteractiveSubagentState,
   context: ParentCancellationContext = { origin: "session_shutdown" },
-): void {
+): boolean {
   const snapshot = snapshotInteractiveContext({
     kind: "interactive",
     id: state.id,
@@ -1797,37 +1818,45 @@ export function cancelInteractiveSubagentByState(
   });
   state.cancellationSnapshot = snapshot;
 
-  // 1. Write .cancelled flag (best-effort)
   try {
     writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
   } catch {
     /* best-effort */
   }
   retireLineageBootstraps(state.artifactDir);
+  let stopped = false;
   try {
     appendCancellation(state, context);
   } finally {
-    // Teardown must outlive artifact failures during destructive transitions.
-    const mux = getMuxForState(state);
-    if (
-      mux.getPaneLiveness(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      ) !== "dead"
-    ) {
-      try {
-        mux.killPane(
+    // A destructive lifecycle may forget a child only after the mux confirms it.
+    try {
+      const mux = getMuxForState(state);
+      const liveness = () =>
+        mux.getPaneLiveness(
           state.paneId,
           state.muxSession,
           ...muxServerArgs(state.muxServer),
         );
-      } catch {
-        /* best-effort */
+      if (liveness() === "dead") {
+        stopped = true;
+      } else {
+        try {
+          mux.killPane(
+            state.paneId,
+            state.muxSession,
+            ...muxServerArgs(state.muxServer),
+          );
+        } catch {
+          /* retain persisted tracking if the kill cannot be verified */
+        }
+        stopped = liveness() === "dead";
       }
+    } catch {
+      /* an unavailable mux cannot prove that the child stopped */
     }
   }
-  // Does NOT update state.status — see JSDoc point 2.
+  state.stopUnverified = !stopped;
+  return stopped;
 }
 
 /** Pure status-decision matrix shared by pruning and the artifact poller. */

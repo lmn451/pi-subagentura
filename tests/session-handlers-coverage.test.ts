@@ -132,7 +132,7 @@ function registerHandlers(
   return { handlers, pi, sessionScope };
 }
 
-function startSession(
+async function startSession(
   registration: HandlerRegistration,
   root: string,
   sessionId: string,
@@ -145,7 +145,8 @@ function startSession(
     getBranch: () => [],
   };
   const ctx = { cwd: root, ui, sessionManager };
-  registration.handlers.get("session_start")![0]({ reason }, ctx);
+  await registration.handlers.get("session_start")![0]({ reason }, ctx);
+  await registration.sessionScope.recoveryTask;
   return ctx;
 }
 
@@ -252,10 +253,10 @@ describe("session handler lifecycle callbacks", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("creates root lineage context from session_start without ambient lineage", () => {
+  it("creates root lineage context from session_start without ambient lineage", async () => {
     const registration = registerHandlers();
 
-    startSession(registration, root, "session-a");
+    await startSession(registration, root, "session-a");
 
     expect(registration.sessionScope.spawnTreeContext).toMatchObject({
       role: "root",
@@ -264,7 +265,7 @@ describe("session handler lifecycle callbacks", () => {
     });
   });
 
-  it("passes session cwd and warning reporter to the telemetry resolver", () => {
+  it("passes session cwd and warning reporter to the telemetry resolver", async () => {
     const resolver: TelemetryResolver = (_pi, _storageOptions, onInvalid) => {
       onInvalid?.("invalid telemetry");
       return false;
@@ -279,7 +280,7 @@ describe("session handler lifecycle callbacks", () => {
     );
     const ui = { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() };
 
-    startSession(registration, root, "session-a", ui);
+    await startSession(registration, root, "session-a", ui);
 
     expect(resolverSpy).toHaveBeenCalledWith(
       registration.pi,
@@ -291,7 +292,7 @@ describe("session handler lifecycle callbacks", () => {
 
   it("uses Pi UI prompt events to defer completion delivery", async () => {
     const registration = registerHandlers();
-    const ctx = startSession(registration, root, "session-a");
+    const ctx = await startSession(registration, root, "session-a");
     const promptStart = registration.handlers.get("ui_prompt_start")?.[0];
     const promptEnd = registration.handlers.get("ui_prompt_end")?.[0];
     expect(promptStart).toBeTypeOf("function");
@@ -339,12 +340,13 @@ describe("session handler lifecycle callbacks", () => {
 
   it.each(["reload", "resume"] as const)(
     "preserves one telemetry session across %s without another root start",
-    (reason) => {
+    async (reason) => {
       const registration = registerHandlers();
-      const ctx = startSession(registration, root, "session-a");
+      const ctx = await startSession(registration, root, "session-a");
       const initialId = registration.sessionScope.telemetry?.correlationId;
 
-      registration.handlers.get("session_start")![0]({ reason }, ctx);
+      await registration.handlers.get("session_start")![0]({ reason }, ctx);
+      await registration.sessionScope.recoveryTask;
 
       expect(registration.sessionScope.telemetry?.correlationId).toBe(
         initialId,
@@ -353,7 +355,7 @@ describe("session handler lifecycle callbacks", () => {
     },
   );
 
-  it("emits session_started once across continuity lifecycle hooks", () => {
+  it("emits session_started once across continuity lifecycle hooks", async () => {
     const previous = {
       VITEST: process.env.VITEST,
       CI: process.env.CI,
@@ -377,9 +379,17 @@ describe("session handler lifecycle callbacks", () => {
         "orchestratorv2",
         true,
       );
-      const ctx = startSession(registration, root, "session-a");
-      registration.handlers.get("session_start")![0]({ reason: "reload" }, ctx);
-      registration.handlers.get("session_start")![0]({ reason: "resume" }, ctx);
+      const ctx = await startSession(registration, root, "session-a");
+      await registration.handlers.get("session_start")![0](
+        { reason: "reload" },
+        ctx,
+      );
+      await registration.sessionScope.recoveryTask;
+      await registration.handlers.get("session_start")![0](
+        { reason: "resume" },
+        ctx,
+      );
+      await registration.sessionScope.recoveryTask;
 
       expect(
         captures.filter((event) => event === "pi_subagentura_session_started"),
@@ -413,7 +423,7 @@ describe("session handler lifecycle callbacks", () => {
       vi.unstubAllGlobals();
     });
 
-    it("reports the session start against the persisted correlation", () => {
+    it("reports the session start against the persisted correlation", async () => {
       const registration = registerHandlers(
         undefined,
         true,
@@ -421,7 +431,7 @@ describe("session handler lifecycle callbacks", () => {
         true,
       );
 
-      startSession(registration, root, "session-a");
+      await startSession(registration, root, "session-a");
 
       expect(captured.map(({ event }) => event)).toEqual([
         "pi_subagentura_session_started",
@@ -444,7 +454,7 @@ describe("session handler lifecycle callbacks", () => {
       });
     });
 
-    it("persists the correlation id and its owning session", () => {
+    it("persists the correlation id and its owning session", async () => {
       const registration = registerHandlers(
         undefined,
         true,
@@ -452,7 +462,7 @@ describe("session handler lifecycle callbacks", () => {
         true,
       );
 
-      startSession(registration, root, "session-a");
+      await startSession(registration, root, "session-a");
 
       const correlationId = registration.sessionScope.telemetry?.correlationId;
       expect(correlationId).toMatch(/^[0-9a-f-]{36}$/);
@@ -461,10 +471,10 @@ describe("session handler lifecycle callbacks", () => {
         telemetry: { correlationId, mode: "orchestrator_v2" },
       });
     });
-    it("restores persisted traffic origin unless an explicit current marker overrides it", () => {
+    it("restores persisted traffic origin unless an explicit current marker overrides it", async () => {
       process.env[TELEMETRY_ORIGIN_ENV] = " Usage ";
       const initial = registerHandlers(undefined, true, "orchestratorv2", true);
-      startSession(initial, root, "session-a");
+      await startSession(initial, root, "session-a");
       const correlationId = initial.sessionScope.telemetry?.correlationId;
       expect(initial.sessionScope.telemetry?.trafficOrigin).toBe("usage");
       expect(loadInteractiveStates(root)?.telemetry?.trafficOrigin).toBe(
@@ -481,14 +491,14 @@ describe("session handler lifecycle callbacks", () => {
         "orchestratorv2",
         true,
       );
-      startSession(restored, root, "session-a");
+      await startSession(restored, root, "session-a");
       expect(restored.sessionScope.telemetry?.correlationId).toBe(
         correlationId,
       );
       expect(restored.sessionScope.telemetry?.trafficOrigin).toBe("usage");
       process.env[TELEMETRY_ORIGIN_ENV] = "";
       const empty = registerHandlers(undefined, true, "orchestratorv2", true);
-      startSession(empty, root, "session-a");
+      await startSession(empty, root, "session-a");
       expect(empty.sessionScope.telemetry?.trafficOrigin).toBe("unknown");
       expect(loadInteractiveStates(root)?.telemetry?.trafficOrigin).toBe(
         "unknown",
@@ -501,7 +511,7 @@ describe("session handler lifecycle callbacks", () => {
         "orchestratorv2",
         true,
       );
-      startSession(overridden, root, "session-a");
+      await startSession(overridden, root, "session-a");
       expect(overridden.sessionScope.telemetry?.correlationId).toBe(
         correlationId,
       );
@@ -511,44 +521,55 @@ describe("session handler lifecycle callbacks", () => {
 
       process.env[TELEMETRY_ORIGIN_ENV] = "private origin";
       const invalid = registerHandlers(undefined, true, "orchestratorv2", true);
-      startSession(invalid, root, "session-a");
+      await startSession(invalid, root, "session-a");
       expect(invalid.sessionScope.telemetry?.trafficOrigin).toBe("unknown");
       expect(loadInteractiveStates(root)?.telemetry?.trafficOrigin).toBe(
         "unknown",
       );
     });
 
-    it("reports recovery failures without sending exception text or stopping startup", () => {
-      const registration = registerHandlers(
-        undefined,
-        true,
-        "orchestratorv2",
-        true,
-      );
-      const ctx = startSession(registration, root, "session-a");
-      ctx.sessionManager.getEntries = () => {
-        throw new Error("private state /home/customer");
-      };
-      ctx.sessionManager.getBranch = () => {
-        throw new Error("private branch /home/customer");
-      };
-      captured.length = 0;
-      expect(() =>
-        registration.handlers.get("session_start")![0](
+    it.each(["state_recovery", "wake_recovery"] as const)(
+      "reports %s without leaking exception text",
+      async (stage) => {
+        const registration = registerHandlers(
+          undefined,
+          true,
+          "orchestratorv2",
+          true,
+        );
+        const ctx = await startSession(registration, root, "session-a");
+        if (stage === "state_recovery") {
+          ctx.sessionManager.getEntries = () => {
+            throw new Error("private state /home/customer");
+          };
+        } else {
+          ctx.sessionManager.getBranch = () => {
+            throw new Error("private branch /home/customer");
+          };
+        }
+        captured.length = 0;
+        await registration.handlers.get("session_start")![0](
           { reason: "reload" },
           ctx,
-        ),
-      ).not.toThrow();
-      expect(
-        captured
-          .filter((p) => p.event === "pi_subagentura_session_setup_failed")
-          .map((p) => p.properties.failure_stage),
-      ).toEqual(["state_recovery", "wake_recovery"]);
-      expect(registration.sessionScope.lifecycle).toBe("started");
-      expect(JSON.stringify(captured)).not.toMatch(/private|customer/);
-    });
+        );
+        await registration.sessionScope.recoveryTask;
+        expect(
+          captured
+            .filter((p) => p.event === "pi_subagentura_session_setup_failed")
+            .map((p) => p.properties.failure_stage),
+        ).toEqual([stage]);
+        expect(registration.sessionScope.recoveryPending).toBe(
+          stage === "state_recovery",
+        );
+        expect(registration.sessionScope.workflowAdmissionClosed).toBe(
+          stage === "state_recovery",
+        );
+        expect(registration.sessionScope.lifecycle).toBe("started");
+        expect(JSON.stringify(captured)).not.toMatch(/private|customer/);
+      },
+    );
 
-    it("hands the same correlation to the root lineage bootstrap", () => {
+    it("hands the same correlation to the root lineage bootstrap", async () => {
       const registration = registerHandlers(
         undefined,
         true,
@@ -556,7 +577,7 @@ describe("session handler lifecycle callbacks", () => {
         true,
       );
 
-      startSession(registration, root, "session-a");
+      await startSession(registration, root, "session-a");
 
       // The root's children inherit correlation only through this context, so
       // a mismatch here silently splits one logical session into two.
@@ -571,17 +592,18 @@ describe("session handler lifecycle callbacks", () => {
 
     it.each(["reload", "resume"] as const)(
       "reuses the persisted correlation across %s",
-      (reason) => {
+      async (reason) => {
         const registration = registerHandlers(
           undefined,
           true,
           "orchestratorv2",
           true,
         );
-        const ctx = startSession(registration, root, "session-a");
+        const ctx = await startSession(registration, root, "session-a");
         const initial = registration.sessionScope.telemetry?.correlationId;
 
-        registration.handlers.get("session_start")![0]({ reason }, ctx);
+        await registration.handlers.get("session_start")![0]({ reason }, ctx);
+        await registration.sessionScope.recoveryTask;
 
         expect(registration.sessionScope.telemetry?.correlationId).toBe(
           initial,
@@ -597,7 +619,7 @@ describe("session handler lifecycle callbacks", () => {
   });
 
   describe("with telemetry disabled", () => {
-    it("writes nothing at all when there is no correlation to clear", () => {
+    it("writes nothing at all when there is no correlation to clear", async () => {
       const registration = registerHandlers(
         undefined,
         true,
@@ -605,7 +627,7 @@ describe("session handler lifecycle callbacks", () => {
         false,
       );
 
-      startSession(registration, root, "session-a");
+      await startSession(registration, root, "session-a");
 
       expect(registration.sessionScope.telemetry?.enabled).toBe(false);
       // The opt-out must be inert: no `.pi/`, no state lock, no state file.
@@ -615,7 +637,7 @@ describe("session handler lifecycle callbacks", () => {
       );
     });
 
-    it("clears a correlation an earlier opted-in run left behind", () => {
+    it("clears a correlation an earlier opted-in run left behind", async () => {
       updatePersistedTelemetrySession(root, "session-a", {
         correlationId: "33333333-3333-4333-8333-333333333333",
         mode: "orchestrator",
@@ -627,13 +649,13 @@ describe("session handler lifecycle callbacks", () => {
         false,
       );
 
-      startSession(registration, root, "session-a");
+      await startSession(registration, root, "session-a");
 
       expect(loadInteractiveStates(root)?.telemetry).toBeUndefined();
     });
   });
 
-  it("recovers persisted telemetry only for the matching startup session", () => {
+  it("recovers persisted telemetry only for the matching startup session", async () => {
     const correlationId = "11111111-1111-4111-8111-111111111111";
     updatePersistedTelemetrySession(root, "session-a", {
       correlationId,
@@ -641,7 +663,7 @@ describe("session handler lifecycle callbacks", () => {
     });
     const matching = registerHandlers();
 
-    startSession(matching, root, "session-a");
+    await startSession(matching, root, "session-a");
 
     expect(matching.sessionScope.telemetry).toMatchObject({
       correlationId,
@@ -649,7 +671,7 @@ describe("session handler lifecycle callbacks", () => {
     });
 
     const mismatching = registerHandlers();
-    startSession(mismatching, root, "session-b");
+    await startSession(mismatching, root, "session-b");
     expect(mismatching.sessionScope.telemetry?.correlationId).not.toBe(
       correlationId,
     );
@@ -657,7 +679,7 @@ describe("session handler lifecycle callbacks", () => {
 
   it.each(["new", "fork"] as const)(
     "replaces stale persisted telemetry on fresh %s",
-    (reason) => {
+    async (reason) => {
       const staleId = "22222222-2222-4222-8222-222222222222";
       updatePersistedTelemetrySession(root, "session-a", {
         correlationId: staleId,
@@ -665,7 +687,7 @@ describe("session handler lifecycle callbacks", () => {
       });
       const registration = registerHandlers();
 
-      startSession(registration, root, "session-b", undefined, reason);
+      await startSession(registration, root, "session-b", undefined, reason);
 
       expect(registration.sessionScope.telemetry?.correlationId).not.toBe(
         staleId,
@@ -679,9 +701,9 @@ describe("session handler lifecycle callbacks", () => {
     ["orchestrator", 8],
   ] as const)(
     "applies the mode-specific root maxDepth on session_start (%s)",
-    (flag, maxDepth) => {
+    async (flag, maxDepth) => {
       const registration = registerHandlers(undefined, true, flag);
-      startSession(registration, root, `${flag}-session`);
+      await startSession(registration, root, `${flag}-session`);
 
       expect(registration.sessionScope.spawnTreeContext).toMatchObject({
         role: "root",
@@ -693,12 +715,12 @@ describe("session handler lifecycle callbacks", () => {
     },
   );
 
-  it("starts split-enabled V2 with depth four and explicit lineage policy", () => {
+  it("starts split-enabled V2 with depth four and explicit lineage policy", async () => {
     const registration = registerHandlers();
     registration.pi.getFlag.mockImplementation((name: string) =>
       ["orchestratorv2", "split"].includes(name) ? true : undefined,
     );
-    startSession(registration, root, "split-session");
+    await startSession(registration, root, "split-session");
     expect(registration.sessionScope.spawnTreeContext).toMatchObject({
       role: "root",
       splitMode: true,
@@ -707,15 +729,15 @@ describe("session handler lifecycle callbacks", () => {
     });
   });
 
-  it("keeps a child without a bootstrap in direct-only mode", () => {
+  it("keeps a child without a bootstrap in direct-only mode", async () => {
     const registration = registerHandlers(undefined, false);
 
-    startSession(registration, root, "child-session");
+    await startSession(registration, root, "child-session");
 
     expect(registration.sessionScope.spawnTreeContext).toBeUndefined();
   });
 
-  it("preserves a consumed descendant context across session_start", () => {
+  it("preserves a consumed descendant context across session_start", async () => {
     const initial = createDescendantSpawnTreeContext(
       createRootSpawnTreeContext("lineage-root", root),
       "child-agent",
@@ -723,12 +745,12 @@ describe("session handler lifecycle callbacks", () => {
     );
     const registration = registerHandlers(initial, false);
 
-    startSession(registration, root, "child-session");
+    await startSession(registration, root, "child-session");
 
     expect(registration.sessionScope.spawnTreeContext).toBe(initial);
   });
 
-  it("keeps child telemetry bootstrap separate from root persisted state", () => {
+  it("keeps child telemetry bootstrap separate from root persisted state", async () => {
     const rootCorrelation = "44444444-4444-4444-8444-444444444444";
     const childCorrelation = "55555555-5555-4555-8555-555555555555";
     updatePersistedTelemetrySession(root, "root-session", {
@@ -751,7 +773,7 @@ describe("session handler lifecycle callbacks", () => {
     );
     const registration = registerHandlers(initial, false);
 
-    startSession(registration, root, "child-session");
+    await startSession(registration, root, "child-session");
 
     expect(registration.sessionScope.telemetry).toMatchObject({
       correlationId: childCorrelation,
@@ -763,7 +785,7 @@ describe("session handler lifecycle callbacks", () => {
       telemetry: { correlationId: rootCorrelation },
     });
   });
-  it("propagates an explicit current origin into a child lineage", () => {
+  it("propagates an explicit current origin into a child lineage", async () => {
     const initial = createDescendantSpawnTreeContext(
       createRootSpawnTreeContext(
         "origin-root",
@@ -786,7 +808,7 @@ describe("session handler lifecycle callbacks", () => {
       false,
     );
 
-    startSession(registration, root, "child-session");
+    await startSession(registration, root, "child-session");
 
     expect(registration.sessionScope.telemetry?.trafficOrigin).toBe(
       "development",
@@ -803,7 +825,7 @@ describe("session handler lifecycle callbacks", () => {
     ).toBe("development");
   });
 
-  it("clears descendant authority on a fresh child session", () => {
+  it("clears descendant authority on a fresh child session", async () => {
     const artifactDir = join(root, "child-agent");
     const expected = createDescendantSpawnTreeContext(
       createRootSpawnTreeContext(
@@ -824,13 +846,16 @@ describe("session handler lifecycle callbacks", () => {
     );
     const initial = acquireRuntimeSpawnTreeContext(artifactDir)!;
     const registration = registerHandlers(initial, false);
-    const ctx = startSession(registration, root, "child-session");
+    const ctx = await startSession(registration, root, "child-session");
     expect(registration.sessionScope.telemetry?.correlationId).toBe(
       "33333333-3333-4333-8333-333333333333",
     );
     const abandonedPath = writeLineageBootstrap(artifactDir, expected);
 
-    registration.handlers.get("session_start")![0]({ reason: "new" }, ctx);
+    await registration.handlers.get("session_start")![0](
+      { reason: "new" },
+      ctx,
+    );
 
     expect(registration.sessionScope.spawnTreeContext).toBeUndefined();
     expect(registration.sessionScope.telemetry?.correlationId).not.toBe(
@@ -840,7 +865,7 @@ describe("session handler lifecycle callbacks", () => {
     expect(existsSync(abandonedPath)).toBe(false);
   });
 
-  it("clears descendant authority on fresh child shutdown", () => {
+  it("clears descendant authority on fresh child shutdown", async () => {
     const artifactDir = join(root, "shutdown-child");
     const expected = createDescendantSpawnTreeContext(
       createRootSpawnTreeContext("lineage-root", root),
@@ -853,7 +878,7 @@ describe("session handler lifecycle callbacks", () => {
     );
     const initial = acquireRuntimeSpawnTreeContext(artifactDir)!;
     const registration = registerHandlers(initial, false);
-    const ctx = startSession(registration, root, "child-session");
+    const ctx = await startSession(registration, root, "child-session");
 
     registration.handlers.get("session_shutdown")![0]({ reason: "fork" }, ctx);
 
@@ -861,9 +886,9 @@ describe("session handler lifecycle callbacks", () => {
     expect(acquireRuntimeSpawnTreeContext(artifactDir)).toBeUndefined();
   });
 
-  it("starts and acknowledges only the native custom completion wake", () => {
+  it("starts and acknowledges only the native custom completion wake", async () => {
     const registration = registerHandlers();
-    startSession(registration, root, "session-a");
+    await startSession(registration, root, "session-a");
     const { handlers, pi } = registration;
 
     sendCompletionTurn(
@@ -936,7 +961,7 @@ describe("session handler lifecycle callbacks", () => {
     );
   });
 
-  it("recovers a durable requested wake through a native custom turn", () => {
+  it("recovers a durable requested wake through a native custom turn", async () => {
     const registration = registerHandlers();
     const { handlers, pi } = registration;
     const branch: unknown[] = [];
@@ -950,7 +975,8 @@ describe("session handler lifecycle callbacks", () => {
       ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
       sessionManager,
     };
-    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await registration.sessionScope.recoveryTask;
 
     sendCompletionTurn(
       pi,
@@ -978,7 +1004,8 @@ describe("session handler lifecycle callbacks", () => {
       },
     );
 
-    handlers.get("session_start")![0]({ reason: "reload" }, ctx);
+    await handlers.get("session_start")![0]({ reason: "reload" }, ctx);
+    await registration.sessionScope.recoveryTask;
 
     expect(pi.sendUserMessage).not.toHaveBeenCalled();
     expect(pi.sendMessage).toHaveBeenCalledTimes(3);
@@ -1005,7 +1032,7 @@ describe("session handler lifecycle callbacks", () => {
     );
   });
 
-  it("clears a stale wake before reload recovery starts a fresh watchdog", () => {
+  it("clears a stale wake before reload recovery starts a fresh watchdog", async () => {
     const registration = registerHandlers();
     const ui = { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() };
     const branch: unknown[] = [];
@@ -1015,7 +1042,11 @@ describe("session handler lifecycle callbacks", () => {
       getBranch: () => branch,
     };
     const ctx = { cwd: root, ui, sessionManager };
-    registration.handlers.get("session_start")![0]({ reason: "startup" }, ctx);
+    await registration.handlers.get("session_start")![0](
+      { reason: "startup" },
+      ctx,
+    );
+    await registration.sessionScope.recoveryTask;
     const timersBeforeWake = vi.getTimerCount();
 
     sendCompletionTurn(
@@ -1044,7 +1075,11 @@ describe("session handler lifecycle callbacks", () => {
     );
     expect(vi.getTimerCount()).toBe(timersBeforeWake + 1);
 
-    registration.handlers.get("session_start")![0]({ reason: "reload" }, ctx);
+    await registration.handlers.get("session_start")![0](
+      { reason: "reload" },
+      ctx,
+    );
+    await registration.sessionScope.recoveryTask;
 
     expect(registration.pi.sendUserMessage).not.toHaveBeenCalled();
     expect(registration.pi.sendMessage).toHaveBeenCalledTimes(3);
@@ -1056,9 +1091,9 @@ describe("session handler lifecycle callbacks", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("tracks streaming and flush lifecycle state on the exact scope", () => {
+  it("tracks streaming and flush lifecycle state on the exact scope", async () => {
     const registration = registerHandlers();
-    const ctx = startSession(registration, root, "session-a");
+    const ctx = await startSession(registration, root, "session-a");
     const { sessionScope: scope, handlers } = registration;
 
     handlers.get("agent_start")![0]();
@@ -1100,7 +1135,7 @@ describe("session handler lifecycle callbacks", () => {
         "orchestratorv2",
         telemetryEnabled,
       );
-      const ctx = startSession(registration, root, "session-a");
+      const ctx = await startSession(registration, root, "session-a");
       const { sessionScope: scope, handlers } = registration;
       const oldOwner = sessionOwner(scope);
       const oldCorrelationId = scope.telemetry?.correlationId;
@@ -1155,7 +1190,7 @@ describe("session handler lifecycle callbacks", () => {
         if (lifecycle === "session_shutdown") {
           handlers.get("session_shutdown")![0]({ reason: "quit" }, ctx);
         } else {
-          handlers.get("session_start")![0]({ reason: "new" }, ctx);
+          await handlers.get("session_start")![0]({ reason: "new" }, ctx);
         }
 
         expect(reentrantAttempt).toHaveBeenCalledOnce();
@@ -1248,7 +1283,7 @@ describe("session handler lifecycle callbacks", () => {
         "orchestratorv2",
         true,
       );
-      const ctx = startSession(registration, root, "session-a");
+      const ctx = await startSession(registration, root, "session-a");
       const oldOwner = sessionOwner(registration.sessionScope);
       const runner = vi.fn(async () => successfulWorkflowAgentResult("orphan"));
       const builder = vi.fn(() => {
@@ -1285,9 +1320,9 @@ describe("session handler lifecycle callbacks", () => {
   });
   it.each(["new", "fork"] as const)(
     "classifies workflow cleanup as fresh_session for %s",
-    (reason) => {
+    async (reason) => {
       const registration = registerHandlers();
-      const ctx = startSession(
+      const ctx = await startSession(
         registration,
         root,
         `session-${reason}`,
@@ -1305,9 +1340,9 @@ describe("session handler lifecycle callbacks", () => {
     },
   );
 
-  it("continues shutdown when lifecycle completion receipt persistence fails", () => {
+  it("continues shutdown when lifecycle completion receipt persistence fails", async () => {
     const registration = registerHandlers();
-    const ctx = startSession(registration, root, "session-a");
+    const ctx = await startSession(registration, root, "session-a");
     registration.pi.appendEntry.mockImplementation(() => {
       throw new Error("session storage unavailable");
     });
@@ -1352,7 +1387,7 @@ describe("session handler lifecycle callbacks", () => {
           return new Response(null, { status: 200 });
         });
       const registration = registerHandlers();
-      const ctx = startSession(registration, root, "session-a");
+      const ctx = await startSession(registration, root, "session-a");
       registration.sessionScope.telemetry = createTelemetrySession(
         true,
         "orchestrator_v2",
@@ -1439,10 +1474,11 @@ describe("session handler lifecycle callbacks", () => {
         expect(persisted?.states[state.id].telemetry).not.toHaveProperty(
           "messageCounts",
         );
-        registration.handlers.get("session_start")![0](
+        await registration.handlers.get("session_start")![0](
           { reason: "reload" },
           ctx,
         );
+        await registration.sessionScope.recoveryTask;
         const recoveredCorrelation =
           registration.sessionScope.telemetry?.correlationId;
         registration.sessionScope.telemetry = createTelemetrySession(
@@ -1479,75 +1515,78 @@ describe("session handler lifecycle callbacks", () => {
   it.each([
     ["A-first", "a"],
     ["B-first", "b"],
-  ])("%s shutdown preserves the peer scope and its state", (_label, first) => {
+  ])(
+    "%s shutdown preserves the peer scope and its state",
+    async (_label, first) => {
+      const a = registerHandlers();
+      const b = registerHandlers();
+      const aCtx = await startSession(a, root, "session-a");
+      const bCtx = await startSession(b, root, "session-b");
+      const aJob = ownedJob(a.sessionScope, "job-a");
+      const bJob = ownedJob(b.sessionScope, "job-b");
+      const aWorkflow = ownedWorkflow(a.sessionScope, "workflow-a");
+      const bWorkflow = ownedWorkflow(b.sessionScope, "workflow-b");
+      const aState = ownedInteractive(
+        a.sessionScope,
+        root,
+        "state-a",
+        "session-a",
+      );
+      const bState = ownedInteractive(
+        b.sessionScope,
+        root,
+        "state-b",
+        "session-b",
+      );
+
+      const shutting = first === "a" ? a : b;
+      const surviving = first === "a" ? b : a;
+      const shuttingCtx = first === "a" ? aCtx : bCtx;
+      const survivingCtx = first === "a" ? bCtx : aCtx;
+      const survivingJob = first === "a" ? bJob : aJob;
+      const survivingWorkflow = first === "a" ? bWorkflow : aWorkflow;
+      const survivingState = first === "a" ? bState : aState;
+      const removedJob = first === "a" ? aJob : bJob;
+
+      shutting.handlers.get("session_shutdown")![0](
+        { reason: "new" },
+        shuttingCtx,
+      );
+
+      expect(shutting.sessionScope.lifecycle).toBe("shutdown");
+      expect(surviving.sessionScope.lifecycle).toBe("started");
+      expect(getSessionScopes()).toEqual([surviving.sessionScope]);
+      expect(removedJob.abort).toHaveBeenCalledOnce();
+      expect(survivingJob.abort).not.toHaveBeenCalled();
+      expect(
+        surviving.sessionScope.inProcessJobs.get(survivingJob.job.id),
+      ).toBe(survivingJob.job);
+      expect(workflowJobRegistry.get(survivingWorkflow.workflow.id)).toBe(
+        survivingWorkflow.workflow,
+      );
+      expect(survivingWorkflow.abort.signal.aborted).toBe(false);
+      expect(
+        surviving.sessionScope.interactiveStates.get(survivingState.id),
+      ).toBe(survivingState);
+      expect(
+        (globalThis as any).__piSubagenturaInteractivePollerHandle,
+      ).toBeDefined();
+
+      surviving.handlers.get("session_shutdown")![0](
+        { reason: "quit" },
+        survivingCtx,
+      );
+      expect(
+        (globalThis as any).__piSubagenturaInteractivePollerHandle,
+      ).toBeUndefined();
+    },
+  );
+
+  it("a second session_start cleans only that scope's prior generation", async () => {
     const a = registerHandlers();
     const b = registerHandlers();
-    const aCtx = startSession(a, root, "session-a");
-    const bCtx = startSession(b, root, "session-b");
-    const aJob = ownedJob(a.sessionScope, "job-a");
-    const bJob = ownedJob(b.sessionScope, "job-b");
-    const aWorkflow = ownedWorkflow(a.sessionScope, "workflow-a");
-    const bWorkflow = ownedWorkflow(b.sessionScope, "workflow-b");
-    const aState = ownedInteractive(
-      a.sessionScope,
-      root,
-      "state-a",
-      "session-a",
-    );
-    const bState = ownedInteractive(
-      b.sessionScope,
-      root,
-      "state-b",
-      "session-b",
-    );
-
-    const shutting = first === "a" ? a : b;
-    const surviving = first === "a" ? b : a;
-    const shuttingCtx = first === "a" ? aCtx : bCtx;
-    const survivingCtx = first === "a" ? bCtx : aCtx;
-    const survivingJob = first === "a" ? bJob : aJob;
-    const survivingWorkflow = first === "a" ? bWorkflow : aWorkflow;
-    const survivingState = first === "a" ? bState : aState;
-    const removedJob = first === "a" ? aJob : bJob;
-
-    shutting.handlers.get("session_shutdown")![0](
-      { reason: "new" },
-      shuttingCtx,
-    );
-
-    expect(shutting.sessionScope.lifecycle).toBe("shutdown");
-    expect(surviving.sessionScope.lifecycle).toBe("started");
-    expect(getSessionScopes()).toEqual([surviving.sessionScope]);
-    expect(removedJob.abort).toHaveBeenCalledOnce();
-    expect(survivingJob.abort).not.toHaveBeenCalled();
-    expect(surviving.sessionScope.inProcessJobs.get(survivingJob.job.id)).toBe(
-      survivingJob.job,
-    );
-    expect(workflowJobRegistry.get(survivingWorkflow.workflow.id)).toBe(
-      survivingWorkflow.workflow,
-    );
-    expect(survivingWorkflow.abort.signal.aborted).toBe(false);
-    expect(
-      surviving.sessionScope.interactiveStates.get(survivingState.id),
-    ).toBe(survivingState);
-    expect(
-      (globalThis as any).__piSubagenturaInteractivePollerHandle,
-    ).toBeDefined();
-
-    surviving.handlers.get("session_shutdown")![0](
-      { reason: "quit" },
-      survivingCtx,
-    );
-    expect(
-      (globalThis as any).__piSubagenturaInteractivePollerHandle,
-    ).toBeUndefined();
-  });
-
-  it("a second session_start cleans only that scope's prior generation", () => {
-    const a = registerHandlers();
-    const b = registerHandlers();
-    startSession(a, root, "session-a");
-    const bCtx = startSession(b, root, "session-b");
+    await startSession(a, root, "session-a");
+    const bCtx = await startSession(b, root, "session-b");
     const aOwner = sessionOwner(a.sessionScope);
     const bGeneration = b.sessionScope.generation;
     const aJob = ownedJob(a.sessionScope, "job-a");
@@ -1564,7 +1603,7 @@ describe("session handler lifecycle callbacks", () => {
     const sharedPoller = (globalThis as any)
       .__piSubagenturaInteractivePollerHandle;
 
-    b.handlers.get("session_start")![0]({ reason: "new" }, bCtx);
+    await b.handlers.get("session_start")![0]({ reason: "new" }, bCtx);
 
     expect(sessionOwner(a.sessionScope)).toEqual(aOwner);
     expect((globalThis as any).__piSubagenturaInteractivePollerHandle).toBe(
@@ -1588,7 +1627,7 @@ describe("session handler lifecycle callbacks", () => {
     expect(getSessionScopes()).toEqual([a.sessionScope, b.sessionScope]);
   });
 
-  it("clears a stopped scope's contribution from a shared UI", () => {
+  it("clears a stopped scope's contribution from a shared UI", async () => {
     const sharedUi = {
       setStatus: vi.fn(),
       setWidget: vi.fn(),
@@ -1596,8 +1635,8 @@ describe("session handler lifecycle callbacks", () => {
     };
     const a = registerHandlers();
     const b = registerHandlers();
-    const aCtx = startSession(a, root, "session-a", sharedUi);
-    startSession(b, root, "session-b", sharedUi);
+    const aCtx = await startSession(a, root, "session-a", sharedUi);
+    await startSession(b, root, "session-b", sharedUi);
     ownedJob(a.sessionScope, "job-a");
 
     updateRunningSubagentFooter(sharedUi, sessionOwner(a.sessionScope));
@@ -1614,10 +1653,10 @@ describe("session handler lifecycle callbacks", () => {
     );
   });
 
-  it("does not let a stale generation clear the current footer", () => {
+  it("does not let a stale generation clear the current footer", async () => {
     const ui = { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() };
     const registration = registerHandlers();
-    startSession(registration, root, "session-a", ui);
+    await startSession(registration, root, "session-a", ui);
     const staleOwner = sessionOwner(registration.sessionScope);
     ownedJob(registration.sessionScope, "old-job");
     updateRunningSubagentFooter(ui, staleOwner);
@@ -1637,7 +1676,7 @@ describe("session handler lifecycle callbacks", () => {
 
   it.each(["orchestrator", "orchestratorv2"] as const)(
     "labels a child with its owner and workflow name in %s mode",
-    (orchestratorFlag) => {
+    async (orchestratorFlag) => {
       const rootContext = createRootSpawnTreeContext(
         "orchestrator-root",
         root,
@@ -1663,7 +1702,7 @@ describe("session handler lifecycle callbacks", () => {
         setWidget: vi.fn(),
         notify: vi.fn(),
       };
-      startSession(registration, root, "session-child", ui);
+      await startSession(registration, root, "session-child", ui);
       const workflow = ownedWorkflow(
         registration.sessionScope,
         "workflow-id",
@@ -1683,14 +1722,14 @@ describe("session handler lifecycle callbacks", () => {
     },
   );
 
-  it("falls back to the workflow ID when its name is unavailable", () => {
+  it("falls back to the workflow ID when its name is unavailable", async () => {
     const registration = registerHandlers();
     const ui = {
       setStatus: vi.fn(),
       setWidget: vi.fn(),
       notify: vi.fn(),
     };
-    startSession(registration, root, "session-orchestrator", ui);
+    await startSession(registration, root, "session-orchestrator", ui);
     const workflow = ownedWorkflow(
       registration.sessionScope,
       "workflow-id",
@@ -1709,14 +1748,14 @@ describe("session handler lifecycle callbacks", () => {
     );
   });
 
-  it("bounds and sanitizes workflow names in the footer", () => {
+  it("bounds and sanitizes workflow names in the footer", async () => {
     const registration = registerHandlers();
     const ui = {
       setStatus: vi.fn(),
       setWidget: vi.fn(),
       notify: vi.fn(),
     };
-    startSession(registration, root, "session-orchestrator", ui);
+    await startSession(registration, root, "session-orchestrator", ui);
     const workflow = ownedWorkflow(
       registration.sessionScope,
       "workflow-id",
@@ -1733,14 +1772,14 @@ describe("session handler lifecycle callbacks", () => {
     expect(footer.length).toBeLessThan(230);
   });
 
-  it("caps aggregate workflow footer tags", () => {
+  it("caps aggregate workflow footer tags", async () => {
     const registration = registerHandlers();
     const ui = {
       setStatus: vi.fn(),
       setWidget: vi.fn(),
       notify: vi.fn(),
     };
-    startSession(registration, root, "session-orchestrator", ui);
+    await startSession(registration, root, "session-orchestrator", ui);
     for (let index = 0; index < 6; index++) {
       const workflow = ownedWorkflow(
         registration.sessionScope,
@@ -1761,14 +1800,14 @@ describe("session handler lifecycle callbacks", () => {
 
   it.each(["orchestrator", "orchestratorv2"] as const)(
     "keeps the top-level %s identity with zero children",
-    (orchestratorFlag) => {
+    async (orchestratorFlag) => {
       const registration = registerHandlers(undefined, true, orchestratorFlag);
       const ui = {
         setStatus: vi.fn(),
         setWidget: vi.fn(),
         notify: vi.fn(),
       };
-      const ctx = startSession(
+      const ctx = await startSession(
         registration,
         root,
         `session-${orchestratorFlag}`,
@@ -1796,7 +1835,7 @@ describe("session handler lifecycle callbacks", () => {
 
   it.each(["orchestrator", "orchestratorv2"] as const)(
     "keeps a zero-child descendant identity in %s mode and cleans it up",
-    (orchestratorFlag) => {
+    async (orchestratorFlag) => {
       const rootContext = createRootSpawnTreeContext(
         "orchestrator-root",
         root,
@@ -1817,7 +1856,7 @@ describe("session handler lifecycle callbacks", () => {
         setWidget: vi.fn(),
         notify: vi.fn(),
       };
-      const ctx = startSession(registration, root, "session-child", ui);
+      const ctx = await startSession(registration, root, "session-child", ui);
 
       updateRunningSubagentFooter(ui, sessionOwner(registration.sessionScope));
       expect(ui.setStatus).toHaveBeenLastCalledWith(
@@ -1839,8 +1878,8 @@ describe("session handler lifecycle callbacks", () => {
   it("polls every started scope from one shared interval", async () => {
     const a = registerHandlers();
     const b = registerHandlers();
-    startSession(a, root, "session-a");
-    startSession(b, root, "session-b");
+    await startSession(a, root, "session-a");
+    await startSession(b, root, "session-b");
     const makeState = (
       scope: SessionScope,
       id: string,
