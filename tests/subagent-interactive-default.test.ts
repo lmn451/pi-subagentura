@@ -17,12 +17,12 @@ import { join } from "node:path";
 const {
   mockCancelInteractiveSubagent,
   mockLaunchInteractiveSubagent,
-  mockPruneDeadInteractiveSubagents,
+  mockPaneLivenessSnapshot,
   mockUpsertOrchestratorRoutingEntry,
 } = vi.hoisted(() => ({
   mockCancelInteractiveSubagent: vi.fn(),
   mockLaunchInteractiveSubagent: vi.fn(),
-  mockPruneDeadInteractiveSubagents: vi.fn(),
+  mockPaneLivenessSnapshot: vi.fn(),
   mockUpsertOrchestratorRoutingEntry: vi.fn(),
 }));
 
@@ -33,7 +33,6 @@ vi.mock("../src/interactive-tmux", async (importOriginal) => {
     ...actual,
     launchInteractiveSubagent: mockLaunchInteractiveSubagent,
     cancelInteractiveSubagent: mockCancelInteractiveSubagent,
-    pruneDeadInteractiveSubagents: mockPruneDeadInteractiveSubagents,
   };
 });
 
@@ -52,6 +51,8 @@ import {
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
 import { registerCompletionMember } from "../src/completion-coordinator";
+import { __setTmuxMultiplexer } from "../src/multiplexer";
+import { TmuxMultiplexer } from "../src/multiplexer-tmux";
 import {
   clearSessionScopes,
   sessionOwner,
@@ -200,7 +201,12 @@ describe("subagent_interactive tool lifecycle", () => {
     api.scope.telemetry = createTelemetrySession(false);
     mockLaunchInteractiveSubagent.mockReset();
     mockCancelInteractiveSubagent.mockReset();
-    mockPruneDeadInteractiveSubagents.mockReset();
+    mockPaneLivenessSnapshot.mockReset().mockResolvedValue(() => "alive");
+    const mux = new TmuxMultiplexer();
+    vi.spyOn(mux, "getPaneLivenessSnapshotAsync").mockImplementation(
+      mockPaneLivenessSnapshot,
+    );
+    __setTmuxMultiplexer(mux);
     mockUpsertOrchestratorRoutingEntry.mockReset();
     mockCancelInteractiveSubagent.mockReturnValue(
       mockInteractiveState("cancelled"),
@@ -287,6 +293,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
   afterEach(() => {
     clearSessionScopes();
+    __setTmuxMultiplexer(undefined);
     const g = globalThis as any;
     if (g.__piSubagenturaInteractivePollerHandle) {
       clearInterval(g.__piSubagenturaInteractivePollerHandle);
@@ -994,9 +1001,7 @@ describe("subagent_interactive tool lifecycle", () => {
     const ctx = mockCtx();
     const state = mockInteractiveState();
     api.scope.interactiveStates.set(state.id, state as any);
-    mockPruneDeadInteractiveSubagents.mockImplementationOnce(() => {
-      state.status = "exited";
-    });
+    mockPaneLivenessSnapshot.mockResolvedValueOnce(() => "dead");
 
     await toolDef.execute(
       "call-footer-exit",

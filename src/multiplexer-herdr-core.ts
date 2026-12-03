@@ -104,15 +104,18 @@ async function runAsync(
     maxBuffer,
     operation,
     assertLaunchCurrent,
+    validateSocketAsync = false,
   }: {
     maxBuffer?: number;
     operation?: string;
     assertLaunchCurrent?: () => void;
+    validateSocketAsync?: boolean;
   } = {},
 ): Promise<string> {
-  const opts = assertLaunchCurrent
-    ? commandOptions(await herdrCoreEnvAsync(server))
-    : options(server);
+  const opts =
+    assertLaunchCurrent || validateSocketAsync
+      ? commandOptions(await herdrCoreEnvAsync(server))
+      : options(server);
   assertLaunchCurrent?.();
   return new Promise((resolve, reject) => {
     const child = execFile(
@@ -240,7 +243,9 @@ export class HerdrCoreMultiplexer implements Multiplexer {
   ): Promise<PaneLiveness> {
     try {
       return liveness(
-        await runAsync(["get", "--json", requireTerminal(paneId)], server),
+        await runAsync(["get", "--json", requireTerminal(paneId)], server, {
+          validateSocketAsync: true,
+        }),
         paneId,
       );
     } catch (error) {

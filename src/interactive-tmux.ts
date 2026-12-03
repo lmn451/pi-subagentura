@@ -1468,20 +1468,18 @@ export async function getInteractivePaneLivenessDiagnosticAsync(
   state: InteractiveSubagentState,
 ): Promise<PaneLivenessDiagnostic> {
   const mux = getMuxForState(state);
-  if (mux.getPaneLivenessDiagnosticAsync) {
-    return mux.getPaneLivenessDiagnosticAsync(
-      state.paneId,
-      state.muxSession,
-      ...muxServerArgs(state.muxServer),
-    );
-  }
-  return {
-    liveness: await mux.getPaneLivenessAsync(
-      state.paneId,
-      state.muxSession,
-      ...muxServerArgs(state.muxServer),
-    ),
-  };
+  const isCurrent = mux.capturePaneLivenessFence?.(state.muxServer);
+  const args: Parameters<typeof mux.getPaneLivenessAsync> = [
+    state.paneId,
+    state.muxSession,
+    ...muxServerArgs(state.muxServer),
+  ];
+  const diagnostic = mux.getPaneLivenessDiagnosticAsync
+    ? await mux.getPaneLivenessDiagnosticAsync(...args)
+    : { liveness: await mux.getPaneLivenessAsync(...args) };
+  return isCurrent && diagnostic.liveness === "dead"
+    ? { ...diagnostic, isCurrent }
+    : diagnostic;
 }
 
 /** Preserve active state unless the async backend explicitly confirms death. */
@@ -1919,35 +1917,6 @@ export function deriveInteractiveSubagentStatusFromLifecycle(
   if (paneLiveness === "alive") return "running";
   if (paneLiveness === "unknown") return "unknown";
   return typeof paneState === "boolean" ? "unknown" : "exited";
-}
-
-/**
- * Update registry status for tracked sub-agents based on artifact lifecycle
- * and pane liveness. A live pane after a protocol-v2 completion is idle and
- * can accept another prompt.
- */
-export function pruneDeadInteractiveSubagents(
-  states: Iterable<InteractiveSubagentState> = [],
-): void {
-  for (const state of states) {
-    if (
-      state.status !== "running" &&
-      state.status !== "idle" &&
-      state.status !== "unknown"
-    ) {
-      continue;
-    }
-    const paneLiveness = getInteractivePaneLiveness(state);
-    const next = deriveInteractiveSubagentStatusFromLifecycle(
-      state.lifecycle ?? {},
-      paneLiveness,
-    );
-    if (next === state.status) continue;
-    state.status = next;
-    const exitCode =
-      state.lifecycle?.processExitCode ?? state.lifecycle?.completionExitCode;
-    if (next === "exited" && exitCode !== undefined) state.exitCode = exitCode;
-  }
 }
 
 export function formatInteractiveState(
