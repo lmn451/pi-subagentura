@@ -88,6 +88,8 @@
     "src/helpers.ts",
     "src/job-settlement.ts",
     "src/usage.ts",
+    "src/parent-usage.ts",
+    "src/closed-child-usage.ts",
     "src/orchestrator-routing.ts",
     "src/routing-engine.ts",
     "src/routing-factory.ts",

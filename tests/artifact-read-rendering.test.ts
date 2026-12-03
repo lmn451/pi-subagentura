@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { SubagentEvent } from "../src/artifact";
+import type { LifecycleArtifactEvent as SubagentEvent } from "../src/artifact";
 import type { ArtifactReadDocument } from "../src/artifact-read";
 import {
   isMetadataReadPlan,

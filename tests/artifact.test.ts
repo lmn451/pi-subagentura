@@ -206,7 +206,7 @@ describe("artifact", () => {
       const events = readEvents(art);
       expect(events).toHaveLength(2);
       expect(events[0].ts).toBe(100);
-      expect(events[1].message).toBe("m");
+      expect(events[1]).toMatchObject({ message: "m" });
     });
 
     it("filters by `since` (inclusive)", () => {
@@ -2327,6 +2327,26 @@ describe("SubagentEvent classification matrix", () => {
       status: "done",
       exitCode: 0,
     },
+    usage_settled: {
+      version: 2,
+      eventId: "e-usage",
+      turnId: "t-start",
+      ts: baseTs,
+      type: "usage_settled",
+      sample: {
+        callId: "session:entry",
+        provider: "test-provider",
+        model: "test-model",
+        usage: {
+          input: 1,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 1,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+      },
+    },
   } satisfies Record<SubagentEvent["type"], SubagentEvent>;
 
   const expected = {
@@ -2334,6 +2354,7 @@ describe("SubagentEvent classification matrix", () => {
     tool_activity: { terminal: false, completion: false, settled: false },
     completion: { terminal: true, completion: true, settled: true },
     process_exited: { terminal: false, completion: false, settled: true },
+    usage_settled: { terminal: false, completion: false, settled: false },
   } satisfies Record<
     SubagentEvent["type"],
     { terminal: boolean; completion: boolean; settled: boolean }

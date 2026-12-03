@@ -43,6 +43,8 @@ import {
 } from "./delivery";
 import { completionDisplayLabel } from "./completion-presentation";
 import { debugLog, type JobState } from "./helpers";
+import { createParentUsageWriter } from "./parent-usage";
+import { recoverClosedChildUsage } from "./closed-child-usage";
 import {
   coarseElapsedMs,
   formatActivityRow,
@@ -504,6 +506,7 @@ function terminalReasonFromEvent(ev: SubagentEvent): TelemetryTerminalReason {
       return "unknown";
     case "tool_activity":
     case "turn_started":
+    case "usage_settled":
       return "unknown";
     default:
       return assertNever(ev);
@@ -817,6 +820,7 @@ async function runPollArtifactChanges(
     }
     const ui = ownerContext.ui;
     const persistedStates: InteractiveSubagentState[] = [];
+    const pendingUsage = new Set<string>();
     for (const [state, livenessDiagnostic] of liveness) {
       if (stateMap.get(state.id) !== state) continue;
       const paneLiveness = livenessDiagnostic.liveness;
@@ -838,10 +842,28 @@ async function runPollArtifactChanges(
       reportArtifactReadIssues(state, ownerContext?.telemetry, batch.issues);
       const records = batch.records;
       const lifecycle = (state.lifecycle ??= {});
+      const writeUsage = createParentUsageWriter(
+        owner,
+        state.parentSessionId ?? state.usageParentSessionId,
+        state.id,
+      );
       let nextCursor = cursor;
       let queueBlocked = false;
       for (const record of records) {
         const ev = record.event;
+        if (ev.type === "usage_settled") {
+          if (
+            lifecycle.currentTurnId === ev.turnId &&
+            !writeUsage([ev.sample])
+          ) {
+            // Leave the failed record unconsumed for the next poll.
+            pendingUsage.add(state.id);
+            queueBlocked = true;
+            break;
+          }
+          nextCursor = record.endOffset;
+          continue;
+        }
         const queuesCompletion =
           state.completionOwner !== "workflow" &&
           shouldNotify(ev) &&
@@ -1094,6 +1116,23 @@ async function runPollArtifactChanges(
           state.exitCode = lifecycle.completionExitCode;
         }
       }
+      if (
+        !queueBlocked &&
+        lifecycle.currentTurnId &&
+        (lifecycle.processStatus || paneLiveness === "dead")
+      ) {
+        if (
+          !(await recoverClosedChildUsage(
+            state,
+            owner,
+            lifecycle.currentTurnId,
+          ))
+        )
+          pendingUsage.add(state.id);
+        if (resolveLiveSessionScope(owner)?.interactiveStates !== stateMap)
+          return;
+        if (stateMap.get(state.id) !== state) continue;
+      }
       if (state.parentSessionId) persistedStates.push(state);
     }
     // Queue state and its advanced byte cursor reach disk atomically. A crash
@@ -1109,6 +1148,7 @@ async function runPollArtifactChanges(
         state.status === "cancelled" || state.status === "exited";
       if (
         terminal &&
+        !pendingUsage.has(state.id) &&
         state.parentSessionId &&
         (state.pendingDeliveries?.length ?? 0) === 0
       ) {

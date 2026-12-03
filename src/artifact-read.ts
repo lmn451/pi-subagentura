@@ -5,7 +5,7 @@ import {
   readOutputWithDiagnostics,
   type OutputHistoryEntry,
   type SubagentArtifact,
-  type SubagentEvent,
+  type LifecycleArtifactEvent,
 } from "./artifact";
 import {
   artifactReadRequest,
@@ -26,7 +26,7 @@ export interface ArtifactReadParams {
 
 export interface ArtifactReadDocument {
   readonly result: ArtifactReadResult;
-  readonly events: readonly SubagentEvent[];
+  readonly events: readonly LifecycleArtifactEvent[];
   readonly outputHistory: readonly OutputHistoryEntry[];
 }
 
@@ -60,7 +60,9 @@ export function readArtifactDocument(
   artifact: SubagentArtifact,
   params: ArtifactReadParams,
 ): ArtifactReadDocument {
-  const allEvents = readEvents(artifact);
+  const allEvents = readEvents(artifact).filter(
+    (event) => event.type !== "usage_settled",
+  );
   const plan = planArtifactRead(allEvents, artifactReadRequest(params));
   const result = isMetadataReadPlan(plan)
     ? resolveArtifactRead(plan, { kind: "not_read" })

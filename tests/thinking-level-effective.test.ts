@@ -34,6 +34,47 @@ import {
   retireTelemetrySession,
 } from "../src/telemetry";
 
+function assistantMessage(model: string, input: number) {
+  return {
+    role: "assistant",
+    provider: "test-provider",
+    model,
+    usage: {
+      input,
+      output: 5,
+      cacheRead: 2,
+      cacheWrite: 1,
+      reasoning: 3,
+      totalTokens: input + 8,
+      cost: {
+        input: 0.2,
+        output: 0.1,
+        cacheRead: 0.01,
+        cacheWrite: 0.02,
+        total: 0.4,
+        totalFromProvider: true,
+      },
+    },
+  };
+}
+
+function accountingSession(messages: unknown[]) {
+  const session = createSession("medium");
+  return {
+    ...session,
+    sessionManager: {
+      getEntries: () => [
+        ...messages.map((message, index) => ({
+          type: "message",
+          id: `call-${index}`,
+          message,
+        })),
+        { type: "usage", usage: assistantMessage("descendant", 100).usage },
+      ],
+    },
+  };
+}
+
 function createSession(thinkingLevel: string) {
   return {
     thinkingLevel,
@@ -517,6 +558,69 @@ describe("startSubagentJob effective thinking level", () => {
       cacheWrite: 2,
       cost: 1.25,
       turns: 0,
+    });
+  });
+
+  it.each(["success", "provider error", "cancelled"] as const)(
+    "credits original child assistant usage once at %s settlement",
+    async (outcome) => {
+      const calls = [
+        assistantMessage("first", 12),
+        assistantMessage("second", 20),
+      ];
+      const session = accountingSession(calls);
+      const appendUsage = vi.fn();
+      Object.assign(testScope.pi, { appendUsage });
+      const abort = new AbortController();
+      Object.assign(session, { abort: vi.fn(async () => undefined) });
+      session.prompt.mockImplementation(async () => {
+        expect(appendUsage).not.toHaveBeenCalled();
+        if (outcome === "cancelled") abort.abort();
+        if (outcome === "provider error") throw new Error("provider error");
+      });
+      mockCreateAgentSession.mockResolvedValue({ session });
+
+      const job = await startSubagentJob({ ...params(), signal: abort.signal });
+      job.start();
+      const result = await job.jobPromise;
+      expect(await job.jobPromise).toBe(result);
+      expect(appendUsage).toHaveBeenCalledTimes(2);
+      for (const [index, { provider, model, usage }] of calls.entries()) {
+        expect(appendUsage).toHaveBeenNthCalledWith(
+          index + 1,
+          expect.objectContaining({ provider, model, usage }),
+        );
+      }
+    },
+  );
+
+  it("does not credit late usage to another parent session", async () => {
+    const appendUsage = vi.fn();
+    Object.assign(testScope.pi, { appendUsage });
+    const session = accountingSession([assistantMessage("child", 12)]);
+    session.prompt.mockImplementation(async () => {
+      advanceSessionScopeGeneration(testScope.id);
+      testScope.sessionManager = { getSessionId: () => "replacement" };
+    });
+    mockCreateAgentSession.mockResolvedValue({ session });
+
+    const job = await startSubagentJob(params());
+    job.start();
+    await job.jobPromise;
+    expect(appendUsage).not.toHaveBeenCalled();
+  });
+
+  it("settles with child usage but no append on the old Pi API", async () => {
+    const message = assistantMessage("child", 12);
+    const session = accountingSession([message]);
+    Object.assign(session.agent.state, { messages: [message] });
+    mockCreateAgentSession.mockResolvedValue({ session });
+
+    const job = await startSubagentJob(params());
+    job.start();
+    expect(await job.jobPromise).toMatchObject({
+      isError: false,
+      usage: { input: 12, output: 5, cost: 0.4 },
     });
   });
 

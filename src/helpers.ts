@@ -47,6 +47,7 @@ import { asStringIdentifier, type InProcessJobId } from "./identifier-types";
 import type { CompletionPolicy } from "./completion-coordinator";
 import {
   resolveLiveSessionScope,
+  sessionIdForOwner,
   type SessionOwnerToken,
 } from "./session-scope";
 import {
@@ -67,6 +68,7 @@ import {
   zeroUsage,
   type Usage,
 } from "./usage";
+import { appendParentUsage, assistantEntryUsage } from "./parent-usage";
 export {
   normalizeUsage,
   usageFromAssistantMessage,
@@ -920,6 +922,7 @@ export async function startSubagentJob(
   }
 
   const jobId = generateJobId();
+  const parentSessionId = sessionIdForOwner(owner);
   let sessionRuntime: ModelRuntime;
   try {
     const modelRuntimeFactory = CodingAgent.ModelRuntime;
@@ -1441,6 +1444,12 @@ export async function startSubagentJob(
       }
     } finally {
       if (started) {
+        appendParentUsage(
+          owner,
+          parentSessionId,
+          jobId,
+          assistantEntryUsage(() => session.sessionManager.getEntries()),
+        );
         const status: TelemetryAgentStatus = result.cancelled
           ? "cancelled"
           : result.isError
