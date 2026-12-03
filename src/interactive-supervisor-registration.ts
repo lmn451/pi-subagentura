@@ -314,6 +314,9 @@ function stateForNode(
       ? { workingCwd: manifest.cwd }
       : {}),
     parentSessionId: manifest.ownerSessionId,
+    // A lineage manifest does not prove the owner's state-file cwd or row.
+    // This path keeps the marker fence but cannot lock against owner EOF cleanup.
+    recoveryStatePersisted: false,
     startedAt: parseStartedAt(manifest.startedAt),
     status:
       paneLiveness === undefined

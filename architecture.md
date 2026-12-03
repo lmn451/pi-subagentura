@@ -733,10 +733,25 @@ through the normal agent lifecycle.
 ### 7.4 Physical authority
 
 Physical artifact bytes are authoritative, not timestamps.
-`readEventBatch` advances from a persisted byte offset through complete newline-terminated records.
+Parent polling and result tools read descriptor-bound chunks asynchronously.
+A poll prefetches in groups of up to eight, with a 16 MiB byte budget and
+a rotating limit of 256 artifacts per tick. It scans up to 256 KiB per child,
+plus at most one bounded reread to decode a valid line split across ticks.
+No lifecycle or delivery state is changed until prefetch finishes. Workflow
+and explicit result reads scan a fixed file prefix, so concurrent appends do
+not extend that operation indefinitely. Output selection, display filtering,
+and history come from the same event scan; a selected completion supplies the
+exact immutable snapshot descriptor. Mutable staging is suppressed if its
+file or the observed event prefix changes while reading. A stable empty file
+remains distinct from a missing file; a reset completed before observation
+and before the next turn starts is indistinguishable from stable empty.
 Equal, decreasing, duplicated, or implausible timestamps do not reorder bytes or suppress events.
-An incomplete final line is not committed past.
-An oversized record is scanned to its newline and represented as a bounded issue so it cannot pin the cursor forever.
+The durable cursor moves only past complete newlines. Volatile scan progress
+can move past that cursor to finish a partial record or find the newline of an
+oversized record without reading the same prefix on every poll. The poller
+retains only uncommitted offsets, not raw partial buffers. Delivery backpressure
+can hold the durable cursor even after a complete record is read.
+Child lifecycle writers, recovery, and cleanup keep their existing synchronous readers.
 
 ---
 
@@ -775,7 +790,8 @@ sequenceDiagram
   P->>P: resolve live owner and owned states
   P->>M: probe all pane liveness in parallel
   M-->>P: complete liveness batch
-  P->>A: read v2 events by byte cursor
+  P->>A: async bounded v2 event read by byte cursor
+  P->>P: verify owner, state identity, and cursor
   loop physical records
     P->>P: fold lifecycle in file order
     P->>D: enqueue completion intent durably

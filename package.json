@@ -69,6 +69,8 @@
     "src/schemas.ts",
     "src/tool-guidance.ts",
     "src/artifact.ts",
+    "src/artifact-event-reader.ts",
+    "src/artifact-output-reader.ts",
     "src/assert-never.ts",
     "src/artifact-read.ts",
     "src/artifact-read-model.ts",
