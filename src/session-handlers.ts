@@ -367,7 +367,8 @@ function cleanupScopeGeneration(
   event: { reason?: string } | undefined,
   lifecycleOrigin: "session_start" | "session_shutdown",
   ctx?: ExtensionContext,
-): void {
+): boolean {
+  let cleanupComplete = true;
   const sessionId = sessionIdForScope(scope, ctx?.sessionManager);
   const reason = `${lifecycleOrigin} (${event?.reason ?? "unknown"})`;
   snapshotOwnedJobs(scope, sessionId, ctx?.cwd, reason);
@@ -398,6 +399,7 @@ function cleanupScopeGeneration(
     }
     removeInteractiveSubagentState(state);
     if (destroysStandalonePanes) retireLineageBootstraps(state.artifactDir);
+    let cancellationFailed = false;
     if (cancelsActivePane) {
       try {
         cancelInteractiveSubagentByState(state, {
@@ -405,12 +407,17 @@ function cleanupScopeGeneration(
           lifecycleReason: cancellationLifecycleReason(event?.reason),
         });
       } catch (error) {
+        cancellationFailed = true;
+        cleanupComplete = false;
         debugLog("warn", "interactive_lifecycle_cancellation_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       }
     }
-    if (event?.reason === "new" || event?.reason === "fork") {
+    if (
+      !cancellationFailed &&
+      (event?.reason === "new" || event?.reason === "fork")
+    ) {
       try {
         removeInteractiveState(state.cwd, state.id);
       } catch {
@@ -436,6 +443,7 @@ function cleanupScopeGeneration(
     removeInProcessJob(jobId, owner);
   }
   if (scope.ui) clearSessionScopeUiContributions(scope.ui, owner);
+  return cleanupComplete;
 }
 
 const STARTUP_MUX_PREFIX =
@@ -834,7 +842,13 @@ export function registerSessionHandlers(
     const owner = sessionOwner(scope);
     retireTelemetrySession(scope.telemetry);
     closeActiveInteractiveSupervisor(owner);
-    cleanupScopeGeneration(scope, owner, event, "session_shutdown", ctx);
+    const cleanupComplete = cleanupScopeGeneration(
+      scope,
+      owner,
+      event,
+      "session_shutdown",
+      ctx,
+    );
     clearFreshChildLineage(scope, event?.reason);
     retireSessionScopedCompletions(
       owner,
@@ -862,7 +876,7 @@ export function registerSessionHandlers(
       globalState.__piSubagenturaInteractivePollerHandle = undefined;
     }
 
-    if (event?.reason === "new" && ctx?.cwd) {
+    if (cleanupComplete && event?.reason === "new" && ctx?.cwd) {
       try {
         deleteInteractiveStatesFile(ctx.cwd);
         deleteOrchestratorRoutingFile(ctx.cwd);

@@ -134,6 +134,7 @@ async function startSocketServer(
   methods = SOCKET_METHODS,
   options: {
     rejectClose?: boolean;
+    rejectCloseOnce?: boolean;
     surfaceListDelayMs?: number;
     hideChildForLists?: number;
     createdSurfaceListDelayMs?: number;
@@ -719,3 +720,46 @@ describe("cmux local-socket backend", () => {
     );
   });
 });
+async function rejectedCloseCanRetry() {
+  await startSocketServer(SOCKET_METHODS, { rejectCloseOnce: true });
+  const mux = new CmuxMultiplexer();
+  await mux.createPane({
+    context: cmuxLaunchContext(),
+    name: "child",
+    cwd: rootDir,
+    background: true,
+  });
+  const state: InteractiveSubagentState = {
+    id: "0123456789abcdef",
+    name: "child",
+    task: "test",
+    mux: "cmux",
+    paneId: CHILD_SURFACE_ID,
+    muxSession: WORKSPACE_ID,
+    muxServer: socketPath,
+    cwd: rootDir,
+    sessionFile: join(rootDir, "child.jsonl"),
+    artifactDir: rootDir,
+    launchScriptFile: "",
+    attachCommand: "",
+    selectPaneCommand: "",
+    status: "running",
+    startedAt: Date.now(),
+  };
+  const cancel = () =>
+    cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state);
+  expect(cancel).toThrow(/surface.close failed/);
+  expect(state.status).toBe("running");
+  expect(cancel).not.toThrow();
+  expect(state.status).toBe("cancelled");
+  expect(mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath)).toBe(
+    "dead",
+  );
+  expect(
+    requests().filter((request) => request.method === "surface.close"),
+  ).toHaveLength(2);
+}
+it(
+  "permits a legitimate retry after a rejected cmux close",
+  rejectedCloseCanRetry,
+);

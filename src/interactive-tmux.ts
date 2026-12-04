@@ -141,6 +141,7 @@ import {
 // event is the source of truth in production.
 import { TmuxMultiplexer } from "./multiplexer-tmux";
 import { parseJsonRecord } from "./json-input";
+import { PaneStopRejectedError } from "./multiplexer-contracts";
 
 export { readPaneExitCode } from "./multiplexer-tmux";
 
@@ -1719,6 +1720,9 @@ function cancelInteractivePane(
     } catch (error) {
       try {
         if (createdChildMarker) rmSync(childMarker, { force: true });
+        if (error instanceof PaneStopRejectedError) {
+          clearPendingCancellationWriteMarker(state.artifactDir, attemptId);
+        }
       } catch (cleanupError) {
         state.cancellationSnapshot = previousSnapshot;
         throw new AggregateError(

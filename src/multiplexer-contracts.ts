@@ -804,3 +804,5 @@ export function submitMuxCommand(
   mux.sendKeys(paneId, text, session, ...server);
   mux.sendEnter(paneId, session, ...server);
 }
+/** The backend explicitly rejected a stop; no ambiguous close is authorized. */
+export class PaneStopRejectedError extends Error {}

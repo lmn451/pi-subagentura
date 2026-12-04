@@ -105,7 +105,10 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     const ownerState = makeState(cwd, "owner-state");
     ownerState.parentSessionId = "session-owner";
     ownerState.status = "exited";
-    const peerState = makeState(cwd, "peer-state");
+    const peerState = {
+      ...makeState(cwd, "peer-state"),
+      status: "exited" as const,
+    };
     peerState.parentSessionId = "session-peer";
     registerInteractiveSubagentState(ownerState, owner.scope);
     registerInteractiveSubagentState(peerState, peer.scope);

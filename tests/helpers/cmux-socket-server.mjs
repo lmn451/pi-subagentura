@@ -223,6 +223,10 @@ async function handle({ method, params }) {
     case "surface.focus":
       return {};
     case "surface.close": {
+      if (fixture.rejectCloseOnce) {
+        fixture.rejectCloseOnce = false;
+        throw new Error("terminal close rejected");
+      }
       if (!params.force || fixture.rejectClose)
         throw new Error("terminal close rejected");
       const id = params.surface_id;

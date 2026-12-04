@@ -19,6 +19,7 @@ import {
   type PaneActivity,
   type PaneLiveness,
   type PaneRef,
+  PaneStopRejectedError,
 } from "./multiplexer-contracts";
 import { parseJsonRecord } from "./json-input";
 
@@ -149,7 +150,16 @@ function parseResponse(
       record(response?.error) && typeof response.error.message === "string"
         ? response.error.message
         : "malformed response";
-    throw new Error(`cmux ${method} failed: ${message}`);
+    const errorMessage = `cmux ${method} failed: ${message}`;
+    if (
+      method === "surface.close" &&
+      response?.id === id &&
+      response.ok === false &&
+      record(response.error)
+    ) {
+      throw new PaneStopRejectedError(errorMessage);
+    }
+    throw new Error(errorMessage);
   }
   return response.result;
 }
