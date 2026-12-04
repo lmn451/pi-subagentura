@@ -1,6 +1,6 @@
 /**
  * Tests for session_shutdown state-file behavior:
- * deletion on /new, preservation on quit/reload/resume,
+ * owned-row cleanup on /new, preservation on quit/reload/resume,
  * pane preservation on reload, defensive guard for missing ctx.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import { appendInteractiveState, loadInteractiveStates } from "../src/artifact";
 import {
   orchestratorRoutingFilePath,
   upsertOrchestratorRoutingEntry,
+  loadOrchestratorRoutingMetadata,
 } from "../src/orchestrator-routing";
 import { registerInteractiveSubagentState } from "../src/interactive-tmux";
 import { importFresh } from "./test-utils";
@@ -102,7 +103,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     const peer = await setupExtension();
     const ownerCtx = startSession(owner, "new", "session-owner");
     const peerCtx = startSession(peer, "new", "session-peer");
-    const ownerState = makeState(cwd, "owner-state");
+    const ownerState = makeState(cwd, "abc12345");
     ownerState.parentSessionId = "session-owner";
     ownerState.status = "exited";
     const peerState = {
@@ -116,7 +117,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       appendInteractiveState(cwd, {
         id: state.id,
         paneId: state.paneId,
-        mux: "tmux",
+        mux: state.mux,
         artifactDir: state.artifactDir,
         sessionFile: state.sessionFile,
         parentSessionId: state.parentSessionId,
@@ -142,10 +143,10 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     expect(peer.scope.interactiveStates.size).toBe(0);
   });
 
-  it("deletes routing metadata on /new shutdown", async () => {
+  it("preserves unowned routing metadata on /new shutdown", async () => {
     upsertOrchestratorRoutingEntry(cwd, {
       childId: "0123456789abcdef",
-      description: "Own the routing cleanup regression",
+      description: "Unowned peer routing must survive fresh sessions",
       provenance: "user",
     });
     const routingFile = orchestratorRoutingFilePath(cwd);
@@ -158,7 +159,10 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       ctx,
     );
 
-    expect(existsSync(routingFile)).toBe(false);
+    expect(existsSync(routingFile)).toBe(true);
+    expect(loadOrchestratorRoutingMetadata(cwd).entries).toEqual([
+      expect.objectContaining({ childId: "0123456789abcdef" }),
+    ]);
   });
 
   it("session_shutdown with reason='quit' KEEPS the state file (rehydrate depends on it)", async () => {

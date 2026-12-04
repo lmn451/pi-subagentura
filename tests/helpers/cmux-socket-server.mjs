@@ -250,6 +250,12 @@ const server = createServer((socket) => {
     socket.off("data", onData);
     const request = JSON.parse(buffered.slice(0, newline));
     appendFileSync(logPath, `${JSON.stringify(request)}\n`);
+    if (request.method === "surface.close" && fixture.closeReply) {
+      socket.end(
+        `${JSON.stringify({ id: request.id, ...fixture.closeReply })}\n`,
+      );
+      return;
+    }
     try {
       const result = await handle(request);
       socket.end(`${JSON.stringify({ id: request.id, ok: true, result })}\n`);

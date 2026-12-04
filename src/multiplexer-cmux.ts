@@ -155,7 +155,8 @@ function parseResponse(
       method === "surface.close" &&
       response?.id === id &&
       response.ok === false &&
-      record(response.error)
+      record(response.error) &&
+      typeof response.error.message === "string"
     ) {
       throw new PaneStopRejectedError(errorMessage);
     }

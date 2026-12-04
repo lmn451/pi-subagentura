@@ -23,6 +23,7 @@ import { resolveMux } from "../src/multiplexer";
 import { resolveCurrentMuxContextAsync } from "../src/multiplexer-current-context";
 import type { ProcessIdentity } from "../src/multiplexer-process-context";
 import { createTestSessionScope } from "./session-scope-fixture";
+import { PENDING_CANCELLATION_WRITE_FILE } from "../src/artifact";
 
 const controllingTTY = vi.hoisted(() => ({ value: "ttys172" }));
 const ancestry: ProcessIdentity[] = [];
@@ -135,6 +136,7 @@ async function startSocketServer(
   options: {
     rejectClose?: boolean;
     rejectCloseOnce?: boolean;
+    closeReply?: Record<string, unknown>;
     surfaceListDelayMs?: number;
     hideChildForLists?: number;
     createdSurfaceListDelayMs?: number;
@@ -762,4 +764,71 @@ async function rejectedCloseCanRetry() {
 it(
   "permits a legitimate retry after a rejected cmux close",
   rejectedCloseCanRetry,
+);
+function makeCancellableCmuxState(): InteractiveSubagentState {
+  return {
+    id: "0123456789abcdef",
+    name: "child",
+    task: "test",
+    mux: "cmux",
+    paneId: CHILD_SURFACE_ID,
+    muxSession: WORKSPACE_ID,
+    muxServer: socketPath,
+    cwd: rootDir,
+    sessionFile: join(rootDir, "child.jsonl"),
+    artifactDir: rootDir,
+    launchScriptFile: "",
+    attachCommand: "",
+    selectPaneCommand: "",
+    status: "running",
+    startedAt: Date.now(),
+  };
+}
+async function malformedCloseKeepsFence({
+  reply,
+}: {
+  reply: Record<string, unknown>;
+}) {
+  await startSocketServer(SOCKET_METHODS, { closeReply: reply });
+  const mux = new CmuxMultiplexer();
+  await mux.createPane({
+    context: cmuxLaunchContext(),
+    name: "child",
+    cwd: rootDir,
+    background: true,
+  });
+  const state = makeCancellableCmuxState();
+  const liveness = () =>
+    mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+  expect(liveness()).toBe("alive");
+  const cancel = () =>
+    cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state);
+  expect(cancel).toThrow(/surface.close failed/);
+  expect(state.status).toBe("running");
+  const marker = join(rootDir, PENDING_CANCELLATION_WRITE_FILE);
+  const attempt = readFileSync(marker, "utf8");
+  expect(cancel).toThrow(/attempt-specific durable cancellation marker/);
+  expect(readFileSync(marker, "utf8")).toBe(attempt);
+  expect(
+    requests().filter((request) => request.method === "surface.close"),
+  ).toHaveLength(1);
+  expect(liveness()).toBe("alive");
+}
+it.each([
+  { name: "missing message", reply: { ok: false, error: {} } },
+  { name: "numeric message", reply: { ok: false, error: { message: 42 } } },
+  { name: "missing error", reply: { ok: false } },
+  { name: "null error", reply: { ok: false, error: null } },
+  { name: "array error", reply: { ok: false, error: [] } },
+  {
+    name: "wrong response identity",
+    reply: { id: "another-request", ok: false, error: { message: "rejected" } },
+  },
+  {
+    name: "wrong success discriminator",
+    reply: { ok: "false", error: { message: "rejected" } },
+  },
+])(
+  "keeps the retry fence for a malformed cmux negative reply: $name",
+  malformedCloseKeepsFence,
 );

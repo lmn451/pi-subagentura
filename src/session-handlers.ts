@@ -9,12 +9,12 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  deleteInteractiveStatesFile,
   hasPersistedTelemetryField,
   loadInteractiveStates,
   removeInteractiveState,
   updateInteractiveStates,
   updatePersistedTelemetrySession,
+  removeEmptyInteractiveStatesFile,
 } from "./artifact";
 import {
   updateRunningSubagentFooter,
@@ -44,10 +44,7 @@ import {
   type ParsedSpawnTreeContext,
 } from "./spawn-tree-context";
 import { rehydrateInteractiveSubagents } from "./rehydrate";
-import {
-  deleteOrchestratorRoutingFile,
-  loadOrchestratorRoutingMetadata,
-} from "./orchestrator-routing";
+import { loadOrchestratorRoutingMetadata } from "./orchestrator-routing";
 import {
   cancelInteractiveSubagentByState,
   removeInteractiveSubagentState,
@@ -367,8 +364,7 @@ function cleanupScopeGeneration(
   event: { reason?: string } | undefined,
   lifecycleOrigin: "session_start" | "session_shutdown",
   ctx?: ExtensionContext,
-): boolean {
-  let cleanupComplete = true;
+): void {
   const sessionId = sessionIdForScope(scope, ctx?.sessionManager);
   const reason = `${lifecycleOrigin} (${event?.reason ?? "unknown"})`;
   snapshotOwnedJobs(scope, sessionId, ctx?.cwd, reason);
@@ -408,7 +404,7 @@ function cleanupScopeGeneration(
         });
       } catch (error) {
         cancellationFailed = true;
-        cleanupComplete = false;
+
         debugLog("warn", "interactive_lifecycle_cancellation_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
@@ -443,7 +439,6 @@ function cleanupScopeGeneration(
     removeInProcessJob(jobId, owner);
   }
   if (scope.ui) clearSessionScopeUiContributions(scope.ui, owner);
-  return cleanupComplete;
 }
 
 const STARTUP_MUX_PREFIX =
@@ -842,13 +837,7 @@ export function registerSessionHandlers(
     const owner = sessionOwner(scope);
     retireTelemetrySession(scope.telemetry);
     closeActiveInteractiveSupervisor(owner);
-    const cleanupComplete = cleanupScopeGeneration(
-      scope,
-      owner,
-      event,
-      "session_shutdown",
-      ctx,
-    );
+    cleanupScopeGeneration(scope, owner, event, "session_shutdown", ctx);
     clearFreshChildLineage(scope, event?.reason);
     retireSessionScopedCompletions(
       owner,
@@ -876,12 +865,12 @@ export function registerSessionHandlers(
       globalState.__piSubagenturaInteractivePollerHandle = undefined;
     }
 
-    if (cleanupComplete && event?.reason === "new" && ctx?.cwd) {
+    if (event?.reason === "new" && ctx?.cwd) {
+      // A later generation has no authority over retained or peer recovery rows.
       try {
-        deleteInteractiveStatesFile(ctx.cwd);
-        deleteOrchestratorRoutingFile(ctx.cwd);
+        removeEmptyInteractiveStatesFile(ctx.cwd);
       } catch {
-        /* best effort */
+        /* retain recovery data when cleanup cannot be confirmed */
       }
     }
   });

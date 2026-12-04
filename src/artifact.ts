@@ -2748,3 +2748,16 @@ export function deleteInteractiveStatesFile(cwd: string): void {
     }
   });
 }
+export function removeEmptyInteractiveStatesFile(cwd: string): void {
+  withInteractiveStateLock(cwd, () => {
+    const result = loadInteractiveStatesResult(cwd);
+    if (result.kind === "missing") return;
+    if (result.kind === "invalid") throw stateLoadError(cwd, result);
+    if (
+      Object.keys(result.payload.states).length === 0 &&
+      !result.payload.telemetry
+    ) {
+      unlinkSync(stateFilePath(cwd));
+    }
+  });
+}

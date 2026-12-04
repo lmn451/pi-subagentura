@@ -18,6 +18,11 @@ import { registerInteractiveSubagentState } from "../src/interactive-tmux";
 import { registerSessionHandlers } from "../src/session-handlers";
 import { clearSessionScopes } from "../src/session-scope";
 import { makeState } from "./subagent-rehydrate-helpers";
+import {
+  upsertOrchestratorRoutingEntry,
+  loadOrchestratorRoutingMetadata,
+} from "../src/orchestrator-routing";
+import { TmuxMultiplexer } from "../src/multiplexer-tmux";
 
 async function unclaimedTeardownKeepsRecovery() {
   const cwd = mkdtempSync(join(tmpdir(), "unclaimed-teardown-"));
@@ -33,7 +38,17 @@ async function unclaimedTeardownKeepsRecovery() {
   try {
     const scope = registerSessionHandlers(pi);
     handlers.get("session_start")!({ reason: "new" }, ctx);
-    const state = makeState(cwd, "live-child");
+    const state = makeState(cwd, "0123456789abcdef");
+    const stop = vi
+      .spyOn(TmuxMultiplexer.prototype, "killPane")
+      .mockImplementation(() => {
+        throw new Error("Unclaimed teardown must not stop a pane");
+      });
+    upsertOrchestratorRoutingEntry(cwd, {
+      childId: state.id,
+      description: "Retain unclaimed child routing",
+      provenance: "user",
+    });
     state.parentSessionId = "saved";
     state.recoveryStatePersisted = true;
     mkdirSync(state.artifactDir);
@@ -54,6 +69,24 @@ async function unclaimedTeardownKeepsRecovery() {
     expect(readFileSync(marker, "utf8")).toBe(
       "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     );
+    for (const nextId of ["next", "third"]) {
+      const next = {
+        ...ctx,
+        sessionManager: { ...ctx.sessionManager, getSessionId: () => nextId },
+      };
+      handlers.get("session_start")!({ reason: "new" }, next);
+      handlers.get("session_shutdown")!({ reason: "new" }, next);
+      expect(loadInteractiveStates(cwd)?.states[state.id]).toBeDefined();
+      expect(readFileSync(marker, "utf8")).toBe(
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      );
+      expect(
+        loadOrchestratorRoutingMetadata(cwd).entries.find(
+          (entry) => entry.childId === state.id,
+        ),
+      ).toBeDefined();
+    }
+    expect(stop).not.toHaveBeenCalled();
   } finally {
     clearSessionScopes();
     vi.restoreAllMocks();
