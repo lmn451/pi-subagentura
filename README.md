@@ -347,10 +347,13 @@ The prompt tells the parent to stop after four levels of decomposition or if
 a part is not strictly smaller than its parent. These are planning limits,
 not child-process depth settings.
 
-A weak split recommendation calls for “Should this work be split?” If only
-ownership is uncertain, consult current authority and ask “Which owner?” if
-the choice remains unresolved. The advisor never dispatches work. The parent
-makes each authorized handoff, reads the reports, and combines the results.
+`split_uncertain` selects neither a split nor an owner. Keep the assessed
+scope intact and apply the normal owner checks. In recursive mode, this affects
+only that scope, not its siblings. Reuse an exact live authorized owner or
+create one specialist for the clear authorized task only when fresh, complete
+discovery shows no suitable exact owner. Ask “Which owner?” only if the choice
+among plausible owners remains unresolved. The advisor never dispatches work.
+The parent makes each authorized handoff, reads the reports, and combines the results.
 
 ### Host-aware interactive agent spawning
 
