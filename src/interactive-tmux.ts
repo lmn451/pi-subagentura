@@ -1822,11 +1822,10 @@ export function cancelInteractiveDescendantByState(
  *   2. NO `state.status = "cancelled"` update: the state object is a snapshot
  *      detached from the registry; mutating it would have no observable
  *      effect (the registry is already cleared, no future poll will see it).
- *   3. `mux.killPane` wrapped in try/catch: a synchronous `execFileSync` failure
- *      (e.g. tmux already exited, session torn down) must not abort the
- *      shutdown loop over remaining running states. The original function
- *      relies on its caller to wrap in try/catch; this variant does it
- *      internally so the shutdown handler is a clean loop.
+ *   3. Pane-stop failures are propagated only for backends that confirm stop
+ *      (`mux.confirmsPaneStop`); legacy backends retain best-effort teardown so
+ *      one failed kill cannot abort the shutdown loop. Confirmed-backend errors
+ *      are rethrown unchanged so callers retain the original failure.
  *
  * @param state - the snapshotted state of the sub-agent to cancel
  */
@@ -1881,9 +1880,9 @@ export function cancelInteractiveSubagentByState(
           ...muxServerArgs(state.muxServer),
         );
       } catch (error) {
-        throw new Error("Failed to stop interactive subagent pane", {
-          cause: error,
-        });
+        if (mux.confirmsPaneStop) throw error;
+        // Legacy backends do not confirm pane termination; preserve the
+        // historical best-effort shutdown behavior.
       }
     }
   }
