@@ -1880,8 +1880,10 @@ export function cancelInteractiveSubagentByState(
           state.muxSession,
           ...muxServerArgs(state.muxServer),
         );
-      } catch {
-        /* best-effort */
+      } catch (error) {
+        throw new Error("Failed to stop interactive subagent pane", {
+          cause: error,
+        });
       }
     }
   }
