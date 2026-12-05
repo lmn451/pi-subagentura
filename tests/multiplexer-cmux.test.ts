@@ -832,3 +832,162 @@ it.each([
   "keeps the retry fence for a malformed cmux negative reply: $name",
   malformedCloseKeepsFence,
 );
+async function lifecycleCloseRecovery({
+  reason,
+  outcome,
+}: {
+  reason: "new" | "fork";
+  outcome: "accepted" | "rejected" | "uncertain";
+}) {
+  const { registerSessionHandlers } = await import("../src/session-handlers");
+  const { registerInteractiveSubagentState } =
+    await import("../src/interactive-tmux");
+  const { appendInteractiveState, loadInteractiveStates } =
+    await import("../src/artifact");
+  const { clearSessionScopes } = await import("../src/session-scope");
+  const { mkdirSync } = await import("node:fs");
+  const { upsertOrchestratorRoutingEntry, loadOrchestratorRoutingMetadata } =
+    await import("../src/orchestrator-routing");
+  await startSocketServer(
+    SOCKET_METHODS,
+    outcome === "rejected"
+      ? { rejectClose: true }
+      : outcome === "uncertain"
+        ? { closeReply: { ok: false, error: {} } }
+        : {},
+  );
+  const mux = new CmuxMultiplexer();
+  await mux.createPane({
+    context: cmuxLaunchContext(),
+    name: "child",
+    cwd: rootDir,
+    background: true,
+  });
+  const state = makeCancellableCmuxState();
+  state.parentSessionId = "owned-lifecycle";
+  state.artifactDir = join(rootDir, state.id);
+  state.recoveryStatePersisted = true;
+  mkdirSync(state.artifactDir);
+  const peer = {
+    ...state,
+    id: "fedcba9876543210",
+    paneId: PARENT_SURFACE_ID,
+    parentSessionId: "unrelated-owner",
+    artifactDir: join(rootDir, "fedcba9876543210"),
+    sessionFile: join(rootDir, "peer.jsonl"),
+  };
+  mkdirSync(peer.artifactDir);
+  const handlers = new Map<string, Function>();
+  const peerHandlers = new Map<string, Function>();
+  const pi = { on: (name: string, fn: Function) => handlers.set(name, fn) };
+  const peerPi = {
+    on: (name: string, fn: Function) => peerHandlers.set(name, fn),
+  };
+  const ctx = {
+    cwd: rootDir,
+    sessionManager: {
+      getSessionId: () => "owned-lifecycle",
+      getEntries: () => [],
+    },
+  };
+  const peerCtx = {
+    ...ctx,
+    sessionManager: {
+      ...ctx.sessionManager,
+      getSessionId: () => "unrelated-owner",
+    },
+  };
+  clearSessionScopes();
+  try {
+    const scope = registerSessionHandlers(pi as never);
+    const peerScope = registerSessionHandlers(peerPi as never);
+    await handlers.get("session_start")!({ reason: "new" }, ctx);
+    await peerHandlers.get("session_start")!({ reason: "new" }, peerCtx);
+    for (const child of [state, peer]) {
+      const {
+        id,
+        paneId,
+        mux: muxName,
+        muxSession,
+        muxServer,
+        artifactDir,
+        sessionFile,
+        parentSessionId,
+      } = child;
+      appendInteractiveState(rootDir, {
+        id,
+        paneId,
+        mux: muxName,
+        muxSession,
+        muxServer,
+        artifactDir,
+        sessionFile,
+        parentSessionId,
+      });
+      upsertOrchestratorRoutingEntry(rootDir, {
+        childId: id,
+        description: "Keep exact owner recovery",
+        provenance: "user",
+      });
+    }
+    const before = loadInteractiveStates(rootDir)!;
+    const routingBefore = loadOrchestratorRoutingMetadata(rootDir).entries;
+    registerInteractiveSubagentState(state, scope);
+    registerInteractiveSubagentState(peer, peerScope);
+    await handlers.get("session_shutdown")!({ reason }, ctx);
+    const expected =
+      outcome === "accepted" ? undefined : before.states[state.id];
+    expect(loadInteractiveStates(rootDir)?.states[state.id]).toEqual(expected);
+    expect(loadInteractiveStates(rootDir)?.states[peer.id]).toEqual(
+      before.states[peer.id],
+    );
+    expect(
+      mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
+    ).toBe(outcome === "accepted" ? "dead" : "alive");
+    expect(
+      mux.getPaneLiveness(peer.paneId, peer.muxSession, peer.muxServer),
+    ).toBe("alive");
+    const marker = join(state.artifactDir, PENDING_CANCELLATION_WRITE_FILE);
+    const attempt =
+      outcome === "accepted" ? undefined : readFileSync(marker, "utf8");
+    if (outcome === "accepted") expect(existsSync(marker)).toBe(false);
+    for (const nextReason of ["new", "fork"] as const) {
+      const nextCtx = {
+        ...ctx,
+        sessionManager: {
+          ...ctx.sessionManager,
+          getSessionId: () => `next-${nextReason}`,
+        },
+      };
+      await handlers.get("session_start")!({ reason: nextReason }, nextCtx);
+      await handlers.get("session_shutdown")!({ reason: nextReason }, nextCtx);
+      expect(loadInteractiveStates(rootDir)?.states[state.id]).toEqual(
+        expected,
+      );
+      expect(loadInteractiveStates(rootDir)?.states[peer.id]).toEqual(
+        before.states[peer.id],
+      );
+      if (attempt) expect(readFileSync(marker, "utf8")).toBe(attempt);
+    }
+    expect(loadOrchestratorRoutingMetadata(rootDir).entries).toEqual(
+      routingBefore,
+    );
+    expect(
+      requests().filter((request) => request.method === "surface.close"),
+    ).toHaveLength(1);
+  } finally {
+    clearSessionScopes();
+  }
+}
+
+it.each([
+  { reason: "new", outcome: "accepted" },
+  { reason: "fork", outcome: "accepted" },
+  { reason: "new", outcome: "rejected" },
+  { reason: "fork", outcome: "rejected" },
+  { reason: "new", outcome: "uncertain" },
+  { reason: "fork", outcome: "uncertain" },
+] as const)(
+  "retains exact owned recovery across $reason after $outcome lifecycle close",
+  lifecycleCloseRecovery,
+);
