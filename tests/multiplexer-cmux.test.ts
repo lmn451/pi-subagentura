@@ -987,9 +987,10 @@ async function lifecycleCloseRecovery({
       await handlers.get("session_shutdown")!({ reason: nextReason }, nextCtx);
       assertRows();
       await handlers.get("session_start")!({ reason: "resume" }, ctx);
+      await pollArtifactChanges(pi as never, sessionOwner(scope));
       if (expected) {
         expect(scope.interactiveStates.get(state.id)).toBeDefined();
-        await pollArtifactChanges(pi as never, sessionOwner(scope));
+
         expect(scope.interactiveStates.get(state.id)?.status).toBe("running");
         expect(
           readEvents(art).filter((event) => event.type === "completion"),
