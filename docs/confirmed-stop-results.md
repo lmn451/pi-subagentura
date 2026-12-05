@@ -6,7 +6,7 @@ The parent first verifies the persisted owner/artifact/pane identity and exclusi
 
 The wrapper retains its first exit code, original turn and immutable snapshot while the correlated reply is pending. A `process_exited` diagnostic has `completionDeferred: true`; streaming reads and lifecycle folding do not mistake it for task completion. The parent finalizes one original-turn cancellation only on confirmed administrative close, or the observed error on definite refusal. Unknown replies retain both exact fences and the observation without retry or a guessed result. Confirmation is not proof of physical exit causality.
 
-The task completion uses the native claim UUID as its event ID. Parent cancellation origin and lifecycle reason are retained, so leftover-marker reconciliation recognizes the exact confirmed attempt. Earlier authoritative task completions remain unchanged; a later administrative stop uses a distinct turn rather than rewriting them.
+The task completion uses the native claim UUID as its event ID. Parent cancellation origin and lifecycle reason are retained, so leftover-marker reconciliation recognizes the exact confirmed attempt. An earlier cancelled completion with a different ID cannot satisfy a new claim; that later administrative stop still needs its own publication. Earlier authoritative task completions remain unchanged; a later administrative stop uses a distinct turn rather than rewriting them.
 
 A terminal task does not prove its terminal surface is gone. If a native surface remains alive, refusal must preserve its recovery identity and permit a later safe retry. Unknown/unclaimed attempts retain recovery even if the task is already terminal. Other owners' rows, surfaces and routing are not removed.
 

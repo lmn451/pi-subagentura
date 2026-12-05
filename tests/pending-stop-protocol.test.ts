@@ -494,3 +494,17 @@ it.each(["reply-first", "exit-first"] as const)(
   "preserves lifecycle context and exact native-claim event identity: %s",
   parentContextAndClaimIdentity,
 );
+function oldCancellationCannotResolveANewClaim() {
+  run("cancelled");
+  const prior = completions();
+  const attempt = randomUUID();
+  run("stop-begin", attempt);
+  expect(run("stop-settle", attempt, "confirmed").ownsResult).toBe(false);
+  expect(completions()).toEqual(prior);
+  expect(prior[0]?.eventId).not.toBe(attempt);
+}
+
+it(
+  "does not let an earlier cancelled turn satisfy a new exact native claim",
+  oldCancellationCannotResolveANewClaim,
+);

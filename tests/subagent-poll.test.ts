@@ -12,6 +12,7 @@ import {
   readFileSync,
   rmSync,
   writeFileSync,
+  renameSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -602,12 +603,22 @@ describe("pollArtifactChanges", () => {
 
     expect(existsSync(artifactDir)).toBe(true);
     expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
-    const append = vi
-      .spyOn(artifact, "appendCompletionEvent")
-      .mockReturnValue(null);
+    // Publication now occurs in the shared helper. Fail the real ledger append,
+    // rather than mocking a publisher that is no longer on this path.
+    const eventsFile = join(artifactDir, "events.ndjson");
+    const savedEvents = join(artifactDir, "events-before-append-gap.ndjson");
+    renameSync(eventsFile, savedEvents);
+    mkdirSync(eventsFile);
     const projectedState = { ...state };
-    interactive.cancelInteractiveDescendantByState(projectedState);
-    const fallbackTurnId = append.mock.calls[1]![1].turnId;
+    try {
+      expect(() =>
+        interactive.cancelInteractiveDescendantByState(projectedState),
+      ).toThrow(/EISDIR|illegal operation on a directory/i);
+    } finally {
+      rmSync(eventsFile, { recursive: true });
+      renameSync(savedEvents, eventsFile);
+    }
+    const fallbackTurnId = "process";
     const attemptId = readFileSync(
       join(artifactDir, ".cancellation-write-pending"),
       "utf8",
@@ -616,8 +627,6 @@ describe("pollArtifactChanges", () => {
     expect(projectedState.cancellationSnapshot).toBeDefined();
     expect(paneAlive).toBe(false);
     expect(killPane).toHaveBeenCalledOnce();
-    expect(append).toHaveBeenCalledTimes(2);
-    append.mockRestore();
     appendEvent(art, {
       version: 2,
       eventId: "wrapper-exit-during-gap",
@@ -667,6 +676,15 @@ describe("pollArtifactChanges", () => {
       eventId: attemptId,
     });
     expect(cancellation).not.toBeNull();
+    // Reconcile only the already-confirmed artifact transaction, never the backend.
+    const { runPendingStopOperation } =
+      await import("../src/subagent-artifact-cli");
+    runPendingStopOperation(
+      artifactDir,
+      "stop-settle",
+      attemptId!,
+      "confirmed",
+    );
     await pollFixture(mod, { sendMessage: vi.fn() } as any);
     expect(publish).toHaveBeenCalledOnce();
     const intent = reloadedState.pendingDeliveries?.find(

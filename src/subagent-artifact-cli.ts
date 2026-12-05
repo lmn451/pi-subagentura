@@ -388,7 +388,7 @@ const finalizeObservation = (observation, outcome, context) => {
     exitCode: observation.exitCode, stopAttemptId: observation.attemptId, stopOutcome: outcome,
     message: outcome === "confirmed" ? "correlated supervisor close confirmed" : "process exited; supervisor close refused",
   }, observation);
-  return result.event.eventId === observation.eventId || result.event.outcome === "cancelled";
+  return result.event.eventId === observation.eventId;
 };
 // Confirmed is an administrative close outcome, not attribution of the exit cause.
 // Until a confirmed/refused verdict, the exit and immutable output remain observations.
@@ -415,7 +415,7 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
     if (observation) ownsResult = finalizeObservation(observation, outcome, marker);
     else if (outcome === "confirmed") {
       const result = completion("cancelled", "parent", { eventId: attemptId, stopAttemptId: attemptId, stopOutcome: "confirmed", ...stopContext(marker.cancellationOrigin, marker.cancellationLifecycleReason) });
-      ownsResult = result.created || result.event.outcome === "cancelled";
+      ownsResult = result.created || result.event.eventId === attemptId;
     }
   }
   const resolution = { version: 1, attemptId, outcome, ownsResult };
