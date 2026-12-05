@@ -221,6 +221,8 @@ const SubagentArtifactReadOutputSchema = Type.Object({
         Type.Literal("cancelled"),
       ]),
       turnId: Type.String({ maxLength: MAX_TURN_ID_LENGTH }),
+      completionDeferred: Type.Optional(Type.Literal(true)),
+      stopAttemptId: Type.Optional(Type.String({ maxLength: 36 })),
     }),
   ),
   turnId: Type.Optional(Type.String({ maxLength: MAX_TURN_ID_LENGTH })),
@@ -1628,6 +1630,13 @@ export function registerInteractiveSubagentTools(
                     ts: lastEventValue.ts,
                     status: lastEventValue.status,
                     turnId: lastEventValue.turnId,
+                    ...(lastEventValue.type === "process_exited" &&
+                    lastEventValue.completionDeferred
+                      ? {
+                          completionDeferred: true as const,
+                          stopAttemptId: lastEventValue.stopAttemptId,
+                        }
+                      : {}),
                   },
                 }),
             ...(result.turnId === undefined ? {} : { turnId: result.turnId }),

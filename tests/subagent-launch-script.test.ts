@@ -220,21 +220,22 @@ describe("launch script EXIT trap (idempotency)", () => {
     });
   });
 
-  it("writes exactly one `cancelled` event when the .cancelled flag is present and the child did not call done", () => {
+  it("does not infer task cancellation from a marker or a successful process exit", () => {
     const artDir = join(tmp, "artifacts", "abc12347");
     const launchScript = join(artDir, "launch.sh");
 
-    // Parent called cancel_interactive_subagent, which writes the .cancelled flag.
-    // The child then exits the REPL. Trap should write exactly one `cancelled` event.
+    // A marker and exit 0 do not prove a confirmed administrative cancellation
+    // or an explicit task completion. The process fact and task result differ.
     mkdirSync(artDir, { recursive: true });
     writeFileSync(join(artDir, ".cancelled"), "", { mode: 0o600 });
     const childBody = `exit 0`;
     runLaunchScript(artDir, launchScript, childBody);
 
-    expect(countCompletions(artDir, "cancelled")).toHaveLength(1);
+    expect(countCompletions(artDir, "error")).toHaveLength(1);
+    expect(countCompletions(artDir, "cancelled")).toHaveLength(0);
     expect(countEvents(artDir, "process_exited")).toEqual([
       expect.objectContaining({
-        status: "cancelled",
+        status: "done",
         exitCode: 0,
       }),
     ]);

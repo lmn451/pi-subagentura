@@ -15,6 +15,7 @@ import {
   updateInteractiveStates,
   updatePersistedTelemetrySession,
   removeEmptyInteractiveStatesFile,
+  readPendingCancellationWriteId,
 } from "./artifact";
 import {
   updateRunningSubagentFooter,
@@ -49,6 +50,7 @@ import {
   cancelInteractiveSubagentByState,
   removeInteractiveSubagentState,
   type InteractiveSubagentState,
+  getInteractivePaneLiveness,
 } from "./interactive-tmux";
 import { cleanupWorkflowJobsForOwner } from "./workflow-jobs";
 import {
@@ -94,6 +96,8 @@ import {
   resolveTelemetryTrafficOrigin,
   TELEMETRY_ORIGIN_ENV,
 } from "./telemetry";
+import { hasPendingStopFence } from "./pending-stop-fence";
+import { getMux } from "./multiplexer";
 
 function getGlobalState() {
   return typeof global !== "undefined" ? global : globalThis;
@@ -384,7 +388,8 @@ function cleanupScopeGeneration(
       destroysPane &&
       (state.status === "running" ||
         state.status === "idle" ||
-        state.status === "unknown");
+        state.status === "unknown" ||
+        exitedPaneStillNeedsStop(state));
     if (destroysPane) {
       captureInteractiveLifecycleCancellation(
         scope,
@@ -410,8 +415,14 @@ function cleanupScopeGeneration(
         });
       }
     }
+    const pendingClaim = readPendingCancellationWriteId(state.artifactDir);
+    const unresolvedStop =
+      hasPendingStopFence(state.artifactDir) ||
+      (pendingClaim !== undefined &&
+        pendingClaim !== state.lifecycle?.parentCancellationEventId);
     if (
       !cancellationFailed &&
+      !unresolvedStop &&
       (event?.reason === "new" || event?.reason === "fork")
     ) {
       try {
@@ -876,4 +887,15 @@ export function registerSessionHandlers(
   });
 
   return scope;
+}
+function exitedPaneStillNeedsStop(state: InteractiveSubagentState): boolean {
+  if (state.status !== "exited") return false;
+  try {
+    return (
+      getMux({ preference: state.mux }).confirmsPaneStop === true &&
+      getInteractivePaneLiveness(state) !== "dead"
+    );
+  } catch {
+    return true;
+  }
 }

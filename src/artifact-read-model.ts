@@ -106,8 +106,9 @@ export type ArtifactReadResult = MetadataReadResult | OutputReadResult;
 function isSettled(event: SubagentEvent): boolean {
   switch (event.type) {
     case "completion":
-    case "process_exited":
       return true;
+    case "process_exited":
+      return event.completionDeferred !== true;
     case "turn_started":
     case "tool_activity":
       return false;
@@ -121,14 +122,54 @@ export function createCompletionSelection(selector: { turnId?: string }) {
   let completionEvent:
     | Extract<SubagentEvent, { type: "completion" }>
     | undefined;
+  let lastCompletion:
+    | Extract<SubagentEvent, { type: "completion" }>
+    | undefined;
   let lifecycleEvent: SubagentEvent | null = null;
-  let processExitEvent: SubagentEvent | null = null;
+  let processExitEvent: Extract<
+    SubagentEvent,
+    { type: "process_exited" }
+  > | null = null;
   let artifactClosed = false;
+  const deferredTurns = new Set<string>();
+  const resolveExit = (
+    event: Extract<SubagentEvent, { type: "process_exited" }>,
+    completion: Extract<SubagentEvent, { type: "completion" }>,
+  ) => ({
+    ...event,
+    completionDeferred: undefined,
+    status:
+      completion.outcome === "cancelled"
+        ? ("cancelled" as const)
+        : event.status,
+  });
   function observe(event: SubagentEvent): void {
     if (event.type === "process_exited") {
-      artifactClosed = true;
-      if (selector.turnId === undefined) processExitEvent = event;
+      const resolved =
+        event.completionDeferred && lastCompletion?.turnId === event.turnId
+          ? lastCompletion
+          : undefined;
+      if (event.completionDeferred && !resolved)
+        deferredTurns.add(event.turnId);
+      artifactClosed ||= !event.completionDeferred || resolved !== undefined;
+      if (selector.turnId === undefined) {
+        processExitEvent = resolved ? resolveExit(event, resolved) : event;
+        if (event.completionDeferred && activeTurnId !== event.turnId) {
+          activeTurnId = event.turnId;
+          completionEvent = resolved;
+          lifecycleEvent = resolved ?? event;
+        }
+      }
       return;
+    }
+    if (event.type === "completion") {
+      lastCompletion = event;
+      if (deferredTurns.delete(event.turnId)) artifactClosed = true;
+      if (
+        processExitEvent?.completionDeferred &&
+        processExitEvent.turnId === event.turnId
+      )
+        processExitEvent = resolveExit(processExitEvent, event);
     }
     if (selector.turnId !== undefined) {
       if (
@@ -157,9 +198,8 @@ export function createCompletionSelection(selector: { turnId?: string }) {
         if (
           activeTurnId === undefined ||
           (event.turnId === activeTurnId && !completionEvent)
-        ) {
+        )
           lifecycleEvent = event;
-        }
         break;
       default:
         return assertNever(event);
@@ -257,8 +297,9 @@ export function planSelectedArtifactRead(
 ): ArtifactReadPlan {
   const lifecycle = selection.lifecycleEvent;
   const terminalEvent =
-    selection.processExitEvent ??
-    (lifecycle && isSettled(lifecycle) ? lifecycle : null);
+    (selection.processExitEvent && isSettled(selection.processExitEvent)
+      ? selection.processExitEvent
+      : null) ?? (lifecycle && isSettled(lifecycle) ? lifecycle : null);
   const context = { selection, terminalEvent };
   switch (request.kind) {
     case "metadata":

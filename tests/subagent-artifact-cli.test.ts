@@ -261,6 +261,7 @@ describe("subagent-artifact CLI", () => {
         }),
       );
       writeFileSync(join(tmp, ".cancelled"), "", { mode: 0o600 });
+      expect(runCli(tmp, ["cancelled"]).status).toBe(0);
       expect(runCli(tmp, ["process-exit", "143"]).status).toBe(0);
       let event = JSON.parse(
         readFileSync(join(tmp, "events.ndjson"), "utf8")
@@ -271,10 +272,10 @@ describe("subagent-artifact CLI", () => {
       expect(event).toMatchObject({
         type: "process_exited",
         status: "cancelled",
-        terminationReason: "cancelled",
+        terminationReason: "normal_exit",
         signal: "SIGTERM",
-        lastTool: "bash",
       });
+      expect(event).not.toHaveProperty("lastTool");
 
       rmSync(join(tmp, "events.ndjson"));
       rmSync(join(tmp, ".cancelled"));

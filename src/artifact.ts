@@ -53,6 +53,8 @@ import {
 } from "./telemetry";
 import { parseJsonRecord, parseJsonValue } from "./json-input";
 import { assertNever } from "./assert-never";
+import { hasPendingStopFence } from "./pending-stop-fence";
+
 export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
@@ -195,6 +197,8 @@ export type SubagentEventV2 =
       status: "done" | "error" | "cancelled";
       outcome: CompletionOutcome;
       source: CompletionSource;
+      stopAttemptId?: string;
+      stopOutcome?: "confirmed" | "rejected";
       cancellationOrigin?: ParentCancellationOrigin;
       cancellationLifecycleReason?: ParentCancellationLifecycleReason;
       agentStopReason?: "error" | "aborted";
@@ -213,6 +217,8 @@ export type SubagentEventV2 =
       type: "process_exited";
       status: "done" | "error" | "cancelled";
       exitCode: number;
+      completionDeferred?: true;
+      stopAttemptId?: string;
       terminationReason?: ProcessTerminationReason;
       signal?: ProcessSignal;
       lastTool?: string;
@@ -249,8 +255,9 @@ export function isTurnTerminal(
 export function isArtifactOutputSettled(event: SubagentEvent): boolean {
   switch (event.type) {
     case "completion":
-    case "process_exited":
       return true;
+    case "process_exited":
+      return event.completionDeferred !== true;
     case "turn_started":
     case "tool_activity":
       return false;
@@ -886,6 +893,15 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
       cancellationOrigin,
       cancellationLifecycleReason,
       ...(agentStopReason ? { agentStopReason } : {}),
+      ...((obj.source === "process_exit" || obj.source === "parent") &&
+      normalizeStopAttemptId(obj.stopAttemptId) &&
+      ((obj.stopOutcome === "confirmed" && obj.outcome === "cancelled") ||
+        (obj.stopOutcome === "rejected" && obj.outcome === "error"))
+        ? {
+            stopAttemptId: normalizeStopAttemptId(obj.stopAttemptId),
+            stopOutcome: obj.stopOutcome,
+          }
+        : {}),
     };
   }
   if (
@@ -900,6 +916,8 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
     );
     const signal = normalizeProcessSignal(obj.signal);
     const lastTool = normalizeDiagnosticTool(obj.lastTool);
+    const stopAttemptId = normalizeStopAttemptId(obj.stopAttemptId);
+    if (obj.completionDeferred === true && !stopAttemptId) return null;
     return {
       ...base,
       type: "process_exited",
@@ -908,6 +926,9 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
       ...(terminationReason === undefined ? {} : { terminationReason }),
       ...(signal === undefined ? {} : { signal }),
       ...(lastTool === undefined ? {} : { lastTool }),
+      ...(obj.completionDeferred === true
+        ? { completionDeferred: true as const, stopAttemptId }
+        : {}),
       message,
     };
   }
@@ -1401,7 +1422,11 @@ function cleanupArtifactRoot(
         }
       }
       // Active-ids check.
-      if (activeIds?.has(name)) {
+      if (
+        activeIds?.has(name) ||
+        hasPendingStopFence(candidate) ||
+        readPendingCancellationWriteId(candidate) !== undefined
+      ) {
         result.skipped++;
         continue;
       }
@@ -1622,6 +1647,7 @@ export interface PersistedLifecycleFold {
   processStatus?: "done" | "error" | "cancelled";
   processExitCode?: number;
   parentCancelled?: boolean;
+  pendingStopAttemptId?: string;
 }
 
 export interface InteractiveSubagentStateFile {
@@ -2222,6 +2248,13 @@ function normalizeV2StatePayload(
             Number.isSafeInteger(rawLifecycle.processExitCode)
               ? { processExitCode: rawLifecycle.processExitCode }
               : {}),
+            ...(normalizeStopAttemptId(rawLifecycle.pendingStopAttemptId)
+              ? {
+                  pendingStopAttemptId: normalizeStopAttemptId(
+                    rawLifecycle.pendingStopAttemptId,
+                  ),
+                }
+              : {}),
             ...(rawLifecycle.parentCancelled === true
               ? { parentCancelled: true }
               : {}),
@@ -2760,4 +2793,12 @@ export function removeEmptyInteractiveStatesFile(cwd: string): void {
       unlinkSync(stateFilePath(cwd));
     }
   });
+}
+function normalizeStopAttemptId(value: unknown): string | undefined {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      value,
+    )
+    ? value
+    : undefined;
 }

@@ -231,6 +231,37 @@ async function handle({ method, params }) {
         throw new Error("terminal close rejected");
       const id = params.surface_id;
       await stopTerminal(id);
+      if (
+        (fixture.wrapperExitBeforeAck || fixture.wrapperExitAfterAck) &&
+        id === fixture.childSurfaceId
+      ) {
+        const art = join(root, "0123456789abcdef");
+        const ordering = join(root, "ordering.ndjson");
+        const step = (name) =>
+          appendFileSync(ordering, JSON.stringify({ step: name, id }) + "\n");
+        step("dispatched");
+        if (fixture.wrapperExitBeforeAck) {
+          appendFileSync(join(art, "release-worker"), "");
+          const end = Date.now() + 1500;
+          while (true) {
+            let finished = false;
+            try {
+              finished = readFileSync(
+                join(art, "events.ndjson"),
+                "utf8",
+              ).includes('"type":"process_exited"');
+            } catch (error) {
+              if (error.code !== "ENOENT") throw error;
+            }
+            if (finished) break;
+            if (Date.now() >= end)
+              throw new Error("fixture missed wrapper exit");
+            await delay(5);
+          }
+          step("wrapper_exit_observed");
+        }
+        step("accepted_ack");
+      }
       const index = surfaces.findIndex((item) => item.id === id);
       if (index !== -1) surfaces.splice(index, 1);
       return { workspace_id: fixture.workspaceId, surface_id: id };

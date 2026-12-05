@@ -47,9 +47,10 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  renameSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { CLI_SOURCE } from "./subagent-artifact-cli";
+import { CLI_SOURCE, runPendingStopOperation } from "./subagent-artifact-cli";
 import {
   appendInteractiveState,
   appendCompletionEvent,
@@ -142,6 +143,7 @@ import {
 import { TmuxMultiplexer } from "./multiplexer-tmux";
 import { parseJsonRecord } from "./json-input";
 import { PaneStopRejectedError } from "./multiplexer-contracts";
+import { hasPendingStopFence } from "./pending-stop-fence";
 
 export { readPaneExitCode } from "./multiplexer-tmux";
 
@@ -1689,58 +1691,90 @@ function cancelInteractivePane(
   context: ParentCancellationContext,
   snapshot: NonNullable<InteractiveSubagentState["cancellationSnapshot"]>,
 ): void {
+  if (hasPendingStopFence(state.artifactDir))
+    throw new Error(
+      "Refusing to stop the pane without an attempt-specific durable cancellation marker: a correlated pane close remains fenced",
+    );
   markPendingInteractiveLaunchCancelled(state.id);
   const attemptId = newEventId();
   const mux = getMuxForState(state);
   const { paneId, muxSession, muxServer } = state;
   const serverArgs = muxServerArgs(muxServer);
   const stop = () => {
-    if (mux.getPaneLiveness(paneId, muxSession, ...serverArgs) !== "dead") {
+    if (mux.getPaneLiveness(paneId, muxSession, ...serverArgs) !== "dead")
       mux.killPane(paneId, muxSession, ...serverArgs);
-    }
   };
-  if (!claimCancellationWriteMarker(state, attemptId)) {
+  if (!claimCancellationWriteMarker(state, attemptId))
     throw new Error(
       "Refusing to stop the pane without an attempt-specific durable cancellation marker",
     );
-  }
   const previousSnapshot = state.cancellationSnapshot;
   state.cancellationSnapshot = snapshot;
-  const childMarker = join(state.artifactDir, ".cancelled");
-
   const publishChildMarker = () => {
     try {
-      writeFileSync(childMarker, "", { mode: 0o600, flag: "wx" });
+      writeFileSync(join(state.artifactDir, ".cancelled"), "", {
+        mode: 0o600,
+        flag: "wx",
+      });
     } catch {
-      // The attempt-specific marker still fences poller retirement.
+      /* The exact claim continues to fence retirement. */
     }
   };
-  if (!mux.confirmsPaneStop) publishChildMarker();
+  let ownsResult = false;
   if (mux.confirmsPaneStop) {
+    let correlationOwned = false;
+    let dispatchStarted = false;
     try {
+      // Atomic helper upgrade precedes dispatch; it never copies a bootstrap credential.
+      prepareCorrelatedStopHelper(state.artifactDir, attemptId);
+      runPendingStopProtocol(
+        state.artifactDir,
+        "stop-begin",
+        attemptId,
+        context,
+      );
+      correlationOwned = true;
+      dispatchStarted = true;
       stop();
     } catch (error) {
+      const refused =
+        !dispatchStarted || error instanceof PaneStopRejectedError;
       try {
-        if (error instanceof PaneStopRejectedError) {
+        if (correlationOwned)
+          runPendingStopProtocol(
+            state.artifactDir,
+            "stop-settle",
+            attemptId,
+            context,
+            refused ? "rejected" : "uncertain",
+          );
+        if (refused)
           clearPendingCancellationWriteMarker(state.artifactDir, attemptId);
-        }
       } catch (cleanupError) {
         state.cancellationSnapshot = previousSnapshot;
         throw new AggregateError(
           [error, cleanupError],
-          "Pane close and attempt-claim cleanup failed",
+          "Pane close and exact claim settlement failed",
           { cause: error },
         );
       }
       state.cancellationSnapshot = previousSnapshot;
       throw error;
     }
-  }
-  if (mux.confirmsPaneStop) publishChildMarker();
+    // This is outside the refusal handler: post-ack artifact errors are never labelled refusal.
+    ownsResult = runPendingStopProtocol(
+      state.artifactDir,
+      "stop-settle",
+      attemptId,
+      context,
+      "confirmed",
+    ).ownsResult;
+  } else publishChildMarker();
   retireLineageBootstraps(state.artifactDir);
-  let cancellationWritten = false;
+  let cancellationWritten = ownsResult;
   try {
-    cancellationWritten = appendCancellation(state, context, attemptId);
+    if (!ownsResult)
+      cancellationWritten = appendCancellation(state, context, attemptId);
   } finally {
     state.status = "cancelled";
     if (!mux.confirmsPaneStop) stop();
@@ -1749,7 +1783,7 @@ function cancelInteractivePane(
     try {
       clearPendingCancellationWriteMarker(state.artifactDir, attemptId);
     } catch {
-      // The exact event ID lets polling reconcile a leftover marker.
+      /* Polling can reconcile this exact ID. */
     }
   }
 }
@@ -1820,6 +1854,10 @@ export function cancelInteractiveSubagentByState(
   state: InteractiveSubagentState,
   context: ParentCancellationContext = { origin: "session_shutdown" },
 ): void {
+  if (hasPendingStopFence(state.artifactDir))
+    throw new Error(
+      "Refusing to stop the pane without an attempt-specific durable cancellation marker: a correlated pane close remains fenced",
+    );
   const snapshot = snapshotInteractiveContext({
     kind: "interactive",
     id: state.id,
@@ -1897,6 +1935,7 @@ export function deriveInteractiveSubagentStatus(
   if (!lastEvent) return paneAlive ? "running" : "unknown";
   switch (lastEvent.type) {
     case "process_exited":
+      if (lastEvent.completionDeferred) return "running";
       return lastEvent.status === "cancelled" ? "cancelled" : "exited";
     case "completion":
       if (lastEvent.outcome === "cancelled") return "cancelled";
@@ -1925,6 +1964,19 @@ export function foldInteractiveLifecycle(
   lifecycle.startedAt ??= event.ts;
   switch (event.type) {
     case "process_exited": {
+      if (event.completionDeferred) {
+        if (lifecycle.currentTurnId !== event.turnId) {
+          lifecycle.currentTurnId = event.turnId;
+          lifecycle.completionTurnId = undefined;
+          lifecycle.completionOutcome = undefined;
+          lifecycle.completionSource = undefined;
+          lifecycle.completionExitCode = undefined;
+        }
+        lifecycle.pendingStopAttemptId = event.stopAttemptId;
+        lifecycle.processExitCode = event.exitCode;
+        return;
+      }
+      delete lifecycle.pendingStopAttemptId;
       lifecycle.processStatus = event.status;
       lifecycle.processExitCode = event.exitCode;
       return;
@@ -1938,6 +1990,18 @@ export function foldInteractiveLifecycle(
       return;
     }
     case "completion": {
+      if (
+        lifecycle.pendingStopAttemptId &&
+        (!lifecycle.currentTurnId || event.turnId === lifecycle.currentTurnId)
+      ) {
+        lifecycle.processStatus =
+          event.outcome === "cancelled"
+            ? "cancelled"
+            : lifecycle.processExitCode === 0
+              ? "done"
+              : "error";
+        delete lifecycle.pendingStopAttemptId;
+      }
       if (event.outcome === "cancelled" && event.source === "parent") {
         lifecycle.parentCancelled = true;
         lifecycle.parentCancellationEventId = event.eventId;
@@ -1968,6 +2032,7 @@ export function deriveInteractiveSubagentStatusFromLifecycle(
   const paneLiveness: PaneLiveness =
     typeof paneState === "boolean" ? (paneState ? "alive" : "dead") : paneState;
   if (lifecycle.parentCancelled) return "cancelled";
+  if (lifecycle.pendingStopAttemptId) return "running";
   if (lifecycle.processStatus) {
     return lifecycle.processStatus === "cancelled" ? "cancelled" : "exited";
   }
@@ -2032,4 +2097,47 @@ export function formatInteractiveState(
   lines.push(`Focus: ${state.selectPaneCommand}`);
   lines.push(`Session: ${state.sessionFile}`);
   return lines.join("\n");
+}
+function prepareCorrelatedStopHelper(
+  artifactDir: string,
+  attemptId: string,
+): void {
+  const temporary = join(artifactDir, `.cli-stop-${attemptId}.mjs`);
+  let created = false;
+  try {
+    writeFileSync(temporary, CLI_SOURCE, { mode: 0o700, flag: "wx" });
+    created = true;
+    renameSync(temporary, join(artifactDir, "cli.mjs"));
+  } finally {
+    if (created) rmSync(temporary, { force: true });
+  }
+}
+function runPendingStopProtocol(
+  artifactDir: string,
+  operation: "stop-begin" | "stop-settle",
+  attemptId: string,
+  context: ParentCancellationContext,
+  outcome?: "confirmed" | "rejected" | "uncertain",
+): { ownsResult: boolean } {
+  const value: unknown = runPendingStopOperation(
+    artifactDir,
+    operation,
+    attemptId,
+    outcome,
+    context,
+  );
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("version" in value) ||
+    value.version !== 1 ||
+    !("attemptId" in value) ||
+    value.attemptId !== attemptId ||
+    !("outcome" in value) ||
+    value.outcome !== (operation === "stop-begin" ? "pending" : outcome) ||
+    !("ownsResult" in value) ||
+    typeof value.ownsResult !== "boolean"
+  )
+    throw new Error("Invalid correlated stop response");
+  return { ownsResult: value.ownsResult };
 }

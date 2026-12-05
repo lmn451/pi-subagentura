@@ -88,6 +88,8 @@ import {
   clearRuntimeFailureEpisode,
   runtimeFailureDedupeKey,
 } from "./telemetry-runtime";
+import { hasPendingStopFence } from "./pending-stop-fence";
+
 // ── Footer / Widget Status Keys ────────────────────────────────────────
 
 export const FOOTER_KEY = "subagentura-running";
@@ -871,6 +873,7 @@ function commitPolledProjections(
 }
 
 function hasUnresolvedCancellation(state: InteractiveSubagentState): boolean {
+  if (hasPendingStopFence(state.artifactDir)) return true;
   const pendingId = readPendingCancellationWriteId(state.artifactDir);
   if (pendingId === undefined) {
     return false;
@@ -1100,7 +1103,8 @@ async function runPollArtifactChanges(
           }
         }
         const terminalTelemetryEvent =
-          ev.type === "completion" || ev.type === "process_exited";
+          ev.type === "completion" ||
+          (ev.type === "process_exited" && !ev.completionDeferred);
         const terminalTurnId =
           ev.type === "completion" ? ev.turnId : state.telemetryActiveTurnId;
         if (
