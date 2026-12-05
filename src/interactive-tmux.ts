@@ -1707,19 +1707,20 @@ function cancelInteractivePane(
   const previousSnapshot = state.cancellationSnapshot;
   state.cancellationSnapshot = snapshot;
   const childMarker = join(state.artifactDir, ".cancelled");
-  let createdChildMarker = false;
-  try {
-    writeFileSync(childMarker, "", { mode: 0o600, flag: "wx" });
-    createdChildMarker = true;
-  } catch {
-    // The attempt-specific marker still fences poller retirement.
-  }
+
+  const publishChildMarker = () => {
+    try {
+      writeFileSync(childMarker, "", { mode: 0o600, flag: "wx" });
+    } catch {
+      // The attempt-specific marker still fences poller retirement.
+    }
+  };
+  if (!mux.confirmsPaneStop) publishChildMarker();
   if (mux.confirmsPaneStop) {
     try {
       stop();
     } catch (error) {
       try {
-        if (createdChildMarker) rmSync(childMarker, { force: true });
         if (error instanceof PaneStopRejectedError) {
           clearPendingCancellationWriteMarker(state.artifactDir, attemptId);
         }
@@ -1727,7 +1728,7 @@ function cancelInteractivePane(
         state.cancellationSnapshot = previousSnapshot;
         throw new AggregateError(
           [error, cleanupError],
-          "Ambiguous pane close and wrapper-marker cleanup failed",
+          "Pane close and attempt-claim cleanup failed",
           { cause: error },
         );
       }
@@ -1735,6 +1736,7 @@ function cancelInteractivePane(
       throw error;
     }
   }
+  if (mux.confirmsPaneStop) publishChildMarker();
   retireLineageBootstraps(state.artifactDir);
   let cancellationWritten = false;
   try {
@@ -1808,26 +1810,11 @@ export function cancelInteractiveDescendantByState(
 }
 
 /**
- * Kills a tmux pane and writes the .cancelled flag for an interactive sub-agent,
- * bypassing the registry. Used by the session_shutdown handler which snapshots
- * running states before clearing the registry (see subagent.ts session_shutdown
- * handler — snapshot-before-clear pattern).
- *
- * Differs from `cancelInteractiveSubagent` in three intentional ways:
- *   1. NO registry lookup: takes the full `InteractiveSubagentState` by value
- *      instead of looking it up by id. This is required because the shutdown
- *      handler clears the registry BEFORE killing panes (to prevent the
- *      in-flight poll tick race), so `cancelInteractiveSubagent(id)` would
- *      early-return `undefined` and the pane-kill would be skipped.
- *   2. NO `state.status = "cancelled"` update: the state object is a snapshot
- *      detached from the registry; mutating it would have no observable
- *      effect (the registry is already cleared, no future poll will see it).
- *   3. Pane-stop failures are propagated only for backends that confirm stop
- *      (`mux.confirmsPaneStop`); legacy backends retain best-effort teardown so
- *      one failed kill cannot abort the shutdown loop. Confirmed-backend errors
- *      are rethrown unchanged so callers retain the original failure.
- *
- * @param state - the snapshotted state of the sub-agent to cancel
+ * Stop a detached state snapshot during lifecycle teardown. Confirmed-stop
+ * backends use the direct cancellation transaction: acknowledge the stop before
+ * publishing terminal cancellation, release only a definitely refused claim,
+ * and retain an ambiguous claim for recovery. Legacy backends keep best-effort
+ * teardown and do not update the detached snapshot status.
  */
 export function cancelInteractiveSubagentByState(
   state: InteractiveSubagentState,
@@ -1846,6 +1833,12 @@ export function cancelInteractiveSubagentByState(
     cancellationLifecycleReason: context.lifecycleReason,
   });
 
+  // Confirmed backends share the direct stop transaction: no terminal event
+  // or permanent child cancellation until the backend acknowledges the stop.
+  if (getMuxForState(state).confirmsPaneStop) {
+    cancelInteractivePane(state, context, snapshot);
+    return;
+  }
   const attemptId = newEventId();
   if (!claimCancellationWriteMarker(state, attemptId)) {
     throw new Error(
@@ -1893,7 +1886,7 @@ export function cancelInteractiveSubagentByState(
       // The exact event ID lets polling reconcile a leftover marker.
     }
   }
-  // Does NOT update state.status — see JSDoc point 2.
+  // Legacy teardown does not update detached registry snapshots.
 }
 
 /** Pure status-decision matrix shared by pruning and the artifact poller. */

@@ -837,14 +837,20 @@ async function lifecycleCloseRecovery({
   outcome,
 }: {
   reason: "new" | "fork";
-  outcome: "accepted" | "rejected" | "uncertain";
+  outcome: "accepted" | "rejected" | "uncertain" | "retry-accepted";
 }) {
   const { registerSessionHandlers } = await import("../src/session-handlers");
   const { registerInteractiveSubagentState } =
     await import("../src/interactive-tmux");
-  const { appendInteractiveState, loadInteractiveStates } =
-    await import("../src/artifact");
-  const { clearSessionScopes } = await import("../src/session-scope");
+  const {
+    appendInteractiveState,
+    loadInteractiveStates,
+    artifactPath,
+    readEvents,
+  } = await import("../src/artifact");
+  const { clearSessionScopes, sessionOwner } =
+    await import("../src/session-scope");
+  const { pollArtifactChanges } = await import("../src/artifact-poller");
   const { mkdirSync } = await import("node:fs");
   const { upsertOrchestratorRoutingEntry, loadOrchestratorRoutingMetadata } =
     await import("../src/orchestrator-routing");
@@ -852,9 +858,11 @@ async function lifecycleCloseRecovery({
     SOCKET_METHODS,
     outcome === "rejected"
       ? { rejectClose: true }
-      : outcome === "uncertain"
-        ? { closeReply: { ok: false, error: {} } }
-        : {},
+      : outcome === "retry-accepted"
+        ? { rejectCloseOnce: true }
+        : outcome === "uncertain"
+          ? { closeReply: { ok: false, error: {} } }
+          : {},
   );
   const mux = new CmuxMultiplexer();
   await mux.createPane({
@@ -897,6 +905,8 @@ async function lifecycleCloseRecovery({
       getSessionId: () => "unrelated-owner",
     },
   };
+  const art = artifactPath(rootDir, state.id);
+  const marker = join(state.artifactDir, PENDING_CANCELLATION_WRITE_FILE);
   clearSessionScopes();
   try {
     const scope = registerSessionHandlers(pi as never);
@@ -923,6 +933,7 @@ async function lifecycleCloseRecovery({
         artifactDir,
         sessionFile,
         parentSessionId,
+        lifecycle: {},
       });
       upsertOrchestratorRoutingEntry(rootDir, {
         childId: id,
@@ -935,46 +946,74 @@ async function lifecycleCloseRecovery({
     registerInteractiveSubagentState(state, scope);
     registerInteractiveSubagentState(peer, peerScope);
     await handlers.get("session_shutdown")!({ reason }, ctx);
-    const expected =
-      outcome === "accepted" ? undefined : before.states[state.id];
-    expect(loadInteractiveStates(rootDir)?.states[state.id]).toEqual(expected);
-    expect(loadInteractiveStates(rootDir)?.states[peer.id]).toEqual(
-      before.states[peer.id],
-    );
-    expect(
-      mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
-    ).toBe(outcome === "accepted" ? "dead" : "alive");
-    expect(
-      mux.getPaneLiveness(peer.paneId, peer.muxSession, peer.muxServer),
-    ).toBe("alive");
-    const marker = join(state.artifactDir, PENDING_CANCELLATION_WRITE_FILE);
-    const attempt =
-      outcome === "accepted" ? undefined : readFileSync(marker, "utf8");
-    if (outcome === "accepted") expect(existsSync(marker)).toBe(false);
-    for (const nextReason of ["new", "fork"] as const) {
-      const nextCtx = {
-        ...ctx,
-        sessionManager: {
-          ...ctx.sessionManager,
-          getSessionId: () => `next-${nextReason}`,
-        },
-      };
-      await handlers.get("session_start")!({ reason: nextReason }, nextCtx);
-      await handlers.get("session_shutdown")!({ reason: nextReason }, nextCtx);
+    let expected = outcome === "accepted" ? undefined : before.states[state.id];
+    const assertRows = () => {
       expect(loadInteractiveStates(rootDir)?.states[state.id]).toEqual(
         expected,
       );
       expect(loadInteractiveStates(rootDir)?.states[peer.id]).toEqual(
         before.states[peer.id],
       );
-      if (attempt) expect(readFileSync(marker, "utf8")).toBe(attempt);
-    }
-    expect(loadOrchestratorRoutingMetadata(rootDir).entries).toEqual(
-      routingBefore,
+      expect(
+        mux.getPaneLiveness(peer.paneId, peer.muxSession, peer.muxServer),
+      ).toBe("alive");
+      expect(loadOrchestratorRoutingMetadata(rootDir).entries).toEqual(
+        routingBefore,
+      );
+    };
+    assertRows();
+    expect(
+      mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
+    ).toBe(outcome === "accepted" ? "dead" : "alive");
+    expect(existsSync(join(state.artifactDir, ".cancelled"))).toBe(
+      outcome === "accepted",
     );
     expect(
+      readEvents(art).filter((event) => event.type === "completion"),
+    ).toHaveLength(outcome === "accepted" ? 1 : 0);
+    const attempt =
+      outcome === "uncertain" ? readFileSync(marker, "utf8") : undefined;
+    if (!attempt) expect(existsSync(marker)).toBe(false);
+    // First preserve unrelated fresh generations, then restore the ORIGINAL saved ID.
+    for (const nextReason of ["new", "fork"] as const) {
+      const nextCtx = {
+        ...ctx,
+        sessionManager: {
+          ...ctx.sessionManager,
+          getSessionId: () => `other-${nextReason}`,
+        },
+      };
+      await handlers.get("session_start")!({ reason: nextReason }, nextCtx);
+      await handlers.get("session_shutdown")!({ reason: nextReason }, nextCtx);
+      assertRows();
+      await handlers.get("session_start")!({ reason: "resume" }, ctx);
+      if (expected) {
+        expect(scope.interactiveStates.get(state.id)).toBeDefined();
+        await pollArtifactChanges(pi as never, sessionOwner(scope));
+        expect(scope.interactiveStates.get(state.id)?.status).toBe("running");
+        expect(
+          readEvents(art).filter((event) => event.type === "completion"),
+        ).toHaveLength(0);
+      } else {
+        expect(scope.interactiveStates.has(state.id)).toBe(false);
+      }
+      await handlers.get("session_shutdown")!({ reason: nextReason }, ctx);
+      if (outcome === "retry-accepted") expected = undefined;
+      assertRows();
+      if (attempt) expect(readFileSync(marker, "utf8")).toBe(attempt);
+      else expect(existsSync(marker)).toBe(false);
+      expect(
+        mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
+      ).toBe(expected ? "alive" : "dead");
+    }
+    expect(
       requests().filter((request) => request.method === "surface.close"),
-    ).toHaveLength(1);
+    ).toHaveLength(
+      outcome === "rejected" ? 3 : outcome === "retry-accepted" ? 2 : 1,
+    );
+    expect(
+      readEvents(art).filter((event) => event.type === "completion"),
+    ).toHaveLength(expected ? 0 : 1);
   } finally {
     clearSessionScopes();
   }
@@ -987,6 +1026,8 @@ it.each([
   { reason: "fork", outcome: "rejected" },
   { reason: "new", outcome: "uncertain" },
   { reason: "fork", outcome: "uncertain" },
+  { reason: "new", outcome: "retry-accepted" },
+  { reason: "fork", outcome: "retry-accepted" },
 ] as const)(
   "retains exact owned recovery across $reason after $outcome lifecycle close",
   lifecycleCloseRecovery,
