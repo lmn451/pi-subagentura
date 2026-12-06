@@ -84,12 +84,14 @@ const assertLedgerBoundary = () => {
   let fd;
   try {
     fd = openSync(statusFile, EVENT_READ_FLAGS);
-    const size = ledgerStat(fd).size;
+    const info = ledgerStat(fd);
+    const size = info.size;
     if (size > 0) {
       const last = Buffer.alloc(1);
       if (readSync(fd, last, 0, 1, size - 1) !== 1 || last[0] !== 0x0a)
         throw new Error("event ledger has an incomplete final record; explicit repair required");
     }
+    return info;
   } catch (error) {
     if (error?.code === "ENOENT") return;
     if (error?.code === "STOP_PROOF_INCOMPLETE" || error?.message?.includes("incomplete final record")) throw error;
@@ -97,8 +99,9 @@ const assertLedgerBoundary = () => {
   } finally { if (fd !== undefined) closeSync(fd); }
 };
 const write = (obj) => {
-  assertLedgerBoundary();
+  const before = assertLedgerBoundary();
   appendFileSync(statusFile, JSON.stringify(obj) + "\n", { mode: 0o600 });
+  return before;
 };
 const proofEvent = (bytes) => {
   let value;
@@ -109,11 +112,14 @@ const proofEvent = (bytes) => {
   if (value.type === "turn_started") return { ...base, type: "turn_started" };
   if (value.type === "tool_activity" && ["start", "end"].includes(value.phase)) return { ...base, type: "tool_activity", phase: value.phase };
   if (value.type === "completion" && ["done", "error", "cancelled"].includes(value.outcome) && ["explicit", "parent", "process_exit", "agent_end", "agent_settled"].includes(value.source))
-    return { ...base, type: "completion", outcome: value.outcome, source: value.source };
+    return { ...base, type: "completion", outcome: value.outcome, source: value.source,
+      hasStopAttemptId: Object.hasOwn(value, "stopAttemptId"), hasStopOutcome: Object.hasOwn(value, "stopOutcome"),
+      stopAttemptId: isAttemptId(value.stopAttemptId) ? value.stopAttemptId : undefined, stopOutcome: ["confirmed", "rejected", "uncertain"].includes(value.stopOutcome) ? value.stopOutcome : undefined };
   if (value.type !== "process_exited" || !["done", "error", "cancelled"].includes(value.status) || !Number.isSafeInteger(value.exitCode) ||
       (value.completionDeferred === true && !isAttemptId(value.stopAttemptId))) return null;
   return { ...base, type: "process_exited", status: value.status, exitCode: value.exitCode,
     ...(value.completionDeferred === true ? { completionDeferred: true, stopAttemptId: value.stopAttemptId } : {}),
+    hasCompletionEventId: Object.hasOwn(value, "completionEventId"),
     ...(isAttemptId(value.completionEventId) ? { completionEventId: value.completionEventId } : {}) };
 };
 // One descriptor, one bounded record buffer, physical limits before decoding.
@@ -336,13 +342,52 @@ const snapshot = (eventId) => {
   } catch { return { outputError: { code: "output_unavailable", message: "Output snapshot could not be retained safely" } }; }
 };
 const terminalFor = (selectedTurnId) => findEvent((event) => event.version === 2 && event.type === "completion" && event.turnId === selectedTurnId && ["done", "error", "cancelled"].includes(event.outcome) && ["explicit", "parent", "process_exit", "agent_end", "agent_settled"].includes(event.source));
+const reserveTerminalReadback = () => {
+  const bytes = ${MAX_EVENT_RECORD_BYTES} + 2;
+  if (proofBudget.records < 1) throw incompleteProof("Artifact event proof record readback reservation budget exhausted; absence is not established");
+  if (proofBudget.bytes < bytes) throw incompleteProof("Artifact event proof byte readback reservation budget exhausted; absence is not established");
+  proofBudget.records--;
+  proofBudget.bytes -= bytes;
+};
+const writeVerifiedTerminal = (event) => {
+  const line = Buffer.from(JSON.stringify(event) + "\n");
+  if (line.length - 1 > ${MAX_EVENT_RECORD_BYTES}) throw new Error("terminal physical record exceeds the production limit");
+  const before = write(event);
+  const offset = before?.size ?? 0;
+  let fd;
+  try {
+    fd = openSync(statusFile, EVENT_READ_FLAGS);
+    const info = ledgerStat(fd);
+    if ((before && (before.dev !== info.dev || before.ino !== info.ino)) || info.size < offset + line.length)
+      throw new Error("terminal publication prefix changed before readback");
+    if (offset > 0) {
+      const delimiter = Buffer.alloc(1);
+      if (readSync(fd, delimiter, 0, 1, offset - 1) !== 1 || delimiter[0] !== 0x0a) throw new Error("terminal publication lost its physical boundary");
+    }
+    const bytes = Buffer.alloc(line.length);
+    for (let read = 0; read < bytes.length;) {
+      const size = Math.min(64 * 1024, bytes.length - read);
+      if (readSync(fd, bytes, read, size, offset + read) !== size) throw new Error("terminal readback was incomplete");
+      read += size;
+    }
+    if (!bytes.equals(line)) throw new Error("terminal publication bytes changed before proof");
+    const recorded = proofEvent(bytes.subarray(0, -1));
+    if (!recorded || recorded.type !== "completion" || recorded.eventId !== event.eventId || recorded.turnId !== event.turnId || recorded.outcome !== event.outcome || recorded.source !== event.source)
+      throw new Error("terminal publication is not production-readable");
+    return recorded;
+  } catch (error) {
+    throw incompleteProof("Terminal append occurred but proof failed; recovery remains fenced", error);
+  } finally { if (fd !== undefined) closeSync(fd); }
+};
 const completion = (outcome, source, extra = {}, observation) => withCompletionLock(() => {
   const selectedTurnId = observation?.turnId ?? turnId;
   const previous = terminalFor(selectedTurnId);
-  if (previous) return { event: previous, created: false };
+  if (previous) return { event: previous, created: false, verified: true };
   const eventId = observation?.eventId ?? (isAttemptId(extra.eventId) ? extra.eventId : randomUUID());
   if (findEvent((event) => event.eventId === eventId))
     throw new Error("completion identity already belongs to another durable record; recovery remains fenced");
+  reserveTerminalReadback();
+  assertLedgerBoundary();
   const recordedOutput = observation
     ? observation.output ? { output: observation.output } : observation.outputError ? { outputError: observation.outputError } : {}
     : snapshot(eventId);
@@ -350,10 +395,8 @@ const completion = (outcome, source, extra = {}, observation) => withCompletionL
     version: 2, eventId, turnId: selectedTurnId, ts: Date.now(), type: "completion",
     status: outcome, outcome, source, ...recordedOutput, ...extra,
   };
-  write(event);
-  if (!findEvent((record) => record.eventId === event.eventId && record.turnId === event.turnId && record.type === "completion" && record.outcome === event.outcome && record.source === event.source))
-    throw new Error("terminal event is not readable; recovery remains fenced");
-  return { event, created: true };
+  const recorded = writeVerifiedTerminal(event);
+  return { event: recorded, created: true, verified: true };
 }, observation?.turnId ?? turnId);
 
 const pendingStopFile = join(dir, ".pending-launch-stop");
@@ -450,14 +493,14 @@ const readObservation = (attemptId) => {
     const fact = uniqueAttemptFact(attemptId);
     if (!fact || fact.eventId !== identity.factId || fact.turnId !== identity.turnId || fact.ts !== identity.ts || fact.exitCode !== identity.exitCode)
       throw new Error("unanchored exit receipt conflicts with or lacks unique durable attempt evidence");
-    if (identity.eventId !== attemptId || (fact.completionEventId && fact.completionEventId !== identity.eventId))
+    if (identity.eventId !== attemptId || (fact.hasCompletionEventId && fact.completionEventId !== identity.eventId))
       throw new Error("legacy exit format cannot independently prove the original completion identity");
     if (value.output && value.output.path !== join(dir, "outputs", identity.eventId + ".md"))
       throw new Error("unanchored exit receipt conflicts with its retained output identity");
   } else {
     const fact = findEvent((event) => event.eventId === identity.factId);
     if (fact && (fact.type !== "process_exited" || fact.turnId !== identity.turnId || fact.exitCode !== identity.exitCode || fact.ts !== identity.ts ||
-        fact.stopAttemptId !== attemptId || (fact.completionEventId && fact.completionEventId !== identity.eventId)))
+        fact.stopAttemptId !== attemptId || (fact.hasCompletionEventId && fact.completionEventId !== identity.eventId)))
       throw new Error("journaled exit identity conflicts with the durable attempt fact");
   }
   const unusable = (message) => ({ ...identity, captureState: "unusable", outputError: { code: "output_unavailable", message } });
@@ -504,7 +547,7 @@ const writeObservedExit = (observation) => {
   const previous = findEvent((event) => event.eventId === observation.factId);
   if (previous) {
     if (previous.type !== "process_exited" || previous.turnId !== observation.turnId || previous.ts !== observation.ts || previous.exitCode !== observation.exitCode ||
-        previous.completionDeferred !== true || previous.stopAttemptId !== observation.attemptId || (previous.completionEventId && previous.completionEventId !== observation.eventId))
+        previous.completionDeferred !== true || previous.stopAttemptId !== observation.attemptId || (previous.hasCompletionEventId && previous.completionEventId !== observation.eventId))
       throw new Error("durable exit fact conflicts with the original observation identity");
     return;
   }
@@ -513,6 +556,12 @@ const writeObservedExit = (observation) => {
     exitCode: observation.exitCode, ...observation.diagnostics,
     completionDeferred: true, stopAttemptId: observation.attemptId, completionEventId: observation.eventId });
 };
+const matchesExpectedTerminal = (event, eventId, selectedTurnId, attemptId, outcome, source, allowMissingMetadata = false) => {
+  if (!event || event.type !== "completion" || event.eventId !== eventId || event.turnId !== selectedTurnId ||
+      event.outcome !== (outcome === "confirmed" ? "cancelled" : "error") || event.source !== source) return false;
+  if (!event.hasStopAttemptId && !event.hasStopOutcome && allowMissingMetadata) return true;
+  return event.stopAttemptId === attemptId && event.stopOutcome === outcome;
+};
 const finalizeObservation = (observation, outcome, context) => {
   writeObservedExit(observation);
   const result = completion(outcome === "confirmed" ? "cancelled" : "error", outcome === "confirmed" ? "parent" : "process_exit", {
@@ -520,7 +569,10 @@ const finalizeObservation = (observation, outcome, context) => {
     exitCode: observation.exitCode, stopAttemptId: observation.attemptId, stopOutcome: outcome,
     message: outcome === "confirmed" ? "correlated supervisor close confirmed" : "process exited; supervisor close refused",
   }, observation);
-  return { terminal: terminalReference(result.event), ownsResult: result.event.eventId === observation.eventId };
+  const ownsResult = result.event.eventId === observation.eventId;
+  if (ownsResult && !matchesExpectedTerminal(result.event, observation.eventId, observation.turnId, observation.attemptId, outcome, outcome === "confirmed" ? "parent" : "process_exit", outcome === "confirmed"))
+    throw new Error("reserved terminal conflicts with the expected correlated verdict and attempt");
+  return { terminal: terminalReference(result.event), ownsResult, verified: result.verified };
 };
 // Confirmed is an administrative close outcome, not attribution of the exit cause.
 // Until a confirmed/refused verdict, the exit and immutable output remain observations.
@@ -532,19 +584,20 @@ const resolvedExitIdentity = (prior, marker, attemptId) => {
   if (journal) {
     const fact = findEvent((event) => event.eventId === journal.factId);
     if (fact && (fact.type !== "process_exited" || fact.turnId !== journal.turnId || fact.stopAttemptId !== attemptId || fact.ts !== journal.ts || fact.exitCode !== journal.exitCode ||
-        (fact.completionEventId && fact.completionEventId !== journal.eventId)))
+        (fact.hasCompletionEventId && fact.completionEventId !== journal.eventId)))
       throw new Error("resolved journal conflicts with the original durable exit identity");
     return journal;
   }
   const fact = uniqueAttemptFact(attemptId);
   const eventId = attemptId;
+  if (fact?.hasCompletionEventId && fact.completionEventId !== attemptId) throw new Error("native durable completion identity contradicts the exact attempt");
   if (!fact || !isAttemptId(eventId)) throw new Error("resolved legacy exit format cannot independently prove the original completion identity");
   return { eventId, turnId: fact.turnId };
 };
 const restoreResolvedFence = (prior, marker, attemptId, outcome) => {
   if (marker) return;
   const identity = exitIdentity(prior.recovery?.observationIdentity, attemptId);
-  protocolWrite(pendingStopFile, { version: 1, attemptId, outcome, observationStarted: true, ...stopContext(prior.recovery?.cancellationOrigin, prior.recovery?.cancellationLifecycleReason), ...(identity ? { observationIdentity: identity } : {}) });
+  protocolWrite(pendingStopFile, { version: 1, attemptId, outcome, ...(prior.recovery?.observationStarted === true || prior.captureState !== undefined || identity ? { observationStarted: true } : {}), ...stopContext(prior.recovery?.cancellationOrigin, prior.recovery?.cancellationLifecycleReason), ...(identity ? { observationIdentity: identity } : {}) });
 };
 const settleStop = (attemptId, outcome) => withStopLock(() => {
   if (!isAttemptId(attemptId) || !["confirmed", "rejected", "uncertain"].includes(outcome))
@@ -569,8 +622,12 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
       if (prior.ownsResult && reference?.eventId !== attemptId) throw new Error("native completion identity must equal the exact stop attempt");
       if (identity && (reference?.eventId !== identity.eventId || reference?.turnId !== identity.turnId))
         throw new Error("resolved terminal conflicts with independently proven original identity");
-      if ((prior.ownsResult || reference) && !readableTerminal(reference))
+      const readable = readableTerminal(reference);
+      if ((prior.ownsResult || reference) && !readable)
         throw new Error("resolved terminal event is not readable; explicit recovery required");
+      const expectedSource = observed ? (outcome === "confirmed" ? "parent" : "process_exit") : "parent";
+      if (prior.ownsResult && !matchesExpectedTerminal(readable, reference?.eventId, reference?.turnId, attemptId, outcome, expectedSource, expectedSource === "parent" && reference?.eventId === attemptId))
+        throw new Error("resolved terminal conflicts with the expected correlated verdict and attempt");
       if (!prior.ownsResult && outcome === "confirmed") assertLedgerBoundary();
     } catch (error) {
       restoreResolvedFence(prior, marker, attemptId, outcome);
@@ -584,6 +641,7 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
   protocolWrite(pendingStopFile, { ...marker, outcome });
   let ownsResult = false;
   let terminal;
+  let terminalVerified = false;
   let captureState;
   if (outcome !== "uncertain") {
     if (outcome === "confirmed") writeFileSync(join(dir, ".cancelled"), "", { mode: 0o600 });
@@ -597,15 +655,18 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
       throw new Error("close verdict is known but the original exit identity is unrecoverable: " + error.message + "; refusing to retarget or resnapshot", { cause: error });
     }
     captureState = observation?.captureState;
-    if (observation) ({ ownsResult, terminal } = finalizeObservation(observation, outcome, marker));
+    if (observation) ({ ownsResult, terminal, verified: terminalVerified } = finalizeObservation(observation, outcome, marker));
     else if (outcome === "confirmed") {
       const result = completion("cancelled", "parent", { eventId: attemptId, stopAttemptId: attemptId, stopOutcome: "confirmed", ...stopContext(marker.cancellationOrigin, marker.cancellationLifecycleReason) });
-      ownsResult = result.created || result.event.eventId === attemptId;
+      ownsResult = result.event.eventId === attemptId;
+      if (ownsResult && !matchesExpectedTerminal(result.event, attemptId, result.event.turnId, attemptId, outcome, "parent", true))
+        throw new Error("reserved terminal conflicts with the expected correlated verdict and attempt");
       terminal = terminalReference(result.event);
+      terminalVerified = result.verified;
     }
   }
   if (outcome !== "uncertain" && !ownsResult) assertLedgerBoundary();
-  if (terminal && !readableTerminal(terminal)) throw new Error("terminal event is not readable; recovery remains fenced");
+  if (terminal && !terminalVerified) throw new Error("terminal event is not readable; recovery remains fenced");
   const resolution = { version: 1, attemptId, outcome, ownsResult, ...(terminal ? { terminal, recovery: { ...marker, outcome } } : {}), ...(captureState ? { captureState } : {}) };
   protocolWrite(resolutionPath(attemptId), resolution);
   if (outcome !== "uncertain") rmSync(pendingStopFile);
