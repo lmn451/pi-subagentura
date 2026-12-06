@@ -225,3 +225,24 @@ it.each(["helper", "parent"])(
   "fences a legacy exit fact with no surviving identity: %s",
   missingLegacyIdentityCannotRetarget,
 );
+function priorTerminalCannotReleaseLaterClaim(mode: string) {
+  rmSync(marker());
+  rmSync(receipt());
+  rmSync(art.statusFile);
+  cli("done", "0");
+  const prior = terminal();
+  cli("stop-begin", attempt);
+  appendFileSync(art.statusFile, '{"type":"completion","turnId":');
+  const bytes = readFileSync(art.statusFile);
+  for (let i = 0; i < 2; i++) {
+    expect(() => settle(mode)).toThrow(/incomplete/);
+    expect(existsSync(marker())).toBe(true);
+    expect(terminal()).toEqual(prior);
+    expect(readFileSync(art.statusFile)).toEqual(bytes);
+    expect(existsSync(file(`.stop-resolution-${attempt}.json`))).toBe(false);
+  }
+}
+it.each(["helper", "parent"])(
+  "keeps a later claim fenced despite a readable prior terminal: %s",
+  priorTerminalCannotReleaseLaterClaim,
+);

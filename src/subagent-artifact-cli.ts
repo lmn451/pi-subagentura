@@ -69,7 +69,7 @@ const boundedMetadataIdentifier = (value, maxLength) =>
 
 
 // An interrupted physical record must be repaired explicitly, never joined to a new event.
-const write = (obj) => {
+const assertLedgerBoundary = () => {
   let fd;
   try {
     fd = openSync(statusFile, "r");
@@ -81,6 +81,9 @@ const write = (obj) => {
     }
   } catch (error) { if (error?.code !== "ENOENT") throw error; }
   finally { if (fd !== undefined) closeSync(fd); }
+};
+const write = (obj) => {
+  assertLedgerBoundary();
   appendFileSync(statusFile, JSON.stringify(obj) + "\n", { mode: 0o600 });
 };
 const readEvents = () => {
@@ -478,6 +481,8 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
   let terminal;
   let captureState;
   if (outcome !== "uncertain") {
+    // A pre-existing completion cannot authorize a later claim through a damaged append boundary.
+    assertLedgerBoundary();
     if (outcome === "confirmed") writeFileSync(join(dir, ".cancelled"), "", { mode: 0o600 });
     let observation;
     try {
