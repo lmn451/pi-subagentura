@@ -70,7 +70,10 @@ async function actualWrapperCapture({
     [process.execPath, worker, ready, release].map(shellEscape).join(" "),
     art.dir,
   );
-  const wrapper = spawn("/bin/bash", [script], { stdio: "ignore" });
+  const wrapper = spawn("/bin/bash", [script], {
+    stdio: "ignore",
+    detached: true,
+  });
   const exited = new Promise<number | null>((resolve, reject) => {
     wrapper.once("error", reject);
     wrapper.once("exit", resolve);
@@ -162,8 +165,22 @@ async function actualWrapperCapture({
     }
     expect(readOutputForTurnId(art, "later-metadata")).toBeNull();
   } finally {
-    writeFileSync(release, "cleanup");
-    await exited;
+    try {
+      writeFileSync(release, "cleanup");
+    } catch {
+      /* Test timeout may already have removed its private directory. */
+    }
+    if (wrapper.exitCode === null && wrapper.pid) {
+      try {
+        process.kill(-wrapper.pid, "SIGTERM");
+      } catch {
+        /* Already gone. */
+      }
+    }
+    await Promise.race([
+      exited.catch(() => null),
+      new Promise((resolve) => setTimeout(resolve, 1000)),
+    ]);
   }
 }
 const cases: Parameters<typeof actualWrapperCapture>[0][] = (
