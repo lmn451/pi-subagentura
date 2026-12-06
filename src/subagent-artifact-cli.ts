@@ -106,6 +106,8 @@ const proofEvent = (bytes) => {
   if (!value || value.version !== 2 || !Number.isFinite(value.ts) || value.ts < 0 ||
       !boundedMetadataIdentifier(value.eventId, ${MAX_EVENT_ID_LENGTH}) || !boundedMetadataIdentifier(value.turnId, MAX_TURN_ID_LENGTH)) return null;
   const base = { version: 2, eventId: value.eventId, turnId: value.turnId, ts: value.ts };
+  if (value.type === "turn_started") return { ...base, type: "turn_started" };
+  if (value.type === "tool_activity" && ["start", "end"].includes(value.phase)) return { ...base, type: "tool_activity", phase: value.phase };
   if (value.type === "completion" && ["done", "error", "cancelled"].includes(value.outcome) && ["explicit", "parent", "process_exit", "agent_end", "agent_settled"].includes(value.source))
     return { ...base, type: "completion", outcome: value.outcome, source: value.source };
   if (value.type !== "process_exited" || !["done", "error", "cancelled"].includes(value.status) || !Number.isSafeInteger(value.exitCode) ||
@@ -339,6 +341,8 @@ const completion = (outcome, source, extra = {}, observation) => withCompletionL
   const previous = terminalFor(selectedTurnId);
   if (previous) return { event: previous, created: false };
   const eventId = observation?.eventId ?? (isAttemptId(extra.eventId) ? extra.eventId : randomUUID());
+  if (findEvent((event) => event.eventId === eventId))
+    throw new Error("completion identity already belongs to another durable record; recovery remains fenced");
   const recordedOutput = observation
     ? observation.output ? { output: observation.output } : observation.outputError ? { outputError: observation.outputError } : {}
     : snapshot(eventId);

@@ -484,3 +484,46 @@ it(
   "aligns oversized physical-record rejection with the actual document reader",
   oversizedPhysicalRecordIsNeverDecoded,
 );
+async function reservedCompletionIdCannotCollideWithAnotherRecord(
+  mode: string,
+  kind: string,
+) {
+  const saved = observe();
+  const collision = {
+    version: 2,
+    eventId: saved.eventId,
+    turnId: "different-turn",
+    ts: saved.ts,
+    type: kind,
+    ...(kind === "completion"
+      ? { outcome: "done", source: "explicit" }
+      : kind === "tool_activity"
+        ? { phase: "start", tool: "read" }
+        : {}),
+  };
+  fs.appendFileSync(art.statusFile, JSON.stringify(collision) + "\n");
+  const bytes = fs.readFileSync(art.statusFile);
+  expect(() => settle(mode)).toThrow(/identity|already|conflict/);
+  expect(fs.readFileSync(art.statusFile)).toEqual(bytes);
+  expect(
+    JSON.parse(fs.readFileSync(path(".pending-launch-stop"), "utf8")).attemptId,
+  ).toBe(attempt);
+  const document = await readArtifactDocument(art, { turnId: "original-turn" });
+  expect(
+    document.events.filter(
+      (event) =>
+        event.type === "completion" && event.turnId === "original-turn",
+    ),
+  ).toHaveLength(0);
+}
+it.each([
+  ["helper", "completion"],
+  ["helper", "turn_started"],
+  ["helper", "tool_activity"],
+  ["parent", "completion"],
+  ["parent", "turn_started"],
+  ["parent", "tool_activity"],
+])(
+  "never duplicates a reserved completion ID across another readable record: %s/%s",
+  reservedCompletionIdCannotCollideWithAnotherRecord,
+);
