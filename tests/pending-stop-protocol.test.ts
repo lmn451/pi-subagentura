@@ -278,15 +278,21 @@ describe("correlated pending-stop observations", () => {
     );
   });
 
-  it("does not accept an altered retained snapshot or release its retry fence", () => {
+  it("settles known cancellation without accepting altered retained output", () => {
     const attempt = randomUUID();
     run("stop-begin", attempt);
     run("process-exit", "23");
     const saved = JSON.parse(receipt(attempt));
     writeFileSync(saved.output.path, "altered immutable file");
-    expect(command("stop-settle", attempt, "confirmed").status).not.toBe(0);
-    expect(completions()).toHaveLength(0);
-    expect(existsSync(join(art.dir, ".pending-launch-stop"))).toBe(true);
+    run("stop-settle", attempt, "confirmed");
+    expect(completions()).toEqual([
+      expect.objectContaining({
+        outcome: "cancelled",
+        outputError: expect.objectContaining({ code: "output_unavailable" }),
+      }),
+    ]);
+    expect(completions()[0]?.output).toBeUndefined();
+    expect(existsSync(join(art.dir, ".pending-launch-stop"))).toBe(false);
   });
 });
 
@@ -294,20 +300,28 @@ function incompleteCaptureRemainsFenced() {
   const attempt = randomUUID();
   run("stop-begin", attempt);
   writeFileSync(join(art.dir, "outputs"), "not a directory");
-  expect(command("process-exit", "23").status).not.toBe(0);
-  expect(
-    JSON.parse(readFileSync(join(art.dir, ".pending-launch-stop"), "utf8"))
-      .observationStarted,
-  ).toBe(true);
+  run("process-exit", "23");
+  const saved = JSON.parse(receipt(attempt));
+  run("stop-settle", attempt, "uncertain");
+  expect(completions()).toHaveLength(0);
+  expect(existsSync(join(art.dir, ".pending-launch-stop"))).toBe(true);
   rmSync(join(art.dir, "outputs"));
   writeFileSync(
     join(art.dir, "output.md"),
-    "later staging must not replace missing observation",
+    "later staging must not replace missing capture",
   );
-  expect(command("process-exit", "129").status).not.toBe(0);
-  expect(command("stop-settle", attempt, "confirmed").status).not.toBe(0);
-  expect(completions()).toHaveLength(0);
-  expect(existsSync(join(art.dir, ".pending-launch-stop"))).toBe(true);
+  run("process-exit", "129");
+  run("stop-settle", attempt, "confirmed");
+  expect(completions()).toEqual([
+    expect.objectContaining({
+      eventId: saved.eventId,
+      turnId: "original-turn",
+      outcome: "cancelled",
+      outputError: expect.objectContaining({ code: "output_unavailable" }),
+    }),
+  ]);
+  expect(completions()[0]?.output).toBeUndefined();
+  expect(existsSync(join(art.dir, ".pending-launch-stop"))).toBe(false);
   expect(existsSync(join(art.dir, "outputs"))).toBe(false);
 }
 function repairedDiagnosticsCannotChangeEventIdentity() {
@@ -399,9 +413,15 @@ function outsideObservationOutputRemainsFenced() {
   const external = join(root, "peer-outputs");
   renameSync(join(art.dir, "outputs"), external);
   symlinkSync(external, join(art.dir, "outputs"), "dir");
-  expect(command("stop-settle", attempt, "confirmed").status).not.toBe(0);
-  expect(completions()).toHaveLength(0);
-  expect(existsSync(join(art.dir, ".pending-launch-stop"))).toBe(true);
+  run("stop-settle", attempt, "confirmed");
+  expect(completions()).toEqual([
+    expect.objectContaining({
+      outcome: "cancelled",
+      outputError: expect.objectContaining({ code: "output_unavailable" }),
+    }),
+  ]);
+  expect(completions()[0]?.output).toBeUndefined();
+  expect(existsSync(join(art.dir, ".pending-launch-stop"))).toBe(false);
   const saved = JSON.parse(receipt(attempt));
   expect(readFileSync(join(external, `${saved.eventId}.md`), "utf8")).toBe(
     "original observed output",
@@ -409,7 +429,7 @@ function outsideObservationOutputRemainsFenced() {
 }
 
 it(
-  "never finalizes a retained output reference that escapes the owned artifact",
+  "finalizes known outcome without an escaped retained output reference",
   outsideObservationOutputRemainsFenced,
 );
 function captureNeverWritesPeerOutputs() {
@@ -418,10 +438,17 @@ function captureNeverWritesPeerOutputs() {
   const peer = join(root, "peer-outputs");
   mkdirSync(peer);
   symlinkSync(peer, join(art.dir, "outputs"), "dir");
-  expect(command("process-exit", "23").status).not.toBe(0);
+  run("process-exit", "23");
   expect(readdirSync(peer)).toEqual([]);
   expect(completions()).toHaveLength(0);
-  expect(existsSync(join(art.dir, ".pending-launch-stop"))).toBe(true);
+  run("stop-settle", attempt, "confirmed");
+  expect(completions()).toEqual([
+    expect.objectContaining({
+      outcome: "cancelled",
+      outputError: expect.objectContaining({ code: "output_unavailable" }),
+    }),
+  ]);
+  expect(readdirSync(peer)).toEqual([]);
 }
 
 it(

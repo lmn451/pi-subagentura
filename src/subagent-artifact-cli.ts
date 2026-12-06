@@ -227,23 +227,18 @@ const snapshot = (eventId) => {
       try { closeSync(fd); } catch { /* bounded content is already in memory */ }
     }
   }
-  const outputs = join(dir, "outputs");
-  mkdirSync(outputs, { recursive: true, mode: 0o700 });
-  if (realpathSync(outputs) !== join(realpathSync(dir), "outputs"))
-    throw new Error("output snapshot directory escapes its artifact");
-  const target = join(outputs, eventId + ".md");
-  if (!existsSync(target)) {
-    const tmp = target + ".tmp";
-    writeFileSync(tmp, content, { mode: 0o600 });
-    renameSync(tmp, target);
-  }
-  return {
-    output: {
-      path: target,
-      bytes: content.byteLength,
-      sha256: createHash("sha256").update(content).digest("hex"),
-    },
-  };
+  try {
+    const outputs = join(dir, "outputs");
+    mkdirSync(outputs, { recursive: true, mode: 0o700 });
+    if (realpathSync(outputs) !== join(realpathSync(dir), "outputs")) throw new Error("output snapshot directory escapes its artifact");
+    const target = join(outputs, eventId + ".md");
+    if (!existsSync(target)) {
+      const tmp = target + ".tmp";
+      writeFileSync(tmp, content, { mode: 0o600 });
+      renameSync(tmp, target);
+    }
+    return { output: { path: target, bytes: content.byteLength, sha256: createHash("sha256").update(content).digest("hex") } };
+  } catch { return { outputError: { code: "output_unavailable", message: "Output snapshot could not be retained safely" } }; }
 };
 const terminalFor = (selectedTurnId) => readEvents().find((event) => event.version === 2 && event.type === "completion" && event.turnId === selectedTurnId && ["done", "error", "cancelled"].includes(event.outcome) && ["explicit", "parent", "process_exit", "agent_end", "agent_settled"].includes(event.source));
 const completion = (outcome, source, extra = {}, observation) => withCompletionLock(() => {
@@ -252,7 +247,7 @@ const completion = (outcome, source, extra = {}, observation) => withCompletionL
   if (previous) return { event: previous, created: false };
   const eventId = observation?.eventId ?? (isAttemptId(extra.eventId) ? extra.eventId : randomUUID());
   const recordedOutput = observation
-    ? observation.output ? { output: observation.output } : { outputError: observation.outputError }
+    ? observation.output ? { output: observation.output } : observation.outputError ? { outputError: observation.outputError } : {}
     : snapshot(eventId);
   const event = {
     version: 2, eventId, turnId: selectedTurnId, ts: Date.now(), type: "completion",
@@ -318,6 +313,15 @@ const stopContext = (origin, reason) => {
   const lifecycle = cancellationOrigin === "session_start" || cancellationOrigin === "session_shutdown";
   return { cancellationOrigin, ...(lifecycle && ["startup", "reload", "resume", "quit", "new", "fork", "unknown"].includes(reason) ? { cancellationLifecycleReason: reason } : {}) };
 };
+const exitIdentity = (value, attemptId) => {
+  if (![1, 2].includes(value?.version) || value.attemptId !== attemptId || !isAttemptId(value.eventId) || !isAttemptId(value.factId) ||
+      !boundedMetadataIdentifier(value.turnId, MAX_TURN_ID_LENGTH) || !Number.isSafeInteger(value.exitCode) || !Number.isSafeInteger(value.ts) || value.ts < 0) return null;
+  const diagnostic = value.diagnostics;
+  const reason = ["active_tool", "active_turn", "unknown", "nonzero_exit"].includes(diagnostic?.terminationReason) ? diagnostic.terminationReason : undefined;
+  const lastTool = boundedMetadataIdentifier(diagnostic?.lastTool, MAX_TOOL_NAME_LENGTH);
+  return { version: value.version, attemptId, eventId: value.eventId, factId: value.factId, turnId: value.turnId, ts: value.ts, exitCode: value.exitCode,
+    diagnostics: { ...(reason ? { terminationReason: reason } : {}), ...(lastTool ? { lastTool } : {}) } };
+};
 const currentStop = () => {
   const value = protocolRead(pendingStopFile);
   if (!value) {
@@ -326,53 +330,62 @@ const currentStop = () => {
   }
   if (value.version !== 1 || !isAttemptId(value.attemptId) || !["pending", "confirmed", "rejected", "uncertain"].includes(value.outcome))
     throw new Error("invalid pending-stop correlation");
-  return { version: 1, attemptId: value.attemptId, outcome: value.outcome, ...stopContext(value.cancellationOrigin, value.cancellationLifecycleReason), ...(value.observationStarted === true ? { observationStarted: true } : {}) };
+  return { version: 1, attemptId: value.attemptId, outcome: value.outcome, ...stopContext(value.cancellationOrigin, value.cancellationLifecycleReason), ...(value.observationStarted === true ? { observationStarted: true } : {}), ...(value.observationIdentity ? { observationIdentity: value.observationIdentity } : {}) };
 };
 const observationPath = (attemptId) => join(dir, ".process-exit-" + attemptId + ".json");
 const resolutionPath = (attemptId) => join(dir, ".stop-resolution-" + attemptId + ".json");
 const readObservation = (attemptId) => {
+  const marker = currentStop();
+  const anchor = marker?.attemptId === attemptId ? exitIdentity(marker.observationIdentity, attemptId) : null;
   const path = observationPath(attemptId);
-  const value = protocolRead(path);
-  if (!value && !existsSync(path)) return null;
-  if (value?.version !== 1 || value.attemptId !== attemptId || !isAttemptId(value.eventId) ||
-      !isAttemptId(value.factId) || !boundedMetadataIdentifier(value.turnId, MAX_TURN_ID_LENGTH) ||
-      !Number.isSafeInteger(value.exitCode) || !Number.isSafeInteger(value.ts) || value.ts < 0)
-    throw new Error("invalid correlated exit observation");
-  if (value.output) {
-    const output = value.output;
-    if (output.path !== join(dir, "outputs", value.eventId + ".md") ||
-        !Number.isSafeInteger(output.bytes) || output.bytes < 0 || output.bytes > MAX_OUTPUT_SNAPSHOT_BYTES ||
-        typeof output.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(output.sha256))
-      throw new Error("invalid observed output receipt");
+  let value;
+  let receiptFailed = false;
+  try { value = protocolRead(path); } catch { receiptFailed = true; }
+  const recorded = exitIdentity(value, attemptId);
+  const identity = anchor ?? recorded;
+  if (!identity) {
+    if (!receiptFailed && !value && !existsSync(path)) return null;
+    throw new Error("known exit capture has no recoverable original identity");
+  }
+  const unusable = (message) => ({ ...identity, captureState: "unusable", outputError: { code: "output_unavailable", message } });
+  if (receiptFailed || !recorded) return unusable("Retained exit capture receipt is missing or malformed");
+  if (anchor && ["eventId", "factId", "turnId", "ts", "exitCode"].some((key) => recorded[key] !== anchor[key]))
+    return unusable("Retained exit capture identity was altered");
+  const captureState = value.version === 1 && value.captureState === undefined
+    ? value.output ? "captured" : value.outputError ? "diagnostic" : "absent"
+    : value.captureState;
+  if (captureState === "absent" && value.output === undefined && value.outputError === undefined) return { ...identity, captureState: "absent" };
+  if ((captureState === "diagnostic" || captureState === "unusable") && value.output === undefined) {
+    const diagnostic = value.outputError;
+    if (diagnostic?.code === "output_too_large" && Number.isSafeInteger(diagnostic.bytes) && Number.isSafeInteger(diagnostic.maxBytes) && diagnostic.bytes >= 0 && diagnostic.maxBytes > 0 && diagnostic.bytes > diagnostic.maxBytes)
+      return { ...identity, captureState, outputError: { code: "output_too_large", bytes: diagnostic.bytes, maxBytes: diagnostic.maxBytes } };
+    const message = diagnostic?.code === "output_unavailable" ? boundedOptionalEventText(diagnostic.message) : undefined;
+    return message ? { ...identity, captureState, outputError: { code: "output_unavailable", message } } : unusable("Retained exit capture diagnostic is malformed");
+  }
+  if (captureState !== "captured" || !value.output || value.outputError !== undefined) return unusable("Retained exit capture state is malformed");
+  const output = value.output;
+  try {
+    if (output.path !== join(dir, "outputs", identity.eventId + ".md") || !Number.isSafeInteger(output.bytes) || output.bytes < 0 || output.bytes > MAX_OUTPUT_SNAPSHOT_BYTES || typeof output.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(output.sha256))
+      throw new Error("invalid captured output reference");
     const realDir = realpathSync(dir);
-    if (realpathSync(join(dir, "outputs")) !== join(realDir, "outputs") ||
-        realpathSync(output.path) !== join(realDir, "outputs", value.eventId + ".md"))
-      throw new Error("observed output escapes its artifact");
+    if (realpathSync(join(dir, "outputs")) !== join(realDir, "outputs") || realpathSync(output.path) !== join(realDir, "outputs", identity.eventId + ".md"))
+      throw new Error("captured output escapes its artifact");
     let fd;
     try {
       fd = openSync(output.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const info = fstatSync(fd);
-      if (!info.isFile() || info.size !== output.bytes) throw new Error("observed output changed");
+      if (!info.isFile() || info.size !== output.bytes) throw new Error("captured output changed");
       const bytes = Buffer.alloc(output.bytes);
       let offset = 0;
       while (offset < bytes.length) {
         const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
-        if (count <= 0) throw new Error("incomplete observed output");
+        if (count <= 0) throw new Error("captured output is incomplete");
         offset += count;
       }
-      if (createHash("sha256").update(bytes).digest("hex") !== output.sha256.toLowerCase())
-        throw new Error("observed output hash changed");
+      if (createHash("sha256").update(bytes).digest("hex") !== output.sha256.toLowerCase()) throw new Error("captured output hash changed");
     } finally { if (fd !== undefined) closeSync(fd); }
-  } else if (!value.outputError || typeof value.outputError !== "object") {
-    throw new Error("observed output receipt missing");
-  }
-  const diagnostic = value.diagnostics;
-  const reason = ["active_tool", "active_turn", "unknown", "nonzero_exit"].includes(diagnostic?.terminationReason) ? diagnostic.terminationReason : undefined;
-  const lastTool = boundedMetadataIdentifier(diagnostic?.lastTool, MAX_TOOL_NAME_LENGTH);
-  return { version: 1, attemptId, eventId: value.eventId, factId: value.factId, turnId: value.turnId, ts: value.ts, exitCode: value.exitCode,
-    ...(value.output ? { output: { path: value.output.path, bytes: value.output.bytes, sha256: value.output.sha256 } }
-      : { outputError: { code: boundedMetadataIdentifier(value.outputError.code, 64), message: boundedOptionalEventText(value.outputError.message) } }),
-    diagnostics: { ...(reason ? { terminationReason: reason } : {}), ...(lastTool ? { lastTool } : {}) } };
+    return { ...identity, captureState: "captured", output: { path: output.path, bytes: output.bytes, sha256: output.sha256 } };
+  } catch { return unusable("Retained exit output capture is unusable or was altered"); }
 };
 const writeObservedExit = (observation) => {
   if (readEvents().some((event) => event.eventId === observation.factId)) return;
@@ -400,6 +413,7 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
     throw new Error("invalid pending-stop resolution receipt");
   if (prior?.version === 1 && prior.attemptId === attemptId && prior.outcome !== "uncertain") {
     if (prior.outcome !== outcome) throw new Error("pending-stop resolution is immutable");
+    if (prior.captureState === "identity_unrecoverable") throw new Error("close verdict is known but the legacy exit identity requires explicit repair");
     const marker = currentStop();
     if (marker?.attemptId === attemptId) rmSync(pendingStopFile);
     return { version: 1, attemptId, outcome: prior.outcome, ownsResult: prior.ownsResult };
@@ -408,17 +422,25 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
   if (!marker || marker.attemptId !== attemptId) throw new Error("pending-stop ownership changed");
   protocolWrite(pendingStopFile, { ...marker, outcome });
   let ownsResult = false;
+  let captureState;
   if (outcome !== "uncertain") {
     if (outcome === "confirmed") writeFileSync(join(dir, ".cancelled"), "", { mode: 0o600 });
-    const observation = readObservation(attemptId);
-    if (!observation && marker.observationStarted) throw new Error("correlated exit capture is incomplete; refusing to resnapshot");
+    let observation;
+    try {
+      observation = readObservation(attemptId);
+      if (!observation && marker.observationStarted) throw new Error("missing legacy exit identity");
+    } catch (error) {
+      protocolWrite(resolutionPath(attemptId), { version: 1, attemptId, outcome, ownsResult: false, captureState: "identity_unrecoverable" });
+      throw new Error("close verdict is known but the original exit identity is unrecoverable; refusing to retarget or resnapshot", { cause: error });
+    }
+    captureState = observation?.captureState;
     if (observation) ownsResult = finalizeObservation(observation, outcome, marker);
     else if (outcome === "confirmed") {
       const result = completion("cancelled", "parent", { eventId: attemptId, stopAttemptId: attemptId, stopOutcome: "confirmed", ...stopContext(marker.cancellationOrigin, marker.cancellationLifecycleReason) });
       ownsResult = result.created || result.event.eventId === attemptId;
     }
   }
-  const resolution = { version: 1, attemptId, outcome, ownsResult };
+  const resolution = { version: 1, attemptId, outcome, ownsResult, ...(captureState ? { captureState } : {}) };
   protocolWrite(resolutionPath(attemptId), resolution);
   if (outcome !== "uncertain") rmSync(pendingStopFile);
   return resolution;
@@ -435,15 +457,19 @@ const recordProcessExit = (exitCode) => withStopLock(() => {
     const deferred = withCompletionLock(() => {
       if (terminalFor(turnId)) return false;
       if (marker.observationStarted) throw new Error("correlated exit capture is incomplete; refusing to resnapshot");
-      protocolWrite(pendingStopFile, { ...marker, observationStarted: true });
       const eventId = marker.attemptId;
       const diagnostics = processExitDiagnostics(exitCode, false, false);
       delete diagnostics.signal; // A conventional exit code does not prove a delivered signal.
       if (diagnostics.terminationReason === "signal") diagnostics.terminationReason = "nonzero_exit";
-      const observation = { version: 1, attemptId: marker.attemptId, eventId, factId: randomUUID(), turnId,
-        ts: Date.now(), exitCode, ...snapshot(eventId), diagnostics };
-      writeFileSync(observationPath(marker.attemptId), JSON.stringify(observation), { mode: 0o600, flag: "wx" });
+      const identity = { version: 2, attemptId: marker.attemptId, eventId, factId: randomUUID(), turnId, ts: Date.now(), exitCode, diagnostics };
+      protocolWrite(pendingStopFile, { ...marker, observationStarted: true, observationIdentity: identity });
+      let captured;
+      let captureState;
+      try { captured = snapshot(eventId); captureState = captured.output ? "captured" : captured.outputError ? "diagnostic" : "absent"; }
+      catch { captured = { outputError: { code: "output_unavailable", message: "Exit output capture failed before an immutable receipt could be retained" } }; captureState = "unusable"; }
+      const observation = { ...identity, captureState, ...captured };
       writeObservedExit(observation);
+      writeFileSync(observationPath(marker.attemptId), JSON.stringify(observation), { mode: 0o600, flag: "wx" });
       return true;
     });
     if (deferred) {
@@ -451,9 +477,12 @@ const recordProcessExit = (exitCode) => withStopLock(() => {
       return;
     }
   }
-  const result = completion("error", "process_exit", { exitCode, message: "sub-agent process exited before turn completion" });
+  const previousExit = readEvents().find((event) => event.version === 2 && event.type === "process_exited");
+  const observedTurnId = previousExit?.turnId ?? turnId;
+  if (previousExit && !terminalFor(observedTurnId)) throw new Error("exit observation remains unresolved; refusing to resnapshot");
+  const result = completion("error", "process_exit", { exitCode, message: "sub-agent process exited before turn completion" }, previousExit ? { turnId: observedTurnId } : undefined);
   const cancelled = result.event.outcome === "cancelled";
-  write({ version: 2, eventId: randomUUID(), turnId, ts: Date.now(), type: "process_exited",
+  write({ version: 2, eventId: randomUUID(), turnId: observedTurnId, ts: Date.now(), type: "process_exited",
     status: cancelled ? "cancelled" : exitCode === 0 ? "done" : "error", exitCode,
     ...processExitDiagnostics(exitCode, cancelled, !result.created) });
 });

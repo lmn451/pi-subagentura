@@ -19,3 +19,11 @@ Both parent and generated CLI use the same trusted literal program. Parent coord
 Before the reply, `request → exit(23)` is identical for future confirmation, refusal and uncertainty. A final immutable result at that prefix would guess; it must remain an observation until authority is known. Accepted-close outcome is preserved in both wrapper/reply orders, not by restoring an intent-marker heuristic.
 
 Backend acknowledgement and artifact writes are not a distributed transaction. Post-ack persistence failure retains evidence/claims for explicit same-attempt reconciliation; it does not authorize another backend stop. Existing lock-recovery policies are not a universal power-loss or concurrent manual-repair guarantee. No historical terminal result is rewritten.
+
+## Retained capture states
+
+A completed receipt explicitly records absent, captured, diagnostic, or unusable output. Ordinary missing output is valid absence; empty output is a zero-byte immutable snapshot. Later staging never fills an earlier absence. Output-too-large diagnostics preserve validated `bytes` and `maxBytes` without reading the payload.
+
+The wrapper journals the original observation identity before capture. If retained capture is interrupted, malformed or tampered, a known close verdict can finalize the SAME original turn/event once with no output and an `output_unavailable` diagnostic; it is not an unresolved backend reply. Unknown close remains nonterminal/fenced. A historical record that has lost both receipt identity and the pre-capture identity cannot be retargeted safely; its known verdict is journaled as identity-unrecoverable for explicit repair.
+
+This does not repair a failed events ledger. After real EISDIR on events.ndjson, normal runtime retains the claim/evidence but does not automatically append the missing completion. The manual append/stop-settle test demonstrates explicit artifact reconciliation only, not normal automatic publication. No general recovery design or completed-output rewrite is introduced.
