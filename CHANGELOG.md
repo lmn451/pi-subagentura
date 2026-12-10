@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Preserve Pi 1.9 codemode tool discovery when adding orchestrator or terminal
-  guidance to the system prompt.
+  guidance to the system prompt ([#326](https://github.com/lmn451/pi-subagentura/pull/326)).
 
 ## [4.5.1] - 2026-12-02
 
