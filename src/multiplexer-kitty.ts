@@ -1,7 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { statSync } from "node:fs";
-import { stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { debugLog } from "./helpers";
 import { parseJsonValue } from "./json-input";
@@ -315,38 +313,6 @@ function listedLiveness(
     : "dead";
 }
 
-function isMissingFile(error: unknown): boolean {
-  return (error as { code?: unknown } | null)?.code === "ENOENT";
-}
-
-function socketPath(server: string): string | undefined {
-  return server.startsWith("unix:/") ? server.slice("unix:".length) : undefined;
-}
-
-function socketGoneSync(server: string): boolean {
-  const path = socketPath(server);
-  if (path === undefined) return false;
-  try {
-    statSync(path);
-    return false;
-  } catch (error) {
-    if (isMissingFile(error)) return true;
-    throw error;
-  }
-}
-
-async function socketGone(server: string): Promise<boolean> {
-  const path = socketPath(server);
-  if (path === undefined) return false;
-  try {
-    await stat(path);
-    return false;
-  } catch (error) {
-    if (isMissingFile(error)) return true;
-    throw error;
-  }
-}
-
 function logFailure(operation: string, error: unknown): void {
   debugLog("warn", "kitty_command_failed", {
     operation,
@@ -506,7 +472,6 @@ export class KittyMultiplexer implements Multiplexer {
     const target = kittyTarget(paneId, session, server);
     if (!target) return "unknown";
     try {
-      if (await socketGone(target.server)) return "dead";
       const output = await this.run(target.server, ["ls"], KITTY_LS_MAX_BYTES);
       return listedLiveness(parseKittyWindows(output), target);
     } catch (error) {
@@ -727,7 +692,6 @@ export class KittyMultiplexer implements Multiplexer {
 
   private livenessWithin(target: KittyTarget, timeout: number): PaneLiveness {
     try {
-      if (socketGoneSync(target.server)) return "dead";
       const output = runKittySync(target.server, ["ls"], {
         timeout,
         maxBuffer: KITTY_LS_MAX_BYTES,

@@ -129,6 +129,7 @@ beforeEach(() => {
     `#!/bin/sh\nprintf '%s\\n' "$*" >> '${join(dir, "tmux-calls")}'\nexit 1\n`,
   );
   chmodSync(tmux, 0o755);
+  writeFileSync(join(dir, "kitty.sock"), "");
   server = `unix:${join(dir, "kitty.sock")}`;
   writeFakeState(process.pid);
   for (const marker of MUX_MARKERS) vi.stubEnv(marker, undefined);

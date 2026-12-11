@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import {
   appendFileSync,
+  existsSync,
   readFileSync,
   renameSync,
   writeFileSync,
@@ -275,6 +276,8 @@ async function main() {
   while (argv[index]?.startsWith("--")) globals.push(argv[index++]);
   if (!globals.includes(`--to=${state.to}`))
     fail("Failed to connect to the expected --to address");
+  if (state.to.startsWith("unix:/") && !existsSync(state.to.slice(5)))
+    fail(`Failed to connect to ${state.to}`);
   if (!globals.includes("--use-password=never"))
     fail("password negotiation must be disabled", 2);
   const sub = argv[index];

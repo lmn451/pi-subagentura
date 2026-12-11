@@ -26,7 +26,11 @@ import {
 import { registerInteractiveSupervisor } from "../src/interactive-supervisor-registration";
 import type { InteractiveSupervisorComponent } from "../src/interactive-supervisor-ui";
 import { createRootSpawnTreeContext } from "../src/spawn-tree-context";
-import { getLineagePaneLiveness } from "../src/interactive-tmux";
+import {
+  cancelInteractiveSubagent,
+  getLineagePaneLiveness,
+  type InteractiveSubagentState,
+} from "../src/interactive-tmux";
 import {
   __resetMuxInstances,
   isKittyListenAddress,
@@ -444,10 +448,11 @@ describe("kitty liveness and activity", () => {
     expect(await both("7", NONCE)).toBe("dead");
   });
 
-  it("reports dead without a command when the socket file is gone", async () => {
+  it("reports unknown, not dead, while the socket cannot be reached", async () => {
+    addChild();
     rmSync(socket);
-    expect(await both("7", NONCE)).toBe("dead");
-    expect(calls()).toEqual([]);
+    expect(await both("7", NONCE)).toBe("unknown");
+    expect(window(7)).toBeDefined();
   });
 
   it.each([
@@ -768,11 +773,44 @@ describe("kitty input, capture, focus, and kill", () => {
     expect(window(7)).toBeDefined();
   });
 
-  it("treats a vanished kitty socket as a confirmed stop", () => {
+  it("does not confirm a stop while the socket cannot be reached", () => {
+    addChild();
+    rmSync(socket);
+    expect(() => new KittyMultiplexer().killPane("7", NONCE, server)).toThrow(
+      "[kitty] close-window failed",
+    );
+    expect(window(7)).toBeDefined();
+  });
+
+  it("does not record a cancellation while the socket cannot be reached", () => {
+    addChild();
+    const artifactDir = join(dir, "artifacts");
+    mkdirSync(artifactDir);
+    const state: InteractiveSubagentState = {
+      id: "0123456789abcdef",
+      name: "child",
+      task: "test",
+      mux: "kitty",
+      paneId: "7",
+      muxSession: NONCE,
+      muxServer: server,
+      cwd: dir,
+      sessionFile: join(dir, "child.jsonl"),
+      artifactDir,
+      launchScriptFile: "",
+      attachCommand: "",
+      selectPaneCommand: "",
+      status: "running",
+      startedAt: Date.now(),
+    };
     rmSync(socket);
     expect(() =>
-      new KittyMultiplexer().killPane("7", NONCE, server),
-    ).not.toThrow();
+      cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state),
+    ).toThrow("[kitty] close-window failed");
+    expect(state.status).toBe("running");
+    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
+    expect(existsSync(join(artifactDir, "events.ndjson"))).toBe(false);
+    expect(window(7)).toBeDefined();
   });
 
   it("throws when the stop cannot be listed", () => {

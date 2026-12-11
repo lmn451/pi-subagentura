@@ -254,7 +254,8 @@ with telemetry and provider credentials disabled. Record the kitty version.
    viewer, and cancel. Confirm cancel closes only that child.
 6. Reload Pi; confirm rehydration finds the same windows by id and nonce.
 7. Close a child window by hand; confirm Pi reports it dead, not unknown.
-8. Quit the disposable kitty; confirm its children report dead (socket gone).
+8. Delete the disposable kitty's socket file; confirm its children report
+   unknown and cancellation is refused while the child keeps running.
 9. Restart with a password-only `remote_control_password` and no
    `allow_remote_control`; confirm launch fails with a clear error.
 

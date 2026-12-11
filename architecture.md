@@ -621,12 +621,10 @@ user-variable value as the session. Every child operation matches both the
 window ID and that value, because kitty reuses window IDs. A background child is
 a new tab in the parent's OS window and a visible child is a window in the
 parent's tab, both launched with `--keep-focus`; the backend does not manage
-layouts. kitty liveness is `dead` only when stat reports the `unix:/` socket
-path missing or a successful listing lacks the window or its value; command,
-timeout, parse, and buffer-overflow failures and abstract `unix:@` sockets are
-`unknown`. WezTerm has no socket-file check and reports `dead` only from a
-successful listing that omits the pane. kitty windows end with the kitty
-process; there is no detach or reattach.
+layouts. kitty liveness is `dead` only when a successful listing lacks the window or
+its value; an unreachable socket and command, timeout, parse, and
+buffer-overflow failures are `unknown`, as for WezTerm and cmux. kitty windows
+end with the kitty process; there is no detach or reattach.
 Detached tmux children use a dedicated session and later windows.
 Explicit detached Zellij children use a background session/tab because detached splits do not materialize reliably.
 All backends establish a stable identity and route every later operation through

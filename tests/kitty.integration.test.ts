@@ -231,10 +231,12 @@ describe.skipIf(!request)("kitty backend against a disposable kitty", () => {
 
     const stateDir = mkdtempSync(join(work, "fake-"));
     const statePath = join(stateDir, "state.json");
+    const fakeServer = `unix:${join(stateDir, "kitty.sock")}`;
+    writeFileSync(join(stateDir, "kitty.sock"), "");
     writeFileSync(
       statePath,
       JSON.stringify({
-        to: "unix:/fake-kitty.sock",
+        to: fakeServer,
         nextWindowId: 10,
         nextTabId: 10,
         osWindows: [
@@ -263,13 +265,7 @@ describe.skipIf(!request)("kitty backend against a disposable kitty", () => {
     const fake = (args: string[]) =>
       execFileSync(
         process.execPath,
-        [
-          fakeKitty,
-          "@",
-          "--to=unix:/fake-kitty.sock",
-          "--use-password=never",
-          ...args,
-        ],
+        [fakeKitty, "@", `--to=${fakeServer}`, "--use-password=never", ...args],
         {
           encoding: "utf8",
           env: { ...kittyFreeEnv(), FAKE_KITTY_STATE: statePath },
