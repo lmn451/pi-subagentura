@@ -232,6 +232,8 @@ export interface PaneRef {
 /** The backend may have allocated a pane, but its identity was not confirmed. */
 export class UnconfirmedPaneAllocationError extends Error {}
 
+export class UnconfirmedLaunchSubmissionError extends Error {}
+
 /**
  * Optional transport features supported by a multiplexer backend.
  *

@@ -15,6 +15,7 @@ const statePath = process.env.FAKE_KITTY_STATE;
 if (!statePath) fail("FAKE_KITTY_STATE is not set", 2);
 const callsPath =
   process.env.FAKE_KITTY_CALLS ?? join(dirname(statePath), "calls.ndjson");
+const shellsPath = join(dirname(statePath), "shells.ndjson");
 const state = JSON.parse(readFileSync(statePath, "utf8"));
 const argv = process.argv.slice(2);
 let stdin = "";
@@ -105,7 +106,13 @@ function takeFault(sub) {
 }
 
 function windowJson(window, osFocused) {
-  const { received: _received, ls: _ls, ...rest } = window;
+  const {
+    received: _received,
+    ls: _ls,
+    shell: _shell,
+    pending: _pending,
+    ...rest
+  } = window;
   const active = window.is_active === true;
   return withOverrides(
     {
@@ -198,6 +205,7 @@ function launch(one, options, positional, fault) {
     received: [],
   };
   const type = one("type") ?? "window";
+  if (type !== "overlay" && positional.includes("-i")) window.shell = true;
   const newTab = (type === "tab") !== Boolean(fault?.wrongTab);
   let tab = parent.tab;
   if (newTab) {
@@ -227,6 +235,16 @@ function launch(one, options, positional, fault) {
   return `${window.id}\n`;
 }
 
+function runLine(window, line) {
+  const child = spawn("/bin/bash", ["-c", line], {
+    cwd: window.cwd || process.cwd(),
+    detached: true,
+    stdio: "ignore",
+  });
+  appendFileSync(shellsPath, `${JSON.stringify({ pid: child.pid, line })}\n`);
+  child.unref();
+}
+
 function command(sub, one, options, positional, fault) {
   switch (sub) {
     case "ls":
@@ -234,20 +252,25 @@ function command(sub, one, options, positional, fault) {
     case "launch":
       return launch(one, options, positional, fault);
     case "send-text": {
-      const targets = matching(one("match") ?? "");
-      if (targets.length === 0) fail("No matching windows");
-      for (const { window } of targets)
+      if (fault?.drop) return "";
+      for (const { window } of matching(one("match") ?? "")) {
         window.received.push({
           text: stdin,
           bracketedPaste: one("bracketed-paste") ?? "disable",
         });
+        if (window.shell) window.pending = (window.pending ?? "") + stdin;
+      }
       return "";
     }
     case "send-key": {
-      const targets = matching(one("match") ?? "");
-      if (targets.length === 0) fail("No matching windows");
-      for (const { window } of targets)
+      if (fault?.drop) return "";
+      for (const { window } of matching(one("match") ?? "")) {
         window.received.push({ keys: positional });
+        if (window.shell && positional.includes("enter")) {
+          runLine(window, window.pending ?? "");
+          window.pending = "";
+        }
+      }
       return "";
     }
     case "get-text": {

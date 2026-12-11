@@ -9,7 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,12 +39,18 @@ import {
   isKittyWindowId,
   MUX_CAPABILITIES,
   resolveMux,
+  UnconfirmedLaunchSubmissionError,
   UnconfirmedPaneAllocationError,
   validateMuxLaunchContext,
 } from "../src/multiplexer";
 import { KittyMultiplexer, kittyLaunchContext } from "../src/multiplexer-kitty";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
+import {
+  typedMarkerDir,
+  waitForFakeKittyShells,
+  writeStubPi,
+} from "./fake-kitty-fixture";
 import { createTestSessionScope } from "./session-scope-fixture";
 
 const helper = fileURLToPath(
@@ -57,6 +63,8 @@ interface FakeWindow {
   id: number;
   pid?: number;
   is_active?: boolean;
+  cwd?: string;
+  shell?: boolean;
   user_vars?: Record<string, string>;
   received?: Array<{ text?: string; bracketedPaste?: string; keys?: string[] }>;
   ls?: LsOverrides;
@@ -211,7 +219,8 @@ beforeEach(() => {
   vi.stubEnv("FAKE_KITTY_STATE", statePath);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await waitForFakeKittyShells(dir);
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   __resetMuxInstances();
@@ -632,12 +641,22 @@ describe("kitty input, capture, focus, and kill", () => {
     expect(window(7)!.received).toEqual([]);
   });
 
-  it("submits a launch command asynchronously and stops before Enter when cancelled", async () => {
-    addChild();
+  function typedLine(id: number): string {
+    const [typed] = window(id)!.received!;
+    return typed!.text!;
+  }
+
+  function runLate(line: string): number | null {
+    return spawnSync("/bin/bash", ["-c", line], { cwd: dir, stdio: "ignore" })
+      .status;
+  }
+
+  it("reports a launch only after the child shell runs the submitted line", async () => {
+    addChild(7, NONCE, { shell: true, cwd: dir });
     const mux = new KittyMultiplexer();
     await mux.sendLaunchCommand(
       "7",
-      "exec /bin/bash 'x'",
+      "printf ok > launched",
       server,
       () => {},
       NONCE,
@@ -647,15 +666,26 @@ describe("kitty input, capture, focus, and kill", () => {
       "send-text",
       "send-key",
     ]);
+    const line = typedLine(7);
+    expect(line).toMatch(/^: > '.+\/started' && printf ok > launched$/);
     expect(window(7)!.received).toEqual([
-      { text: "exec /bin/bash 'x'", bracketedPaste: "disable" },
+      { text: line, bracketedPaste: "disable" },
       { keys: ["enter"] },
     ]);
+    await vi.waitFor(() =>
+      expect(readFileSync(join(dir, "launched"), "utf8")).toBe("ok"),
+    );
+    expect(existsSync(typedMarkerDir(line))).toBe(false);
+  });
+
+  it("stops before Enter when cancelled and fences the typed line", async () => {
+    addChild(7, NONCE, { shell: true, cwd: dir });
+    const mux = new KittyMultiplexer();
     let checks = 0;
     await expect(
       mux.sendLaunchCommand(
         "7",
-        "exec /bin/bash 'y'",
+        "touch launched",
         server,
         () => {
           if (++checks === 2) throw new Error("Interactive launch cancelled");
@@ -663,13 +693,100 @@ describe("kitty input, capture, focus, and kill", () => {
         NONCE,
       ),
     ).rejects.toThrow("Interactive launch cancelled");
+    expect(commands().map(([sub]) => sub)).toEqual(["ls", "send-text"]);
+    expect(runLate(typedLine(7))).not.toBe(0);
+    expect(existsSync(join(dir, "launched"))).toBe(false);
+  });
+
+  it("does not trust a successful send-key exit that delivered nothing", async () => {
+    addChild(7, NONCE, { shell: true, cwd: dir });
+    fault({ sub: "send-key", drop: true });
+    const mux = new KittyMultiplexer(300);
+    const error = await mux
+      .sendLaunchCommand("7", "touch launched", server, () => {}, NONCE)
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(UnconfirmedLaunchSubmissionError);
+    expect((error as Error).message).toBe("kitty child did not start");
+    expect(window(7)!.received).toHaveLength(1);
+    expect(runLate(typedLine(7))).not.toBe(0);
+    expect(existsSync(join(dir, "launched"))).toBe(false);
+  });
+
+  it("does not trust a window listing when the window closes before delivery", async () => {
+    addChild(7, NONCE, { shell: true, cwd: dir });
+    const mux = new KittyMultiplexer(300);
+    let checks = 0;
+    await expect(
+      mux.sendLaunchCommand(
+        "7",
+        "touch launched",
+        server,
+        () => {
+          if (++checks === 1)
+            updateState((state) => {
+              const tab = state.osWindows[0]!.tabs[0]!;
+              tab.windows = tab.windows.filter((entry) => entry.id !== 7);
+            });
+        },
+        NONCE,
+      ),
+    ).rejects.toThrow("kitty child did not start");
     expect(commands().map(([sub]) => sub)).toEqual([
       "ls",
       "send-text",
       "send-key",
-      "ls",
-      "send-text",
     ]);
+    expect(existsSync(join(dir, "launched"))).toBe(false);
+  });
+
+  it("accepts the child's evidence when kitty never answers the Enter", async () => {
+    addChild(7, NONCE, { shell: true, cwd: dir });
+    fault({ sub: "send-key", afterEffect: true, delayMs: 3_000 });
+    const mux = new KittyMultiplexer(500);
+    await mux.sendLaunchCommand(
+      "7",
+      "printf ok > launched",
+      server,
+      () => {},
+      NONCE,
+    );
+    await vi.waitFor(() =>
+      expect(readFileSync(join(dir, "launched"), "utf8")).toBe("ok"),
+    );
+  });
+
+  it("reports an unconfirmed submission when the evidence cannot be checked", async () => {
+    addChild(7, NONCE, { shell: true, cwd: dir });
+    const mux = new KittyMultiplexer(300);
+    let checks = 0;
+    await expect(
+      mux.sendLaunchCommand(
+        "7",
+        "touch launched",
+        server,
+        () => {
+          if (++checks === 2)
+            rmSync(typedMarkerDir(typedLine(7)), { recursive: true });
+        },
+        NONCE,
+      ),
+    ).rejects.toBeInstanceOf(UnconfirmedLaunchSubmissionError);
+  });
+
+  it("refuses a multi-line launch command before contacting kitty", async () => {
+    addChild(7, NONCE, { shell: true, cwd: dir });
+    const mux = new KittyMultiplexer();
+    await expect(
+      mux.sendLaunchCommand(
+        "7",
+        "true\ntouch launched",
+        server,
+        () => {},
+        NONCE,
+      ),
+    ).rejects.toThrow("kitty launch commands must be a single line");
+    expect(commands()).toEqual([]);
   });
 
   it("captures scrollback, strips trailing blank lines, and falls back to the screen", async () => {
@@ -1094,6 +1211,7 @@ describe("kitty interactive launch", () => {
   }
 
   it("keeps parent timers running through every remote-control request", async () => {
+    writeStubPi(join(dir, "bin"));
     vi.stubEnv("KITTY_WINDOW_ID", "1");
     vi.stubEnv("KITTY_LISTEN_ON", server);
     vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", dir);
@@ -1123,8 +1241,9 @@ describe("kitty interactive launch", () => {
         ticks.some((tick) => tick > call.start + 50 && tick < call.end - 50),
       ).toBe(true);
     const send = sequence[3]!;
-    expect(send.stdin).toMatch(/^exec \/bin\/bash '/);
-    const script = /^exec \/bin\/bash '(.*)'$/.exec(send.stdin)![1]!;
+    const script = /^: > '.+\/started' && exec \/bin\/bash '(.*)'$/.exec(
+      send.stdin,
+    )![1]!;
     expect(readFileSync(script, "utf8")).toContain(
       `export PATH='${process.env.PATH}'`,
     );

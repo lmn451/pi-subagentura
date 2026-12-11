@@ -314,6 +314,19 @@ describe.skipIf(!request)("kitty backend against a disposable kitty", () => {
       ).code,
     ).toBe(0);
     expect(byId(await listWindows(kitty), child.paneId)).toBeDefined();
+    for (const args of [
+      ["send-text", `--match=${missing}`, "--stdin"],
+      ["send-key", `--match=${missing}`, "enter"],
+    ]) {
+      expect((await kittyRc(kitty, args, { input: "x" })).code).toBe(0);
+      expect(() =>
+        fake([
+          args[0]!,
+          "--match=id:2 and var:pi_subagentura=1123456789abcdef",
+          ...args.slice(2),
+        ]),
+      ).not.toThrow();
+    }
   });
 
   it(
@@ -395,18 +408,10 @@ describe.skipIf(!request)("kitty backend against a disposable kitty", () => {
       );
 
       await waitForPrompt(child);
-      mux.sendKeys(
-        child.paneId,
-        "head -n 2 > send-launch.txt",
-        child.session,
-        child.server,
-      );
-      mux.sendEnter(child.paneId, child.session, child.server);
-      await waitForOutput(child, "> send-launch.txt");
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      const line = "-dash first \\ single \\\\ double \\n literal $HOME";
       await mux.sendLaunchCommand(
         child.paneId,
-        text,
+        `printf '%s\\n' '${line}' > send-launch.txt`,
         child.server,
         () => undefined,
         child.session,
@@ -414,11 +419,35 @@ describe.skipIf(!request)("kitty backend against a disposable kitty", () => {
       await waitFor(
         () =>
           existsSync(viaLaunch) &&
-          readFileSync(viaLaunch, "utf8") === `${text}\n`
+          readFileSync(viaLaunch, "utf8") === `${line}\n`
             ? true
             : undefined,
         "sendLaunchCommand did not deliver the exact text",
       );
+    },
+  );
+
+  it(
+    "fences a launch line that the shell reads after the launch deadline",
+    SLOW,
+    async () => {
+      const child = await spawnChild(true, "kitty fence");
+      await waitForPrompt(child);
+      mux.sendKeys(child.paneId, "sleep 3", child.session, child.server);
+      mux.sendEnter(child.paneId, child.session, child.server);
+      await waitForOutput(child, "sleep 3");
+      await expect(
+        new KittyMultiplexer(500).sendLaunchCommand(
+          child.paneId,
+          "touch launched-late",
+          child.server,
+          () => undefined,
+          child.session,
+        ),
+      ).rejects.toThrow("kitty child did not start");
+      await waitForOutput(child, "No such file or directory");
+      await waitForPrompt(child);
+      expect(existsSync(join(work, "launched-late"))).toBe(false);
     },
   );
 

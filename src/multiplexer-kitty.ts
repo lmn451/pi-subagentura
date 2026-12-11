@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { debugLog } from "./helpers";
@@ -16,6 +16,7 @@ import {
   safeSegment,
   sanitizeViewerTitle,
   shellEscape,
+  UnconfirmedLaunchSubmissionError,
   UnconfirmedPaneAllocationError,
   validateMuxLaunchContext,
   type CapturePaneOptions,
@@ -33,7 +34,8 @@ const KITTY_REPLY_MAX_BYTES = 64 * 1024;
 const KITTY_USER_VAR = "pi_subagentura";
 const LAUNCHED_WINDOW_ID = /^[1-9]\d*\n?$/;
 const VIEWER_FILE = "snapshot";
-const VIEWER_POLL_MS = 25;
+const LAUNCH_MARKER = "started";
+const POLL_MS = 25;
 const VIEWER_SCRIPT = `{ rm -rf -- "$1"; cat; } < "$1/${VIEWER_FILE}"; printf "\\nPress Enter to close"; read _`;
 
 export function sanitizeKittyPasteText(text: string): string {
@@ -561,24 +563,57 @@ export class KittyMultiplexer implements Multiplexer {
     session?: string,
   ): Promise<void> {
     const target = requireChild(paneId, session, server);
+    const command = sanitizeKittyPasteText(text);
+    if (command.includes("\n"))
+      throw new Error("kitty launch commands must be a single line");
     const match = `--match=${windowMatch(target)}`;
     requireListed(
       await this.run(target.server, ["ls", match], KITTY_LS_MAX_BYTES),
       target,
     );
     assertCurrent();
-    await this.run(
-      target.server,
-      ["send-text", match, "--stdin"],
-      KITTY_REPLY_MAX_BYTES,
-      sanitizeKittyPasteText(text),
-    );
-    assertCurrent();
-    await this.run(
-      target.server,
-      ["send-key", match, "enter"],
-      KITTY_REPLY_MAX_BYTES,
-    );
+    const evidence = await mkdtemp(join(tmpdir(), "pi-kitty-launch-"));
+    try {
+      const marker = shellEscape(join(evidence, LAUNCH_MARKER));
+      await this.run(
+        target.server,
+        ["send-text", match, "--stdin"],
+        KITTY_REPLY_MAX_BYTES,
+        `: > ${marker} && ${command}`,
+      );
+      assertCurrent();
+      let submitError: unknown;
+      try {
+        await this.run(
+          target.server,
+          ["send-key", match, "enter"],
+          KITTY_REPLY_MAX_BYTES,
+        );
+      } catch (error) {
+        logFailure("send-key", error);
+        submitError = error;
+      }
+      let started: boolean;
+      try {
+        started = await this.launchStarted(evidence);
+      } catch (error) {
+        throw new UnconfirmedLaunchSubmissionError(
+          "kitty could not confirm whether the child started",
+          { cause: error },
+        );
+      }
+      if (!started)
+        throw new Error(
+          submitError instanceof Error
+            ? `kitty child did not start: ${submitError.message}`
+            : "kitty child did not start",
+          { cause: submitError },
+        );
+    } finally {
+      await rm(evidence, { recursive: true, force: true }).catch(
+        (error: unknown) => logFailure("launch cleanup", error),
+      );
+    }
   }
 
   killPane(paneId: string, session?: string, server?: string): void {
@@ -751,11 +786,30 @@ export class KittyMultiplexer implements Multiplexer {
     }
   }
 
+  private async launchStarted(evidence: string): Promise<boolean> {
+    const deadline = performance.now() + this.timeoutMs;
+    while (!(await exists(join(evidence, LAUNCH_MARKER)))) {
+      if (performance.now() >= deadline) {
+        const fenced = `${evidence}.fenced`;
+        await rename(evidence, fenced);
+        try {
+          return await exists(join(fenced, LAUNCH_MARKER));
+        } finally {
+          await rm(fenced, { recursive: true, force: true }).catch(
+            (error: unknown) => logFailure("launch cleanup", error),
+          );
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    }
+    return true;
+  }
+
   private async viewerConsumed(directory: string): Promise<boolean> {
     const deadline = performance.now() + this.timeoutMs;
     while (await exists(directory)) {
       if (performance.now() >= deadline) return false;
-      await new Promise((resolve) => setTimeout(resolve, VIEWER_POLL_MS));
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
     }
     return true;
   }

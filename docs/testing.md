@@ -146,17 +146,22 @@ without `--use-password=never`, and implements the subset the backend uses:
   active window, and a new window in the parent's tab does not become active.
 - `send-text --stdin`, `send-key`, `get-text --extent`, `focus-window` (which
   activates the window's tab and focuses its OS window), and
-  `close-window --ignore-no-match`.
+  `close-window --ignore-no-match`. Like kitty, `send-text` and `send-key`
+  exit 0 when no window matches.
+- A shell in each window launched with `-i`: on `send-key enter`, the text
+  sent since the last Enter runs detached under `/bin/bash -c` in the window's
+  cwd, and its pid is appended to `shells.ndjson` so tests can wait for it.
 - Match expressions `id:N`, `window_id:N`, `var:k=v`, joined with `and`.
 - Fault injection per subcommand: delay (before or after the effect), exit
-  code with stderr, replacement or oversize stdout, wrong-tab placement, and
-  a close that leaves the window open.
+  code with stderr, replacement or oversize stdout, wrong-tab placement, a
+  close that leaves the window open, and a send that exits 0 without
+  delivering anything.
 
 The real-kitty suite checks this contract: real `ls` output must carry the OS
 window's `is_focused`, the tab's `is_active`, and the window's `id`, `pid`,
 `is_focused`, and `user_vars` with the same types as the fake, filtered
 listings must contain only the matched window, and an unmatched `ls` must fail
-while `close-window --ignore-no-match` succeeds.
+while `close-window --ignore-no-match`, `send-text`, and `send-key` succeed.
 
 ### Real-kitty suite
 
