@@ -354,8 +354,9 @@ await agent(prompt, { label: "verify:claim-x" });
 
 Ambiguous or unverifiable current-mux ownership rejects the agent attempt. A
 cmux or kitty allocation that cannot be confirmed also rejects the attempt:
-the terminal may already have created a window. Neither case triggers
-automatic in-process fallback. Other process-isolation availability failures
+the terminal may already have created a window. So does a kitty launch command
+whose outcome cannot be confirmed: the child may already be running. None of
+these cases triggers automatic in-process fallback. Other process-isolation availability failures
 retain the existing fallback, including when no native mux is installed.
 
 Use `isolation: "in-process"` only when the workflow explicitly wants the older
