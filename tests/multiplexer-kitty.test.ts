@@ -912,13 +912,13 @@ describe("kitty viewer and attach commands", () => {
     expect(calls()).toEqual([]);
   });
 
-  it("escapes the socket and match expression in copy-paste commands", () => {
+  it("builds copy-paste commands that refuse password negotiation", () => {
     const commandsFor = new KittyMultiplexer().buildAttachCommands({
       paneId: "7",
       session: NONCE,
       server: "unix:/tmp/it's here/kitty.sock",
     });
-    const expected = `kitty @ --to 'unix:/tmp/it'\\''s here/kitty.sock' focus-window --match 'id:7 and var:pi_subagentura=${NONCE}'`;
+    const expected = `kitty @ '--to=unix:/tmp/it'\\''s here/kitty.sock' --use-password=never focus-window '--match=id:7 and var:pi_subagentura=${NONCE}'`;
     expect(commandsFor).toEqual({
       attachCommand: expected,
       focusCommand: expected,
@@ -926,6 +926,28 @@ describe("kitty viewer and attach commands", () => {
     expect(() =>
       new KittyMultiplexer().buildAttachCommands({ paneId: "7", server }),
     ).toThrow("Invalid kitty window identity");
+  });
+
+  it("runs the copy-paste command exactly as the backend would", () => {
+    addChild();
+    const { attachCommand } = new KittyMultiplexer().buildAttachCommands({
+      paneId: "7",
+      session: NONCE,
+      server,
+    });
+    execFileSync("/bin/sh", ["-c", attachCommand], {
+      env: { ...process.env, KITTY_RC_PASSWORD: "private password" },
+    });
+    expect(calls().map((call) => call.argv)).toEqual([
+      [
+        "@",
+        `--to=${server}`,
+        "--use-password=never",
+        "focus-window",
+        `--match=id:7 and var:pi_subagentura=${NONCE}`,
+      ],
+    ]);
+    expect(window(7)!.is_active).toBe(true);
   });
 });
 

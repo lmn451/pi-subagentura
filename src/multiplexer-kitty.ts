@@ -100,6 +100,10 @@ function kittyArgs(server: string, args: readonly string[]): string[] {
   return ["@", `--to=${server}`, "--use-password=never", ...args];
 }
 
+function shellWord(value: string): string {
+  return /^[A-Za-z0-9@%+=:,./_-]+$/.test(value) ? value : shellEscape(value);
+}
+
 function kittyEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   delete env.KITTY_RC_PASSWORD;
@@ -700,7 +704,15 @@ export class KittyMultiplexer implements Multiplexer {
     server?: string;
   }): { attachCommand: string; focusCommand: string } {
     const target = requireChild(paneId, session, server);
-    const command = `kitty @ --to ${shellEscape(target.server)} focus-window --match ${shellEscape(windowMatch(target))}`;
+    const command = [
+      "kitty",
+      ...kittyArgs(target.server, [
+        "focus-window",
+        `--match=${windowMatch(target)}`,
+      ]),
+    ]
+      .map(shellWord)
+      .join(" ");
     return { attachCommand: command, focusCommand: command };
   }
 
