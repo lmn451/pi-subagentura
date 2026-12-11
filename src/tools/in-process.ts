@@ -2157,9 +2157,9 @@ function registerCleanupArtifactsTool(
     name: "cleanup_subagent_artifacts",
     label: "Cleanup Subagent Artifacts",
     description: [
-      "Delete old interactive sub-agent artifact directories past a TTL threshold.",
-      "Preserves directories whose sub-agent is still tracked in the live registry",
-      "or whose last activity (dir mtime or latest event timestamp) is within the TTL window.",
+      "Delete old interactive sub-agent artifacts past a TTL threshold.",
+      "Preserves artifacts still tracked in the live registry or active within the TTL window.",
+      "Keeps unresolved launch artifacts. For retired launches, it removes the payload but keeps the recovery fence.",
       "",
       "Path-safety: validates every directory is inside the artifact root and blocks",
       "path-traversal attempts. Dry-run mode reports what would be deleted without",

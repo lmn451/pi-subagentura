@@ -77,6 +77,8 @@
     "src/json-input.ts",
     "src/artifact-poller.ts",
     "src/child-artifact-ownership.ts",
+    "src/interactive-child-process.ts",
+    "src/pending-launch-fence.ts",
     "src/child-protocol.ts",
     "src/completion-turn.ts",
     "src/completion-presentation.ts",
