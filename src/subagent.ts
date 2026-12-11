@@ -299,9 +299,14 @@ export default function (pi: ExtensionAPI) {
       }
     }
     prompts.push(...hostPrompts);
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n${prompts.join("\n\n")}`,
-    };
+    const guidance = prompts.join("\n\n");
+    const options = event.systemPromptOptions;
+    if (options?.sections && options.forceSystemPrompt === undefined) {
+      options.sections.pi_subagentura = guidance;
+      return;
+    }
+    // Pi ignores sections when an earlier handler has forced an exact prompt.
+    return { systemPrompt: `${event.systemPrompt}\n\n${guidance}` };
   });
   if (childArtifactOwnership) {
     registerChildProtocol(pi, childArtifactOwnership);

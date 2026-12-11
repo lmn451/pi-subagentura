@@ -205,6 +205,10 @@ describe("published tarball", () => {
     ).toBeGreaterThan(0);
   });
 
+  it("ships the flow guide linked from the README", () => {
+    expect(entries).toContain("FLOWS.md");
+  });
+
   it("package.json `files` array matches the tarball contents", () => {
     const missing = PKG.files.filter(
       (file) => !packageFileDeclarationMatches(file, entries),
