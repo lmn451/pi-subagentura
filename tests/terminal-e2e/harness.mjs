@@ -282,6 +282,10 @@ export class TerminalHarness {
     ])
       mkdirSync(directory, { recursive: true, mode: 0o700 });
     writeFileSync(
+      join(this.agentDir, "settings.json"),
+      JSON.stringify({ radiusIntroShown: true }),
+    );
+    writeFileSync(
       join(this.agentDir, "auth.json"),
       JSON.stringify({
         "subagentura-e2e": { type: "api_key", key: "subagentura-e2e-test-key" },
