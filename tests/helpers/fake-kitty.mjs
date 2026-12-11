@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
+  openSync,
   readFileSync,
   renameSync,
   writeFileSync,
@@ -211,6 +213,17 @@ function launch(one, options, positional, fault) {
     parent.tab.windows.push(window);
   }
   if (one("keep-focus") !== true) activate(parent.osWindow, tab, window);
+  if (type === "overlay" && !fault?.skipProgram && positional.length > 0)
+    spawn(positional[0], positional.slice(1), {
+      detached: true,
+      stdio: [
+        "ignore",
+        process.env.FAKE_KITTY_OVERLAY_OUT
+          ? openSync(process.env.FAKE_KITTY_OVERLAY_OUT, "w")
+          : "ignore",
+        "ignore",
+      ],
+    }).unref();
   return `${window.id}\n`;
 }
 

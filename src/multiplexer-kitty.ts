@@ -1,6 +1,8 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { debugLog } from "./helpers";
 import { parseJsonValue } from "./json-input";
 import {
@@ -30,8 +32,9 @@ export const KITTY_LS_MAX_BYTES = 4 * 1024 * 1024;
 const KITTY_REPLY_MAX_BYTES = 64 * 1024;
 const KITTY_USER_VAR = "pi_subagentura";
 const LAUNCHED_WINDOW_ID = /^[1-9]\d*\n?$/;
-const VIEWER_SCRIPT =
-  'printf "%s\\n" "$1"; printf "\\nPress Enter to close"; read _';
+const VIEWER_FILE = "snapshot";
+const VIEWER_POLL_MS = 25;
+const VIEWER_SCRIPT = `{ rm -rf -- "$1"; cat; } < "$1/${VIEWER_FILE}"; printf "\\nPress Enter to close"; read _`;
 
 export function sanitizeKittyPasteText(text: string): string {
   let current = text;
@@ -311,6 +314,20 @@ function listedLiveness(
   return target.nonce === undefined || window.nonce === target.nonce
     ? "alive"
     : "dead";
+}
+
+function isMissingFile(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "ENOENT";
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch (error) {
+    if (isMissingFile(error)) return false;
+    throw error;
+  }
 }
 
 function logFailure(operation: string, error: unknown): void {
@@ -629,7 +646,15 @@ export class KittyMultiplexer implements Multiplexer {
   async showNativeViewer(title: string, content: string): Promise<boolean> {
     const { KITTY_WINDOW_ID: self, KITTY_LISTEN_ON: server } = process.env;
     if (!isKittyWindowId(self) || !isKittyListenAddress(server)) return false;
+    let directory: string | undefined;
+    let overlay: string | undefined;
     try {
+      directory = await mkdtemp(join(tmpdir(), "pi-kitty-viewer-"));
+      await writeFile(
+        join(directory, VIEWER_FILE),
+        sanitizeKittyPasteText(content),
+        { mode: 0o600, flag: "wx" },
+      );
       const output = await this.run(
         server,
         [
@@ -643,14 +668,25 @@ export class KittyMultiplexer implements Multiplexer {
           "-c",
           VIEWER_SCRIPT,
           "sh",
-          sanitizeKittyPasteText(content),
+          directory,
         ],
         KITTY_REPLY_MAX_BYTES,
       );
-      return LAUNCHED_WINDOW_ID.test(output);
+      if (!LAUNCHED_WINDOW_ID.test(output)) return false;
+      overlay = output.trim();
+      if (await this.viewerConsumed(directory)) return true;
+      await this.closeWindow(server, `id:${overlay}`);
+      return false;
     } catch (error) {
       logFailure("launch", error);
+      if (overlay !== undefined)
+        await this.closeWindow(server, `id:${overlay}`);
       return false;
+    } finally {
+      if (directory !== undefined)
+        await rm(directory, { recursive: true, force: true }).catch(
+          (error: unknown) => logFailure("viewer cleanup", error),
+        );
     }
   }
 
@@ -703,15 +739,24 @@ export class KittyMultiplexer implements Multiplexer {
     }
   }
 
+  private async viewerConsumed(directory: string): Promise<boolean> {
+    const deadline = performance.now() + this.timeoutMs;
+    while (await exists(directory)) {
+      if (performance.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, VIEWER_POLL_MS));
+    }
+    return true;
+  }
+
   private async closeByNonce(server: string, nonce: string): Promise<void> {
+    await this.closeWindow(server, `var:${KITTY_USER_VAR}=${nonce}`);
+  }
+
+  private async closeWindow(server: string, match: string): Promise<void> {
     try {
       await this.run(
         server,
-        [
-          "close-window",
-          `--match=var:${KITTY_USER_VAR}=${nonce}`,
-          "--ignore-no-match",
-        ],
+        ["close-window", `--match=${match}`, "--ignore-no-match"],
         KITTY_REPLY_MAX_BYTES,
       );
     } catch (error) {

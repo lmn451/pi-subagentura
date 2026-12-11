@@ -559,6 +559,9 @@ describe.skipIf(!request)("kitty backend against a disposable kitty", () => {
       extraWindows.push(String(overlay!.id));
       expect(overlay!.tabId).toBe(parent.tabId);
       expect(overlay!.title).toBe(sanitizeViewerTitle(title));
+      expect(
+        await kittyRcOk(kitty, ["ls", `--match=id:${overlay!.id}`]),
+      ).not.toContain("first viewer line");
       const text = await waitFor(async () => {
         const output = await kittyRcOk(kitty, [
           "get-text",

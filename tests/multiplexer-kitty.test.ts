@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -836,16 +837,23 @@ describe("kitty viewer and attach commands", () => {
     expect(calls()).toEqual([]);
   });
 
-  it("opens a sanitized overlay over the parent window", async () => {
+  it("shows sanitized content from a private file that the overlay removes", async () => {
+    const temp = join(dir, "tmp");
+    mkdirSync(temp);
+    const shown = join(dir, "overlay.out");
+    vi.stubEnv("TMPDIR", temp);
+    vi.stubEnv("FAKE_KITTY_OVERLAY_OUT", shown);
     vi.stubEnv("KITTY_WINDOW_ID", "1");
     vi.stubEnv("KITTY_LISTEN_ON", server);
+    const secret = "token=hunter2";
     await expect(
       new KittyMultiplexer().showNativeViewer(
         "#(evil)\u001b]0;x\u0007",
-        "body\u001b[31m red\nline",
+        `body\u001b[31m red\n${secret}`,
       ),
     ).resolves.toBe(true);
-    expect(commands()[0]).toEqual([
+    const [launch] = commands();
+    expect(launch!.slice(0, 9)).toEqual([
       "launch",
       "--type=overlay",
       "--match=window_id:1",
@@ -854,14 +862,54 @@ describe("kitty viewer and attach commands", () => {
       "--",
       "/bin/sh",
       "-c",
-      'printf "%s\\n" "$1"; printf "\\nPress Enter to close"; read _',
-      "sh",
-      "body[31m red\nline",
+      '{ rm -rf -- "$1"; cat; } < "$1/snapshot"; printf "\\nPress Enter to close"; read _',
     ]);
+    expect(launch!.slice(9, 10)).toEqual(["sh"]);
+    expect(launch!.join("\n")).not.toContain(secret);
+    expect(readdirSync(temp)).toEqual([]);
+    await vi.waitFor(() =>
+      expect(readFileSync(shown, "utf8")).toContain(
+        `body[31m red\n${secret}\nPress Enter to close`,
+      ),
+    );
+  });
+
+  it("closes an overlay that never reads its file and removes the file", async () => {
+    const temp = join(dir, "tmp");
+    mkdirSync(temp);
+    vi.stubEnv("TMPDIR", temp);
+    vi.stubEnv("KITTY_WINDOW_ID", "1");
+    vi.stubEnv("KITTY_LISTEN_ON", server);
+    fault({ sub: "launch", skipProgram: true });
+    await expect(
+      new KittyMultiplexer(300).showNativeViewer("t", "c"),
+    ).resolves.toBe(false);
+    expect(commands().map(([sub]) => sub)).toEqual(["launch", "close-window"]);
+    expect(allWindows().map((entry) => entry.id)).toEqual([1]);
+    expect(readdirSync(temp)).toEqual([]);
+  });
+
+  it("removes the file when the overlay cannot be launched", async () => {
+    const temp = join(dir, "tmp");
+    mkdirSync(temp);
+    vi.stubEnv("TMPDIR", temp);
+    vi.stubEnv("KITTY_WINDOW_ID", "1");
+    vi.stubEnv("KITTY_LISTEN_ON", server);
     fault({ sub: "launch", exitCode: 1 });
     await expect(
       new KittyMultiplexer().showNativeViewer("t", "c"),
     ).resolves.toBe(false);
+    expect(readdirSync(temp)).toEqual([]);
+  });
+
+  it("returns false without kitty when the private file cannot be created", async () => {
+    vi.stubEnv("TMPDIR", join(dir, "missing"));
+    vi.stubEnv("KITTY_WINDOW_ID", "1");
+    vi.stubEnv("KITTY_LISTEN_ON", server);
+    await expect(
+      new KittyMultiplexer().showNativeViewer("t", "c"),
+    ).resolves.toBe(false);
+    expect(calls()).toEqual([]);
   });
 
   it("escapes the socket and match expression in copy-paste commands", () => {
