@@ -1573,12 +1573,12 @@ export interface PersistedLifecycleFold {
 export interface InteractiveSubagentStateFile {
   schemaVersion: 2;
 
-  /** Parent pi session id; redundant with the filename but kept for verification/debugging. */
-
+  /** Owner of the legacy telemetry slot, not of the shared registry. */
   parent: string;
 
   /** Random logical-session correlation, never a stable install identity. */
   telemetry?: PersistedTelemetrySession;
+  telemetryByParent?: Record<string, PersistedTelemetrySession>;
 
   states: { [id: string]: InteractiveSubagentPersistedStateV2 };
 }
@@ -1909,6 +1909,47 @@ function normalizePersistedMuxIdentity(
   }
 }
 
+function parsePersistedTelemetrySession(
+  value: unknown,
+): PersistedTelemetrySession | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const raw = value as Record<string, unknown>;
+  const { correlationId, mode } = raw;
+  if (
+    typeof correlationId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      correlationId,
+    ) ||
+    (mode !== "straight" &&
+      mode !== "orchestrator" &&
+      mode !== "orchestrator_v2")
+  )
+    return;
+  return {
+    correlationId: correlationId.toLowerCase(),
+    mode,
+    ...(Object.hasOwn(raw, "trafficOrigin")
+      ? { trafficOrigin: sanitizeTelemetryTrafficOrigin(raw.trafficOrigin) }
+      : {}),
+  };
+}
+
+function parseTelemetryByParent(
+  value: unknown,
+  legacyOwner: string | undefined,
+): Record<string, PersistedTelemetrySession> | null | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const parents: Record<string, PersistedTelemetrySession> =
+    Object.create(null);
+  for (const [id, raw] of Object.entries(value)) {
+    const telemetry = parsePersistedTelemetrySession(raw);
+    if (!id || id === legacyOwner || !telemetry) return null;
+    parents[id] = telemetry;
+  }
+  return parents;
+}
+
 /** Normalize and validate the current protocol-v2 persisted state shape. */
 function normalizeV2StatePayload(
   obj: Record<string, unknown>,
@@ -1924,34 +1965,12 @@ function normalizeV2StatePayload(
   }
   const parent =
     typeof obj.parent === "string" && obj.parent.length > 0 ? obj.parent : "pi";
-  const rawTelemetry =
-    obj.telemetry &&
-    typeof obj.telemetry === "object" &&
-    !Array.isArray(obj.telemetry)
-      ? (obj.telemetry as Record<string, unknown>)
-      : undefined;
-  const rawTelemetryMode = rawTelemetry?.mode;
-  const telemetry: PersistedTelemetrySession | undefined =
-    rawTelemetry &&
-    typeof rawTelemetry.correlationId === "string" &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-      rawTelemetry.correlationId,
-    ) &&
-    (rawTelemetryMode === "straight" ||
-      rawTelemetryMode === "orchestrator" ||
-      rawTelemetryMode === "orchestrator_v2")
-      ? {
-          correlationId: rawTelemetry.correlationId.toLowerCase(),
-          mode: rawTelemetryMode,
-          ...(Object.hasOwn(rawTelemetry, "trafficOrigin")
-            ? {
-                trafficOrigin: sanitizeTelemetryTrafficOrigin(
-                  rawTelemetry.trafficOrigin,
-                ),
-              }
-            : {}),
-        }
-      : undefined;
+  const telemetry = parsePersistedTelemetrySession(obj.telemetry);
+  const telemetryByParent = parseTelemetryByParent(
+    obj.telemetryByParent,
+    telemetry ? parent : undefined,
+  );
+  if (telemetryByParent === null) return null;
 
   // Validate only the current protocol-v2 state representation.
   const asStates = (
@@ -2307,6 +2326,7 @@ function normalizeV2StatePayload(
     schemaVersion: CURRENT_STATE_SCHEMA_VERSION,
     parent,
     ...(telemetry ? { telemetry } : {}),
+    ...(telemetryByParent ? { telemetryByParent } : {}),
     states,
   };
 }
@@ -2575,25 +2595,68 @@ export function appendInteractiveState(
   });
 }
 
-export function hasPersistedTelemetryField(cwd: string): boolean {
+export function getPersistedTelemetrySession(
+  payload: InteractiveSubagentStateFile | null | undefined,
+  parentSessionId: string | undefined,
+): PersistedTelemetrySession | undefined {
+  if (!payload || !parentSessionId) return;
+  if (payload.parent === parentSessionId && payload.telemetry)
+    return payload.telemetry;
+  const peers = payload.telemetryByParent;
+  if (peers && Object.hasOwn(peers, parentSessionId))
+    return peers[parentSessionId];
+}
+
+export function hasPersistedTelemetryField(
+  cwd: string,
+  parentSessionId?: string,
+): boolean {
   const read = readStateFileSnapshot(stateFilePath(cwd));
   if (read.kind !== "ok") return false;
-  let parsed: unknown;
   try {
-    parsed = parseJsonValue(read.content);
+    const parsed = parseJsonRecord(read.content);
+    if (!parsed) return false;
+    if (
+      Object.hasOwn(parsed, "telemetry") &&
+      (parentSessionId === undefined ||
+        (typeof parsed.parent !== "string" &&
+          !parsePersistedTelemetrySession(parsed.telemetry)) ||
+        parsed.parent === parentSessionId)
+    )
+      return true;
+    const peers = parsed.telemetryByParent;
+    return (
+      !!peers &&
+      typeof peers === "object" &&
+      !Array.isArray(peers) &&
+      (parentSessionId === undefined
+        ? Object.keys(peers).length > 0
+        : Object.hasOwn(peers, parentSessionId))
+    );
   } catch {
+    // A malformed registry is not safe to inspect or clear.
     return false;
   }
-  return (
-    !!parsed &&
-    typeof parsed === "object" &&
-    !Array.isArray(parsed) &&
-    Object.prototype.hasOwnProperty.call(
-      parsed as Record<string, unknown>,
-      "telemetry",
-    )
-  );
 }
+
+function removePersistedTelemetrySession(
+  current: InteractiveSubagentStateFile,
+  parentSessionId: string,
+): boolean {
+  let changed = false;
+  if (current.parent === parentSessionId && current.telemetry !== undefined) {
+    delete current.telemetry;
+    changed = true;
+  }
+  const peers = current.telemetryByParent;
+  if (peers && Object.hasOwn(peers, parentSessionId)) {
+    delete peers[parentSessionId];
+    if (Object.keys(peers).length === 0) delete current.telemetryByParent;
+    changed = true;
+  }
+  return changed;
+}
+
 export function updatePersistedTelemetrySession(
   cwd: string,
   parentSessionId: string,
@@ -2605,6 +2668,7 @@ export function updatePersistedTelemetrySession(
     if (result.kind === "valid") {
       current = result.payload;
     } else if (result.kind === "missing") {
+      if (!telemetry) return;
       current = {
         schemaVersion: CURRENT_STATE_SCHEMA_VERSION,
         parent: parentSessionId,
@@ -2613,8 +2677,21 @@ export function updatePersistedTelemetrySession(
     } else {
       throw stateLoadError(cwd, result);
     }
-    current.parent = parentSessionId;
-    current.telemetry = telemetry;
+    if (!telemetry) {
+      if (
+        !removePersistedTelemetrySession(current, parentSessionId) &&
+        !hasPersistedTelemetryField(cwd, parentSessionId)
+      )
+        return;
+    } else if (!current.telemetry || current.parent === parentSessionId) {
+      // Keep the single-owner representation readable by older schema-v2 readers.
+      removePersistedTelemetrySession(current, parentSessionId);
+      current.parent = parentSessionId;
+      current.telemetry = telemetry;
+    } else {
+      const peers = (current.telemetryByParent ??= Object.create(null));
+      peers[parentSessionId] = telemetry;
+    }
     writeInteractiveStatesUnlocked(cwd, current);
   });
 }
@@ -2668,15 +2745,44 @@ export function removeInteractiveState(cwd: string, id: string): void {
   });
 }
 /**
- * Delete the state file outright. Used on session_shutdown(reason="new") to
- * give the next session a clean slate. No-op if the file doesn't exist.
+ * Retire only rows and telemetry owned by one parent session.
+ * Invalid state is left untouched so a fresh session cannot erase recovery
+ * data it cannot safely attribute.
  */
-export function deleteInteractiveStatesFile(cwd: string): void {
+export function removeInteractiveStatesForParent(
+  cwd: string,
+  parentSessionId: string | undefined,
+): void {
+  // A first writer creates `.pi/` before locking and may not yet have a state file.
+  if (!parentSessionId || !existsSync(join(cwd, ".pi"))) return;
   withInteractiveStateLock(cwd, () => {
-    try {
-      unlinkSync(stateFilePath(cwd));
-    } catch {
-      /* best effort — file may not exist */
+    const result = loadInteractiveStatesResult(cwd);
+    if (result.kind === "missing") return;
+    if (result.kind === "invalid") throw stateLoadError(cwd, result);
+    const current = result.payload;
+    let changed = false;
+    let hasRemainingRows = false;
+    for (const [id, entry] of Object.entries(current.states)) {
+      if (entry.parentSessionId === parentSessionId) {
+        delete current.states[id];
+        changed = true;
+      } else {
+        hasRemainingRows = true;
+      }
+    }
+    const retiredTelemetry = removePersistedTelemetrySession(
+      current,
+      parentSessionId,
+    );
+    if (!changed && !retiredTelemetry) return;
+    if (
+      hasRemainingRows ||
+      current.telemetry !== undefined ||
+      current.telemetryByParent !== undefined
+    ) {
+      writeInteractiveStatesUnlocked(cwd, current);
+    } else {
+      rmSync(stateFilePath(cwd), { force: true });
     }
   });
 }

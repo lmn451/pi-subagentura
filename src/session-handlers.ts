@@ -9,10 +9,10 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  deleteInteractiveStatesFile,
+  getPersistedTelemetrySession,
   hasPersistedTelemetryField,
   loadInteractiveStates,
-  removeInteractiveState,
+  removeInteractiveStatesForParent,
   updateInteractiveStates,
   updatePersistedTelemetrySession,
 } from "./artifact";
@@ -44,10 +44,7 @@ import {
   type ParsedSpawnTreeContext,
 } from "./spawn-tree-context";
 import { rehydrateInteractiveSubagents } from "./rehydrate";
-import {
-  deleteOrchestratorRoutingFile,
-  loadOrchestratorRoutingMetadata,
-} from "./orchestrator-routing";
+import { loadOrchestratorRoutingMetadata } from "./orchestrator-routing";
 import {
   cancelInteractiveSubagentByState,
   removeInteractiveSubagentState,
@@ -368,19 +365,24 @@ function cleanupScopeGeneration(
   lifecycleOrigin: "session_start" | "session_shutdown",
   ctx?: ExtensionContext,
 ): void {
-  const sessionId = sessionIdForScope(scope, ctx?.sessionManager);
+  const sessionId = sessionIdForScope(
+    scope,
+    lifecycleOrigin === "session_shutdown" ? ctx?.sessionManager : undefined,
+  );
   const reason = `${lifecycleOrigin} (${event?.reason ?? "unknown"})`;
   snapshotOwnedJobs(scope, sessionId, ctx?.cwd, reason);
-  cleanupWorkflowJobsForOwner(
-    owner,
-    event?.reason === "new" || event?.reason === "fork"
-      ? "fresh_session"
-      : "session_shutdown",
-  );
-
   const destroysStandalonePanes =
     event?.reason === "new" || event?.reason === "fork";
+  const persistedStateCwds =
+    destroysStandalonePanes && sessionId ? new Set<string>() : undefined;
+  if (scope.cwd) persistedStateCwds?.add(scope.cwd);
+  cleanupWorkflowJobsForOwner(
+    owner,
+    destroysStandalonePanes ? "fresh_session" : "session_shutdown",
+  );
+
   for (const state of [...scope.interactiveStates.values()]) {
+    persistedStateCwds?.add(state.cwd);
     const destroysPane =
       destroysStandalonePanes || isInMemoryWorkflowPane(state);
     const cancelsActivePane =
@@ -410,11 +412,15 @@ function cleanupScopeGeneration(
         });
       }
     }
-    if (event?.reason === "new" || event?.reason === "fork") {
+  }
+  if (sessionId && persistedStateCwds) {
+    for (const cwd of persistedStateCwds) {
       try {
-        removeInteractiveState(state.cwd, state.id);
-      } catch {
-        /* preserve peer entries even when one stale row cannot be removed */
+        removeInteractiveStatesForParent(cwd, sessionId);
+      } catch (error) {
+        debugLog("warn", "interactive_lifecycle_state_retirement_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
   }
@@ -523,6 +529,7 @@ export function registerSessionHandlers(
   );
   const globalState = getGlobalState() as any;
   let startupMux: StartupMuxObservation | undefined;
+  let telemetryParentSessionId: string | undefined;
   registerSessionScope(scope);
   registerCompletionCoordinator(pi, scope);
   const flushAfterUiPrompt = (): void => {
@@ -608,7 +615,6 @@ export function registerSessionHandlers(
       event.reason === "startup" ||
       event.reason === "reload" ||
       event.reason === "resume";
-    const previousTelemetry = scope.telemetry;
     if (scope.lifecycle === "started") {
       const previousOwner = sessionOwner(scope);
       retireTelemetrySession(scope.telemetry);
@@ -630,6 +636,9 @@ export function registerSessionHandlers(
     scope.sessionManager = ctx.sessionManager;
     clearFreshChildLineage(scope, event.reason);
     const sessionId = ctx.sessionManager?.getSessionId?.();
+    const previousTelemetry =
+      telemetryParentSessionId === sessionId ? scope.telemetry : undefined;
+    telemetryParentSessionId = sessionId;
     const orchestratorMode = isOrchestratorMode(pi);
     const orchestratorV2Mode = isOrchestratorV2Enabled(pi);
     const isChild = !allowRootLineage;
@@ -637,10 +646,10 @@ export function registerSessionHandlers(
       allowRootLineage && continuityReason
         ? loadInteractiveStates(ctx.cwd)
         : undefined;
-    const persistedTelemetry =
-      persisted && sessionId && persisted.parent === sessionId
-        ? persisted.telemetry
-        : undefined;
+    const persistedTelemetry = getPersistedTelemetrySession(
+      persisted,
+      sessionId,
+    );
     const activeSpawnTelemetry =
       scope.spawnTreeContext?.role === "descendant"
         ? {
@@ -650,23 +659,11 @@ export function registerSessionHandlers(
           }
         : undefined;
     const recoveredTelemetry = continuityReason
-      ? previousTelemetry?.correlationId
-        ? {
-            correlationId: previousTelemetry.correlationId,
-            mode: previousTelemetry.mode,
-            trafficOrigin: previousTelemetry.trafficOrigin,
-          }
-        : ((persistedTelemetry
-            ? {
-                ...persistedTelemetry,
-                trafficOrigin:
-                  persistedTelemetry.trafficOrigin ??
-                  resolveTelemetryTrafficOrigin(),
-              }
-            : undefined) ??
-          (activeSpawnTelemetry?.correlationId && activeSpawnTelemetry.mode
-            ? activeSpawnTelemetry
-            : undefined))
+      ? (previousTelemetry ??
+        persistedTelemetry ??
+        (activeSpawnTelemetry?.correlationId && activeSpawnTelemetry.mode
+          ? activeSpawnTelemetry
+          : undefined))
       : undefined;
     const currentTrafficOrigin = resolveTelemetryTrafficOrigin();
     const trafficOrigin =
@@ -702,12 +699,12 @@ export function registerSessionHandlers(
     }
     // With telemetry off there is nothing to persist, so touching `.pi/`, the
     // state lock, and the state file would make the opt-out observable. The one
-    // exception is a correlation an earlier opted-in run left behind: that has
-    // to be cleared.
+    // exception is a correlation an earlier opted-in run of this parent left behind.
     if (
       allowRootLineage &&
       sessionId &&
-      (scope.telemetry.enabled || hasPersistedTelemetryField(ctx.cwd))
+      (scope.telemetry.enabled ||
+        hasPersistedTelemetryField(ctx.cwd, sessionId))
     ) {
       try {
         updatePersistedTelemetrySession(
@@ -860,15 +857,6 @@ export function registerSessionHandlers(
         /* defensive */
       }
       globalState.__piSubagenturaInteractivePollerHandle = undefined;
-    }
-
-    if (event?.reason === "new" && ctx?.cwd) {
-      try {
-        deleteInteractiveStatesFile(ctx.cwd);
-        deleteOrchestratorRoutingFile(ctx.cwd);
-      } catch {
-        /* best effort */
-      }
     }
   });
 

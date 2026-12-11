@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   appendFileSync,
   existsSync,
@@ -13,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   MAX_PERSISTED_STATE_COUNT,
   MAX_PERSISTED_STATE_FILE_BYTES,
@@ -21,9 +24,9 @@ import {
   appendInteractiveState,
   artifactPath,
   cleanupOldArtifacts,
-  deleteInteractiveStatesFile,
   ensureArtifactDir,
   eventLogEndOffset,
+  getPersistedTelemetrySession,
   hasPersistedTelemetryField,
   isArtifactOutputSettled,
   isCompletionEvent,
@@ -43,6 +46,7 @@ import {
   readEventBatch,
   readEventRecords,
   readOutput,
+  removeInteractiveStatesForParent,
   removeInteractiveState,
   saveInteractiveStates,
   stateFilePath,
@@ -1893,6 +1897,65 @@ describe("persisted interactive state helpers", () => {
     });
   });
 
+  it("keeps exact-parent telemetry across old-state writes and scoped retirement", () => {
+    const old = {
+      correlationId: "11111111-1111-4111-8111-111111111111",
+      mode: "straight" as const,
+    };
+    const peer = {
+      correlationId: "22222222-2222-4222-8222-222222222222",
+      mode: "orchestrator" as const,
+      trafficOrigin: "development" as const,
+    };
+    saveInteractiveStates(root, {
+      schemaVersion: 2,
+      parent: "legacy",
+      telemetry: old,
+      states: {},
+    });
+    updatePersistedTelemetrySession(root, "__proto__", peer);
+    appendInteractiveState(root, { ...SAMPLE, parentSessionId: "unrelated" });
+    expect(
+      getPersistedTelemetrySession(loadInteractiveStates(root), "legacy"),
+    ).toEqual(old);
+    expect(
+      getPersistedTelemetrySession(loadInteractiveStates(root), "__proto__"),
+    ).toEqual(peer);
+    expect(
+      getPersistedTelemetrySession(loadInteractiveStates(root), "constructor"),
+    ).toBeUndefined();
+
+    removeInteractiveStatesForParent(root, "legacy");
+    expect(
+      getPersistedTelemetrySession(loadInteractiveStates(root), "legacy"),
+    ).toBeUndefined();
+    expect(
+      getPersistedTelemetrySession(loadInteractiveStates(root), "__proto__"),
+    ).toEqual(peer);
+    removeInteractiveState(root, SAMPLE.id);
+    removeInteractiveStatesForParent(root, "__proto__");
+    expect(existsSync(stateFilePath(root))).toBe(false);
+  });
+
+  it("fails closed on malformed additional parent telemetry", () => {
+    const file = stateFilePath(root);
+    mkdirSync(join(root, ".pi"), { recursive: true });
+    const bytes = JSON.stringify({
+      schemaVersion: 2,
+      states: { [SAMPLE.id]: { ...SAMPLE, parentSessionId: "parent-owner" } },
+      telemetryByParent: { peer: { correlationId: "not a correlation" } },
+    });
+    writeFileSync(file, bytes);
+    expect(loadInteractiveStates(root)).toBeNull();
+    expect(() =>
+      removeInteractiveStatesForParent(root, "parent-owner"),
+    ).toThrow(/unsupported/);
+    expect(() =>
+      updatePersistedTelemetrySession(root, "peer", undefined),
+    ).toThrow(/unsupported/);
+    expect(readFileSync(file, "utf8")).toBe(bytes);
+  });
+
   it("rejects dispatch-attempted deliveries without rewriting persisted state", () => {
     const file = stateFilePath(root);
     mkdirSync(join(root, ".pi"), { recursive: true, mode: 0o700 });
@@ -2028,6 +2091,10 @@ describe("persisted interactive state helpers", () => {
     expect(() =>
       updatePersistedTelemetrySession(root, "session-new", undefined),
     ).toThrow(/state file/i);
+    expect(readFileSync(file)).toEqual(before);
+    expect(() => removeInteractiveStatesForParent(root, "parent-a")).toThrow(
+      /state file/i,
+    );
     expect(readFileSync(file)).toEqual(before);
   });
 
@@ -2200,16 +2267,189 @@ describe("persisted interactive state helpers", () => {
     }
   });
 
-  it("deleteInteractiveStatesFile removes the file", () => {
-    appendInteractiveState(root, SAMPLE);
+  it("retires only exact parent rows, preserving peer and unattributed state", () => {
+    const peerDelivery = {
+      deliveryId: "peer-delivery",
+      subagentId: "peer12345",
+      turnId: "peer-turn",
+      eventId: "peer-event",
+      status: "done" as const,
+      artifactDir: "/tmp/artifacts/peer12345",
+      state: "queued" as const,
+      completionPolicy: "each" as const,
+    };
+    saveInteractiveStates(root, {
+      schemaVersion: 2,
+      parent: "parent-peer",
+      telemetry: {
+        correlationId: "11111111-1111-4111-8111-111111111111",
+        mode: "straight",
+      },
+      states: {
+        owner1234: {
+          ...SAMPLE,
+          id: "owner1234",
+          parentSessionId: "parent-owner",
+          artifactDir: "/tmp/artifacts/owner1234",
+        },
+        peer12345: {
+          ...SAMPLE,
+          id: "peer12345",
+          artifactDir: "/tmp/artifacts/peer12345",
+          eventByteCursor: 456,
+          pendingDeliveries: [peerDelivery],
+          parentSessionId: "parent-peer",
+        },
+        free12345: {
+          ...SAMPLE,
+          id: "free12345",
+          artifactDir: "/tmp/artifacts/free12345",
+          eventByteCursor: 789,
+        },
+      },
+    });
 
-    deleteInteractiveStatesFile(root);
+    removeInteractiveStatesForParent(root, "parent-owner");
+
+    const loaded = loadInteractiveStates(root);
+    expect(loaded?.states.owner1234).toBeUndefined();
+    expect(loaded?.states.peer12345).toMatchObject({
+      eventByteCursor: 456,
+      pendingDeliveries: [peerDelivery],
+      parentSessionId: "parent-peer",
+    });
+    expect(loaded?.states.free12345).toMatchObject({
+      eventByteCursor: 789,
+    });
+    expect(loaded?.parent).toBe("parent-peer");
+    expect(loaded?.telemetry).toEqual({
+      correlationId: "11111111-1111-4111-8111-111111111111",
+      mode: "straight",
+    });
+  });
+
+  it("keeps peer telemetry when retiring the final owned row", () => {
+    saveInteractiveStates(root, {
+      schemaVersion: 2,
+      parent: "parent-peer",
+      telemetry: {
+        correlationId: "11111111-1111-4111-8111-111111111111",
+        mode: "straight",
+      },
+      states: {
+        abc12345: {
+          ...SAMPLE,
+          parentSessionId: "parent-owner",
+        },
+      },
+    });
+
+    removeInteractiveStatesForParent(root, "parent-owner");
+
+    expect(existsSync(stateFilePath(root))).toBe(true);
+    expect(loadInteractiveStates(root)).toMatchObject({
+      parent: "parent-peer",
+      telemetry: {
+        correlationId: "11111111-1111-4111-8111-111111111111",
+        mode: "straight",
+      },
+      states: {},
+    });
+  });
+
+  it("unlinks the valid state file after retiring its final row and telemetry", () => {
+    saveInteractiveStates(root, {
+      schemaVersion: 2,
+      parent: "parent-owner",
+      telemetry: {
+        correlationId: "11111111-1111-4111-8111-111111111111",
+        mode: "straight",
+      },
+      states: {
+        abc12345: {
+          ...SAMPLE,
+          parentSessionId: "parent-owner",
+        },
+      },
+    });
+
+    removeInteractiveStatesForParent(root, "parent-owner");
 
     expect(existsSync(stateFilePath(root))).toBe(false);
   });
 
-  it("deleteInteractiveStatesFile is a no-op when the file is absent", () => {
-    expect(() => deleteInteractiveStatesFile(root)).not.toThrow();
+  it("retires rows published by a competing first writer before lock release", async () => {
+    const peer = {
+      ...SAMPLE,
+      id: "peer12345",
+      artifactDir: join(root, "peer12345"),
+      parentSessionId: "parent-peer",
+      eventByteCursor: 123,
+      activeTurnId: "live-peer-turn",
+      deliveryReceipts: ["peer-receipt"],
+    };
+    const file = stateFilePath(root);
+    const release = join(root, "first-write-release");
+    const writer = spawn(
+      process.execPath,
+      [
+        fileURLToPath(
+          new URL("./helpers/first-state-writer.mjs", import.meta.url),
+        ),
+        file,
+        release,
+        JSON.stringify({
+          schemaVersion: 2,
+          parent: "parent-peer",
+          states: {
+            [SAMPLE.id]: { ...SAMPLE, parentSessionId: "parent-owner" },
+            [peer.id]: peer,
+          },
+        }),
+      ],
+      { env: {}, stdio: ["ignore", "pipe", "inherit"] },
+    );
+    const exited = once(writer, "exit");
+    const wait = Atomics.wait;
+    try {
+      const ready = await Promise.race([once(writer.stdout, "data"), exited]);
+      expect(String(ready[0])).toBe("locked\n");
+      expect(existsSync(file)).toBe(false);
+      const waitForWriter = vi
+        .spyOn(Atomics, "wait")
+        .mockImplementation((...args) => {
+          if (!existsSync(release)) writeFileSync(release, "");
+          return wait(...args);
+        });
+      try {
+        removeInteractiveStatesForParent(root, "parent-owner");
+        expect.soft(waitForWriter).toHaveBeenCalled();
+      } finally {
+        waitForWriter.mockRestore();
+      }
+    } finally {
+      if (!existsSync(release)) writeFileSync(release, "");
+      expect(await exited).toEqual([0, null]);
+    }
+    expect(loadInteractiveStates(root)?.states).toEqual({ [peer.id]: peer });
+  });
+
+  it("does not mutate state without a parent session ID", () => {
+    saveInteractiveStates(root, {
+      schemaVersion: 2,
+      parent: "parent-owner",
+      states: {
+        abc12345: {
+          ...SAMPLE,
+          parentSessionId: "parent-owner",
+        },
+      },
+    });
+    const before = readFileSync(stateFilePath(root));
+
+    removeInteractiveStatesForParent(root, undefined);
+
+    expect(readFileSync(stateFilePath(root))).toEqual(before);
   });
   it.each(["", ".recovery"])(
     "does not steal a live owner at recovery level %s",

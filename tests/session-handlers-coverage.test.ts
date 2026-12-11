@@ -37,6 +37,7 @@ import {
   appendEvent,
   artifactPath,
   eventLogEndOffset,
+  getPersistedTelemetrySession,
   loadInteractiveStates,
   updatePersistedTelemetrySession,
 } from "../src/artifact";
@@ -444,6 +445,124 @@ describe("session handler lifecycle callbacks", () => {
       });
     });
 
+    it("resumes a later parent's root and active-turn attribution after both parents quit", async () => {
+      const first = registerHandlers(undefined, true, "orchestratorv2", true);
+      const second = registerHandlers(undefined, true, "orchestratorv2", true);
+      const firstCtx = startSession(first, root, "parent-a");
+      const secondCtx = startSession(second, root, "parent-b");
+      const correlationId = second.sessionScope.telemetry!.correlationId;
+      expect(correlationId).not.toBe(
+        first.sessionScope.telemetry?.correlationId,
+      );
+      const art = artifactPath(root, "peer-child");
+      appendEvent(art, {
+        version: 2,
+        eventId: "peer-start",
+        turnId: "peer-turn",
+        ts: 1_000,
+        type: "turn_started",
+        status: "running",
+      });
+      appendInteractiveState(root, {
+        id: art.id,
+        paneId: "%42",
+        mux: "tmux",
+        artifactDir: art.dir,
+        sessionFile: join(root, "peer.jsonl"),
+        parentSessionId: "parent-b",
+        eventByteCursor: eventLogEndOffset(art),
+        activeTurnId: "peer-turn",
+        telemetry: {
+          correlationId,
+          invocationSource: "interactive",
+          mux: "tmux",
+          async: true,
+          depthBucket: "1",
+          completionPolicy: "each",
+          model: "default",
+          activeTurnId: "peer-turn",
+          turnStartedAt: 1_000,
+        },
+      });
+      const before = loadInteractiveStates(root);
+      const optedOut = registerHandlers(
+        undefined,
+        true,
+        "orchestratorv2",
+        false,
+      );
+      startSession(optedOut, root, "parent-c");
+      expect(loadInteractiveStates(root)).toEqual(before);
+      expect(optedOut.sessionScope.spawnTreeContext).not.toHaveProperty(
+        "telemetrySessionId",
+      );
+      first.handlers.get("session_shutdown")![0]({ reason: "quit" }, firstCtx);
+      second.handlers.get("session_shutdown")![0](
+        { reason: "quit" },
+        secondCtx,
+      );
+
+      __setTmuxMultiplexer({
+        getPaneLiveness: () => "alive",
+        getPaneLivenessAsync: async () => "alive",
+      } as any);
+      const resumed = registerHandlers(undefined, true, "orchestratorv2", true);
+      startSession(resumed, root, "parent-b", undefined, "resume");
+      expect
+        .soft(resumed.sessionScope.telemetry?.correlationId)
+        .toBe(correlationId);
+      expect
+        .soft(resumed.sessionScope.interactiveStates.get(art.id))
+        .toMatchObject({
+          telemetryEligible: true,
+          telemetryActiveTurnId: "peer-turn",
+        });
+      appendEvent(art, {
+        version: 2,
+        eventId: "peer-done",
+        turnId: "peer-turn",
+        ts: 2_000,
+        type: "completion",
+        source: "explicit",
+        status: "done",
+        outcome: "done",
+      });
+      await pollArtifactChanges(resumed.pi, sessionOwner(resumed.sessionScope));
+
+      expect
+        .soft(
+          captured.filter(
+            ({ event }) => event === "pi_subagentura_session_started",
+          ),
+        )
+        .toHaveLength(2);
+      expect(
+        captured.filter(
+          ({ event }) => event === "pi_subagentura_task_completed",
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          distinct_id: correlationId,
+          properties: expect.objectContaining({
+            unit: "turn",
+            status: "success",
+          }),
+        }),
+      ]);
+    });
+
+    it("uses the incoming parent's correlation when resuming in the same process", () => {
+      const first = registerHandlers(undefined, true, "orchestratorv2", true);
+      const second = registerHandlers(undefined, true, "orchestratorv2", true);
+      startSession(first, root, "parent-a");
+      startSession(second, root, "parent-b");
+      const secondId = second.sessionScope.telemetry?.correlationId;
+
+      startSession(first, root, "parent-b", undefined, "resume");
+
+      expect(first.sessionScope.telemetry?.correlationId).toBe(secondId);
+    });
+
     it("persists the correlation id and its owning session", () => {
       const registration = registerHandlers(
         undefined,
@@ -631,6 +750,44 @@ describe("session handler lifecycle callbacks", () => {
 
       expect(loadInteractiveStates(root)?.telemetry).toBeUndefined();
     });
+
+    it("clears a mapped correlation without touching the other parent's record", () => {
+      const primary = {
+        correlationId: "11111111-1111-4111-8111-111111111111",
+        mode: "straight" as const,
+      };
+      const peer = {
+        correlationId: "22222222-2222-4222-8222-222222222222",
+        mode: "orchestrator" as const,
+      };
+      updatePersistedTelemetrySession(root, "primary", primary);
+      updatePersistedTelemetrySession(root, "peer", peer);
+      expect(
+        getPersistedTelemetrySession(loadInteractiveStates(root), "peer"),
+      ).toEqual(peer);
+      const capture = vi
+        .fn()
+        .mockResolvedValue(new Response(null, { status: 200 }));
+      vi.stubGlobal("fetch", capture);
+      const registration = registerHandlers(
+        undefined,
+        true,
+        "orchestratorv2",
+        false,
+      );
+
+      startSession(registration, root, "peer", undefined, "resume");
+
+      const persisted = loadInteractiveStates(root);
+      expect(getPersistedTelemetrySession(persisted, "peer")).toBeUndefined();
+      expect(getPersistedTelemetrySession(persisted, "primary")).toEqual(
+        primary,
+      );
+      expect(registration.sessionScope.spawnTreeContext).not.toHaveProperty(
+        "telemetrySessionId",
+      );
+      expect(capture).not.toHaveBeenCalled();
+    });
   });
 
   it("recovers persisted telemetry only for the matching startup session", () => {
@@ -655,22 +812,86 @@ describe("session handler lifecycle callbacks", () => {
     );
   });
 
-  it.each(["new", "fork"] as const)(
-    "replaces stale persisted telemetry on fresh %s",
-    (reason) => {
-      const staleId = "22222222-2222-4222-8222-222222222222";
-      updatePersistedTelemetrySession(root, "session-a", {
-        correlationId: staleId,
-        mode: "orchestrator",
-      });
-      const registration = registerHandlers();
-
-      startSession(registration, root, "session-b", undefined, reason);
-
-      expect(registration.sessionScope.telemetry?.correlationId).not.toBe(
-        staleId,
+  it.each([
+    ["new", false],
+    ["new", true],
+    ["fork", false],
+    ["fork", true],
+  ] as const)(
+    "preserves peer recovery across %s with incoming telemetry %s",
+    (reason, enabled) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(new Response(null, { status: 200 })),
       );
-      expect(loadInteractiveStates(root)?.telemetry).toBeUndefined();
+      const outgoing = registerHandlers(
+        undefined,
+        true,
+        "orchestratorv2",
+        false,
+      );
+      const ctx = startSession(outgoing, root, "outgoing");
+      const peer = {
+        correlationId: "22222222-2222-4222-8222-222222222222",
+        mode: "orchestrator" as const,
+      };
+      appendInteractiveState(root, {
+        id: "peer-row",
+        paneId: "%2",
+        mux: "tmux",
+        artifactDir: join(root, "peer-row"),
+        sessionFile: join(root, "peer.jsonl"),
+        parentSessionId: "peer",
+      });
+      updatePersistedTelemetrySession(root, "peer", peer);
+      const before = loadInteractiveStates(root);
+      expect(before).toMatchObject({
+        parent: "peer",
+        telemetry: peer,
+        states: { "peer-row": { parentSessionId: "peer" } },
+      });
+      outgoing.handlers.get("session_shutdown")![0]({ reason }, ctx);
+      expect(loadInteractiveStates(root)).toEqual(before);
+      const incoming = registerHandlers(
+        undefined,
+        true,
+        "orchestratorv2",
+        enabled,
+      );
+      startSession(incoming, root, "incoming", undefined, reason);
+      expect(incoming.sessionScope.telemetry?.enabled).toBe(enabled);
+      expect(incoming.sessionScope.telemetry?.correlationId).not.toBe(
+        peer.correlationId,
+      );
+      expect(loadInteractiveStates(root)).toEqual({
+        ...before,
+        ...(enabled
+          ? {
+              telemetryByParent: {
+                incoming: {
+                  correlationId: incoming.sessionScope.telemetry?.correlationId,
+                  mode: "orchestrator_v2",
+                  trafficOrigin: "unknown",
+                },
+              },
+            }
+          : {}),
+      });
+    },
+  );
+  it.each(["fork", "new"])(
+    "leaves an untouched project unchanged across %s",
+    (reason) => {
+      const registration = registerHandlers(
+        undefined,
+        true,
+        "orchestratorv2",
+        false,
+      );
+      const ctx = startSession(registration, root, "outgoing");
+      registration.handlers.get("session_shutdown")![0]({ reason }, ctx);
+      startSession(registration, root, "incoming", undefined, reason);
+      expect(existsSync(join(root, ".pi"))).toBe(false);
     },
   );
 
@@ -763,6 +984,137 @@ describe("session handler lifecycle callbacks", () => {
       telemetry: { correlationId: rootCorrelation },
     });
   });
+
+  it.each([
+    {
+      label: "matching inherited root",
+      enabled: true,
+      matchingRoot: true,
+      ownsRow: true,
+    },
+    {
+      label: "another root has the correlation",
+      enabled: true,
+      matchingRoot: false,
+      ownsRow: true,
+    },
+    {
+      label: "descendant opts out",
+      enabled: false,
+      matchingRoot: true,
+      ownsRow: true,
+    },
+    {
+      label: "sibling owns the row",
+      enabled: true,
+      matchingRoot: true,
+      ownsRow: false,
+    },
+  ])(
+    "recovers nested turn telemetry only with a matching owner: $label",
+    async ({ enabled, matchingRoot, ownsRow }) => {
+      const correlationId = "11111111-1111-4111-8111-111111111111";
+      const otherCorrelation = "22222222-2222-4222-8222-222222222222";
+      updatePersistedTelemetrySession(root, "peer-root", {
+        correlationId: matchingRoot ? otherCorrelation : correlationId,
+        mode: "straight",
+      });
+      updatePersistedTelemetrySession(root, "actual-root", {
+        correlationId: matchingRoot ? correlationId : otherCorrelation,
+        mode: "straight",
+      });
+      const lineage = createDescendantSpawnTreeContext(
+        createRootSpawnTreeContext(
+          "actual-root",
+          root,
+          false,
+          false,
+          8,
+          correlationId,
+          "straight",
+        ),
+        "child-agent",
+        join(root, "child-agent"),
+      );
+      const captured: Array<{ event: string; distinct_id: string }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url, init: RequestInit) => {
+          captured.push(JSON.parse(String(init.body)));
+          return new Response(null, { status: 200 });
+        }),
+      );
+      __setTmuxMultiplexer({
+        getPaneLiveness: () => "alive",
+        getPaneLivenessAsync: async () => "alive",
+      } as any);
+      const child = registerHandlers(lineage, false, "orchestratorv2", enabled);
+      const ctx = startSession(child, root, "child-session");
+      const art = artifactPath(root, "grandchild-agent");
+      appendEvent(art, {
+        version: 2,
+        eventId: "started",
+        turnId: "nested-turn",
+        ts: 1_000,
+        type: "turn_started",
+        status: "running",
+      });
+      appendInteractiveState(root, {
+        id: art.id,
+        paneId: "%42",
+        mux: "tmux",
+        artifactDir: art.dir,
+        sessionFile: join(root, "nested.jsonl"),
+        parentSessionId: ownsRow ? "child-session" : "sibling-session",
+        eventByteCursor: eventLogEndOffset(art),
+        activeTurnId: "nested-turn",
+        telemetry: {
+          correlationId,
+          invocationSource: "interactive",
+          mux: "tmux",
+          async: true,
+          depthBucket: "2",
+          completionPolicy: "each",
+          model: "default",
+          activeTurnId: "nested-turn",
+          turnStartedAt: 1_000,
+        },
+      });
+
+      child.handlers.get("session_start")![0]({ reason: "reload" }, ctx);
+      const eligible = enabled && matchingRoot && ownsRow;
+      const restored = child.sessionScope.interactiveStates.get(art.id);
+      if (ownsRow) {
+        expect.soft(restored).toMatchObject({
+          telemetryEligible: eligible,
+          telemetryActiveTurnId: eligible ? "nested-turn" : undefined,
+        });
+      } else {
+        expect(restored).toBeUndefined();
+      }
+      appendEvent(art, {
+        version: 2,
+        eventId: "finished",
+        turnId: "nested-turn",
+        ts: 2_000,
+        type: "completion",
+        source: "explicit",
+        status: "done",
+        outcome: "done",
+      });
+      await pollArtifactChanges(child.pi, sessionOwner(child.sessionScope));
+      expect(
+        captured.filter(
+          ({ event }) => event === "pi_subagentura_task_completed",
+        ),
+      ).toEqual(
+        eligible
+          ? [expect.objectContaining({ distinct_id: correlationId })]
+          : [],
+      );
+    },
+  );
+
   it("propagates an explicit current origin into a child lineage", () => {
     const initial = createDescendantSpawnTreeContext(
       createRootSpawnTreeContext(
