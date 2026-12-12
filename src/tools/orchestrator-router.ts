@@ -1021,7 +1021,7 @@ function adviceText(
 ): string {
   switch (decision.kind) {
     case "split_uncertain":
-      return "Ask the user whether to split the request. Do not split, send, or create a child until the user answers.";
+      return "The advisor abstained on decomposition and selected no owner. Keep this assessed scope intact and apply the normal owner-selection rules. Reuse an exact live authorized owner or create one specialist for the clear authorized task only if fresh, complete discovery shows no suitable exact owner. Do not ask whether to split solely because of this result.";
     case "split_needed":
       return recursiveSplit
         ? "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. Do not dispatch intermediate tasks."

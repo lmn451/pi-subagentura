@@ -196,7 +196,7 @@ describe("composed native split and privacy guidance", () => {
       expect(prompt).toContain("a single handoff, not a split");
       expect(prompt).toContain("Repeat this assessment at every level");
       expect(prompt).toContain(
-        "Only a confident match or new-child recommendation confirms readiness for one owner.",
+        "The advisor's `readyForOneOwner` marker reports only a match or new-child recommendation, not authority.",
       );
       expect(prompt).toContain(
         "Do not guess a split or handoff from an error or unavailable result.",
@@ -324,9 +324,24 @@ describe("registered split advisor with a stub classifier", () => {
     expect(launch).not.toHaveBeenCalled();
   });
 
-  it("abstains on weak split evidence with one eligible child", async () => {
+  it("leaves a clear repair intact for an exact live owner after split abstention", async () => {
     const scenario = await setup("forced");
-    addOwner(scenario, apiId, "Own API compatibility review");
+    const repair = "Fix the parser regression locally and report test results";
+    scenario.branch.splice(
+      0,
+      1,
+      {
+        type: "message",
+        id: "scope",
+        message: { role: "user", content: repair },
+      },
+      {
+        type: "message",
+        id: "request",
+        message: { role: "user", content: "OK, fix it." },
+      },
+    );
+    addOwner(scenario, apiId, repair);
     scenario.modelRegistry.classify.mockResolvedValueOnce(
       classifierResult(
         "split",
@@ -334,7 +349,10 @@ describe("registered split advisor with a stub classifier", () => {
         0.4,
       ),
     );
-    const result = await scenario.call(advisor, { routingDescription: whole });
+    const { call } = scenario;
+    await call("list_orchestrator_agents", {});
+    // The fixture supplies the scope from conversation; no model interprets it here.
+    const result = await call(advisor, { routingDescription: repair });
     expect(result.details.decision).toMatchObject({
       kind: "split_uncertain",
       reason: "low_confidence",
@@ -344,13 +362,68 @@ describe("registered split advisor with a stub classifier", () => {
       "split",
       "none",
     ]);
-    expectSafePayload(scenario, 0, whole);
+    expectSafePayload(scenario, 0, repair);
+    expect(result.details).not.toHaveProperty("readyForOneOwner");
+    expect(result.details.decision).not.toHaveProperty("childId");
+    expect(result.content[0].text).toContain("Keep this assessed scope intact");
+    expect(send).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
+
+    // Script an exact match from fresh authority, not a classifier selection.
+    const listed = await call("list_orchestrator_agents", {});
+    expect(listed.details).toMatchObject({
+      status: "ok",
+      omitted: 0,
+      agents: [
+        {
+          childId: apiId,
+          description: repair,
+          actionable: true,
+          stale: false,
+          liveness: "alive",
+        },
+      ],
+    });
+    const handoff = await call("send_interactive_subagent_message", {
+      id: listed.details.agents[0].childId,
+      message: repair,
+    });
+    expect(handoff.details.status).toBe("sent");
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0].id).toBe(apiId);
+    expect(send.mock.calls[0][1]).toMatch(
+      /^Fix the parser regression locally and report test results \[MANDATORY COMPLETION PROTOCOL/,
+    );
+    expect(scenario.modelRegistry.classify).toHaveBeenCalledOnce();
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a stale-only registry as empty or split abstention", async () => {
+    const s = await setup("forced");
+    addOwner(s, apiId, apiWork);
+    s.scope.interactiveStates.delete(apiId);
+    const listed = await s.call("list_orchestrator_agents", {});
+    expect(listed.details).toMatchObject({
+      status: "ok",
+      agents: [
+        { childId: apiId, liveness: "unknown", stale: true, actionable: false },
+      ],
+    });
+    const result = await s.call(advisor, { routingDescription: apiWork });
+    expect(result.details.decision).toEqual({
+      kind: "error",
+      reason: "incomplete_registry",
+    });
+    expect(result.content[0].text).not.toContain(
+      "Keep this assessed scope intact",
+    );
+    expect(s.modelRegistry.classify).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     expect(launch).not.toHaveBeenCalled();
   });
 
   it.each(["optional", "forced"] as const)(
-    "advises on parts and separately sends two authorized handoffs in %s mode",
+    "keeps an uncertain recursive part intact without replanning its sibling in %s mode",
     async (mode) => {
       const scenario = await setup(mode, true, true);
       const { modelRegistry, call } = scenario;
@@ -358,12 +431,15 @@ describe("registered split advisor with a stub classifier", () => {
       addOwner(scenario, releaseId, "Own release packaging verification");
       modelRegistry.classify.mockImplementation(async (_model, context) => {
         const offered = Object.keys(context.questions.route.criteria);
-        const choice =
-          context.state.task === whole
-            ? "split"
-            : context.state.task === apiWork
-              ? "candidate_0"
-              : "candidate_1";
+        if (context.state.task === apiWork) {
+          return classifierResult("split", {
+            candidate_0: 0.48,
+            candidate_1: 0.01,
+            split: 0.5,
+            none: 0.01,
+          });
+        }
+        const choice = context.state.task === whole ? "split" : "candidate_1";
         return classifierResult(
           choice,
           Object.fromEntries(
@@ -395,13 +471,38 @@ describe("registered split advisor with a stub classifier", () => {
         [1, apiWork, apiId, apiMaterial, releaseWork, releaseMaterial],
         [2, releaseWork, releaseId, releaseMaterial, apiWork, apiMaterial],
       ] as const) {
-        const {
-          details: { decision },
-        } = await call(advisor, {
+        const result = await call(advisor, {
           routingDescription: description,
           part: true,
         });
-        expect(decision).toMatchObject({ kind: "match", childId: owner });
+        const { decision } = result.details;
+        let handoffId: string;
+        if (description === apiWork) {
+          expect(decision).toMatchObject({ kind: "split_uncertain" });
+          expect(decision).not.toHaveProperty("childId");
+          expect(result.details).not.toHaveProperty("readyForOneOwner");
+          expect(result.content[0].text).toContain(
+            "Keep this assessed scope intact",
+          );
+          expect(scenario.prompt).toContain(
+            "Continue assessing and routing sibling parts under the normal rules",
+          );
+          const listed = await call("list_orchestrator_agents", {});
+          const exact = listed.details.agents.find(
+            (agent: { childId: string }) => agent.childId === owner,
+          );
+          expect(exact).toMatchObject({
+            description: "Own API compatibility review",
+            actionable: true,
+            stale: false,
+            liveness: "alive",
+          });
+          handoffId = exact.childId;
+        } else {
+          expect(decision).toMatchObject({ kind: "match", childId: owner });
+          expect(result.details.readyForOneOwner).toBe(true);
+          handoffId = decision.childId;
+        }
         expect(choices(modelRegistry, index)).toEqual([
           "candidate_0",
           "candidate_1",
@@ -413,7 +514,7 @@ describe("registered split advisor with a stub classifier", () => {
         );
         expect(send).toHaveBeenCalledTimes(index - 1);
         const handoff = await call("send_interactive_subagent_message", {
-          id: decision.childId,
+          id: handoffId,
           message: `${description}\n${material}`,
         });
         expect(handoff.details.status).toBe("sent");
@@ -615,24 +716,44 @@ describe("registered split advisor with a stub classifier", () => {
       expect(modelRegistry.classify).toHaveBeenCalledTimes(recursive ? 1 : 2);
     },
   );
+
+  it.each([
+    ["optional", false],
+    ["forced", false],
+    ["optional", true],
+    ["forced", true],
+  ] as const)(
+    "leaves one intact scope for owner discovery with no children in %s mode (recursive: %s)",
+    async (mode, recursive) => {
+      const s = await setup(mode, true, recursive);
+      const listed = await s.call("list_orchestrator_agents", {});
+      expect(listed.details).toMatchObject({
+        status: "ok",
+        routingMetadataStatus: "missing",
+        total: 0,
+        omitted: 0,
+        agents: [],
+      });
+      s.modelRegistry.classify.mockResolvedValueOnce(
+        classifierResult("split", { split: 0.51, none: 0.49 }),
+      );
+      const result = await s.call(advisor, { routingDescription: whole });
+      expect(result.details.decision.kind).toBe("split_uncertain");
+      expect(result.details.decision).not.toHaveProperty("childId");
+      expect(result.details).not.toHaveProperty("readyForOneOwner");
+      expect(result.content[0].text).toContain(
+        "Keep this assessed scope intact",
+      );
+      expect(result.content[0].text).not.toContain("until the user answers");
+      expect(s.prompt).toContain(
+        "apply the base owner-selection policy to the intact scope",
+      );
+      expect(s.modelRegistry.classify).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+    },
+  );
 });
-it.each(["optional", "forced"] as const)(
-  "asks about a narrow split decision with no children in %s mode",
-  async (mode) => {
-    const s = await setup(mode);
-    s.modelRegistry.classify.mockResolvedValueOnce(
-      classifierResult("split", { split: 0.51, none: 0.49 }),
-    );
-    const result = await s.call(advisor, { routingDescription: whole });
-    expect(result.details.decision.kind).toBe("split_uncertain");
-    expect(result.content[0].text).toContain(
-      "Do not split, send, or create a child",
-    );
-    expect(s.prompt).toContain("On `split_uncertain`");
-    expect(send).not.toHaveBeenCalled();
-    expect(launch).not.toHaveBeenCalled();
-  },
-);
 
 describe("explicit handoff scope check", () => {
   it.each([

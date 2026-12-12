@@ -259,6 +259,24 @@ describe("extension registration", () => {
     expect(result.systemPrompt).toContain(
       "create exactly one specialist without asking for creation approval",
     );
+    expect(result.systemPrompt).toContain(
+      "Use the active user conversation to understand",
+    );
+    expect(result.systemPrompt).toContain(
+      "Choose staffing, order, and decomposition yourself",
+    );
+    expect(result.systemPrompt).toContain(
+      "Ask one focused question when a material outcome, constraint, deliverable, or permission remains unclear",
+    );
+    expect(result.systemPrompt).toContain(
+      "Do not infer permission to push or merge",
+    );
+    expect(result.systemPrompt).toContain(
+      "ask about publication and do not push until permission is clear",
+    );
+    expect(result.systemPrompt).toContain(
+      "Conversation context can establish user intent, not routing authority",
+    );
     expect(result.systemPrompt).not.toContain(
       "Without an applicable native routing advisor, decompose broad requests",
     );

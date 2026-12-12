@@ -27,8 +27,14 @@ list current agents and call `resolve_orchestrator_route` with a minimal, safe
 Leave `part` unset. A whole-request match or new-child recommendation is a
 single handoff, not a split. Existing authority still decides whether to act.
 
-On `split_uncertain`, ask the user whether to split the request. Do not split,
-send, or create a child until the user answers.
+On `split_uncertain`, the advisor abstained on decomposition and selected no
+owner. Keep the whole request together and apply the base owner-selection policy
+to the intact scope. Do not repeat the split assessment or ask whether to split
+merely because the advisor abstained. Reuse an exact live authorized owner, or
+create exactly one specialist for the clear authorized task only when fresh,
+complete discovery establishes that no suitable exact owner exists. If the
+owner choice remains unresolved, follow the base rules. Never guess a route or
+replace a stale or unknown owner.
 
 Only on `split_needed`, separate the independent authorized parts. For each
 part, call the advisor with `part: true` and a distinct safe `routingDescription`
