@@ -22,6 +22,7 @@ import { registerSessionHandlers } from "../src/session-handlers";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createPiSessionHarness } from "./helpers/pi-session-harness";
+import { muxEnvironmentKeys } from "./helpers/mux-environment";
 
 const { asyncQuery, syncQuery } = vi.hoisted(() => ({
   asyncQuery: vi.fn(),
@@ -50,31 +51,7 @@ const pending: {
   kill: ReturnType<typeof vi.fn>;
   closePipes: ReturnType<typeof vi.fn>;
 }[] = [];
-const MUX_MARKERS = [
-  "TMUX",
-  "TMUX_PANE",
-  "PI_SUBAGENTURA_TMUX_SOCKET",
-  "ZELLIJ",
-  "ZELLIJ_SESSION_NAME",
-  "ZELLIJ_PANE_ID",
-  "HERDR_ENV",
-  "HERDR_SOCKET_PATH",
-  "HERDR_PANE_ID",
-  "HC_TERMINAL_ID",
-  "HC_TERMINAL_SOCKET",
-  "HC_SOCKET",
-  "REX_SESSION",
-  "REX_BLOCK",
-  "REX_SERVER",
-  "TERM_PROGRAM",
-  "WEZTERM_PANE",
-  "WEZTERM_UNIX_SOCKET",
-  "CMUX_SOCKET_PATH",
-  "CMUX_WORKSPACE_ID",
-  "CMUX_SURFACE_ID",
-  "KITTY_WINDOW_ID",
-  "KITTY_LISTEN_ON",
-];
+
 const sessions: (() => void)[] = [];
 let socket: string;
 let server: Server;
@@ -139,7 +116,7 @@ beforeEach(async () => {
   vi.mocked(statSync).mockClear();
   vi.mocked(stat).mockClear();
   vi.spyOn(process, "platform", "get").mockReturnValue("linux");
-  for (const marker of MUX_MARKERS) vi.stubEnv(marker, undefined);
+  for (const marker of muxEnvironmentKeys) vi.stubEnv(marker, undefined);
   vi.stubEnv("HC_TERMINAL_ID", "t13s");
   vi.stubEnv("HC_TERMINAL_SOCKET", socket);
   pending.length = 0;

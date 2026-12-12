@@ -6,13 +6,11 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadInteractiveStates } from "../src/artifact";
 import {
@@ -51,12 +49,12 @@ import {
   typedMarkerDir,
   waitForFakeKittyShells,
   writeStubPi,
+  installFakeKitty,
+  fakeKittyCalls,
+  fakeKittyPath as helper,
 } from "./fake-kitty-fixture";
 import { createTestSessionScope } from "./session-scope-fixture";
 
-const helper = fileURLToPath(
-  new URL("./helpers/fake-kitty.mjs", import.meta.url),
-);
 const NONCE = "0123456789abcdef";
 
 type LsOverrides = Record<string, unknown>;
@@ -89,39 +87,11 @@ interface FakeState {
   text?: Record<string, { all?: string; screen?: string }>;
   faults?: Array<Record<string, unknown>>;
 }
-interface Call {
-  argv: string[];
-  stdin: string;
-  start: number;
-  end: number;
-  hasPassword: boolean;
-}
 
 let dir: string;
 let socket: string;
 let server: string;
 let statePath: string;
-
-function initialState(): FakeState {
-  return {
-    to: server,
-    nextWindowId: 10,
-    nextTabId: 10,
-    osWindows: [
-      {
-        id: 1,
-        is_focused: true,
-        tabs: [
-          {
-            id: 1,
-            is_active: true,
-            windows: [{ id: 1, pid: 100, is_active: true, user_vars: {} }],
-          },
-        ],
-      },
-    ],
-  };
-}
 
 function readState(): FakeState {
   return JSON.parse(readFileSync(statePath, "utf8")) as FakeState;
@@ -154,13 +124,8 @@ function fault(entry: Record<string, unknown>): void {
   updateState((state) => (state.faults ??= []).push(entry));
 }
 
-function calls(): Call[] {
-  const file = join(dir, "calls.ndjson");
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as Call);
+function calls() {
+  return fakeKittyCalls(dir);
 }
 
 function commands(): string[][] {
@@ -209,15 +174,7 @@ function listedFlags(id: number) {
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "fake-kitty-"));
-  mkdirSync(join(dir, "bin"));
-  symlinkSync(helper, join(dir, "bin", "kitty"));
-  socket = join(dir, "kitty.sock");
-  writeFileSync(socket, "");
-  server = `unix:${socket}`;
-  statePath = join(dir, "state.json");
-  writeState(initialState());
-  vi.stubEnv("PATH", `${join(dir, "bin")}${delimiter}${process.env.PATH}`);
-  vi.stubEnv("FAKE_KITTY_STATE", statePath);
+  ({ socket, server, statePath } = installFakeKitty(dir, { id: 1, pid: 100 }));
 });
 
 afterEach(async () => {

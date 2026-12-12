@@ -1,16 +1,13 @@
 import {
   chmodSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetMuxInstances,
@@ -18,6 +15,7 @@ import {
   resolveMuxForLaunch,
 } from "../src/multiplexer";
 import { importFresh } from "./test-utils";
+import { installFakeKitty, fakeKittyCalls } from "./fake-kitty-fixture";
 
 vi.mock("../src/multiplexer-process-context", async (importOriginal) => {
   const actual =
@@ -40,46 +38,12 @@ vi.mock("../src/multiplexer-process-context", async (importOriginal) => {
 const inheritedKittyKeys = Object.keys(process.env).filter((key) =>
   key.startsWith("KITTY_"),
 );
-const helper = fileURLToPath(
-  new URL("./helpers/fake-kitty.mjs", import.meta.url),
-);
-const MUX_MARKERS = [
-  "TMUX",
-  "TMUX_PANE",
-  "PI_SUBAGENTURA_TMUX_SOCKET",
-  "ZELLIJ",
-  "ZELLIJ_SESSION_NAME",
-  "ZELLIJ_PANE_ID",
-  "HERDR_ENV",
-  "HERDR_PANE_ID",
-  "HC_TERMINAL_ID",
-  "HC_TERMINAL_SOCKET",
-  "REX_SESSION",
-  "REX_BLOCK",
-  "REX_SERVER",
-  "TERM_PROGRAM",
-  "WEZTERM_PANE",
-  "WEZTERM_UNIX_SOCKET",
-  "CMUX_SOCKET_PATH",
-  "CMUX_WORKSPACE_ID",
-  "CMUX_SURFACE_ID",
-];
-
-interface Call {
-  argv: string[];
-  hasPassword: boolean;
-}
 
 let dir: string;
 let server: string;
 
-function kittyCalls(): Call[] {
-  const file = join(dir, "calls.ndjson");
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as Call);
+function kittyCalls() {
+  return fakeKittyCalls(dir);
 }
 
 function tmuxCalls(): string {
@@ -87,29 +51,7 @@ function tmuxCalls(): string {
   return existsSync(file) ? readFileSync(file, "utf8") : "";
 }
 
-function writeFakeState(windowPid: number): void {
-  writeFileSync(
-    join(dir, "state.json"),
-    JSON.stringify({
-      to: server,
-      nextWindowId: 10,
-      nextTabId: 10,
-      osWindows: [
-        {
-          id: 1,
-          is_focused: true,
-          tabs: [
-            {
-              id: 1,
-              is_active: true,
-              windows: [{ id: 3, pid: windowPid, is_active: true }],
-            },
-          ],
-        },
-      ],
-    }),
-  );
-}
+let writeFakeState: (pid: number) => void;
 
 function exportKittyMarkers(windowId: string | undefined): void {
   vi.stubEnv("KITTY_WINDOW_ID", windowId);
@@ -120,24 +62,16 @@ function exportKittyMarkers(windowId: string | undefined): void {
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "kitty-env-isolation-"));
-  const bin = join(dir, "bin");
-  mkdirSync(bin);
-  symlinkSync(helper, join(bin, "kitty"));
+  const fixture = installFakeKitty(dir);
+  const { bin } = fixture;
+  server = fixture.server;
+  writeFakeState = fixture.reset;
   const tmux = join(bin, "tmux");
   writeFileSync(
     tmux,
     `#!/bin/sh\nprintf '%s\\n' "$*" >> '${join(dir, "tmux-calls")}'\nexit 1\n`,
   );
   chmodSync(tmux, 0o755);
-  writeFileSync(join(dir, "kitty.sock"), "");
-  server = `unix:${join(dir, "kitty.sock")}`;
-  writeFakeState(process.pid);
-  for (const marker of MUX_MARKERS) vi.stubEnv(marker, undefined);
-  vi.stubEnv(
-    "PATH",
-    [bin, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
-  );
-  vi.stubEnv("FAKE_KITTY_STATE", join(dir, "state.json"));
 });
 
 afterEach(() => {

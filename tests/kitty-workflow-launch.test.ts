@@ -1,15 +1,12 @@
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SubagentResult } from "../src/helpers";
 
@@ -75,33 +72,11 @@ import {
   typedMarkerDir,
   waitForFakeKittyShells,
   writeStubPi,
+  installFakeKitty,
+  fakeKittyCalls,
 } from "./fake-kitty-fixture";
 import { createTestSessionScope } from "./session-scope-fixture";
 
-const helper = fileURLToPath(
-  new URL("./helpers/fake-kitty.mjs", import.meta.url),
-);
-const MUX_MARKERS = [
-  "TMUX",
-  "TMUX_PANE",
-  "PI_SUBAGENTURA_TMUX_SOCKET",
-  "ZELLIJ",
-  "ZELLIJ_SESSION_NAME",
-  "ZELLIJ_PANE_ID",
-  "HERDR_ENV",
-  "HERDR_PANE_ID",
-  "HC_TERMINAL_ID",
-  "HC_TERMINAL_SOCKET",
-  "REX_SESSION",
-  "REX_BLOCK",
-  "REX_SERVER",
-  "TERM_PROGRAM",
-  "WEZTERM_PANE",
-  "WEZTERM_UNIX_SOCKET",
-  "CMUX_SOCKET_PATH",
-  "CMUX_WORKSPACE_ID",
-  "CMUX_SURFACE_ID",
-];
 const SCRIPT =
   `export const meta = { name: "kitty-launch", description: "d" };\n` +
   `try { return await agent("inspect"); } ` +
@@ -176,40 +151,9 @@ async function runWorkflow(faults: Array<Record<string, unknown>>) {
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "kitty-workflow-"));
-  const bin = join(dir, "bin");
-  mkdirSync(bin);
-  symlinkSync(helper, join(bin, "kitty"));
+  const { bin, server, statePath: path } = installFakeKitty(dir);
+  statePath = path;
   writeStubPi(bin);
-  writeFileSync(join(dir, "kitty.sock"), "");
-  const server = `unix:${join(dir, "kitty.sock")}`;
-  statePath = join(dir, "state.json");
-  writeFileSync(
-    statePath,
-    JSON.stringify({
-      to: server,
-      nextWindowId: 10,
-      nextTabId: 10,
-      osWindows: [
-        {
-          id: 1,
-          is_focused: true,
-          tabs: [
-            {
-              id: 1,
-              is_active: true,
-              windows: [{ id: 3, pid: process.pid, is_active: true }],
-            },
-          ],
-        },
-      ],
-    }),
-  );
-  for (const marker of MUX_MARKERS) vi.stubEnv(marker, undefined);
-  vi.stubEnv(
-    "PATH",
-    [bin, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
-  );
-  vi.stubEnv("FAKE_KITTY_STATE", statePath);
   vi.stubEnv("KITTY_WINDOW_ID", "3");
   vi.stubEnv("KITTY_LISTEN_ON", server);
   vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", dir);
@@ -257,12 +201,9 @@ describe("kitty workflow launch submission", () => {
     expect(text).toContain("failed: in-process runner");
     expect(mockAwaitInteractiveResult).not.toHaveBeenCalled();
     expect(childWindow()).toBeUndefined();
-    const [typed] = JSON.parse(
-      readFileSync(join(dir, "calls.ndjson"), "utf8")
-        .trim()
-        .split("\n")
-        .filter((line) => line.includes('"send-text"'))[0]!,
-    ).stdin.split("\n");
+    const typed = fakeKittyCalls(dir).find(
+      (call) => call.argv[3] === "send-text",
+    )!.stdin;
     expect(existsSync(typedMarkerDir(typed))).toBe(false);
   }, 30_000);
 });

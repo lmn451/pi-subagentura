@@ -18,6 +18,7 @@ import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createTestSessionScope } from "./session-scope-fixture";
+import { muxEnvironmentKeys } from "./helpers/mux-environment";
 
 vi.mock("node:child_process", () => ({
   execFile: vi.fn(),
@@ -49,30 +50,7 @@ beforeEach(async () => {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject).listen(socket, resolve);
   });
-  for (const key of [
-    "TMUX",
-    "TMUX_PANE",
-    "PI_SUBAGENTURA_TMUX_SOCKET",
-    "ZELLIJ",
-    "ZELLIJ_SESSION_NAME",
-    "ZELLIJ_PANE_ID",
-    "HERDR_ENV",
-    "HERDR_PANE_ID",
-    "REX_SESSION",
-    "REX_SERVER",
-    "HERDR_SOCKET_PATH",
-    "HC_SOCKET",
-    "REX_BLOCK",
-    "TERM_PROGRAM",
-    "WEZTERM_PANE",
-    "WEZTERM_UNIX_SOCKET",
-    "CMUX_SOCKET_PATH",
-    "CMUX_WORKSPACE_ID",
-    "CMUX_SURFACE_ID",
-    "KITTY_WINDOW_ID",
-    "KITTY_LISTEN_ON",
-  ])
-    vi.stubEnv(key, undefined);
+  for (const key of muxEnvironmentKeys) vi.stubEnv(key, undefined);
   vi.stubEnv("HC_TERMINAL_ID", parent);
   vi.stubEnv("HC_TERMINAL_SOCKET", socket);
   vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", cwd);
