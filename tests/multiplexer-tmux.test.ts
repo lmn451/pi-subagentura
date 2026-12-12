@@ -1258,3 +1258,47 @@ it("sendEnter throws improved diagnostic on send-keys Enter failure", async () =
     /\[tmux\] send-keys Enter failed.*exit code 1.*stderr: no such pane/,
   );
 });
+
+it("rechecks owner authority immediately before dispatching a launch close", async () => {
+  const calls: string[][] = [];
+  vi.resetModules();
+  vi.doMock("node:child_process", () => ({
+    execFile: (
+      _file: string,
+      args: string[],
+      _options: object,
+      callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      calls.push(args);
+      callback(null, "", "");
+      return { stdin: { end: vi.fn() } };
+    },
+    execFileSync: vi.fn(),
+  }));
+  const { TmuxMultiplexer } = await importFresh<
+    typeof import("../src/multiplexer-tmux")
+  >("../src/multiplexer-tmux");
+  const mux = new TmuxMultiplexer({
+    kind: "attached",
+    mux: "tmux",
+    paneId: "%1",
+    server: "/fixture.sock",
+  });
+  const ref = {
+    paneId: "%42",
+    session: "fixture",
+    server: "/fixture.sock",
+  };
+  (mux as unknown as { launchPanes: WeakMap<object, unknown> }).launchPanes.set(
+    ref,
+    { ...ref, serverPid: "100", serverStart: "200", sessionId: "3" },
+  );
+  const assertCurrent = vi.fn(() => {
+    throw new Error("owner generation changed");
+  });
+
+  await expect(
+    mux.closeLaunchPane(ref as never, assertCurrent),
+  ).rejects.toThrow("owner generation changed");
+  expect(calls).toEqual([]);
+});

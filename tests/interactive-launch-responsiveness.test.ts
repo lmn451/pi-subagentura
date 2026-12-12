@@ -7,6 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { loadInteractiveStates } from "../src/artifact";
 import { cancelInteractiveDescendantByState } from "../src/interactive-tmux";
+import { HerdrCoreMultiplexer } from "../src/multiplexer-herdr-core";
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
@@ -23,6 +25,10 @@ vi.mock("node:child_process", () => ({
   execFile: vi.fn(),
   execFileSync: vi.fn(),
 }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof fsPromises>();
+  return { ...actual, stat: vi.fn(actual.stat) };
+});
 
 type Reply = (error: Error | null, output: string, stderr: string) => void;
 type Command = {
@@ -453,19 +459,16 @@ it.each(["abort", "generation"] as const)(
     if (change === "abort") controller.abort();
     else scope.generation++;
     create.reply(null, JSON.stringify({ address: child }), "");
+    const close = await takeCommand("hc", "kill");
+    expect(close.args).toEqual(["kill", "--json", child]);
+    close.reply(null, "", "");
     await expect(launch).resolves.toMatchObject({
       isError: true,
       details: {
         error: expect.stringContaining("Interactive launch cancelled"),
       },
     });
-    expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
-      "hc",
-      ["kill", "--json", child],
-      expect.objectContaining({
-        env: expect.objectContaining({ HC_SOCKET: socket }),
-      }),
-    );
+    expect(execFileSync).not.toHaveBeenCalled();
     expect(scope.interactiveStates.size).toBe(0);
     expect(existsSync(join(cwd, ".pi/subagentura-state.json"))).toBe(false);
   },
@@ -490,24 +493,85 @@ it("keeps the Core allocation error diagnostics without spawning or killing a pa
   expect(scope.interactiveStates.size).toBe(0);
 });
 
-function verifyFailedSendCleanup(artifactDir: string) {
+function verifyFailedSendCleanup(artifactDir: string, closeCount: number) {
   expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
   expect(readdirSync(artifactDir)).not.toContainEqual(
     expect.stringMatching(/^\.child-artifact-bootstrap-/),
   );
-  expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
-    "hc",
-    ["kill", "--json", child],
-    expect.objectContaining({
-      env: expect.objectContaining({ HC_SOCKET: socket }),
-    }),
-  );
+  expect(execFileSync).not.toHaveBeenCalled();
   expect(vi.mocked(execFile).mock.calls.map(([, args]) => args?.[0])).toEqual([
     "run",
     "send",
+    ...Array.from({ length: closeCount }, () => "kill"),
   ]);
   expect(pending).toEqual([]);
 }
+
+it("does not submit a whole Core command after the supervisor starts a close", async () => {
+  const { launch, scope } = startLaunch("herdr-core");
+  const create = await takeCommand("hc", "run");
+  const release = Promise.withResolvers<void>();
+  const sendPreflight = Promise.withResolvers<void>();
+  const { stat } = await vi.importActual<typeof fsPromises>("node:fs/promises");
+  const originalSend = HerdrCoreMultiplexer.prototype.sendLaunchCommand;
+  let settled = false;
+  vi.spyOn(
+    HerdrCoreMultiplexer.prototype,
+    "sendLaunchCommand",
+  ).mockImplementation(async function (this: HerdrCoreMultiplexer, ...args) {
+    vi.mocked(fsPromises.stat).mockImplementationOnce((async (
+      ...statArgs: Parameters<typeof stat>
+    ) => {
+      sendPreflight.resolve();
+      await release.promise;
+      return stat(...statArgs);
+    }) as typeof stat);
+    try {
+      await originalSend.apply(this, args);
+    } finally {
+      settled = true;
+    }
+  });
+  create.reply(null, JSON.stringify({ address: child }), "");
+  let stopping: Promise<unknown> | undefined;
+  let close: Awaited<ReturnType<typeof takeCommand>> | undefined;
+  try {
+    await sendPreflight.promise;
+    const [record] = Object.values(loadInteractiveStates(cwd)?.states ?? {});
+    expect(record?.paneId).toBe(child);
+    stopping = Promise.resolve(
+      cancelInteractiveDescendantByState({
+        ...record!,
+        name: "Core command",
+        task: "check close ordering",
+        cwd,
+        startedAt: Date.now(),
+        status: "running",
+        attachCommand: "",
+        selectPaneCommand: "",
+        launchScriptFile: "",
+      }),
+    );
+    close = await takeCommand("hc", "kill");
+    release.resolve();
+    await vi.waitFor(() =>
+      expect(settled || pending.some(({ args }) => args[0] === "send")).toBe(
+        true,
+      ),
+    );
+    expect(pending.filter(({ args }) => args[0] === "send")).toHaveLength(0);
+  } finally {
+    release.resolve();
+    for (const send of takePending("hc", "send")) send.reply(null, "", "");
+    close?.reply(null, "", "");
+    await Promise.all([stopping, launch]);
+  }
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(await launch).toMatchObject({
+    isError: true,
+    details: { error: expect.stringContaining("Interactive launch cancelled") },
+  });
+});
 
 it.each([
   "abort",
@@ -545,10 +609,7 @@ it.each([
     }
     if (change === "supervisor cancel without marker") {
       vi.stubEnv("SUBAGENT_CANCEL_SNAPSHOT", undefined);
-      vi.mocked(execFileSync).mockReturnValueOnce(
-        JSON.stringify({ address: child, state: "finished" }),
-      );
-      cancelInteractiveDescendantByState({
+      const cancel = cancelInteractiveDescendantByState({
         ...record!,
         name: "Pending launch",
         task: "Check launch cancellation",
@@ -559,8 +620,9 @@ it.each([
         selectPaneCommand: "",
         launchScriptFile: "",
       });
-      expect(execFileSync).toHaveBeenCalledTimes(1);
-      vi.mocked(execFileSync).mockClear();
+      const close = await takeCommand("hc", "kill");
+      close.reply(null, "", "");
+      await cancel;
       rmSync(join(record!.artifactDir, ".cancelled"));
     }
     await heartbeat(launch);
@@ -587,12 +649,26 @@ it.each([
     } else {
       send.reply(null, "", "");
     }
+    if (
+      change !== "supervisor cancel" &&
+      change !== "supervisor cancel without marker"
+    ) {
+      const close = await takeCommand("hc", "kill");
+      close.reply(null, "", "");
+    }
     await expect(launch).resolves.toMatchObject({
       isError: true,
       details: { error: expect.stringContaining(failure) },
     });
     expect(scope.interactiveStates.size).toBe(0);
-    verifyFailedSendCleanup(record!.artifactDir);
+    if (change === "supervisor cancel") {
+      expect(loadInteractiveStates(cwd)?.states[record!.id]).toBeDefined();
+      expect(
+        vi.mocked(execFile).mock.calls.map(([, args]) => args?.[0]),
+      ).toEqual(["run", "send"]);
+    } else {
+      verifyFailedSendCleanup(record!.artifactDir, 1);
+    }
   },
 );
 
@@ -603,10 +679,14 @@ it("fails closed with the existing diagnostic if the Core socket disappears befo
   create.reply(null, JSON.stringify({ address: child }), "");
   await expect(launch).resolves.toMatchObject({
     isError: true,
-    details: { error: "Herdr Core terminal socket is unavailable" },
+    details: {
+      error: expect.stringContaining("pane close could not be confirmed"),
+    },
   });
   expect(scope.interactiveStates.size).toBe(0);
-  expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
+  expect(Object.values(loadInteractiveStates(cwd)?.states ?? {})).toHaveLength(
+    1,
+  );
   expect(execFile).toHaveBeenCalledTimes(1);
   expect(execFileSync).not.toHaveBeenCalled();
   expect(pending).toEqual([]);
