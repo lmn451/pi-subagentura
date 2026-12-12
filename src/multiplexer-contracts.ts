@@ -188,6 +188,8 @@ export type PaneLivenessFailureReason =
 export interface PaneLivenessDiagnostic {
   readonly liveness: PaneLiveness;
   readonly failureReason?: PaneLivenessFailureReason;
+  /** Recheck before committing a liveness-only terminal state. */
+  readonly isCurrent?: () => boolean;
 }
 /** Result of a pane-focus activity probe for the user's mux client. */
 export type PaneActivity = "active" | "inactive" | "unknown";
@@ -403,6 +405,15 @@ export interface Multiplexer {
     session?: string,
     server?: string,
   ): Promise<PaneLiveness>;
+
+  /** Fresh liveness observations from one listing on an exact backend route. */
+  getPaneLivenessSnapshotAsync?(
+    session?: string,
+    server?: string,
+  ): Promise<(paneId: string) => PaneLiveness>;
+
+  /** Optional route fence for a probe whose result may wait before use. */
+  capturePaneLivenessFence?(server?: string): () => boolean;
 
   /** Optional closed diagnostic detail for an unknown liveness result. */
   getPaneLivenessDiagnosticAsync?(

@@ -150,18 +150,25 @@ export class WezTermMultiplexer implements Multiplexer {
 
   async getPaneLivenessAsync(
     id: string,
-    _session?: string,
+    session?: string,
     server?: string,
   ): Promise<PaneLiveness> {
+    return (await this.getPaneLivenessSnapshotAsync(session, server))(id);
+  }
+
+  async getPaneLivenessSnapshotAsync(_session?: string, server?: string) {
+    if (!isMuxSocketPath(server)) return (): PaneLiveness => "unknown";
     try {
       const rows = paneRows(
-        await runAsync(["list", "--format", "json"], server!),
+        await runAsync(["list", "--format", "json"], server),
       );
-      return rows.some((row) => String(row.pane_id) === paneId(id))
-        ? "alive"
-        : "dead";
+      const ids = new Set(rows.map((row) => String(row.pane_id)));
+      return (id: string): PaneLiveness => {
+        if (!/^\d+$/.test(id)) return "unknown";
+        return ids.has(id) ? "alive" : "dead";
+      };
     } catch {
-      return "unknown";
+      return (): PaneLiveness => "unknown";
     }
   }
 
