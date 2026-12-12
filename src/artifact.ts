@@ -1101,12 +1101,7 @@ export function readEventBatch(
     const recordStart = offset + start;
     const recordEnd = offset + lineEnd;
     const raw = content.subarray(start, newline).toString("utf8");
-    let normalized: SubagentEvent | null = null;
-    try {
-      normalized = normalizeEvent(parseJsonValue(raw));
-    } catch {
-      normalized = null;
-    }
+    const normalized = parseArtifactEventLine(raw);
     if (normalized) {
       records.push({
         event: normalized,
@@ -1125,6 +1120,15 @@ export function readEventBatch(
     endOffset = recordEnd;
   }
   return { records, issues, endOffset };
+}
+
+/** Decode one complete, size-checked physical event record. */
+export function parseArtifactEventLine(raw: string): SubagentEvent | null {
+  try {
+    return normalizeEvent(parseJsonValue(raw));
+  } catch {
+    return null;
+  }
 }
 
 export function eventLogEndOffset(art: SubagentArtifact): number {
@@ -1558,10 +1562,60 @@ export interface PersistedDeliveryIntent {
 export const MAX_DELIVERY_RECEIPTS = 256;
 const MAX_PERSISTED_DELIVERY_INTENTS = 32;
 
+export const PENDING_CANCELLATION_WRITE_FILE = ".cancellation-write-pending";
+const CANCELLATION_WRITE_ID_BYTES = 36;
+
+export function readPendingCancellationWriteId(
+  artifactDir: string,
+): string | null | undefined {
+  const marker = join(artifactDir, PENDING_CANCELLATION_WRITE_FILE);
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      marker,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const status = fstatSync(fd);
+    if (!status.isFile() || status.size !== CANCELLATION_WRITE_ID_BYTES) {
+      return null;
+    }
+    const buffer = Buffer.alloc(CANCELLATION_WRITE_ID_BYTES + 1);
+    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+    if (bytesRead !== status.size) return null;
+    const value = buffer.toString("utf8", 0, bytesRead).trim();
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      value,
+    )
+      ? value
+      : null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? undefined
+      : null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function clearPendingCancellationWriteMarker(
+  artifactDir: string,
+  eventId: string,
+): boolean {
+  if (readPendingCancellationWriteId(artifactDir) !== eventId) return false;
+  try {
+    unlinkSync(join(artifactDir, PENDING_CANCELLATION_WRITE_FILE));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+}
+
 export interface PersistedLifecycleFold {
   startedAt?: number;
   currentTurnId?: string;
   completionTurnId?: string;
+  parentCancellationEventId?: string;
   completionOutcome?: CompletionOutcome;
   completionSource?: CompletionSource;
   completionExitCode?: number;
@@ -2134,6 +2188,15 @@ function normalizeV2StatePayload(
             rawLifecycle.completionTurnId.length <= MAX_TURN_ID_LENGTH
               ? { completionTurnId: rawLifecycle.completionTurnId }
               : {}),
+            ...(typeof rawLifecycle.parentCancellationEventId === "string" &&
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+              rawLifecycle.parentCancellationEventId,
+            )
+              ? {
+                  parentCancellationEventId:
+                    rawLifecycle.parentCancellationEventId,
+                }
+              : {}),
             ...(rawLifecycle.completionOutcome === "done" ||
             rawLifecycle.completionOutcome === "error" ||
             rawLifecycle.completionOutcome === "cancelled"
@@ -2656,13 +2719,18 @@ export function updateInteractiveState(
 /**
  * Convenience: load + drop entry by id + save. No-op if absent or file missing.
  */
-export function removeInteractiveState(cwd: string, id: string): void {
+export function removeInteractiveState(
+  cwd: string,
+  id: string,
+  shouldRemove?: (entry: InteractiveSubagentPersistedStateV2) => boolean,
+): void {
   withInteractiveStateLock(cwd, () => {
     const result = loadInteractiveStatesResult(cwd);
     if (result.kind === "missing") return;
     if (result.kind === "invalid") throw stateLoadError(cwd, result);
     const current = result.payload;
-    if (!(id in current.states)) return;
+    const entry = current.states[id];
+    if (!entry || (shouldRemove && !shouldRemove(entry))) return;
     delete current.states[id];
     writeInteractiveStatesUnlocked(cwd, current);
   });

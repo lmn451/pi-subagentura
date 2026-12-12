@@ -15,9 +15,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   artifactPath,
+  readPendingCancellationWriteId,
   assertNever,
   isCompletionEvent,
-  readEventBatch,
+  MAX_EVENT_BATCH_BYTES,
+  MAX_EVENT_RECORD_BYTES,
   removeInteractiveState,
   updateInteractiveStates,
   type CompletionEvent,
@@ -26,6 +28,11 @@ import {
   type SubagentEvent,
   type InteractiveSubagentPersistedStateV2,
 } from "./artifact";
+import {
+  artifactLogIsAtCommittedEnd,
+  readArtifactEventBatch,
+  type ArtifactEventCursor,
+} from "./artifact-event-reader";
 import {
   deriveInteractiveSubagentStatusFromLifecycle,
   foldInteractiveLifecycle,
@@ -671,11 +678,95 @@ function reportArtifactReadIssues(
   }
 }
 
+const MAX_CONCURRENT_ARTIFACT_READS = 8;
+const MAX_ARTIFACTS_PER_TICK = 256;
+const MAX_PREFETCH_BYTES_PER_TICK = 16 * 1024 * 1024;
+const READ_BYTES_PER_ARTIFACT = MAX_EVENT_BATCH_BYTES + MAX_EVENT_RECORD_BYTES;
+const nextArtifactIndex = new WeakMap<
+  Map<string, InteractiveSubagentState>,
+  number
+>();
+const eventScans = new WeakMap<
+  InteractiveSubagentState,
+  { dir: string; cursor: ArtifactEventCursor }
+>();
 const pollsInFlight = new Map<string, Promise<void>>();
 // ── Poller ─────────────────────────────────────────────────────────────
 
 function pollOwnerKey(owner: SessionOwnerToken | undefined): string {
   return owner ? `${owner.id}:${owner.generation}` : "unscoped";
+}
+
+type PollLiveness = readonly [
+  InteractiveSubagentState,
+  Awaited<ReturnType<typeof getInteractivePaneLivenessDiagnosticAsync>>,
+];
+
+async function readPolledArtifactBatch(
+  [state, livenessDiagnostic]: PollLiveness,
+  stateMap: Map<string, InteractiveSubagentState>,
+) {
+  if (stateMap.get(state.id) !== state) return null;
+  const artifactDir = state.artifactDir;
+  const art = artifactPath(dirname(artifactDir), basename(artifactDir));
+  const cursor = state.eventByteCursor ?? 0;
+  const cancellationSnapshot = state.cancellationSnapshot;
+  const cached = eventScans.get(state);
+  const batch = await readArtifactEventBatch(
+    art,
+    cached?.dir === artifactDir && cached.cursor.offset === cursor
+      ? cached.cursor
+      : { offset: cursor },
+  );
+  return {
+    state,
+    livenessDiagnostic,
+    artifactDir,
+    cursor,
+    cancellationSnapshot,
+    batch,
+  };
+}
+
+async function readPolledArtifactBatches(
+  stateMap: Map<string, InteractiveSubagentState>,
+  liveness: readonly PollLiveness[],
+  isCurrentOwner: () => boolean,
+) {
+  const batches: NonNullable<
+    Awaited<ReturnType<typeof readPolledArtifactBatch>>
+  >[] = [];
+  const count = liveness.length;
+  if (count === 0) return { batches, nextIndex: 0 };
+  const start = (nextArtifactIndex.get(stateMap) ?? 0) % count;
+  const limit = Math.min(count, MAX_ARTIFACTS_PER_TICK);
+  let visited = 0;
+  let bytesLeft = MAX_PREFETCH_BYTES_PER_TICK;
+  while (visited < limit) {
+    // Reserve a worst-case read for each new slot before starting a wave.
+    const waveSize = Math.min(
+      MAX_CONCURRENT_ARTIFACT_READS,
+      limit - visited,
+      Math.floor(bytesLeft / READ_BYTES_PER_ARTIFACT),
+    );
+    if (waveSize === 0) break;
+    const results = await Promise.all(
+      Array.from({ length: waveSize }, (_, i) =>
+        readPolledArtifactBatch(
+          liveness[(start + visited + i) % count],
+          stateMap,
+        ),
+      ),
+    );
+    if (!isCurrentOwner()) return undefined;
+    for (const result of results) {
+      if (!result) continue;
+      batches.push(result);
+      bytesLeft -= result.batch.readBytes;
+    }
+    visited += waveSize;
+  }
+  return { batches, nextIndex: (start + visited) % count };
 }
 
 function persistPolledState(
@@ -714,23 +805,109 @@ function persistPolledState(
   }
 }
 
-function persistPolledStates(
-  states: readonly InteractiveSubagentState[],
+type PolledProjection = {
+  current: InteractiveSubagentState;
+  draft: InteractiveSubagentState;
+  scan?: { dir: string; cursor: ArtifactEventCursor };
+  retirementCandidate: boolean;
+  retirementLivenessCurrent?: () => boolean;
+  telemetry: Parameters<typeof captureTelemetry>[];
+};
+
+function beginPolledProjection(
+  current: InteractiveSubagentState,
+): PolledProjection {
+  // Queue bounds may rewrite existing intents, so copy the entries too.
+  const draft: InteractiveSubagentState = {
+    ...current,
+    lifecycle: { ...current.lifecycle },
+    pendingDeliveries: current.pendingDeliveries?.map((intent) => ({
+      ...intent,
+    })),
+    deliveryReceipts: current.deliveryReceipts?.slice(),
+    telemetryTurnMessageCounts: current.telemetryTurnMessageCounts
+      ? new Map(current.telemetryTurnMessageCounts)
+      : undefined,
+  };
+  return { current, draft, retirementCandidate: false, telemetry: [] };
+}
+
+function promotePolledProjection(projection: PolledProjection): void {
+  const { current, draft, scan, telemetry } = projection;
+  Object.assign(current, draft);
+  if (scan) eventScans.set(current, scan);
+  for (const capture of telemetry) captureTelemetry(...capture);
+}
+
+function commitPolledProjections(
+  projections: readonly PolledProjection[],
 ): void {
-  const statesByCwd = new Map<string, InteractiveSubagentState[]>();
-  for (const state of states) {
-    const grouped = statesByCwd.get(state.cwd) ?? [];
-    grouped.push(state);
-    statesByCwd.set(state.cwd, grouped);
+  const byCwd = new Map<string, PolledProjection[]>();
+  for (const projection of projections) {
+    const { current } = projection;
+    if (!current.parentSessionId) {
+      promotePolledProjection(projection);
+      continue;
+    }
+    const group = byCwd.get(current.cwd) ?? [];
+    group.push(projection);
+    byCwd.set(current.cwd, group);
   }
-  for (const [cwd, grouped] of statesByCwd) {
+  for (const [cwd, group] of byCwd) {
+    const updated: PolledProjection[] = [];
     updateInteractiveStates(
       cwd,
-      grouped.map((state) => ({
-        id: state.id,
-        update: (entry) => persistPolledState(state, entry),
+      group.map((projection) => ({
+        id: projection.current.id,
+        update: (entry) => {
+          persistPolledState(projection.draft, entry);
+          updated.push(projection);
+        },
       })),
     );
+    // A missing row did not checkpoint; a failed write throws before here.
+    for (const projection of updated) promotePolledProjection(projection);
+  }
+}
+
+function hasUnresolvedCancellation(state: InteractiveSubagentState): boolean {
+  const pendingId = readPendingCancellationWriteId(state.artifactDir);
+  if (pendingId === undefined) {
+    return false;
+  }
+  if (pendingId === null) return true;
+  const lifecycle = state.lifecycle;
+  return lifecycle?.parentCancellationEventId !== pendingId;
+}
+
+function retirePolledProjection(projection: PolledProjection): void {
+  const { current, scan, retirementCandidate, retirementLivenessCurrent } =
+    projection;
+  if (
+    !retirementCandidate ||
+    !scan ||
+    !current.parentSessionId ||
+    hasUnresolvedCancellation(current) ||
+    (current.status !== "cancelled" && current.status !== "exited") ||
+    current.eventByteCursor !== scan.cursor.offset ||
+    (current.pendingDeliveries?.length ?? 0) !== 0
+  )
+    return;
+  const art = artifactPath(dirname(scan.dir), basename(scan.dir));
+  try {
+    removeInteractiveState(
+      current.cwd,
+      current.id,
+      (entry) =>
+        entry.artifactDir === scan.dir &&
+        entry.eventByteCursor === scan.cursor.offset &&
+        (entry.pendingDeliveries?.length ?? 0) === 0 &&
+        !hasUnresolvedCancellation(current) &&
+        retirementLivenessCurrent?.() !== false &&
+        artifactLogIsAtCommittedEnd(art, scan.cursor),
+    );
+  } catch {
+    // Retry cleanup on the next poll.
   }
 }
 
@@ -806,36 +983,48 @@ async function runPollArtifactChanges(
         }
       }),
     );
-    if (owner) {
-      const liveOwnerContext = resolveLiveSessionScope(owner);
-      if (
-        !liveOwnerContext ||
-        liveOwnerContext.interactiveStates !== stateMap
-      ) {
-        return;
-      }
-    }
+    const isCurrentOwner = () =>
+      resolveLiveSessionScope(owner) === ownerContext &&
+      ownerContext.interactiveStates === stateMap;
+    if (!isCurrentOwner()) return;
     const ui = ownerContext.ui;
-    const persistedStates: InteractiveSubagentState[] = [];
-    for (const [state, livenessDiagnostic] of liveness) {
-      if (stateMap.get(state.id) !== state) continue;
-      const paneLiveness = livenessDiagnostic.liveness;
+    const projections: PolledProjection[] = [];
+    const prefetch = await readPolledArtifactBatches(
+      stateMap,
+      liveness,
+      isCurrentOwner,
+    );
+    // Lifecycle hooks can flush live intents during an await. Do not expose
+    // any fold until all reads finish and the original sync commit can run.
+    if (!prefetch || !isCurrentOwner()) return;
+    nextArtifactIndex.set(stateMap, prefetch.nextIndex);
+    for (const {
+      state: current,
+      livenessDiagnostic,
+      artifactDir,
+      cursor,
+      cancellationSnapshot,
+      batch,
+    } of prefetch.batches) {
+      if (
+        stateMap.get(current.id) !== current ||
+        current.artifactDir !== artifactDir ||
+        (current.eventByteCursor ?? 0) !== cursor ||
+        current.cancellationSnapshot !== cancellationSnapshot
+      )
+        continue;
+      const paneLiveness =
+        livenessDiagnostic.isCurrent?.() === false
+          ? "unknown"
+          : livenessDiagnostic.liveness;
       if (paneLiveness === "unknown") {
-        logMuxProbeUnknown(state, livenessDiagnostic.failureReason);
+        logMuxProbeUnknown(current, livenessDiagnostic.failureReason);
       } else {
-        clearRuntimeFailureEpisodeForState(state, "mux_probe");
+        clearRuntimeFailureEpisodeForState(current, "mux_probe");
       }
-      // Cancelled is terminal. Unknown means pane liveness is unavailable, so keep polling
-      // the artifact log: a later done/error event must still reach the parent.
-      // 'exited' is intentionally not skipped: a follow-up user entry can revive it to "running".
-      const art = artifactPath(
-        dirname(state.artifactDir),
-        basename(state.artifactDir),
-      );
-
-      const cursor = state.eventByteCursor ?? 0;
-      const batch = readEventBatch(art, cursor);
-      reportArtifactReadIssues(state, ownerContext?.telemetry, batch.issues);
+      reportArtifactReadIssues(current, ownerContext.telemetry, batch.issues);
+      const projection = beginPolledProjection(current);
+      const state = projection.draft;
       const records = batch.records;
       const lifecycle = (state.lifecycle ??= {});
       let nextCursor = cursor;
@@ -850,11 +1039,8 @@ async function runPollArtifactChanges(
           queuesCompletion &&
           (state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS
         ) {
-          flushDeliveries(interactivePi, ui, owner);
-          if ((state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS) {
-            queueBlocked = true;
-            break;
-          }
+          queueBlocked = true;
+          break;
         }
         nextCursor = record.endOffset;
         foldInteractiveLifecycle(lifecycle, ev);
@@ -891,7 +1077,7 @@ async function runPollArtifactChanges(
               state.telemetryActiveTurnId = ev.turnId;
               state.telemetryTurnStartedAt = ev.ts;
               state.telemetryMessageTurnId = ev.turnId;
-              captureTelemetry(
+              projection.telemetry.push([
                 ownerContext?.telemetry,
                 {
                   event: "task_started",
@@ -909,7 +1095,7 @@ async function runPollArtifactChanges(
                 {
                   dedupeKey: `task-started:interactive:${state.id}:${ev.eventId}`,
                 },
-              );
+              ]);
             }
           }
         }
@@ -952,7 +1138,7 @@ async function runPollArtifactChanges(
           );
           const agentStopReason = taskAgentStopReason(ev, status);
           const exitCodeBucket = taskExitCodeBucket(ev);
-          captureTelemetry(
+          projection.telemetry.push([
             ownerContext?.telemetry,
             {
               event: "task_completed",
@@ -987,7 +1173,7 @@ async function runPollArtifactChanges(
             {
               dedupeKey: `task-completed:interactive:${state.id}:${terminalTurnId}:${ev.type}:${record.startOffset}`,
             },
-          );
+          ]);
           state.telemetryActiveTurnId = undefined;
           state.telemetryTurnStartedAt = undefined;
           if (directMessageCount !== undefined) {
@@ -1041,20 +1227,15 @@ async function runPollArtifactChanges(
         for (const issue of batch.issues) {
           if (
             issue.kind !== "record_too_large" ||
-            issue.endOffset > batch.endOffset
+            issue.endOffset > batch.cursor.offset
           ) {
             continue;
           }
           if (state.completionOwner === "workflow") continue;
           const identity = `record-overflow-${issue.startOffset}`;
           if ((state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS) {
-            flushDeliveries(interactivePi, ui, owner);
-            if (
-              (state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS
-            ) {
-              queueBlocked = true;
-              break;
-            }
+            queueBlocked = true;
+            break;
           }
           enqueueDelivery(
             state,
@@ -1080,13 +1261,21 @@ async function runPollArtifactChanges(
           );
         }
       }
-      if (!queueBlocked) nextCursor = batch.endOffset;
+      if (!queueBlocked) {
+        nextCursor = batch.cursor.offset;
+        projection.scan = { dir: artifactDir, cursor: batch.cursor };
+      }
       state.eventByteCursor = nextCursor;
-      const next = deriveInteractiveSubagentStatusFromLifecycle(
-        lifecycle,
-        paneLiveness,
-      );
-      if (next !== state.status) state.status = next;
+      // A locally recorded parent cancellation can sit beyond this batch.
+      // The snapshot alone is not proof: a stop attempt can fail before cancellation.
+      const next =
+        current.status === "cancelled" && cancellationSnapshot
+          ? "cancelled"
+          : deriveInteractiveSubagentStatusFromLifecycle(
+              lifecycle,
+              paneLiveness,
+            );
+      state.status = next;
       if (next === "exited") {
         if (lifecycle.processExitCode !== undefined) {
           state.exitCode = lifecycle.processExitCode;
@@ -1094,30 +1283,36 @@ async function runPollArtifactChanges(
           state.exitCode = lifecycle.completionExitCode;
         }
       }
-      if (state.parentSessionId) persistedStates.push(state);
+      const processExited =
+        next === "exited" && lifecycle.processStatus !== undefined;
+      if (!processExited) {
+        projection.retirementLivenessCurrent = livenessDiagnostic.isCurrent;
+      }
+      projection.retirementCandidate =
+        (paneLiveness === "dead" || processExited) &&
+        !queueBlocked &&
+        !batch.moreAvailable &&
+        !batch.issues.some((issue) => issue.kind === "artifact_unreadable");
+      projections.push(projection);
     }
-    // Queue state and its advanced byte cursor reach disk atomically. A crash
-    // before this write replays the old cursor; deterministic delivery ids dedupe it.
-    persistPolledStates(persistedStates);
+    if (!isCurrentOwner()) return;
+    // A failed checkpoint leaves the old cursor and live queue untouched.
+    commitPolledProjections(
+      projections.filter(({ current }) => stateMap.get(current.id) === current),
+    );
     // One clock for both widgets so their coarse elapsed buckets stay aligned.
     const now = Date.now();
     const widgetRows = projectActivityWidgetRows(ui, owner, now);
     flushDeliveries(interactivePi, ui, owner);
-    for (const state of states) {
-      if (stateMap.get(state.id) !== state) continue;
-      const terminal =
-        state.status === "cancelled" || state.status === "exited";
+    for (const projection of projections) {
+      const { current, scan } = projection;
       if (
-        terminal &&
-        state.parentSessionId &&
-        (state.pendingDeliveries?.length ?? 0) === 0
-      ) {
-        try {
-          removeInteractiveState(state.cwd, state.id);
-        } catch {
-          /* retry cleanup on the next poll */
-        }
-      }
+        stateMap.get(current.id) !== current ||
+        !scan ||
+        eventScans.get(current) !== scan
+      )
+        continue;
+      retirePolledProjection(projection);
     }
 
     // Cap widget rows to prevent TUI overflow.

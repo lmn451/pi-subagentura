@@ -4,14 +4,17 @@ import { StringDecoder } from "node:string_decoder";
 import { join } from "node:path";
 import {
   assertNever,
-  eventLogEndOffset,
   isTurnTerminal,
-  readEventBatch,
-  readOutputForTurnId,
   type SubagentArtifact,
   type SubagentEvent,
   type TurnTerminalEvent,
 } from "./artifact";
+import {
+  scanArtifactEventLog,
+  type ArtifactEventCursor,
+} from "./artifact-event-reader";
+import { readArtifactCompletionSnapshot } from "./artifact-output-reader";
+import { resolveLiveSessionScope } from "./session-scope";
 import {
   asNumericIdentifier,
   type WorkflowAttemptId,
@@ -925,7 +928,7 @@ export async function parseUsageFromSessionFile(
 }
 
 interface InteractiveResultEventCursor {
-  byteOffset: number;
+  scan: ArtifactEventCursor;
   activeTurnId?: string;
   sawTurnStart: boolean;
   terminal: TurnTerminalEvent | null;
@@ -950,26 +953,31 @@ function foldInteractiveResultEvent(
   if (isTurnTerminal(event)) cursor.terminal = event;
 }
 
-function readCurrentTurnTerminal(
+async function readCurrentTurnTerminal(
   art: SubagentArtifact,
   cursor: InteractiveResultEventCursor,
-): TurnTerminalEvent | null {
-  if (eventLogEndOffset(art) < cursor.byteOffset) {
-    cursor.byteOffset = 0;
-    cursor.activeTurnId = undefined;
-    cursor.sawTurnStart = false;
-    cursor.terminal = null;
-  }
-  for (;;) {
-    const batch = readEventBatch(art, cursor.byteOffset);
-    for (const record of batch.records) {
-      foldInteractiveResultEvent(cursor, record.event);
-    }
-    if (batch.endOffset <= cursor.byteOffset) break;
-    cursor.byteOffset = batch.endOffset;
-    if (cursor.byteOffset >= eventLogEndOffset(art)) break;
-  }
-  return cursor.terminal;
+  continueReading: () => boolean,
+): Promise<TurnTerminalEvent | null> {
+  let unreadable = false;
+  cursor.scan = await scanArtifactEventLog(
+    art,
+    cursor.scan,
+    ({ reset, records, issues }) => {
+      if (reset) {
+        cursor.activeTurnId = undefined;
+        cursor.sawTurnStart = false;
+        cursor.terminal = null;
+      }
+      if (issues.some(({ kind }) => kind === "artifact_unreadable")) {
+        unreadable = true;
+        return false;
+      }
+      for (const { event } of records)
+        foldInteractiveResultEvent(cursor, event);
+    },
+    { rewindOnReplacement: true, continueReading },
+  );
+  return unreadable ? null : cursor.terminal;
 }
 
 function requestInteractiveCancellation(
@@ -1043,13 +1051,21 @@ export async function awaitInteractiveResult(
   let deadTicks = 0;
   let muxProbeFailureTicks = 0;
   const eventCursor: InteractiveResultEventCursor = {
-    byteOffset: 0,
+    scan: { offset: 0 },
     sawTurnStart: false,
     terminal: null,
   };
+  const owner = state.sessionOwner ?? state.supervisorOwner;
+  const artifactDir = state.artifactDir;
+  const ownerIsCurrent = () =>
+    state.artifactDir === artifactDir &&
+    (!owner ||
+      resolveLiveSessionScope(owner)?.interactiveStates.get(state.id) ===
+        state);
+  const continueReading = () => !signal?.aborted && ownerIsCurrent();
   let cancellationRequested = false;
   const requestCancellationOnce = () => {
-    if (cancellationRequested) return;
+    if (cancellationRequested || !ownerIsCurrent()) return;
     cancellationRequested = true;
     requestInteractiveCancellation(state, onCancellationSnapshot);
   };
@@ -1059,18 +1075,31 @@ export async function awaitInteractiveResult(
   try {
     for (;;) {
       let terminal: TurnTerminalEvent | null;
-      if (signal?.aborted) {
-        requestCancellationOnce();
+      if (!continueReading()) {
+        if (signal?.aborted) requestCancellationOnce();
         const cancellationUsage = await parseUsageFromSessionFile(
           state.sessionFile,
         );
         return abortedInteractiveResult(cancellationUsage);
       }
-      terminal = readCurrentTurnTerminal(art, eventCursor);
+      terminal = await readCurrentTurnTerminal(
+        art,
+        eventCursor,
+        continueReading,
+      );
+      if (!continueReading()) continue;
       if (terminal) {
         const usage = await parseUsageFromSessionFile(state.sessionFile);
-        if (signal?.aborted) {
-          requestCancellationOnce();
+        if (!continueReading()) {
+          if (signal?.aborted) requestCancellationOnce();
+          return abortedInteractiveResult(usage);
+        }
+        const output =
+          terminal.outcome === "done" && terminal.outputError
+            ? null
+            : await readArtifactCompletionSnapshot(art, terminal);
+        if (!continueReading()) {
+          if (signal?.aborted) requestCancellationOnce();
           return abortedInteractiveResult(usage);
         }
         switch (terminal.outcome) {
@@ -1087,7 +1116,6 @@ export async function awaitInteractiveResult(
                 errorMessage,
               };
             }
-            const output = readOutputForTurnId(art, terminal.turnId);
             if (terminal.output && output === null) {
               return {
                 isError: true,
@@ -1108,8 +1136,7 @@ export async function awaitInteractiveResult(
           case "cancelled":
             return {
               isError: true,
-              output:
-                readOutputForTurnId(art, terminal.turnId) ?? "(no output)",
+              output: output ?? "(no output)",
               usage,
               errorMessage:
                 terminal.errorMessage ??
@@ -1128,6 +1155,7 @@ export async function awaitInteractiveResult(
       } catch {
         liveness = "unknown";
       }
+      if (!continueReading()) continue;
       if (liveness === "dead") {
         clearRuntimeFailureEpisode(state.artifactDir, "mux_probe");
         deadTicks++;
@@ -1139,8 +1167,8 @@ export async function awaitInteractiveResult(
         if (deadTicks >= INTERACTIVE_DEAD_GRACE_TICKS) {
           const output = "(no output)";
           const usage = await parseUsageFromSessionFile(state.sessionFile);
-          if (signal?.aborted) {
-            requestCancellationOnce();
+          if (!continueReading()) {
+            if (signal?.aborted) requestCancellationOnce();
             return abortedInteractiveResult(usage);
           }
           return {
@@ -1160,8 +1188,8 @@ export async function awaitInteractiveResult(
         if (muxProbeFailureTicks >= INTERACTIVE_DEAD_GRACE_TICKS) {
           const output = "(no output)";
           const usage = await parseUsageFromSessionFile(state.sessionFile);
-          if (signal?.aborted) {
-            requestCancellationOnce();
+          if (!continueReading()) {
+            if (signal?.aborted) requestCancellationOnce();
             return abortedInteractiveResult(usage);
           }
           reportMuxProbeRuntimeFailure(state, telemetry);
