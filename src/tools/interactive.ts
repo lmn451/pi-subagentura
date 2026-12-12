@@ -51,6 +51,7 @@ import {
   getCurrentPaneActivity,
   removeInteractiveSubagentState,
   formatInteractiveState,
+  InteractiveLaunchCancelledError,
   launchInteractiveSubagent,
   pruneDeadInteractiveSubagents,
   sendCommandToPane,
@@ -973,7 +974,9 @@ export function registerInteractiveSubagentTools(
       } catch (error) {
         releaseCompletionGroup(completionReservation);
         lastFailure ??= { stage: "unknown" };
-        resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
+        const cancelled =
+          signal?.aborted || error instanceof InteractiveLaunchCancelledError;
+        resolveFailedLaunch(cancelled ? "cancelled" : "rejected");
         const msg = error instanceof Error ? error.message : String(error);
         return {
           content: [
@@ -982,7 +985,7 @@ export function registerInteractiveSubagentTools(
               text: `Failed to start interactive sub-agent: ${msg}\n${tmuxSetupHint()}`,
             },
           ],
-          details: { status: "error", error: msg },
+          details: { status: cancelled ? "cancelled" : "error", error: msg },
           isError: true,
         };
       }
