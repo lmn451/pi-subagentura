@@ -6,8 +6,8 @@ This layer is emitted into non-child root sessions only when one host-context si
 
 `subagent_interactive` starts an extension-managed Pi child; its `mux` is
 independent of the outer host. Host and mux may be nested. Host evidence and
-inherited `TMUX` or `ZELLIJ_SESSION_NAME` variables do not imply a mux and must
-not infer or override an explicit `mux` choice.
+inherited `TMUX`, `ZELLIJ_SESSION_NAME`, or `KITTY_WINDOW_ID` variables do not
+imply a mux and must not infer or override an explicit `mux` choice.
 
 An explicit user-selected target always wins over host-based defaults, including
 native `subagent_interactive` or a requested `mux`.

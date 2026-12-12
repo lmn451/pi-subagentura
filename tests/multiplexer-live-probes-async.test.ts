@@ -36,7 +36,12 @@ const targets = [
   { mux: "herdr", paneId: "w1:p2", session: socket },
   { mux: "rex", paneId, session, server: `unix://${socket}` },
   { mux: "zellij", paneId: "terminal_4", session: "work" },
+  { mux: "kitty", paneId: "4", server: `unix:${socket}` },
 ] as const;
+const kittyTarget = targets[4];
+function kittyListing(windows: unknown[]): string {
+  return JSON.stringify([{ id: 1, tabs: [{ id: 2, windows }] }]);
+}
 function context(): ProcessContext {
   const own: ProcessIdentity = {
     pid: 100,
@@ -76,6 +81,8 @@ function output(mux: LiveMuxTarget["mux"]): string {
       return JSON.stringify([{ pane_id: 4, tty_name: "/dev/pts/1" }]);
     case "cmux":
       return "{}";
+    case "kitty":
+      return kittyListing([{ id: 4, pid: 90, is_focused: true }]);
   }
 }
 beforeEach(() => {
@@ -264,6 +271,7 @@ describe("asynchronous read-only live mux ownership probes", () => {
       JSON.stringify({ child: { pid: 999 }, ancestors: [{ pid: 90 }] }),
     ],
     [targets[3], JSON.stringify([{ id: 5 }])],
+    [kittyTarget, kittyListing([{ id: 4, pid: 999 }])],
   ] as const)(
     "rejects foreign or mismatched pane %j",
     async (target, response) => {
@@ -407,4 +415,109 @@ it("proves Herdr Core ownership using its exact socket and root PID", async () =
     kind: "unknown",
   });
   expect(exec).not.toHaveBeenCalled();
+});
+
+describe("kitty remote-control ownership probe", () => {
+  it("lists only its own window over the exact socket without a password", async () => {
+    respond(output("kitty"));
+    await expect(
+      probeLiveMuxTargetAsync(kittyTarget, context(), {
+        KITTY_RC_PASSWORD: "private password",
+        KEEP: "1",
+      }),
+    ).resolves.toEqual({ kind: "match", target: kittyTarget, distance: 0 });
+    expect(exec.mock.calls[0]?.slice(0, 2)).toEqual([
+      "kitty",
+      [
+        "@",
+        `--to=unix:${socket}`,
+        "--use-password=never",
+        "ls",
+        "--match=id:4",
+      ],
+    ]);
+    expect(exec.mock.calls[0]?.[2]).toEqual(
+      expect.objectContaining({
+        timeout: 1500,
+        maxBuffer: 65536,
+        shell: false,
+        env: { KEEP: "1" },
+      }),
+    );
+  });
+
+  it("accepts an abstract socket and a window that is Pi's ancestor", async () => {
+    const target = {
+      mux: "kitty",
+      paneId: "12",
+      server: "unix:@kitty-main.1",
+    } as const;
+    respond(kittyListing([{ id: 12, pid: 80 }]));
+    await expect(
+      probeLiveMuxTargetAsync(target, context(), {}),
+    ).resolves.toEqual({ kind: "match", target, distance: 1 });
+    expect(exec.mock.calls[0]?.[1]).toContain("--to=unix:@kitty-main.1");
+  });
+
+  it("treats a missing window as missing evidence, not a conflict", async () => {
+    respond("", Object.assign(new Error("Command failed"), { code: 1 }));
+    await expect(
+      probeLiveMuxTargetAsync(kittyTarget, context(), {}),
+    ).resolves.toEqual({ kind: "unknown" });
+  });
+
+  it.each([
+    ["an empty listing", "[]"],
+    ["an empty tab", kittyListing([])],
+    [
+      "two windows",
+      kittyListing([
+        { id: 4, pid: 90 },
+        { id: 4, pid: 90 },
+      ]),
+    ],
+    ["another window id", kittyListing([{ id: 5, pid: 90 }])],
+    ["a string window id", kittyListing([{ id: "4", pid: 90 }])],
+    ["a missing pid", kittyListing([{ id: 4 }])],
+    ["a non-positive pid", kittyListing([{ id: 4, pid: 0 }])],
+    ["a malformed tab", JSON.stringify([{ id: 1, tabs: [{ id: 2 }] }])],
+    ["a non-array listing", JSON.stringify({ id: 4, pid: 90 })],
+  ])("returns unknown for %s", async (_name, response) => {
+    respond(response);
+    await expect(
+      probeLiveMuxTargetAsync(kittyTarget, context(), {}),
+    ).resolves.toEqual({ kind: "unknown" });
+  });
+
+  it("returns unknown when the listing overflows the probe buffer", async () => {
+    respond(
+      "",
+      Object.assign(new Error("stdout maxBuffer length exceeded"), {
+        code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+      }),
+    );
+    await expect(
+      probeLiveMuxTargetAsync(kittyTarget, context(), {}),
+    ).resolves.toEqual({ kind: "unknown" });
+  });
+
+  it.each([
+    { paneId: "0", server: `unix:${socket}` },
+    { paneId: "04", server: `unix:${socket}` },
+    { paneId: "--help", server: `unix:${socket}` },
+    { paneId: "4", server: "tcp:localhost:12345" },
+    { paneId: "4", server: "fd:3" },
+    { paneId: "4", server: "unix:relative.sock" },
+    { paneId: "4", server: "unix:/tmp/bad\n.sock" },
+    { paneId: "4", server: "unix:@bad name" },
+    { paneId: "4", server: undefined },
+  ])(
+    "rejects invalid kitty target $paneId $server before exec",
+    async (fields) => {
+      await expect(
+        probeLiveMuxTargetAsync({ mux: "kitty", ...fields }, context(), {}),
+      ).resolves.toEqual({ kind: "unknown" });
+      expect(exec).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -72,6 +72,8 @@ const MUX_MARKERS = [
   "CMUX_SOCKET_PATH",
   "CMUX_WORKSPACE_ID",
   "CMUX_SURFACE_ID",
+  "KITTY_WINDOW_ID",
+  "KITTY_LISTEN_ON",
 ];
 const sessions: (() => void)[] = [];
 let socket: string;
@@ -228,6 +230,61 @@ describe("native mux startup guidance (no Intercom)", () => {
     pending.shift()!.reply(new Error("private process error"), "");
     await rejected;
     expect(pending).toEqual([]);
+  });
+
+  it("verifies a kitty window at startup without exposing its socket", async () => {
+    const server = `unix:${socket}`;
+    vi.stubEnv("HC_TERMINAL_ID", undefined);
+    vi.stubEnv("HC_TERMINAL_SOCKET", undefined);
+    vi.stubEnv("KITTY_WINDOW_ID", "7");
+    vi.stubEnv("KITTY_LISTEN_ON", server);
+    vi.stubEnv("KITTY_RC_PASSWORD", "private password");
+    const root = session();
+    root.start();
+    pending.shift()!.reply(null, table);
+    await vi.waitFor(() => expect(pending[0]?.command).toBe("kitty"));
+    expect(pending[0]).toMatchObject({
+      args: [
+        "@",
+        `--to=${server}`,
+        "--use-password=never",
+        "ls",
+        "--match=id:7",
+      ],
+      options: { timeout: 1500, maxBuffer: 65536 },
+    });
+    expect(pending[0]!.options.env).not.toHaveProperty("KITTY_RC_PASSWORD");
+    pending
+      .shift()!
+      .reply(
+        null,
+        JSON.stringify([
+          { id: 1, tabs: [{ id: 2, windows: [{ id: 7, pid }] }] },
+        ]),
+      );
+    await flush();
+    expect(root.note()).toContain(
+      "Verified mux: kitty. Pane: 7. Focus: unknown.",
+    );
+    expect(root.note()).not.toContain(socket);
+    expect(syncQuery).not.toHaveBeenCalled();
+  });
+
+  it("reports an unlisted kitty window as an unverified candidate", async () => {
+    vi.stubEnv("HC_TERMINAL_ID", undefined);
+    vi.stubEnv("HC_TERMINAL_SOCKET", undefined);
+    vi.stubEnv("KITTY_WINDOW_ID", "7");
+    vi.stubEnv("KITTY_LISTEN_ON", `unix:${socket}`);
+    const root = session();
+    root.start();
+    pending.shift()!.reply(null, table);
+    await vi.waitFor(() => expect(pending[0]?.command).toBe("kitty"));
+    pending.shift()!.reply(new Error("No matching windows"), "");
+    await flush();
+    expect(root.note()).toContain(
+      "Detected mux candidates: kitty. Ownership not verified.",
+    );
+    expect(root.note()).not.toMatch(/Pane:|No matching/);
   });
 
   it("reports a candidate without exposing its unverified selectors or child output", async () => {

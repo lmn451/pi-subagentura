@@ -69,6 +69,8 @@ beforeEach(async () => {
     "CMUX_SOCKET_PATH",
     "CMUX_WORKSPACE_ID",
     "CMUX_SURFACE_ID",
+    "KITTY_WINDOW_ID",
+    "KITTY_LISTEN_ON",
   ])
     vi.stubEnv(key, undefined);
   vi.stubEnv("HC_TERMINAL_ID", parent);
@@ -147,7 +149,11 @@ function takePending(file: string, operation?: string): Command[] {
 }
 
 function answerBatchHostCommands(count: number): number {
-  for (const command of [...takePending("tmux"), ...takePending("wezterm")])
+  for (const command of [
+    ...takePending("tmux"),
+    ...takePending("wezterm"),
+    ...takePending("kitty"),
+  ])
     command.reply(new Error("stale selector"), "", "");
   for (const probe of takePending("hc", "get")) answerOwnership(probe);
   for (const create of takePending("hc", "run"))
@@ -167,6 +173,8 @@ it.each(["clean", "polluted"] as const)(
       vi.stubEnv("TMUX_PANE", "%404");
       vi.stubEnv("WEZTERM_PANE", "404");
       vi.stubEnv("WEZTERM_UNIX_SOCKET", join(cwd, "stale-wezterm.sock"));
+      vi.stubEnv("KITTY_WINDOW_ID", "404");
+      vi.stubEnv("KITTY_LISTEN_ON", `unix:${cwd}/stale-kitty.sock`);
     }
     const start = createLauncher();
     const batch = Array.from({ length: 10 }, () => start());
@@ -204,6 +212,9 @@ it.each(["clean", "polluted"] as const)(
           ([file, args]) => file === "ps" && args?.[0] === "-axo",
         ),
     ).toHaveLength(10);
+    expect(
+      vi.mocked(execFile).mock.calls.filter(([file]) => file === "kitty"),
+    ).toHaveLength(markers === "polluted" ? 10 : 0);
     expect(batch[0]!.scope.interactiveStates.size).toBe(10);
     expect(nextChild).toBe(10);
     expect(pending).toEqual([]);

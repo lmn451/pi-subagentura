@@ -153,7 +153,7 @@ real child state in a shared fixture registry merely to inspect its status.
 
 ## Real multiplexer tests
 
-The ordinary `npm test` command excludes the real tmux, Zellij, and Herdr
+The ordinary `npm test` command excludes the real tmux, Zellij, Herdr, and kitty
 integration files. Rex CLI behavior is tested with mocked public-command
 contracts; any real Rex integration must be opt-in and use an isolated Rex
 session, never the user's working session. Use the backend-specific scripts when
@@ -163,6 +163,7 @@ command and process behavior matters:
 npm run test:tmux
 npm run test:zellij
 npm run test:herdr
+npm run test:kitty
 ```
 
 `test:herdr` uses the current managed Herdr pane and skips when none is
@@ -170,6 +171,11 @@ available. Use `npm run test:herdr:headless` to start an isolated temporary
 Herdr server on Linux or macOS, run the suite inside a real pane, and require
 zero skipped tests. CI uses this command on both SDK legs. See
 [Herdr CI setup and diagnostics](../CONTRIBUTING.md#real-herdr-integration-coverage).
+
+`npm run test:kitty` skips unless it is pointed at a disposable kitty instance,
+and it refuses the socket of the kitty that runs it. Ordinary tests use a fake
+`kitty` executable, and test setup removes every inherited `KITTY_*` variable.
+See [testing.md](./testing.md#kitty-fake-binary-scrubbed-markers-and-a-disposable-instance).
 
 `tests/tmux.integration.test.ts` installs a fake `pi` executable, forces the
 detached tmux path, and routes operations through

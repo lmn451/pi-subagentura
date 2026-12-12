@@ -769,6 +769,7 @@ describe("MUX_CAPABILITIES", () => {
       "cmux",
       "herdr",
       "herdr-core",
+      "kitty",
       "rex",
       "tmux",
       "wezterm",
@@ -780,6 +781,7 @@ describe("MUX_CAPABILITIES", () => {
     expect(muxCapabilities("rex")).toBe(MUX_CAPABILITIES.rex);
     expect(muxCapabilities("wezterm")).toBe(MUX_CAPABILITIES.wezterm);
     expect(muxCapabilities("cmux")).toBe(MUX_CAPABILITIES.cmux);
+    expect(muxCapabilities("kitty")).toBe(MUX_CAPABILITIES.kitty);
   });
 
   it("is the single source of truth both backends expose", async () => {

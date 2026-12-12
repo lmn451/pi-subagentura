@@ -77,8 +77,9 @@ Herdr, or other terminal.
    different command error. Do not infer a timeout from elapsed time alone.
    Keep raw output private. Check optional host markers by presence only, not
    by value: for example `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`, `HERDR_ENV` /
-   `HERDR_SOCKET_PATH` / `HERDR_PANE_ID`, and relevant `TMUX*`, `ZELLIJ*`,
-   `REX_*`, or `WEZTERM_*` selectors. Check the installed host CLI version and
+   `HERDR_SOCKET_PATH` / `HERDR_PANE_ID`, `KITTY_WINDOW_ID` /
+   `KITTY_LISTEN_ON`, and relevant `TMUX*`, `ZELLIJ*`, `REX_*`, or `WEZTERM_*`
+   selectors. Check the installed host CLI version and
    help before using a query; use only its documented read-only query for the
    inherited terminal. Confirm that its reported live PID matches the Pi
    process or an ancestor in the observed process chain; compare TTY where
@@ -91,7 +92,16 @@ Herdr, or other terminal.
    selector/API and the live PID/TTY proof. Auto selection and an explicit
    backend request are different paths. An explicit `mux=herdr` context error
    does not prove that auto selected Herdr. Do not assume Core and classic
-   Herdr use the same CLI or protocol.
+   Herdr use the same CLI or protocol. Likewise, running in a kitty window or
+   `TERM_PROGRAM=kitty` does not prove that the kitty backend was selected.
+   Pi in tmux inside kitty selects tmux, and `KITTY_WINDOW_ID` without a
+   `unix:` `KITTY_LISTEN_ON` is not host evidence, so auto uses detached tmux.
+   A kitty `host ownership not verified` error means the read-only
+   `kitty @ --to=<address> --use-password=never ls --match=id:<window>` probe
+   did not list that window with a PID in Pi's ancestry. Check that remote
+   control is enabled on a `unix:` socket without a password; password-protected
+   remote control is unsupported, so use `mux: "tmux"` there. `kitty @ ls`
+   output includes window environments; keep it private.
 4. **Locate the failing stage.**
    - No terminal was created: confirm this from the launch result, not from a
      terminal's current absence. If confirmed, the call failed before backend
@@ -144,6 +154,8 @@ returned error/result instead.
 ## Completion or output appears missing
 
 For interactive children, inspect status and artifacts before retrying. A dead pane can still have useful artifact state. Distinguish a child that has not completed from one whose completion was recorded but whose delivery has not been consumed. Follow the tool's returned status and artifact references; do not infer completion from pane disappearance alone.
+
+A kitty child is `dead` only when a successful listing lacks its window. A missing or changed nonce means `unknown`. An unreachable socket, including a socket file deleted while kitty runs, or a failed or timed-out remote-control command gives `unknown`. kitty windows do not outlive the kitty process; after kitty exits, use status and artifacts rather than the window.
 
 ## Nested Pi process contaminates child artifacts
 

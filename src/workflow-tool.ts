@@ -16,6 +16,7 @@ import {
 } from "./interactive-tmux";
 import {
   MultiplexerContextUnavailableError,
+  UnconfirmedLaunchSubmissionError,
   UnconfirmedPaneAllocationError,
 } from "./multiplexer";
 import {
@@ -456,7 +457,8 @@ export function registerWorkflowTool(
           }
           if (
             err instanceof MultiplexerContextUnavailableError ||
-            err instanceof UnconfirmedPaneAllocationError
+            err instanceof UnconfirmedPaneAllocationError ||
+            err instanceof UnconfirmedLaunchSubmissionError
           ) {
             resolveFailedLaunch("rejected");
             throw err;

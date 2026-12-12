@@ -233,3 +233,154 @@ it("blocks detached auto fallback when only the Herdr Core terminal socket is se
     process.env = originalEnv;
   }
 });
+
+describe("kitty current-window ownership", () => {
+  const server = "unix:/tmp/kitty sockets #1/main";
+  const kittyEnv = { KITTY_WINDOW_ID: "7", KITTY_LISTEN_ON: server };
+  const kittyTarget = { mux: "kitty", paneId: "7", server };
+  const tmuxEnv = { TMUX: "/tmp/tmux.sock,1,0", TMUX_PANE: "%7" };
+
+  function withProcessEnv<T>(env: NodeJS.ProcessEnv, run: () => T): T {
+    const originalEnv = process.env;
+    process.env = env;
+    try {
+      return run();
+    } finally {
+      process.env = originalEnv;
+    }
+  }
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    readContext.mockReturnValue(context);
+    probe.mockReturnValue({ kind: "unknown" });
+  });
+
+  it("selects a verified kitty window from its remote-control markers", () => {
+    probe.mockImplementation((target) => ({
+      kind: "match",
+      target,
+      distance: 0,
+    }));
+    expect(resolveCurrentMuxContext(kittyEnv)).toEqual({
+      kind: "ready",
+      target: kittyTarget,
+    });
+    expect(probe).toHaveBeenCalledExactlyOnceWith(
+      kittyTarget,
+      context,
+      kittyEnv,
+    );
+    const resolved = withProcessEnv(kittyEnv, () => resolveMux());
+    expect(resolved.adapter.name).toBe("kitty");
+    expect(resolved.context).toEqual({ ...kittyTarget, kind: "attached" });
+  });
+
+  it.each([
+    { KITTY_WINDOW_ID: "7" },
+    { KITTY_WINDOW_ID: "7", KITTY_LISTEN_ON: "tcp:localhost:12345" },
+    { KITTY_WINDOW_ID: "7", KITTY_LISTEN_ON: "unix:relative.sock" },
+    { KITTY_WINDOW_ID: "7", KITTY_LISTEN_ON: "" },
+    { KITTY_PID: "123", KITTY_PUBLIC_KEY: "1:abc" },
+  ])(
+    "keeps the detached fallback without a usable listen address: %j",
+    (env) => {
+      expect(resolveCurrentMuxContext(env)).toEqual({ kind: "absent" });
+      expect(readContext).not.toHaveBeenCalled();
+      expect(probe).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { KITTY_LISTEN_ON: server },
+    { KITTY_LISTEN_ON: server, KITTY_WINDOW_ID: "0" },
+    { KITTY_LISTEN_ON: server, KITTY_WINDOW_ID: "--help" },
+  ])("treats a listen address without a window as unverified: %j", (env) => {
+    expect(resolveCurrentMuxContext(env)).toMatchObject({
+      kind: "unavailable",
+      candidates: ["kitty"],
+      message: expect.stringContaining("kitty context is unavailable"),
+    });
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["stale", { kind: "unknown" }],
+    ["foreign-PID", { kind: "mismatch" }],
+  ] as const)("blocks launch for a %s kitty window", (_name, result) => {
+    probe.mockReturnValue(result);
+    expect(resolveCurrentMuxContext(kittyEnv)).toMatchObject({
+      kind: "unavailable",
+      candidates: ["kitty"],
+    });
+    expect(() => withProcessEnv(kittyEnv, () => resolveMux())).toThrow(
+      MultiplexerContextUnavailableError,
+    );
+  });
+
+  it.each([
+    ["foreign", { kind: "mismatch" }],
+    ["unreachable", { kind: "unknown" }],
+  ] as const)(
+    "selects verified tmux inside kitty past a %s inherited kitty window",
+    (_name, kittyResult) => {
+      probe.mockImplementation((target) =>
+        target.mux === "tmux"
+          ? { kind: "match", target, distance: 0 }
+          : kittyResult,
+      );
+      expect(
+        resolveCurrentMuxContext({ ...tmuxEnv, ...kittyEnv }),
+      ).toMatchObject({ kind: "ready", target: { mux: "tmux", paneId: "%7" } });
+      expect(probe).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("does not select a farther kitty window past a nearer unverified mux", () => {
+    readContext.mockReturnValue({
+      pid: 99,
+      processes: new Map(),
+      ancestors: [
+        { pid: 40, parentPid: 30, command: "sh" },
+        { pid: 30, parentPid: 20, command: "herdr" },
+        { pid: 20, parentPid: 10, command: "zsh" },
+        { pid: 10, parentPid: 1, command: "sh" },
+      ],
+    } as ProcessContext);
+    nearest.mockReturnValue({ mux: "herdr", pid: 30 });
+    probe.mockImplementation((target) => ({
+      kind: "match",
+      target,
+      distance: 3,
+    }));
+    expect(resolveCurrentMuxContext(kittyEnv)).toMatchObject({
+      kind: "unavailable",
+      candidates: ["kitty"],
+    });
+    expect(probe).toHaveBeenCalledExactlyOnceWith(
+      kittyTarget,
+      expect.anything(),
+      kittyEnv,
+    );
+  });
+
+  it("uses the nearest verified window, not a fixed detection order", () => {
+    probe.mockImplementation((target) => ({
+      kind: "match",
+      target,
+      distance: target.mux === "kitty" ? 1 : 4,
+    }));
+    expect(resolveCurrentMuxContext({ ...tmuxEnv, ...kittyEnv })).toEqual({
+      kind: "ready",
+      target: kittyTarget,
+    });
+    probe.mockImplementation((target) => ({
+      kind: "match",
+      target,
+      distance: 2,
+    }));
+    expect(resolveCurrentMuxContext({ ...tmuxEnv, ...kittyEnv })).toMatchObject(
+      { kind: "unavailable", candidates: ["tmux", "kitty"] },
+    );
+  });
+});

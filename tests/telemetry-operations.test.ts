@@ -99,7 +99,7 @@ describe("operation telemetry", () => {
         outcome: "returned",
         result_status: "ok",
         duration_ms: 1_200,
-        schema_version: 10,
+        schema_version: 11,
         traffic_origin: "unknown",
       },
     });

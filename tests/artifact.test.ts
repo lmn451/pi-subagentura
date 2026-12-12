@@ -1333,6 +1333,7 @@ describe("persisted interactive state helpers", () => {
       "11111111-2222-4333-8444-555555555555",
       "01234567-89ab-cdef-0123-456789abcdef",
     ],
+    ["kitty", "42", "0123456789abcdef"],
   ] as const)(
     "round-trips a %s pane only with its owning socket",
     (mux, paneId, muxSession) => {
@@ -1341,7 +1342,8 @@ describe("persisted interactive state helpers", () => {
         mux,
         paneId,
         ...(muxSession ? { muxSession } : {}),
-        muxServer: `/tmp/${mux}.sock`,
+        muxServer:
+          mux === "kitty" ? "unix:/tmp/kitty.sock" : `/tmp/${mux}.sock`,
       };
       saveInteractiveStates(root, {
         schemaVersion: 2,
@@ -1361,6 +1363,32 @@ describe("persisted interactive state helpers", () => {
       expect(loadInteractiveStates(root)).toBeNull();
     },
   );
+  it.each([
+    ["no nonce", { muxSession: undefined }],
+    ["a malformed nonce", { muxSession: "0123456789ABCDEF" }],
+    ["a TCP endpoint", { muxServer: "tcp:localhost:1" }],
+    ["a zero window id", { paneId: "0" }],
+  ])("rejects kitty state with %s", (_label, change) => {
+    const state = {
+      ...SAMPLE,
+      mux: "kitty",
+      paneId: "42",
+      muxSession: "0123456789abcdef",
+      muxServer: "unix:/tmp/kitty.sock",
+      ...change,
+    };
+    mkdirSync(join(root, ".pi"), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      stateFilePath(root),
+      JSON.stringify({
+        schemaVersion: 2,
+        parent: "pi",
+        states: { [SAMPLE.id]: state },
+      }),
+      { mode: 0o600 },
+    );
+    expect(loadInteractiveStates(root)).toBeNull();
+  });
   it("round-trips only bounded absolute working cwd values", () => {
     const file = stateFilePath(root);
     mkdirSync(join(root, ".pi"), { recursive: true, mode: 0o700 });
