@@ -95,6 +95,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       mux: "tmux",
       artifactDir: join(cwd, "abc12345"),
       sessionFile: "/tmp/sess.jsonl",
+      parentSessionId: "session-owner",
     });
     expect(loadInteractiveStates(cwd)).not.toBeNull();
 
@@ -139,7 +140,42 @@ describe("session_shutdown clean-slate on /new and quit", () => {
     expect(peer.scope.interactiveStates.size).toBe(0);
   });
 
-  it("deletes routing metadata on /new shutdown", async () => {
+  it("preserves another process's recovery rows on /new", async () => {
+    const owner = await setupExtension();
+    const ownerCtx = startSession(owner, "new", "session-owner");
+    const ownerState = makeState(cwd, "owner-state");
+    ownerState.parentSessionId = "session-owner";
+    ownerState.status = "exited";
+    registerInteractiveSubagentState(ownerState, owner.scope);
+    appendInteractiveState(cwd, {
+      id: ownerState.id,
+      paneId: ownerState.paneId,
+      mux: "tmux",
+      artifactDir: ownerState.artifactDir,
+      sessionFile: ownerState.sessionFile,
+      parentSessionId: ownerState.parentSessionId,
+    });
+    appendInteractiveState(cwd, {
+      id: "other-process-child",
+      paneId: "%84",
+      mux: "tmux",
+      artifactDir: join(cwd, "other-process-child"),
+      sessionFile: "/tmp/other-process.jsonl",
+      parentSessionId: "session-peer-process",
+    });
+
+    owner.shutdownHandlers.at(-1)!(
+      { type: "session_shutdown", reason: "new" },
+      ownerCtx,
+    );
+
+    expect(loadInteractiveStates(cwd)?.states[ownerState.id]).toBeUndefined();
+    expect(
+      loadInteractiveStates(cwd)?.states["other-process-child"],
+    ).toBeDefined();
+  });
+
+  it("preserves shared routing metadata on /new shutdown", async () => {
     upsertOrchestratorRoutingEntry(cwd, {
       childId: "0123456789abcdef",
       description: "Own the routing cleanup regression",
@@ -155,7 +191,7 @@ describe("session_shutdown clean-slate on /new and quit", () => {
       ctx,
     );
 
-    expect(existsSync(routingFile)).toBe(false);
+    expect(existsSync(routingFile)).toBe(true);
   });
 
   it("session_shutdown with reason='quit' KEEPS the state file (rehydrate depends on it)", async () => {

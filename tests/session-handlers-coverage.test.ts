@@ -1877,8 +1877,10 @@ describe("session handler lifecycle callbacks", () => {
     } as any);
 
     await vi.advanceTimersByTimeAsync(5000);
-
-    expect(aState.eventByteCursor).toBeGreaterThan(0);
-    expect(bState.eventByteCursor).toBeGreaterThan(0);
+    // Advancing the interval starts the polls but does not finish file I/O.
+    await vi.waitFor(() => {
+      expect(aState.eventByteCursor ?? 0).toBeGreaterThan(0);
+      expect(bState.eventByteCursor ?? 0).toBeGreaterThan(0);
+    });
   });
 });

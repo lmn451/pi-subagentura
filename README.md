@@ -808,16 +808,17 @@ Standalone interactive registry state and panes behave across these lifecycle ac
 | **Ctrl+D → fresh `pi` (no session)**              | Kept                         | Preserved               | ❌ Different session, no match               |
 | **`/reload`**                                     | Kept                         | Preserved               | ✅ Same session                              |
 | **`/resume`** (switch to another session)         | Kept                         | Preserved               | ✅ If parentSessionId matches                |
-| **`/new`**                                        | **Deleted***                 | Tracked panes targeted* | ❌ Clean slate                               |
+| **`/new`**                                        | Outgoing-owner rows removed* | Tracked panes targeted* | ❌ Fresh session ignores prior state         |
 | **`/fork`**                                       | Kept (owned entries removed) | Tracked panes targeted  | ❌ Fresh fork does not rehydrate prior state |
 
-> **Note:** `/new` can delete the shared state file if the outgoing session is
-> the only active session in that Pi process. A parent in another process does
-> not prevent this deletion. That parent can lose its child list after `/reload`
-> even if its children stay open.
+> **Note:** `/new` removes recovery rows whose `parentSessionId` matches the
+> outgoing session. It preserves rows owned by another process in the shared
+> checkout. The state file is removed only when no recovery rows or telemetry
+> metadata remain. A peer process keeps polling its own child artifacts; its rows
+> are not removed by `/new`.
 >
 > `/fork` removes records for the outgoing parent's tracked children. It does
-> not delete the shared state file. `/new` and `/fork` can stop only panes in
+> not sweep rows for another process. `/new` and `/fork` can stop only panes in
 > the active registry. For example, a child can stay open if Pi cannot read
 > its record.
 >
