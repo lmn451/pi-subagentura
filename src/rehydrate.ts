@@ -31,6 +31,7 @@ import {
   deriveInteractiveSubagentStatusFromLifecycle,
   registerInteractiveSubagentState,
   isPaneAlive,
+  isZellijLaunchFenced,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
 import {
@@ -213,7 +214,11 @@ export function rehydrateInteractiveSubagents(
         Number.isFinite(tombstoneAt) &&
         tombstoneAt <= now &&
         now - tombstoneAt >= FAILED_TOMBSTONE_TTL_MS);
-    if (entry.completionTombstone === "failed" && !tombstoneExpired) {
+    if (
+      entry.launchUnconfirmed ||
+      isZellijLaunchFenced(entry.mux, entry.artifactDir) ||
+      (entry.completionTombstone === "failed" && !tombstoneExpired)
+    ) {
       continue;
     }
     if (currentSessionId && entry.parentSessionId !== currentSessionId) {

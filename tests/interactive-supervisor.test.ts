@@ -9,6 +9,7 @@ import {
 } from "vitest";
 import {
   mkdtempSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   rmSync,
@@ -18,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { cleanupOldArtifacts } from "../src/artifact";
 import {
   InteractiveSupervisorComponent,
   closeActiveInteractiveSupervisor,
@@ -34,11 +36,16 @@ import {
 } from "../src/interactive-lineage";
 import { createRootSpawnTreeContext } from "../src/spawn-tree-context";
 import {
+  cancelInteractiveDescendantByState,
   captureInteractiveSubagent,
   focusInteractiveSubagent,
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
-import { __resetMuxInstances, __setTmuxMultiplexer } from "../src/multiplexer";
+import {
+  __resetMuxInstances,
+  __setTmuxMultiplexer,
+  __setZellijMultiplexer,
+} from "../src/multiplexer";
 import {
   buildAsyncSupervisorItems,
   directSupervisorItems,
@@ -2151,6 +2158,55 @@ describe("interactive supervisor", () => {
       expect.arrayContaining(["%alive", "%unknown", "%dead"]),
     );
     expect(await harness.nodeFiles()).toEqual(["alive.json", "unknown.json"]);
+  });
+
+  it("preserves an aged unconfirmed Zellij fence through TTL cleanup and supervisor projection", async () => {
+    const harness = await lineageHarness("unconfirmed-zellij-root");
+    await harness.writeNode("unconfirmed", {
+      paneId: "42",
+      backend: "zellij",
+    });
+    const artifactDir = join(harness.sessionRoot, "artifacts", "unconfirmed");
+    mkdirSync(artifactDir, { recursive: true });
+    writeFileSync(join(artifactDir, "events.ndjson"), "");
+    const fence = join(artifactDir, ".zellij-launch-unconfirmed");
+    writeFileSync(fence, "");
+    const cleanup = cleanupOldArtifacts(
+      join(harness.sessionRoot, "artifacts"),
+      1_000,
+      { now: Date.now() + 10_000 },
+    );
+
+    const focusPane = vi.fn(async () => {});
+    const killPane = vi.fn();
+    __setZellijMultiplexer({
+      getPaneLiveness: () => "alive",
+      getPaneLivenessAsync: async () => "alive",
+      focusPane,
+      killPane,
+      buildAttachCommands: () => ({
+        attachCommand: "zellij attach --create unconfirmed",
+        focusCommand: "zellij action focus-pane --pane-id 42",
+      }),
+    } as never);
+    const { rendered } = await harness.open();
+    expect(rendered).not.toContain("agent-unconfirmed");
+
+    const unconfirmedState = state("unconfirmed", {
+      mux: "zellij",
+      paneId: "42",
+      artifactDir,
+    });
+    await expect(focusInteractiveSubagent(unconfirmedState)).rejects.toThrow(
+      "Zellij launch is not confirmed",
+    );
+    expect(() => cancelInteractiveDescendantByState(unconfirmedState)).toThrow(
+      "Zellij launch is not confirmed",
+    );
+    expect(focusPane).not.toHaveBeenCalled();
+    expect(killPane).not.toHaveBeenCalled();
+    expect(cleanup).toMatchObject({ removed: 0, skipped: 1, errors: [] });
+    expect(existsSync(fence)).toBe(true);
   });
 
   it("prunes dead lineage manifests while projecting", async () => {
