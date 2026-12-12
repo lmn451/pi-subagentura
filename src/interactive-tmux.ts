@@ -1209,15 +1209,14 @@ export async function launchInteractiveSubagent(params: {
     cleanupFailedSpawn();
     throw err;
   }
+  const needsShellPath =
+    mux.name === "herdr-core" || mux.name === "cmux" || mux.name === "kitty";
   try {
     writeLaunchScript(paths.launchScriptFile, command, paths.artifactDir, {
       PI_SUBAGENTURA_MUX: mux.name,
       // Independent app terminals may not load the parent's shell startup files.
       // Preserve the parent's executable search path for this local wrapper.
-      ...((mux.name === "herdr-core" ||
-        mux.name === "cmux" ||
-        mux.name === "kitty") &&
-      process.env.PATH !== undefined
+      ...(needsShellPath && process.env.PATH !== undefined
         ? { PATH: process.env.PATH }
         : {}),
       [CHILD_ARTIFACT_BOOTSTRAP_ENV]: childArtifactBootstrapPath,
@@ -1235,10 +1234,7 @@ export async function launchInteractiveSubagent(params: {
   try {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
     // These app terminals do not source the parent's shell startup files.
-    const bash =
-      mux.name === "herdr-core" || mux.name === "cmux" || mux.name === "kitty"
-        ? "/bin/bash"
-        : "bash";
+    const bash = needsShellPath ? "/bin/bash" : "bash";
     const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
     if (mux.sendLaunchCommand) {
       const pending = trackPendingInteractiveLaunch(id);
@@ -1763,29 +1759,7 @@ export function cancelInteractiveDescendantByState(
   return state;
 }
 
-/**
- * Kills a tmux pane and writes the .cancelled flag for an interactive sub-agent,
- * bypassing the registry. Used by the session_shutdown handler which snapshots
- * running states before clearing the registry (see subagent.ts session_shutdown
- * handler — snapshot-before-clear pattern).
- *
- * Differs from `cancelInteractiveSubagent` in three intentional ways:
- *   1. NO registry lookup: takes the full `InteractiveSubagentState` by value
- *      instead of looking it up by id. This is required because the shutdown
- *      handler clears the registry BEFORE killing panes (to prevent the
- *      in-flight poll tick race), so `cancelInteractiveSubagent(id)` would
- *      early-return `undefined` and the pane-kill would be skipped.
- *   2. NO `state.status = "cancelled"` update: the state object is a snapshot
- *      detached from the registry; mutating it would have no observable
- *      effect (the registry is already cleared, no future poll will see it).
- *   3. `mux.killPane` wrapped in try/catch: a synchronous `execFileSync` failure
- *      (e.g. tmux already exited, session torn down) must not abort the
- *      shutdown loop over remaining running states. The original function
- *      relies on its caller to wrap in try/catch; this variant does it
- *      internally so the shutdown handler is a clean loop.
- *
- * @param state - the snapshotted state of the sub-agent to cancel
- */
+/** Cancel a detached session snapshot without looking it up in the registry. */
 export function cancelInteractiveSubagentByState(
   state: InteractiveSubagentState,
   context: ParentCancellationContext = { origin: "session_shutdown" },
@@ -1804,37 +1778,9 @@ export function cancelInteractiveSubagentByState(
   });
   state.cancellationSnapshot = snapshot;
 
-  // 1. Write .cancelled flag (best-effort)
-  try {
-    writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
-  } catch {
-    /* best-effort */
-  }
-  retireLineageBootstraps(state.artifactDir);
-  try {
-    appendCancellation(state, context);
-  } finally {
-    // Teardown must outlive artifact failures during destructive transitions.
-    const mux = getMuxForState(state);
-    if (
-      mux.getPaneLiveness(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      ) !== "dead"
-    ) {
-      try {
-        mux.killPane(
-          state.paneId,
-          state.muxSession,
-          ...muxServerArgs(state.muxServer),
-        );
-      } catch {
-        /* best-effort */
-      }
-    }
-  }
-  // Does NOT update state.status — see JSDoc point 2.
+  // Keep the detached snapshot's status unchanged. The session handler catches
+  // failures per pane so an unconfirmed stop never blocks the rest of shutdown.
+  cancelInteractivePane({ ...state }, context);
 }
 
 /** Pure status-decision matrix shared by pruning and the artifact poller. */

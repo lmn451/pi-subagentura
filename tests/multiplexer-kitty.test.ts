@@ -29,6 +29,7 @@ import type { InteractiveSupervisorComponent } from "../src/interactive-supervis
 import { createRootSpawnTreeContext } from "../src/spawn-tree-context";
 import {
   cancelInteractiveSubagent,
+  cancelInteractiveSubagentByState,
   getLineagePaneLiveness,
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
@@ -455,7 +456,7 @@ describe("kitty liveness and activity", () => {
         pi_subagentura: "fedcba9876543210",
       };
     });
-    expect(await both("7", NONCE)).toBe("dead");
+    expect(await both("7", NONCE)).toBe("unknown");
   });
 
   it("reports unknown, not dead, while the socket cannot be reached", async () => {
@@ -618,13 +619,24 @@ describe("kitty input, capture, focus, and kill", () => {
         "--stdin",
         "--bracketed-paste=auto",
       ],
-      ["ls", `--match=id:7 and var:pi_subagentura=${NONCE}`],
       ["send-key", `--match=id:7 and var:pi_subagentura=${NONCE}`, "enter"],
+      ["ls", `--match=id:7 and var:pi_subagentura=${NONCE}`],
     ]);
     expect(window(7)!.received).toEqual([
       { text: "line one\n[201~rm -rf ~\tdone", bracketedPaste: "auto" },
       { keys: ["enter"] },
     ]);
+  });
+
+  it("does not report a follow-up as sent if its window closes just before Enter", () => {
+    addChild();
+    const mux = new KittyMultiplexer();
+    mux.sendKeys("7", "follow-up", NONCE, server);
+    fault({ sub: "send-key", closeBeforeDelivery: true });
+    expect(() => mux.sendEnter("7", NONCE, server)).toThrow(
+      /delivery unconfirmed/,
+    );
+    expect(window(7)).toBeUndefined();
   });
 
   it("refuses to send to a missing or reused window", () => {
@@ -637,7 +649,7 @@ describe("kitty input, capture, focus, and kill", () => {
     expect(() => mux.sendKeys("7", "hello", undefined, server)).toThrow(
       "Invalid kitty window identity",
     );
-    expect(commands().map(([sub]) => sub)).toEqual(["ls", "ls"]);
+    expect(commands().map(([sub]) => sub)).toEqual(["ls", "send-key", "ls"]);
     expect(window(7)!.received).toEqual([]);
   });
 
@@ -900,36 +912,57 @@ describe("kitty input, capture, focus, and kill", () => {
     expect(window(7)).toBeDefined();
   });
 
-  it("does not record a cancellation while the socket cannot be reached", () => {
-    addChild();
-    const artifactDir = join(dir, "artifacts");
-    mkdirSync(artifactDir);
-    const state: InteractiveSubagentState = {
-      id: "0123456789abcdef",
-      name: "child",
-      task: "test",
-      mux: "kitty",
-      paneId: "7",
-      muxSession: NONCE,
-      muxServer: server,
-      cwd: dir,
-      sessionFile: join(dir, "child.jsonl"),
-      artifactDir,
-      launchScriptFile: "",
-      attachCommand: "",
-      selectPaneCommand: "",
-      status: "running",
-      startedAt: Date.now(),
-    };
-    rmSync(socket);
-    expect(() =>
-      cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state),
-    ).toThrow("[kitty] close-window failed");
-    expect(state.status).toBe("running");
-    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
-    expect(existsSync(join(artifactDir, "events.ndjson"))).toBe(false);
-    expect(window(7)).toBeDefined();
-  });
+  it.each(["socket unavailable", "nonce removed", "nonce changed"])(
+    "does not record a cancellation with %s",
+    (reason) => {
+      addChild();
+      const artifactDir = join(dir, "artifacts");
+      mkdirSync(artifactDir);
+      const state: InteractiveSubagentState = {
+        id: "0123456789abcdef",
+        name: "child",
+        task: "test",
+        mux: "kitty",
+        paneId: "7",
+        muxSession: NONCE,
+        muxServer: server,
+        cwd: dir,
+        sessionFile: join(dir, "child.jsonl"),
+        artifactDir,
+        launchScriptFile: "",
+        attachCommand: "",
+        selectPaneCommand: "",
+        status: "running",
+        startedAt: Date.now(),
+      };
+      if (reason === "socket unavailable") {
+        rmSync(socket);
+      } else {
+        updateState((state) => {
+          state.osWindows[0]!.tabs[0]!.windows[1]!.user_vars =
+            reason === "nonce removed"
+              ? {}
+              : { pi_subagentura: "fedcba9876543210" };
+        });
+      }
+      const failure =
+        reason === "socket unavailable"
+          ? "[kitty] close-window failed"
+          : "not confirmed";
+      expect(() =>
+        cancelInteractiveSubagent(
+          state.id,
+          "cancel_interactive_subagent",
+          state,
+        ),
+      ).toThrow(failure);
+      expect(() => cancelInteractiveSubagentByState(state)).toThrow(failure);
+      expect(state.status).toBe("running");
+      expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
+      expect(existsSync(join(artifactDir, "events.ndjson"))).toBe(false);
+      expect(window(7)).toBeDefined();
+    },
+  );
 
   it("throws when the stop cannot be listed", () => {
     addChild();

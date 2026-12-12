@@ -618,7 +618,7 @@ describe.skipIf(!request)("kitty backend against a disposable kitty", () => {
   });
 
   it(
-    "reports a nonce mismatch as dead and confirms kills with a listing",
+    "reports a nonce mismatch as unknown and confirms kills with a listing",
     SLOW,
     async () => {
       const kitty = disposable();
@@ -635,13 +635,15 @@ describe.skipIf(!request)("kitty backend against a disposable kitty", () => {
         ),
       ).toBe("alive");
       expect(mux.getPaneLiveness(child.paneId, wrong, child.server)).toBe(
-        "dead",
+        "unknown",
       );
       expect(
         await mux.getPaneLivenessAsync(child.paneId, wrong, child.server),
-      ).toBe("dead");
+      ).toBe("unknown");
 
-      mux.killPane(child.paneId, wrong, child.server);
+      expect(() => mux.killPane(child.paneId, wrong, child.server)).toThrow(
+        "not confirmed",
+      );
       expect(byId(await listWindows(kitty), child.paneId)).toBeDefined();
 
       mux.killPane(child.paneId, child.session, child.server);

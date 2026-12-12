@@ -621,8 +621,8 @@ user-variable value as the session. Every child operation matches both the
 window ID and that value, because kitty reuses window IDs. A background child is
 a new tab in the parent's OS window and a visible child is a window in the
 parent's tab, both launched with `--keep-focus`; the backend does not manage
-layouts. kitty liveness is `dead` only when a successful listing lacks the window or
-its value; an unreachable socket and command, timeout, parse, and
+layouts. kitty liveness is `dead` only when a successful listing lacks the window.
+A missing or changed nonce, an unreachable socket and command, timeout, parse, and
 buffer-overflow failures are `unknown`, as for WezTerm and cmux. kitty windows
 end with the kitty process; there is no detach or reattach.
 Detached tmux children use a dedicated session and later windows.

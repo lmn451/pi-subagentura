@@ -235,7 +235,7 @@ lines, through both `send-text --stdin` paths plus Enter; bounded capture and
 the `--extent=screen` fallback after scrollback overflow; activity from
 effective focus (the OS window is focused, the tab is active, and the window
 is focused, since kitty lists a background tab's active window as focused);
-focus; the overlay viewer; nonce mismatch as `dead` (and a kill with
+focus; the overlay viewer; nonce mismatch as `unknown` (and a kill with
 a stale nonce leaving the window open); a kill confirmed by a listing; and
 auto ownership from `tests/helpers/kitty-ownership-probe.mjs` running inside a
 disposable window, including refusal of a marker that names another window.

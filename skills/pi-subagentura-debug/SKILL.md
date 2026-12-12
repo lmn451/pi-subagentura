@@ -155,7 +155,7 @@ returned error/result instead.
 
 For interactive children, inspect status and artifacts before retrying. A dead pane can still have useful artifact state. Distinguish a child that has not completed from one whose completion was recorded but whose delivery has not been consumed. Follow the tool's returned status and artifact references; do not infer completion from pane disappearance alone.
 
-A kitty child is `dead` only when a successful listing lacks its window or nonce. An unreachable socket, including a socket file deleted while kitty runs, or a failed or timed-out remote-control command gives `unknown`. kitty windows do not outlive the kitty process; after kitty exits, use status and artifacts rather than the window.
+A kitty child is `dead` only when a successful listing lacks its window. A missing or changed nonce means `unknown`. An unreachable socket, including a socket file deleted while kitty runs, or a failed or timed-out remote-control command gives `unknown`. kitty windows do not outlive the kitty process; after kitty exits, use status and artifacts rather than the window.
 
 ## Nested Pi process contaminates child artifacts
 

@@ -39,15 +39,7 @@ const POLL_MS = 25;
 const VIEWER_SCRIPT = `{ rm -rf -- "$1"; cat; } < "$1/${VIEWER_FILE}"; printf "\\nPress Enter to close"; read _`;
 
 export function sanitizeKittyPasteText(text: string): string {
-  let current = text;
-  for (;;) {
-    const next = current.replace(
-      /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
-      "",
-    );
-    if (next === current) return next;
-    current = next;
-  }
+  return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
 }
 
 type KittyFailure = "timeout" | "overflow" | "failed";
@@ -319,7 +311,7 @@ function listedLiveness(
   if (!window) return "dead";
   return target.nonce === undefined || window.nonce === target.nonce
     ? "alive"
-    : "dead";
+    : "unknown";
 }
 
 function isMissingFile(error: unknown): boolean {
@@ -547,12 +539,20 @@ export class KittyMultiplexer implements Multiplexer {
 
   sendEnter(paneId: string, session?: string, server?: string): void {
     const target = requireChild(paneId, session, server);
-    this.confirmListedSync(target);
-    runKittySync(
-      target.server,
-      ["send-key", `--match=${windowMatch(target)}`, "enter"],
-      { timeout: this.timeoutMs, maxBuffer: KITTY_REPLY_MAX_BYTES },
-    );
+    try {
+      runKittySync(
+        target.server,
+        ["send-key", `--match=${windowMatch(target)}`, "enter"],
+        { timeout: this.timeoutMs, maxBuffer: KITTY_REPLY_MAX_BYTES },
+      );
+      // kitty exits successfully even if the target vanished before Enter.
+      this.confirmListedSync(target);
+    } catch (cause) {
+      throw new Error(
+        "kitty follow-up delivery unconfirmed after Enter; check the child before retrying",
+        { cause },
+      );
+    }
   }
 
   async sendLaunchCommand(
@@ -571,9 +571,9 @@ export class KittyMultiplexer implements Multiplexer {
       await this.run(target.server, ["ls", match], KITTY_LS_MAX_BYTES),
       target,
     );
-    assertCurrent();
     const evidence = await mkdtemp(join(tmpdir(), "pi-kitty-launch-"));
     try {
+      assertCurrent();
       const marker = shellEscape(join(evidence, LAUNCH_MARKER));
       await this.run(
         target.server,

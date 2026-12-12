@@ -263,6 +263,8 @@ function command(sub, one, options, positional, fault) {
       return "";
     }
     case "send-key": {
+      if (fault?.closeBeforeDelivery)
+        command("close-window", one, options, [], undefined);
       if (fault?.drop) return "";
       for (const { window } of matching(one("match") ?? "")) {
         window.received.push({ keys: positional });
