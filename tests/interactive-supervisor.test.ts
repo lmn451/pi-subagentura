@@ -8,6 +8,7 @@ import {
   vi,
 } from "vitest";
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readdirSync,
@@ -39,6 +40,8 @@ import {
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
 import { __resetMuxInstances, __setTmuxMultiplexer } from "../src/multiplexer";
+import { UnconfirmedPaneStopError } from "../src/multiplexer-contracts";
+import * as pendingLaunchFence from "../src/pending-launch-fence";
 import {
   buildAsyncSupervisorItems,
   directSupervisorItems,
@@ -226,7 +229,11 @@ async function lineageHarness(rootId: string) {
         return [];
       }
     },
-    async open(drive?: (component: InteractiveSupervisorComponent) => void) {
+    async open(
+      drive?: (
+        component: InteractiveSupervisorComponent,
+      ) => void | Promise<void>,
+    ) {
       const confirm = vi.fn().mockResolvedValue(true);
       const notify = vi.fn();
       let rendered = "";
@@ -238,7 +245,7 @@ async function lineageHarness(rootId: string) {
           vi.fn(),
         ) as InteractiveSupervisorComponent;
         rendered = component.render(200).join("\n");
-        drive?.(component);
+        await drive?.(component);
         return { kind: "close" };
       });
       await commandHandler?.("", {
@@ -2193,6 +2200,95 @@ describe("interactive supervisor", () => {
     expect(await harness.nodeFiles()).toEqual(["unknown.json"]);
   });
 
+  it("shows a fenced lineage row without probing or acting on its pane", async () => {
+    const harness = await lineageHarness("pending-fence-root");
+    const artifactDir = join(harness.sessionRoot, "artifacts", "fenced");
+    mkdirSync(artifactDir, { recursive: true });
+    writeFileSync(join(artifactDir, ".pending-launch"), "");
+    await harness.writeNode("fenced", { paneId: "%replacement" });
+    const probe = vi.fn().mockReturnValue("alive");
+    const killPane = vi.fn();
+    const focusPane = vi.fn();
+    const capturePane = vi.fn();
+    const sendKeys = vi.fn();
+    const buildAttachCommands = vi.fn().mockReturnValue({
+      attachCommand: "tmux attach -t replacement",
+      focusCommand: "tmux select-pane -t replacement",
+    });
+    __setTmuxMultiplexer({
+      getPaneLivenessAsync: probe,
+      getPaneLiveness: probe,
+      killPane,
+      focusPane,
+      capturePane,
+      sendKeys,
+      buildAttachCommands,
+    } as never);
+
+    let details = "";
+    const { rendered, confirm, notify } = await harness.open((component) => {
+      component.handleInput("\r");
+      details = component.render(200).join("\n");
+      for (const key of ["a", "f", "v", "n", "x", "X"]) {
+        component.handleInput(key);
+      }
+    });
+
+    expect(rendered).toContain(
+      "pending launch · agent-fenced · pane unverified",
+    );
+    expect(details).toContain(
+      "Pane operations unavailable until launch is verified.",
+    );
+    expect(details).not.toContain("tmux attach -t replacement");
+    expect(details).not.toContain("tmux select-pane -t replacement");
+    expect(confirm).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      const notices = notify.mock.calls.map(([text]) => text).join("\n");
+      expect(notices).toContain("no stop was attempted");
+      expect(notices).toContain("Subtree cancellation:");
+    });
+    for (const action of [
+      probe,
+      killPane,
+      focusPane,
+      capturePane,
+      sendKeys,
+      buildAttachCommands,
+    ]) {
+      expect(action).not.toHaveBeenCalled();
+    }
+    expect(await harness.nodeFiles()).toEqual(["fenced.json"]);
+  });
+
+  it("prunes a durably retired launch without using the old selector", async () => {
+    const harness = await lineageHarness("retired-fence-root");
+    const artifactDir = join(harness.sessionRoot, "artifacts", "retired");
+    mkdirSync(artifactDir, { recursive: true });
+    for (const marker of [".pending-launch", ".pending-launch-retired"]) {
+      writeFileSync(join(artifactDir, marker), "");
+    }
+    await harness.writeNode("retired", { paneId: "%replacement" });
+    const probe = vi.fn().mockReturnValue("alive");
+    const buildAttachCommands = vi.fn();
+    __setTmuxMultiplexer({
+      getPaneLivenessAsync: probe,
+      getPaneLiveness: probe,
+      buildAttachCommands,
+    } as never);
+
+    const { rendered } = await harness.open();
+
+    expect(probe).not.toHaveBeenCalled();
+    expect(buildAttachCommands).not.toHaveBeenCalled();
+    expect(await harness.nodeFiles()).toEqual([]);
+    expect(rendered).not.toContain("agent-retired");
+    expect(readdirSync(artifactDir).sort()).toEqual([
+      ".pending-launch",
+      ".pending-launch-retired",
+    ]);
+  });
+
   it("retains unsupported backends without exposing tmux actions", async () => {
     const harness = await lineageHarness("unsupported-root");
     await harness.writeNode("unsupported", {
@@ -2328,7 +2424,189 @@ describe("interactive supervisor", () => {
     }
   });
 
-  it("confirms the subtree the user saw, with its descendant count", async () => {
+  it.each([
+    "selector reused",
+    "direct authority lost",
+    "generation replaced",
+  ] as const)(
+    "does not act on a stale supervisor projection: %s",
+    async (kind) => {
+      const root = "stale-supervisor";
+      const harness = await lineageHarness(root);
+      await harness.writeNode("old-child", { paneId: "%42" });
+      if (kind === "direct authority lost") {
+        harness.scope.interactiveStates.set(
+          "old-child",
+          state("old-child", { paneId: "%42", parentSessionId: root }),
+        );
+      }
+      const killPane = vi.fn();
+      __setTmuxMultiplexer({
+        getPaneLiveness: () => "alive",
+        getPaneLivenessAsync: async () => "alive",
+        buildAttachCommands: () => ({
+          attachCommand: "attach",
+          focusCommand: "focus",
+        }),
+        killPane,
+      } as never);
+      const { rendered, notify } = await harness.open(async (component) => {
+        if (kind === "selector reused") {
+          rmSync(join(harness.paths.nodesDir, "old-child.json"));
+          await harness.writeNode("replacement", { paneId: "%42" });
+        } else if (kind === "direct authority lost") {
+          harness.scope.interactiveStates.delete("old-child");
+          harness.scope.interactiveStates.set(
+            "replacement",
+            state("replacement", { paneId: "%42", parentSessionId: root }),
+          );
+        } else {
+          harness.scope.generation++;
+        }
+        component.handleInput("x");
+      });
+      expect(rendered).toContain("agent-old-child");
+      await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+      expect(killPane).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a direct child actionable until a best-effort stop is dispatched", async () => {
+    const root = "direct-best-effort-cancel";
+    const harness = await lineageHarness(root);
+    const artifactDir = join(harness.sessionRoot, "direct-artifact");
+    mkdirSync(artifactDir, { recursive: true });
+    const direct = state("direct-child", {
+      artifactDir,
+      parentSessionId: root,
+    });
+    harness.scope.interactiveStates.set(direct.id, direct);
+    const killPane = vi.fn();
+    __setTmuxMultiplexer({
+      confirmsPaneStop: false,
+      getPaneLiveness: () => "alive",
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+      killPane,
+    } as never);
+
+    const { notify } = await harness.open((component) =>
+      component.handleInput("x"),
+    );
+    await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+    expect(killPane).toHaveBeenCalledOnce();
+    expect(direct.status).toBe("cancelled");
+  });
+
+  it("does not persist cancellation on an unconfirmed guarded best-effort stop", async () => {
+    const root = "direct-unconfirmed-cancel";
+    const harness = await lineageHarness(root);
+    const artifactDir = join(harness.sessionRoot, "direct-artifact");
+    mkdirSync(artifactDir, { recursive: true });
+    const bootstrap = join(
+      artifactDir,
+      ".lineage-bootstrap-0123456789abcdef.json",
+    );
+    writeFileSync(bootstrap, "{}", { mode: 0o600 });
+    const direct = state("direct-child", {
+      artifactDir,
+      parentSessionId: root,
+    });
+    harness.scope.interactiveStates.set(direct.id, direct);
+    const killPane = vi.fn(() => {
+      throw new UnconfirmedPaneStopError("stop acknowledgement lost");
+    });
+    __setTmuxMultiplexer({
+      confirmsPaneStop: false,
+      getPaneLiveness: () => "alive",
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+      killPane,
+    } as never);
+
+    const { notify } = await harness.open((component) =>
+      component.handleInput("x"),
+    );
+    await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+    expect(killPane).toHaveBeenCalledOnce();
+    expect(existsSync(join(artifactDir, "events.ndjson"))).toBe(false);
+    expect(existsSync(bootstrap)).toBe(true);
+    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
+    expect(direct.status).toBe("running");
+  });
+
+  it("restores the marker when owner generation changes before stop dispatch", async () => {
+    const root = "direct-cancel-generation";
+    const harness = await lineageHarness(root);
+    const artifactDir = join(harness.sessionRoot, "direct-artifact");
+    mkdirSync(artifactDir, { recursive: true });
+    const direct = state("direct-child", {
+      artifactDir,
+      parentSessionId: root,
+    });
+    harness.scope.interactiveStates.set(direct.id, direct);
+    const killPane = vi.fn();
+    __setTmuxMultiplexer({
+      confirmsPaneStop: false,
+      getPaneLiveness: () => {
+        harness.scope.generation++;
+        return "alive";
+      },
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+      killPane,
+    } as never);
+
+    const { notify } = await harness.open((component) =>
+      component.handleInput("x"),
+    );
+    await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+    expect(killPane).not.toHaveBeenCalled();
+    expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
+    expect(direct.status).toBe("running");
+  });
+
+  it("rechecks process identity if a cross-process launch fence clears before stop", async () => {
+    const root = "cross-process-fence-transition";
+    const harness = await lineageHarness(root);
+    await harness.writeNode("child", { paneId: "%42" });
+    const artifactDir = join(harness.sessionRoot, "artifacts", "child");
+    mkdirSync(artifactDir, { recursive: true });
+    const killPane = vi.fn();
+    __setTmuxMultiplexer({
+      confirmsPaneStop: false,
+      getPaneLiveness: () => "alive",
+      getPaneLivenessAsync: async () => "alive",
+      buildAttachCommands: () => ({
+        attachCommand: "attach",
+        focusCommand: "focus",
+      }),
+      killPane,
+    } as never);
+    const hasFence = vi.spyOn(pendingLaunchFence, "hasPendingLaunchFence");
+    let priorCalls = 0;
+
+    try {
+      const { notify } = await harness.open((component) => {
+        priorCalls = hasFence.mock.calls.length;
+        hasFence.mockReturnValueOnce(true).mockReturnValueOnce(false);
+        component.handleInput("x");
+      });
+      await vi.waitFor(() => expect(notify).toHaveBeenCalled());
+      expect(hasFence.mock.calls.length - priorCalls).toBeGreaterThanOrEqual(2);
+      expect(killPane).not.toHaveBeenCalled();
+    } finally {
+      hasFence.mockRestore();
+    }
+  });
+
+  it("requires process ownership proof before cancelling lineage-only subtree nodes", async () => {
     const harness = await lineageHarness("subtree-root");
     await harness.writeNode("parent", { paneId: "%parent" });
     await harness.writeNode("kid-a", {
@@ -2369,7 +2647,8 @@ describe("interactive supervisor", () => {
     expect(confirm.mock.calls[0][1]).toContain("2 descendants");
     await vi.waitFor(() => expect(notify).toHaveBeenCalled());
     expect(notify.mock.calls.at(-1)?.[0]).toContain("Subtree cancellation:");
-    expect(killed.sort()).toEqual(["%kid-a", "%kid-b", "%parent"]);
+    expect(killed).toEqual([]);
+    expect(notify.mock.calls.at(-1)?.[0]).toContain("3 failed");
   });
 
   it("reports subtree skip reasons in their own buckets", () => {

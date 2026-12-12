@@ -53,6 +53,11 @@ import {
 } from "./telemetry";
 import { parseJsonRecord, parseJsonValue } from "./json-input";
 import { assertNever } from "./assert-never";
+import {
+  hasPendingLaunchFence,
+  isPendingLaunchFenceMetadata,
+  isRetiredPendingLaunch,
+} from "./pending-launch-fence";
 export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
@@ -1250,6 +1255,7 @@ export function lastEvent(art: SubagentArtifact): SubagentEvent | null {
 // ── Cleanup / TTL ───────────────────────────────────────────────────
 
 export interface CleanupResult {
+  /** Artifacts removed (or that would be removed); retired launches keep fence metadata. */
   removed: number;
   /** Number of directories that matched the TTL but were skipped (active or recent). */
   skipped: number;
@@ -1342,6 +1348,19 @@ function discoverArtifactRoots(realRoot: string): string[] {
   return [...roots];
 }
 
+function cleanupRetiredArtifactPayload(dir: string, dryRun?: boolean): boolean {
+  const payload = readdirSync(dir).filter(
+    (name) =>
+      !isPendingLaunchFenceMetadata(name) &&
+      name !== INTERACTIVE_ARTIFACT_OWNER_FILE,
+  );
+  if (!dryRun) {
+    for (const name of payload)
+      rmSync(join(dir, name), { recursive: true, force: true });
+  }
+  return payload.length > 0;
+}
+
 function cleanupArtifactRoot(
   artifactRoot: string,
   realRoot: string,
@@ -1379,8 +1398,9 @@ function cleanupArtifactRoot(
         continue;
       }
 
-      // Only directories that actually look like artifact dirs are eligible.
-      if (!hasDirectArtifactFiles(candidate)) continue;
+      // A retired launch can contain only its original prompt and metadata.
+      const retired = isRetiredPendingLaunch(candidate);
+      if (!retired && !hasDirectArtifactFiles(candidate)) continue;
       if (options?.ownerSessionId !== undefined) {
         let artifactOwner: string | undefined;
         try {
@@ -1396,8 +1416,10 @@ function cleanupArtifactRoot(
           continue;
         }
       }
-      // Active-ids check.
-      if (activeIds?.has(name)) {
+      if (
+        activeIds?.has(name) ||
+        (!retired && hasPendingLaunchFence(candidate))
+      ) {
         result.skipped++;
         continue;
       }
@@ -1416,8 +1438,11 @@ function cleanupArtifactRoot(
         continue;
       }
 
-      // Past all checks — delete (or dry-run report).
-      if (!options?.dryRun) {
+      if (retired) {
+        // A reader may still hold a pre-stop snapshot. Keep its fence in place.
+        if (!cleanupRetiredArtifactPayload(candidate, options?.dryRun))
+          continue;
+      } else if (!options?.dryRun) {
         rmSync(candidate, { recursive: true, force: true });
       }
       result.removed++;

@@ -32,7 +32,11 @@ import {
   type MuxLaunchContext,
 } from "./multiplexer-contracts";
 import { HerdrCoreMultiplexer } from "./multiplexer-herdr-core";
-import { CmuxMultiplexer, cmuxLaunchContext } from "./multiplexer-cmux";
+import {
+  CmuxMultiplexer,
+  cmuxLaunchContext,
+  cmuxLaunchContextAsync,
+} from "./multiplexer-cmux";
 import { assertNever } from "./assert-never";
 
 export * from "./multiplexer-contracts";
@@ -115,11 +119,17 @@ export function resolveMux(opts: GetMuxOptions = {}): ResolvedMux {
   return resolvedMux(adapter, context);
 }
 
-/** Only the launch path waits asynchronously for automatic discovery. */
+/** The launch path waits asynchronously for auto and explicit cmux discovery. */
 export function resolveMuxForLaunch(
   opts: GetMuxOptions = {},
   signal?: AbortSignal,
 ): ResolvedMux | Promise<ResolvedMux> {
+  if (opts.preference === "cmux") {
+    const adapter = getMux({ preference: "cmux" });
+    return cmuxLaunchContextAsync({ ...process.env }, signal).then((context) =>
+      resolvedMux(adapter, context),
+    );
+  }
   return opts.preference && opts.preference !== "auto"
     ? resolveMux(opts)
     : resolveAutomaticMuxForLaunch({ ...process.env }, signal);

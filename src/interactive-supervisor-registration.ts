@@ -5,6 +5,10 @@ import {
 } from "./telemetry-operations";
 import { basename, isAbsolute } from "node:path";
 import {
+  isInteractiveChildProcessCurrent,
+  verifyInteractiveChildPane,
+} from "./interactive-child-process";
+import {
   compareByStartedAt,
   INTERACTIVE_SUPERVISOR_SHORTCUT,
   type AsyncSupervisorItem,
@@ -26,6 +30,8 @@ import {
   cancelLineageSubtreeBestEffort,
   flattenLineageTree,
   projectLineageStore,
+  nodeManifestPath,
+  readLineageManifestSync,
   pruneTerminalLineageNodes,
   resolveLineageStorePaths,
   type CancelSubtreeResult,
@@ -51,6 +57,11 @@ import {
   type SessionOwnerToken,
   type SessionScope,
 } from "./session-scope";
+import {
+  hasPendingLaunchFence,
+  hasPendingLaunchFenceAsync,
+  isRetiredPendingLaunchAsync,
+} from "./pending-launch-fence";
 
 const SUPERVISOR_CAPTURE_MAX_BYTES = 16 * 1024;
 const SUPERVISOR_CAPTURE_MAX_LINES = 200;
@@ -69,6 +80,8 @@ function supervisorInteractiveStates(
 }
 
 interface SupervisorProjection {
+  nodesDir: string;
+  directStates: ReadonlySet<InteractiveSubagentState>;
   items: InteractiveSupervisorItem[];
   nodes: Map<string, ProjectedLineageNode>;
   /** Raw manifests, including nodes the caps dropped — subtree cancel needs them. */
@@ -254,13 +267,16 @@ function stateForNode(
   node: ProjectedLineageNode,
   interactiveStates: ReadonlyMap<string, InteractiveSubagentState>,
   paneLivenessById?: Map<string, PaneLiveness>,
+  pendingLaunch = hasPendingLaunchFence(node.manifest.artifactDir),
 ): InteractiveSubagentState | undefined {
   const manifest = node.manifest;
   const mux = muxNameForManifest(manifest);
   if (!mux) return undefined;
   const existing = interactiveStates.get(manifest.agentId);
   if (existing) return existing;
-  const paneLiveness = paneLivenessById?.get(manifest.agentId);
+  const paneLiveness = pendingLaunch
+    ? "unknown"
+    : paneLivenessById?.get(manifest.agentId);
   // tmux's buildAttachCommands resolves the pane's window via execMuxOrThrow,
   // which THROWS for a dead pane. It runs for every projected node, so one
   // finished tmux agent used to make the whole projection reject and the overlay
@@ -271,6 +287,10 @@ function stateForNode(
   // `ATTACH_UNAVAILABLE` in `rehydrate.ts`. The old `unavailable (<detail>)`
   // shape led with a bare word that read as the command itself.
   const attach = (() => {
+    if (pendingLaunch) {
+      const unavailable = "(pane unavailable - pending launch is unverified)";
+      return { attachCommand: unavailable, focusCommand: unavailable };
+    }
     try {
       return getMux({ preference: mux }).buildAttachCommands({
         terminalId: manifest.pane.muxTerminalId,
@@ -352,9 +372,22 @@ async function loadSupervisorProjection(
   // Reused across the projection AND the prune sweep so no manifest is probed
   // twice per refresh.
   const paneLivenessById = new Map<string, PaneLiveness>();
+  const fenced = new Set<string>();
+  const retired = new Set<string>();
   const isNodeStale = async (manifest: LineageManifest): Promise<boolean> => {
     const cached = paneLivenessById.get(manifest.agentId);
     if (cached !== undefined) return cached === "dead";
+    if (await hasPendingLaunchFenceAsync(manifest.artifactDir)) {
+      fenced.add(manifest.agentId);
+      // The fence still denies the old selector, even after a confirmed stop.
+      if (await isRetiredPendingLaunchAsync(manifest.artifactDir)) {
+        retired.add(manifest.agentId);
+        paneLivenessById.set(manifest.agentId, "dead");
+        return true;
+      }
+      paneLivenessById.set(manifest.agentId, "unknown");
+      return false;
+    }
     if (
       manifest.pane.backend !== "tmux" &&
       manifest.pane.backend !== "zellij" &&
@@ -405,15 +438,25 @@ async function loadSupervisorProjection(
     }
   }
   const items = flattened.flatMap((node): InteractiveSupervisorItem[] => {
-    const state = stateForNode(node, interactiveStates, paneLivenessById);
+    if (retired.has(node.manifest.agentId)) return [];
+    const pendingLaunch = fenced.has(node.manifest.agentId);
+    const state = stateForNode(
+      node,
+      interactiveStates,
+      paneLivenessById,
+      pendingLaunch,
+    );
     if (!state) return [];
     if (!interactiveStateBelongsToOwner(state, owner, sessionId)) return [];
     return [
       {
         state,
         depth: node.depth,
+        pendingLaunch,
         actionable:
-          node.state === "actionable" && isInteractiveStateActionable(state),
+          !pendingLaunch &&
+          node.state === "actionable" &&
+          isInteractiveStateActionable(state),
         origin: {
           source: "lineage",
           rootId: node.manifest.rootId,
@@ -425,7 +468,7 @@ async function loadSupervisorProjection(
   });
   for (const state of interactiveStates.values()) {
     if (!interactiveStateBelongsToOwner(state, owner, sessionId)) continue;
-    if (!seen.has(state.id)) {
+    if (!seen.has(state.id) && !retired.has(state.id)) {
       items.push({
         state,
         depth: 0,
@@ -439,6 +482,8 @@ async function loadSupervisorProjection(
     }
   }
   return {
+    nodesDir: paths.nodesDir,
+    directStates: new Set(interactiveStates.values()),
     items,
     nodes: new Map(flattened.map((node) => [node.manifest.agentId, node])),
     manifests: projection.manifests,
@@ -484,6 +529,120 @@ export function supervisorStatusLines(
   return lines;
 }
 
+function assertSameLineageAttempt(
+  nodesDir: string,
+  expected: LineageManifest,
+): void {
+  try {
+    const live = readLineageManifestSync(
+      nodeManifestPath(nodesDir, expected.agentId),
+    );
+    if (JSON.stringify(live) === JSON.stringify(expected)) return;
+  } catch (error) {
+    throw new Error("Supervisor cannot verify the selected launch attempt", {
+      cause: error,
+    });
+  }
+  throw new Error("Supervisor launch attempt changed; refresh and try again");
+}
+
+function samePaneRoute(
+  first: InteractiveSubagentState,
+  second: InteractiveSubagentState,
+): boolean {
+  return (
+    first.mux === second.mux &&
+    first.paneId === second.paneId &&
+    first.muxSession === second.muxSession &&
+    first.muxServer === second.muxServer
+  );
+}
+
+async function cancelProjectedState(
+  state: InteractiveSubagentState,
+  direct: boolean,
+  captured: SupervisorProjection | undefined,
+  actor: SessionOwnerToken | undefined,
+  actorScope: SessionScope | undefined,
+  manifest?: LineageManifest,
+): Promise<InteractiveSubagentState | undefined> {
+  let processProofRequired = false;
+  const assertCurrent = () => {
+    if (!actorScope || resolveLiveSessionScope(actor) !== actorScope) {
+      throw new Error(
+        "Supervisor owner generation changed; reopen the supervisor",
+      );
+    }
+    const states = actorScope.interactiveStates;
+    if (direct) {
+      if (
+        states.get(state.id) !== state ||
+        !interactiveStateBelongsToOwner(state, actor) ||
+        !isInteractiveStateActionable(state)
+      ) {
+        throw new Error("Supervisor registry attempt is no longer current");
+      }
+      return;
+    }
+    if (
+      !captured ||
+      !manifest ||
+      states.has(state.id) ||
+      [...states.values()].some((other) => samePaneRoute(other, state))
+    ) {
+      throw new Error(
+        "Supervisor has no current authority for this launch attempt",
+      );
+    }
+    assertSameLineageAttempt(captured.nodesDir, manifest);
+    if (
+      processProofRequired &&
+      !isInteractiveChildProcessCurrent(state.artifactDir)
+    ) {
+      throw new Error(
+        "Supervisor child process identity changed; refresh and try again",
+      );
+    }
+  };
+  const assertUnfencedCurrent = () => {
+    if (!processProofRequired) {
+      throw new Error(
+        "Supervisor cannot verify the child after its pending launch fence changed",
+      );
+    }
+  };
+  assertCurrent();
+  if (direct)
+    return cancelInteractiveSubagent(
+      state.id,
+      "supervisor",
+      state,
+      assertCurrent,
+    );
+  const pendingLaunch = hasPendingLaunchFence(state.artifactDir);
+  if (!pendingLaunch) {
+    if (
+      !(await verifyInteractiveChildPane(state.artifactDir, {
+        mux: state.mux,
+        paneId: state.paneId,
+        session: state.muxSession,
+        server: state.muxServer,
+      }))
+    ) {
+      throw new Error(
+        "Supervisor cannot verify the child process still owns this pane",
+      );
+    }
+    processProofRequired = true;
+    assertCurrent();
+  }
+  return cancelInteractiveDescendantByState(
+    state,
+    assertCurrent,
+    assertUnfencedCurrent,
+  );
+}
+
 export function registerInteractiveSupervisor(
   pi: ExtensionAPI,
   sessionScope?: SessionScope,
@@ -501,6 +660,7 @@ export function registerInteractiveSupervisor(
   }) => {
     const sessionId = ctx.sessionManager?.getSessionId?.();
     const activeOwner = owner();
+    const actorScope = resolveLiveSessionScope(activeOwner);
     const activeSpawnTreeContext = spawnTreeContext();
     let refreshError: string | undefined;
     let projection = await loadSupervisorProjection(
@@ -577,27 +737,35 @@ export function registerInteractiveSupervisor(
           cancelWorkflowJob(job, "explicit_cancel");
           return true;
         },
-        cancel: (id) => {
-          const item = projection?.items.find(
-            (candidate) => candidate.state.id === id,
+        cancelObserved: async (state) => {
+          const captured = projection;
+          const item = (
+            captured?.items ?? directSupervisorItems(sessionId, activeOwner)
+          ).find((candidate) => candidate.state === state);
+          if (!item || (!item.actionable && !item.pendingLaunch))
+            return undefined;
+          const result = await cancelProjectedState(
+            state,
+            captured?.directStates.has(state) ?? true,
+            captured,
+            activeOwner,
+            actorScope,
+            captured?.nodes.get(state.id)?.manifest,
           );
-          if (!item?.actionable) return undefined;
-          const direct = supervisorInteractiveStates(activeOwner).get(id);
-          if (direct === item.state) {
-            cancelInteractiveSubagent(id, "supervisor", direct);
-          } else {
-            cancelInteractiveDescendantByState(item.state);
-          }
           updateRunningSubagentFooter(ctx.ui, owner());
-          return item.state;
+          return result;
         },
         cancelSubtree: async (state) => {
           // Snapshot the tree BEFORE the confirm blocks for human time. The 1 Hz
           // refresh reassigns `projection` while the dialog is open, so reading it
           // afterwards acted on a newer tree than the one the user confirmed.
-          const snapshotRoot = projection?.nodes.get(state.id);
-          const snapshotManifests = projection?.manifests ?? [];
-          const snapshotTruncated = projection?.truncated === true;
+          const captured = projection;
+          const directAtConfirm = new Map(
+            supervisorInteractiveStates(activeOwner),
+          );
+          const snapshotRoot = captured?.nodes.get(state.id);
+          const snapshotManifests = captured?.manifests ?? [];
+          const snapshotTruncated = captured?.truncated === true;
           const descendantCount = snapshotRoot
             ? subtreeManifestIds(snapshotRoot, snapshotManifests).size - 1
             : 0;
@@ -610,14 +778,13 @@ export function registerInteractiveSupervisor(
           );
           if (!confirmed) return;
           if (!snapshotRoot) {
-            const direct = supervisorInteractiveStates(activeOwner).get(
-              state.id,
+            await cancelProjectedState(
+              state,
+              true,
+              captured,
+              activeOwner,
+              actorScope,
             );
-            if (direct === state) {
-              cancelInteractiveSubagent(state.id, "supervisor", direct);
-            } else {
-              cancelInteractiveDescendantByState(state);
-            }
             updateRunningSubagentFooter(ctx.ui, owner());
             return;
           }
@@ -638,19 +805,16 @@ export function registerInteractiveSupervisor(
                 : false;
             },
             cancel: async (node) => {
-              const nodeState = stateForNode(
-                node,
-                supervisorInteractiveStates(activeOwner),
-              );
+              const nodeState = stateForNode(node, directAtConfirm);
               if (!nodeState) return;
-              const direct = supervisorInteractiveStates(activeOwner).get(
-                nodeState.id,
+              await cancelProjectedState(
+                nodeState,
+                directAtConfirm.get(nodeState.id) === nodeState,
+                captured,
+                activeOwner,
+                actorScope,
+                node.manifest,
               );
-              if (direct === nodeState) {
-                cancelInteractiveSubagent(nodeState.id, "supervisor", direct);
-              } else {
-                cancelInteractiveDescendantByState(nodeState);
-              }
             },
           });
           updateRunningSubagentFooter(ctx.ui, owner());
