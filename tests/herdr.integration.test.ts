@@ -27,18 +27,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HerdrMultiplexer } from "../src/multiplexer-herdr";
 import { MUX_CAPABILITIES } from "../src/multiplexer";
-
-function herdrInstalled(): boolean {
-  try {
-    execFileSync("/bin/sh", ["-c", "command -v herdr"], {
-      stdio: "ignore",
-      timeout: 5000,
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
+import {
+  muxInstalled,
+  waitForMuxCondition as waitFor,
+} from "./helpers/mux-cli";
 
 /**
  * Herdr's backend refuses to operate outside a Herdr-managed pane (no socket
@@ -46,7 +38,7 @@ function herdrInstalled(): boolean {
  * it. Both markers come from the environment Herdr injects.
  */
 const hasHerdr =
-  herdrInstalled() &&
+  muxInstalled("herdr") &&
   process.env.HERDR_ENV === "1" &&
   !!process.env.HERDR_SOCKET_PATH &&
   !!process.env.HERDR_PANE_ID;
@@ -62,31 +54,6 @@ if (process.env.PI_SUBAGENTURA_HERDR_REQUIRED === "1" && !hasHerdr) {
 let panes: { paneId: string; session?: string }[] = [];
 let tempRoot: string;
 let spawnCounter = 0;
-
-/**
- * Poll until `predicate` holds. The Herdr CLI is a client talking to a server
- * over a unix socket, so "the command returned" does not mean "the pane's
- * shell has produced output yet".
- */
-async function waitFor(
-  predicate: () => boolean | Promise<boolean>,
-  message: string,
-  timeoutMs = 20000,
-): Promise<void> {
-  const start = Date.now();
-  let lastError: unknown;
-  while (Date.now() - start < timeoutMs) {
-    try {
-      if (await predicate()) return;
-    } catch (err) {
-      lastError = err;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  throw new Error(
-    `${message}${lastError ? ` (last error: ${String(lastError)})` : ""}`,
-  );
-}
 
 /**
  * Create a background tab through the production code path and wait until the

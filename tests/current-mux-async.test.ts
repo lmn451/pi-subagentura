@@ -3,6 +3,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { resolveCurrentMuxContextAsync } from "../src/multiplexer-current-context";
 import { readProcessContextAsync } from "../src/multiplexer-process-context";
 import { resolveMuxForLaunch } from "../src/multiplexer";
+import { muxEnvironmentKeys } from "./helpers/mux-environment";
 
 vi.mock("node:child_process", () => ({
   execFile: vi.fn(),
@@ -15,25 +16,7 @@ const env = {
   HERDR_SOCKET_PATH: "/tmp/test-herdr.sock",
   HERDR_PANE_ID: "w1:p2",
 };
-const MUX_MARKERS = [
-  "TMUX",
-  "TMUX_PANE",
-  "ZELLIJ",
-  "ZELLIJ_SESSION_NAME",
-  "ZELLIJ_PANE_ID",
-  "HERDR_ENV",
-  "HERDR_PANE_ID",
-  "HC_TERMINAL_ID",
-  "HC_TERMINAL_SOCKET",
-  "REX_SESSION",
-  "REX_BLOCK",
-  "TERM_PROGRAM",
-  "WEZTERM_PANE",
-  "WEZTERM_UNIX_SOCKET",
-  "CMUX_SOCKET_PATH",
-  "CMUX_WORKSPACE_ID",
-  "CMUX_SURFACE_ID",
-];
+
 type Reply = (error: Error | null, output: string, stderr: string) => void;
 let pending: { file: string; args: readonly string[]; reply: Reply }[];
 const table = `${process.pid} 101 pts/2 node\n101 100 pts/2 sh\n100 1 ? tmux\n1 0 ? init\n`;
@@ -155,7 +138,7 @@ describe("asynchronous kitty discovery", () => {
     JSON.stringify([{ id: 1, tabs: [{ id: 2, windows: [{ id: 7, pid }] }] }]);
 
   function stubKittyProcessEnv(): void {
-    for (const marker of MUX_MARKERS) vi.stubEnv(marker, undefined);
+    for (const marker of muxEnvironmentKeys) vi.stubEnv(marker, undefined);
     vi.stubEnv("KITTY_WINDOW_ID", kittyEnv.KITTY_WINDOW_ID);
     vi.stubEnv("KITTY_LISTEN_ON", kittyEnv.KITTY_LISTEN_ON);
   }

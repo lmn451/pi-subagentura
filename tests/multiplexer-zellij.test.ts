@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { importFresh } from "./test-utils";
+import { isCommandProbe } from "./helpers/mux-cli";
 
 /** Standard zellij pane id returned by mocks. Zellij uses bare integers. */
 const MOCK_PANE_ID = "42";
@@ -63,16 +64,6 @@ function installMockSpawn(
       return child;
     },
   }));
-}
-
-/**
- * True for the `commandExists` availability probe.
- *
- * Pins the argv shape: `/bin/sh -c "command -v 'zellij'"`. Notably `-c`, NOT
- * `-lc` — the probe must not source the user's login profile on every call.
- */
-function isCommandProbe(args: readonly string[]): boolean {
-  return args[0] === "-c" && (args[1] ?? "").startsWith("command -v");
 }
 
 describe("multiplexer-zellij", () => {

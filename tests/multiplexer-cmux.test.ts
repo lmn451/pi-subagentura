@@ -23,6 +23,7 @@ import { resolveMux } from "../src/multiplexer";
 import { resolveCurrentMuxContextAsync } from "../src/multiplexer-current-context";
 import type { ProcessIdentity } from "../src/multiplexer-process-context";
 import { createTestSessionScope } from "./session-scope-fixture";
+import { muxEnvironmentKeys } from "./helpers/mux-environment";
 
 const controllingTTY = vi.hoisted(() => ({ value: "ttys172" }));
 const ancestry: ProcessIdentity[] = [];
@@ -184,27 +185,7 @@ beforeEach(() => {
   tmuxProbe.mockClear();
   checkTmuxAvailability.mockClear();
   originalEnv = { ...process.env };
-  for (const key of [
-    "CMUX_SOCKET_PATH",
-    "CMUX_WORKSPACE_ID",
-    "CMUX_SURFACE_ID",
-    "TMUX",
-    "TMUX_PANE",
-    "PI_SUBAGENTURA_TMUX_SOCKET",
-    "ZELLIJ",
-    "ZELLIJ_SESSION_NAME",
-    "ZELLIJ_PANE_ID",
-    "HERDR_ENV",
-    "HERDR_PANE_ID",
-    "HC_TERMINAL_ID",
-    "HC_TERMINAL_SOCKET",
-    "WEZTERM_PANE",
-    "WEZTERM_UNIX_SOCKET",
-    "REX_SESSION",
-    "REX_BLOCK",
-    "TERM_PROGRAM",
-  ])
-    delete process.env[key];
+  for (const key of muxEnvironmentKeys) delete process.env[key];
 });
 
 afterEach(async () => {

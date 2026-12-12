@@ -136,24 +136,3 @@ export function focusSnapshot(
       .sort(),
   };
 }
-
-export async function waitFor<T>(
-  probe: () => Promise<T | undefined> | T | undefined,
-  message: string,
-  timeoutMs = 15_000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let lastError: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const value = await probe();
-      if (value !== undefined) return value;
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 150));
-  }
-  throw new Error(
-    `${message}${lastError ? ` (last error: ${String(lastError)})` : ""}`,
-  );
-}

@@ -4,20 +4,10 @@ import type * as InteractiveTmux from "../src/interactive-tmux";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { importFresh } from "./test-utils";
 import type { LiveMuxTarget } from "../src/multiplexer-live-probes";
+import { muxEnvironmentKeys } from "./helpers/mux-environment";
 
 const PANE_ENVIRONMENT_KEYS = [
-  "TMUX",
-  "TMUX_PANE",
-  "ZELLIJ",
-  "ZELLIJ_SESSION_NAME",
-  "ZELLIJ_PANE_ID",
-  "HERDR_ENV",
-  "HERDR_SOCKET_PATH",
-  "HERDR_PANE_ID",
-  "REX_SESSION",
-  "REX_BLOCK",
-  "REX_SERVER",
-  "TERM_PROGRAM",
+  ...muxEnvironmentKeys,
   "PI_SUBAGENTURA_CHILD",
 ] as const;
 const originalPaneEnvironment = new Map(

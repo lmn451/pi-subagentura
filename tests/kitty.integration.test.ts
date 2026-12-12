@@ -36,9 +36,9 @@ import {
   kittyRcOk,
   listRaw,
   listWindows,
-  waitFor,
   type ListedWindow,
 } from "./helpers/kitty-real";
+import { waitForMuxValue as waitFor } from "./helpers/mux-cli";
 
 const request = kittyIntegrationRequest(process.env);
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
