@@ -426,7 +426,7 @@ describe("multiplexer-herdr", () => {
         await importFresh<typeof import("../src/rehydrate")>(
           "../src/rehydrate",
         );
-      rehydrateInteractiveSubagents(cwd, "parent", [], scope);
+      await rehydrateInteractiveSubagents(cwd, "parent", [], scope);
 
       expect(scope.interactiveStates.get(state.id)).toMatchObject({
         muxTerminalId: "terminal-w1:p2",

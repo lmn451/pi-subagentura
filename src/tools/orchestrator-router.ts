@@ -22,7 +22,7 @@ import {
   type SessionScope,
   type SessionToolToken,
 } from "../session-scope";
-import { registerToolWithDefaultGuidance } from "../tool-guidance";
+import { registerRecoveryScopedTool } from "../tool-guidance";
 import type {
   RoutingCandidate,
   RoutingDecision,
@@ -183,7 +183,7 @@ export function registerOrchestratorRouterTool(
     ? { id: registrationScope.id }
     : undefined;
 
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "resolve_orchestrator_route",
     label: "Resolve Orchestrator Route",
     description:

@@ -70,7 +70,10 @@ function registration(
   return {
     handlers,
     scope,
-    start: (reason = "new") => handlers.get("session_start")!({ reason }, ctx),
+    start: (reason = "new") => {
+      const start = handlers.get("session_start")!({ reason }, ctx);
+      return scope.recoveryTask ?? start;
+    },
   };
 }
 
@@ -103,7 +106,7 @@ afterEach(() => {
 });
 
 describe("session environment snapshot lifecycle", () => {
-  it("uses the captured telemetry projection once and keeps it stable across reloads", () => {
+  it("uses the captured telemetry projection once and keeps it stable across reloads", async () => {
     const environment = environmentSnapshot({
       guidanceHost: "orca",
       telemetryHost: "orca",
@@ -114,9 +117,9 @@ describe("session environment snapshot lifecycle", () => {
     vi.stubEnv("AGTERM_ENABLED", "1");
     vi.stubEnv("TERM_PROGRAM", "/private/terminal");
     vi.stubEnv("TMUX", "/private/socket,123,0");
-    start();
-    start("reload");
-    start("resume");
+    await start();
+    await start("reload");
+    await start("resume");
 
     expect(scope.environment).toBe(environment);
     const starts = captured.filter(
@@ -215,10 +218,10 @@ describe("session environment snapshot lifecycle", () => {
 
   it.each(["startup", "reload", "resume"])(
     "does not re-emit a persisted logical session start on %s",
-    (reason) => {
-      registration().start();
+    async (reason) => {
+      await registration().start();
       captured.length = 0;
-      registration().start(reason);
+      await registration().start(reason);
       expect(
         captured.some(
           (payload) => payload.event === "pi_subagentura_session_started",

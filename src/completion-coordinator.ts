@@ -1,10 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   appendLedgerLine,
+  appendLedgerLineLosslessAsync,
   appendLedgerLineLossless,
   getProcessPrivateLedgerRoot,
   readLedgerLines,
-  scanLedgerLines,
+  scanLedgerLinesAsync,
   sessionLedgerPath,
 } from "./completion-ledger";
 import { Text } from "@earendil-works/pi-tui";
@@ -77,7 +78,6 @@ const MAX_COMPLETION_GROUPS = 512;
 const MAX_LEDGER_RECORDS = 512;
 const MAX_LEDGER_BYTES = 256 * 1024;
 const MAX_FALLBACK_RECEIPT_LINE_BYTES = 1024 * 1024;
-const MAX_FALLBACK_RECEIPT_SCAN_BYTES = 256 * 1024;
 const MAX_FALLBACK_RECEIPT_RECORDS = MAX_LEDGER_RECORDS;
 const MAX_MANIFEST_RETRY_ATTEMPTS = 8;
 const MAX_COMPLETION_SEQUENCE = Number.MAX_SAFE_INTEGER - 1;
@@ -167,6 +167,13 @@ interface CompletionCoordinatorState {
   manifestRetryExhausted: boolean;
   reportedDeliveryFailures?: Set<TelemetryCompletionFailureStage>;
   manifestRetryTimer?: ReturnType<typeof setTimeout>;
+  consumptionRecoveryPrepared: boolean;
+  consumptionRecoveryPromise?: Promise<void>;
+  consumptionRecoveryRetryAttempt: number;
+  consumptionRecoveryRetryTimer?: ReturnType<typeof setTimeout>;
+  consumptionRecoveryRevision: number;
+  consumptionAppendTail: Promise<void>;
+  pendingConsumptionWrites: number;
 }
 
 interface CoordinatorGlobalState {
@@ -176,6 +183,30 @@ interface CoordinatorGlobalState {
   >;
 }
 
+interface ConsumptionLedgerQueueState {
+  tails: Map<string, Promise<void>>;
+  pending: Map<string, number>;
+  unverified: Map<string, number>;
+  revisions: Map<string, number>;
+  nextToken: number;
+}
+
+interface ConsumptionLedgerQueueGlobal {
+  __piSubagenturaConsumptionLedgerQueues?: ConsumptionLedgerQueueState;
+}
+
+function consumptionLedgerQueues(): ConsumptionLedgerQueueState {
+  const globalState = globalThis as typeof globalThis &
+    ConsumptionLedgerQueueGlobal;
+  return (globalState.__piSubagenturaConsumptionLedgerQueues ??= {
+    tails: new Map(),
+    pending: new Map(),
+    unverified: new Map(),
+    revisions: new Map(),
+    nextToken: 0,
+  });
+}
+
 function coordinatorRegistry(): Map<string, CompletionCoordinatorState> {
   const state = globalThis as typeof globalThis & CoordinatorGlobalState;
   return (state.__piSubagenturaCompletionCoordinators ??= new Map());
@@ -183,6 +214,22 @@ function coordinatorRegistry(): Map<string, CompletionCoordinatorState> {
 
 function ownerKey(owner: SessionOwnerToken): string {
   return `${owner.id}:${owner.generation}`;
+}
+
+function isCoordinatorOwnerCurrent(state: CompletionCoordinatorState): boolean {
+  return (
+    coordinatorRegistry().get(ownerKey(state.owner)) === state &&
+    resolveLiveSessionScope(state.owner)?.pi === state.pi
+  );
+}
+
+function hasStaleConsumptionRevision(
+  state: CompletionCoordinatorState,
+): boolean {
+  if (!state.consumptionRecoveryPrepared) return false;
+  const current =
+    consumptionLedgerQueues().revisions.get(state.consumptionLedgerPath) ?? 0;
+  return current !== state.consumptionRecoveryRevision;
 }
 
 function effectiveOwner(
@@ -510,7 +557,8 @@ function consumptionFromEntry(
   if (entryCustomType(entry) !== COMPLETION_CONSUMED_ENTRY_TYPE) {
     return undefined;
   }
-  return normalizeConsumption(entryData(entry));
+  const consumption = normalizeConsumption(entryData(entry));
+  return consumption?.reason === "manual" ? undefined : consumption;
 }
 
 function matchesConsumption(
@@ -738,47 +786,6 @@ function loadOverflowState(owner: SessionOwnerToken): CompletionOverflowState {
   return state;
 }
 
-function loadFallbackConsumptions(
-  owner: SessionOwnerToken,
-  path: string,
-): CompletionConsumption[] {
-  const consumptions: CompletionConsumption[] = [];
-  try {
-    const loaded = readLedgerLines(path, MAX_LEDGER_BYTES, {
-      syncBeforeRead: true,
-    });
-    if (
-      loaded.truncated ||
-      loaded.lines.length > MAX_FALLBACK_RECEIPT_RECORDS
-    ) {
-      debugLog("warn", "completion_consumption_ledger_bootstrap_bounded", {
-        owner: ownerKey(owner),
-        retainedBytes: MAX_LEDGER_BYTES,
-        retainedRecords: loaded.lines.length,
-      });
-      return [];
-    }
-    for (const line of loaded.lines) {
-      const consumption = normalizeConsumption(
-        (() => {
-          try {
-            return parseJsonValue(line);
-          } catch {
-            return undefined;
-          }
-        })(),
-      );
-      if (consumption) consumptions.push(consumption);
-    }
-  } catch (error) {
-    debugLog("warn", "completion_consumption_ledger_read_failed", {
-      path,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-  return consumptions.slice(-MAX_FALLBACK_RECEIPT_RECORDS);
-}
-
 function parsedFallbackConsumption(
   line: string,
 ): CompletionConsumption | undefined {
@@ -821,102 +828,38 @@ function reconcileFallbackConsumptions(
     state.deferredConsumedIds.delete(completionId);
     state.fallbackExpectations.delete(completionId);
   }
-  if (
-    !state.fallbackReceiptScanPending &&
-    state.fallbackExpectations.size === 0
-  ) {
-    return;
-  }
-  const scannedConsumptions: CompletionConsumption[] = [];
-  try {
-    const result = scanLedgerLines(
-      state.consumptionLedgerPath,
-      MAX_FALLBACK_RECEIPT_LINE_BYTES,
-      (line) => {
-        const consumption = parsedFallbackConsumption(line);
-        if (consumption) scannedConsumptions.push(consumption);
-      },
-      {
-        syncBeforeRead: true,
-        startOffset: state.fallbackReceiptOffset,
-        includeUnterminated: false,
-        dropping: state.fallbackReceiptDropping,
-        maxScanBytes: MAX_FALLBACK_RECEIPT_SCAN_BYTES,
-        maxRecords: MAX_FALLBACK_RECEIPT_RECORDS,
-      },
-    );
-    if (result.truncated) {
-      state.fallbackReceiptOffset = result.snapshotSize;
-      state.fallbackReceiptDropping = false;
-      state.fallbackReceiptScanPending = state.fallbackExpectations.size > 0;
-      if (!state.fallbackReceiptScanLimitedNotified) {
-        state.fallbackReceiptScanLimitedNotified = true;
-        debugLog("warn", "completion_consumption_ledger_scan_bounded", {
-          scannedBytes: result.scannedBytes,
-          acceptedRecords: result.acceptedRecords,
-          snapshotSize: result.snapshotSize,
-        });
-      }
-      return;
-    }
-
-    const known = new Set(
-      state.sourceConsumptions.map((consumption) =>
-        JSON.stringify(consumption),
-      ),
-    );
-    const matchedExpectationIds = new Set<string>();
-    for (const consumption of scannedConsumptions) {
-      const key = JSON.stringify(consumption);
-      if (!known.has(key)) {
-        known.add(key);
-        state.sourceConsumptions.push(consumption);
-        if (state.sourceConsumptions.length > MAX_FALLBACK_RECEIPT_RECORDS) {
-          const removed = state.sourceConsumptions.shift();
-          if (removed) known.delete(JSON.stringify(removed));
-        }
-      }
-      for (const record of records) {
-        if (
-          !state.fallbackExpectations.has(record.completionId) &&
-          matchesConsumption(record, consumption)
-        ) {
-          state.consumed.add(record.completionId);
-          state.dispatchAttempted.delete(record.completionId);
-        }
-      }
-      for (const expectation of state.fallbackExpectations.values()) {
-        if (expectationMatchesConsumption(expectation, consumption)) {
-          state.deferredConsumedIds.add(expectation.completionId);
-          matchedExpectationIds.add(expectation.completionId);
-        }
-      }
-    }
-
-    state.fallbackReceiptOffset = result.nextOffset;
-    state.fallbackReceiptDropping = result.dropping;
+  if (!state.consumptionRecoveryPrepared) return;
+  const matchedExpectationIds = new Set<string>();
+  for (const consumption of state.sourceConsumptions) {
     for (const record of records) {
-      if (state.deferredConsumedIds.delete(record.completionId)) {
+      if (
+        !state.fallbackExpectations.has(record.completionId) &&
+        matchesConsumption(record, consumption)
+      ) {
         state.consumed.add(record.completionId);
         state.dispatchAttempted.delete(record.completionId);
-        state.fallbackExpectations.delete(record.completionId);
       }
     }
-    for (const completionId of matchedExpectationIds) {
-      if (!state.deferredConsumedIds.has(completionId)) {
-        state.fallbackExpectations.delete(completionId);
+    for (const expectation of state.fallbackExpectations.values()) {
+      if (expectationMatchesConsumption(expectation, consumption)) {
+        state.deferredConsumedIds.add(expectation.completionId);
+        matchedExpectationIds.add(expectation.completionId);
       }
-    }
-    state.fallbackReceiptScanPending =
-      result.dropping || state.fallbackExpectations.size > 0;
-  } catch (error) {
-    state.fallbackReceiptScanPending = state.fallbackExpectations.size > 0;
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      debugLog("warn", "completion_consumption_ledger_scan_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
     }
   }
+  for (const record of records) {
+    if (state.deferredConsumedIds.delete(record.completionId)) {
+      state.consumed.add(record.completionId);
+      state.dispatchAttempted.delete(record.completionId);
+      state.fallbackExpectations.delete(record.completionId);
+    }
+  }
+  for (const completionId of matchedExpectationIds) {
+    if (!state.deferredConsumedIds.has(completionId)) {
+      state.fallbackExpectations.delete(completionId);
+    }
+  }
+  state.fallbackReceiptScanPending = state.fallbackExpectations.size > 0;
 }
 
 function fallbackConsumptionMatches(
@@ -1281,10 +1224,7 @@ function getState(
     pendingNotices: new Map(),
     consumed: new Set(),
     dispatchAttempted: new Set(),
-    sourceConsumptions: loadFallbackConsumptions(
-      resolvedOwner,
-      completionConsumptionPath(resolvedOwner),
-    ),
+    sourceConsumptions: [],
     flushScheduled: false,
     humanInputPending: false,
     turnStarting: false,
@@ -1304,6 +1244,11 @@ function getState(
     overflow: undefined as unknown as CompletionOverflowState,
     manifestRetryAttempt: 0,
     manifestRetryExhausted: false,
+    consumptionRecoveryPrepared: false,
+    consumptionRecoveryRevision: 0,
+    consumptionRecoveryRetryAttempt: 0,
+    consumptionAppendTail: Promise.resolve(),
+    pendingConsumptionWrites: 0,
   };
   created.overflow = loadOverflowState(resolvedOwner);
   coordinatorRegistry().set(key, created);
@@ -1382,6 +1327,9 @@ function readyRecords(state: CompletionCoordinatorState): CompletionRecord[] {
   return records.filter(
     (record) =>
       !state.consumed.has(record.completionId) &&
+      !state.sourceConsumptions.some((consumption) =>
+        matchesConsumption(record, consumption),
+      ) &&
       !state.dispatchAttempted.has(record.completionId) &&
       (record.status === "error" || groupIsReady(state, record)),
   );
@@ -1430,6 +1378,140 @@ export function completionLatencyForIds(
   );
 }
 
+export async function prepareCompletionRecovery(
+  owner?: SessionOwnerToken,
+): Promise<void> {
+  const state = getState(owner, { reconcile: false });
+  const queues = consumptionLedgerQueues();
+  if (!state) return;
+  const currentRevision =
+    queues.revisions.get(state.consumptionLedgerPath) ?? 0;
+  if (
+    state.consumptionRecoveryPrepared &&
+    state.consumptionRecoveryRevision === currentRevision &&
+    !queues.unverified.has(state.consumptionLedgerPath)
+  )
+    return;
+  if (state.consumptionRecoveryPromise) return state.consumptionRecoveryPromise;
+  const generation = state.owner.generation;
+  const preparation = (async () => {
+    const isOwnerCurrent = () =>
+      coordinatorRegistry().get(ownerKey(state.owner)) === state &&
+      state.owner.generation === generation &&
+      resolveLiveSessionScope(state.owner) !== undefined;
+    try {
+      const consumptions: CompletionConsumption[] = [];
+      const verificationToken = queues.unverified.get(
+        state.consumptionLedgerPath,
+      );
+      const verificationRevision =
+        queues.revisions.get(state.consumptionLedgerPath) ?? 0;
+      const deferredConsumedIds = new Set(state.deferredConsumedIds);
+      const isCurrent = () =>
+        isOwnerCurrent() &&
+        queues.unverified.get(state.consumptionLedgerPath) ===
+          verificationToken &&
+        (queues.revisions.get(state.consumptionLedgerPath) ?? 0) ===
+          verificationRevision;
+      if (!isOwnerCurrent()) return;
+      reconcileState(state);
+      const consumed = new Set(state.consumed);
+      const result = await scanLedgerLinesAsync(
+        state.consumptionLedgerPath,
+        MAX_FALLBACK_RECEIPT_LINE_BYTES,
+        (lines) => {
+          for (const line of lines) {
+            const consumption = parsedFallbackConsumption(line);
+            if (!consumption) continue;
+            consumptions.push(consumption);
+            if (consumptions.length > MAX_FALLBACK_RECEIPT_RECORDS) {
+              consumptions.shift();
+            }
+            for (const expectation of state.fallbackExpectations.values()) {
+              if (expectationMatchesConsumption(expectation, consumption)) {
+                deferredConsumedIds.add(expectation.completionId);
+              }
+            }
+            for (const record of state.records.values()) {
+              if (
+                !state.fallbackExpectations.has(record.completionId) &&
+                matchesConsumption(record, consumption)
+              ) {
+                consumed.add(record.completionId);
+              }
+            }
+          }
+        },
+        {
+          maxScanBytes: MAX_LEDGER_BYTES,
+          maxRecords: MAX_FALLBACK_RECEIPT_RECORDS,
+          isCurrent,
+        },
+      );
+      if (!isOwnerCurrent()) return;
+      if (
+        queues.unverified.get(state.consumptionLedgerPath) !== verificationToken
+      ) {
+        throw new Error("Completion receipt ledger changed during recovery");
+      }
+      if (!result)
+        throw new Error("Completion receipt recovery was interrupted");
+      if (
+        coordinatorRegistry().get(ownerKey(state.owner)) !== state ||
+        state.owner.generation !== generation ||
+        !resolveLiveSessionScope(state.owner)
+      )
+        return;
+      if (
+        queues.unverified.get(state.consumptionLedgerPath) !== verificationToken
+      ) {
+        throw new Error("Completion receipt ledger changed during recovery");
+      }
+      if (
+        (queues.revisions.get(state.consumptionLedgerPath) ?? 0) !==
+        verificationRevision
+      ) {
+        throw new Error("Completion receipt ledger changed during recovery");
+      }
+      state.fallbackReceiptOffset = result.nextOffset;
+      state.fallbackReceiptScanPending = result.truncated;
+      state.consumed.clear();
+      for (const completionId of consumed) state.consumed.add(completionId);
+      state.sourceConsumptions = consumptions.slice(
+        -MAX_FALLBACK_RECEIPT_RECORDS,
+      );
+      state.deferredConsumedIds.clear();
+      for (const completionId of deferredConsumedIds) {
+        state.deferredConsumedIds.add(completionId);
+      }
+      if (verificationToken !== undefined) {
+        queues.unverified.delete(state.consumptionLedgerPath);
+      }
+      if (state.consumptionRecoveryRetryTimer) {
+        clearTimeout(state.consumptionRecoveryRetryTimer);
+        state.consumptionRecoveryRetryTimer = undefined;
+      }
+      state.consumptionRecoveryRetryAttempt = 0;
+      state.consumptionRecoveryPrepared = true;
+      state.consumptionRecoveryRevision = verificationRevision;
+      reconcileState(state);
+      pruneCoordinatorState(state);
+    } catch (error) {
+      if (!isOwnerCurrent()) return;
+      queues.nextToken++;
+      queues.unverified.set(state.consumptionLedgerPath, queues.nextToken);
+      debugLog("warn", "completion_consumption_ledger_read_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    } finally {
+      state.consumptionRecoveryPromise = undefined;
+    }
+  })();
+  state.consumptionRecoveryPromise = preparation;
+  return preparation;
+}
+
 function appendConsumption(
   state: CompletionCoordinatorState,
   consumption: CompletionConsumption,
@@ -1438,6 +1520,9 @@ function appendConsumption(
   // our receipt first so reconciliation never sees an uncommitted consumption.
   let durable = false;
   try {
+    if (consumptionLedgerQueues().pending.get(state.consumptionLedgerPath)) {
+      throw new Error("Manual receipt append is in progress");
+    }
     appendLedgerLineLossless(
       state.consumptionLedgerPath,
       JSON.stringify(consumption),
@@ -1507,6 +1592,13 @@ function reportCompletionDeliveryFailure(
 
 function persistPendingNotices(state: CompletionCoordinatorState): boolean {
   const appendEntry = state.pi.appendEntry;
+  if (
+    resolveLiveSessionScope(state.owner)?.recoveryPending ||
+    consumptionLedgerQueues().pending.has(state.consumptionLedgerPath) ||
+    consumptionLedgerQueues().unverified.has(state.consumptionLedgerPath) ||
+    hasStaleConsumptionRevision(state)
+  )
+    return false;
   if (typeof appendEntry !== "function") {
     reportCompletionDeliveryFailure(state, "completion_publication", 0);
     return false;
@@ -1529,7 +1621,28 @@ function persistPendingNotices(state: CompletionCoordinatorState): boolean {
 }
 
 function scheduleFlush(state: CompletionCoordinatorState): void {
+  const queues = consumptionLedgerQueues();
   if (
+    state.pendingConsumptionWrites > 0 ||
+    queues.pending.has(state.consumptionLedgerPath) ||
+    resolveLiveSessionScope(state.owner)?.recoveryPending
+  ) {
+    return;
+  }
+  if (queues.unverified.has(state.consumptionLedgerPath)) {
+    if (
+      !state.consumptionRecoveryRetryTimer &&
+      !state.consumptionRecoveryPromise &&
+      state.consumptionRecoveryRetryAttempt >= MAX_CONSUMPTION_RECOVERY_RETRIES
+    ) {
+      // A new delivery or settlement can restart one bounded recovery cycle.
+      state.consumptionRecoveryRetryAttempt = 0;
+    }
+    scheduleConsumptionRecoveryRetry(state);
+    return;
+  }
+  if (
+    hasStaleConsumptionRevision(state) ||
     state.flushScheduled ||
     state.humanInputPending ||
     state.turnStarting ||
@@ -1540,8 +1653,34 @@ function scheduleFlush(state: CompletionCoordinatorState): void {
   state.flushScheduled = true;
   queueMicrotask(() => {
     state.flushScheduled = false;
+    if (coordinatorRegistry().get(ownerKey(state.owner)) !== state) return;
     flushCompletionManifests(state.owner);
   });
+}
+
+const MAX_CONSUMPTION_RECOVERY_RETRIES = 3;
+
+function scheduleConsumptionRecoveryRetry(
+  state: CompletionCoordinatorState,
+): void {
+  if (state.consumptionRecoveryRetryTimer || state.consumptionRecoveryPromise)
+    return;
+  if (
+    state.consumptionRecoveryRetryAttempt >= MAX_CONSUMPTION_RECOVERY_RETRIES
+  ) {
+    return;
+  }
+  const delay = 50 * 2 ** state.consumptionRecoveryRetryAttempt++;
+  state.consumptionRecoveryRetryTimer = setTimeout(() => {
+    state.consumptionRecoveryRetryTimer = undefined;
+    if (coordinatorRegistry().get(ownerKey(state.owner)) !== state) return;
+    void prepareCompletionRecovery(state.owner)
+      .then(() => {
+        state.consumptionRecoveryRetryAttempt = 0;
+        scheduleFlush(state);
+      })
+      .catch(() => scheduleConsumptionRecoveryRetry(state));
+  }, delay);
 }
 
 function scheduleManifestRetry(state: CompletionCoordinatorState): void {
@@ -1904,14 +2043,15 @@ export function publishCompletion(
   scheduleFlush(state);
 }
 
-export function consumeCompletionSource(
+export async function consumeCompletionSource(
   pi: ExtensionAPI,
   selector: CompletionConsumptionSelector,
   owner?: SessionOwnerToken,
-): boolean {
-  const state = getState(owner);
+): Promise<boolean> {
+  const state = getState(owner, { reconcile: false });
   if (!state || state.pi !== pi) return false;
-  reconcileState(state);
+  const queues = consumptionLedgerQueues();
+  const ledgerPath = state.consumptionLedgerPath;
   const normalizedSourceId = selector.sourceId.slice(0, MAX_SOURCE_ID_LENGTH);
   const normalizedSelector: CompletionConsumptionSelector =
     selector.source === "interactive"
@@ -1927,19 +2067,102 @@ export function consumeCompletionSource(
             turnId: selector.turnId.slice(0, MAX_TURN_ID_LENGTH),
           }
       : { source: selector.source, sourceId: normalizedSourceId };
-  if (fallbackConsumptionMatches(state, normalizedSelector)) return false;
-  const persisted = appendConsumption(state, {
+  const consumption: CompletionConsumption = {
     schemaVersion: COMPLETION_RECORD_SCHEMA_VERSION,
     ...normalizedSelector,
     consumedAt: Date.now(),
     reason: "manual",
+  };
+  const previous = queues.tails.get(ledgerPath) ?? Promise.resolve();
+  let appendMayHaveWritten = false;
+  queues.pending.set(ledgerPath, (queues.pending.get(ledgerPath) ?? 0) + 1);
+  state.pendingConsumptionWrites++;
+  const operation = previous.then(async () => {
+    if (!isCoordinatorOwnerCurrent(state)) return false;
+    await prepareCompletionRecovery(state.owner);
+    if (!isCoordinatorOwnerCurrent(state)) return false;
+    reconcileState(state);
+    if (fallbackConsumptionMatches(state, normalizedSelector)) return false;
+    await appendLedgerLineLosslessAsync(
+      ledgerPath,
+      JSON.stringify(consumption),
+      () => {
+        appendMayHaveWritten = true;
+      },
+    );
+    const revision = (queues.revisions.get(ledgerPath) ?? 0) + 1;
+    queues.revisions.set(ledgerPath, revision);
+    if (!isCoordinatorOwnerCurrent(state)) return false;
+    if (typeof state.pi.appendEntry === "function") {
+      try {
+        state.pi.appendEntry(COMPLETION_CONSUMED_ENTRY_TYPE, consumption);
+      } catch (error) {
+        debugLog("warn", "completion_consumption_persist_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        reportCompletionDeliveryFailure(state, "consumption_persistence");
+      }
+    }
+    if (!isCoordinatorOwnerCurrent(state)) return false;
+    state.sourceConsumptions.push(consumption);
+    if (state.sourceConsumptions.length > MAX_COMPLETION_RECORDS) {
+      state.sourceConsumptions.shift();
+    }
+    for (const expectation of state.fallbackExpectations.values()) {
+      if (expectationMatchesConsumption(expectation, consumption)) {
+        state.deferredConsumedIds.add(expectation.completionId);
+      }
+    }
+    for (const record of state.records.values()) {
+      if (matchesConsumption(record, consumption)) {
+        state.consumed.add(record.completionId);
+        state.dispatchAttempted.delete(record.completionId);
+        state.fallbackExpectations.delete(record.completionId);
+      }
+    }
+    state.consumptionRecoveryPrepared = true;
+    state.consumptionRecoveryRevision = revision;
+    return true;
   });
-  if (!persisted) {
+  const settled = operation.then(
+    () => undefined,
+    () => undefined,
+  );
+  queues.tails.set(ledgerPath, settled);
+  try {
+    const persisted = await operation;
+    state.reportedDeliveryFailures?.delete("consumption_persistence");
+    return persisted;
+  } catch (error) {
+    // A failed preflight left the verified receipt history unchanged.
+    // Failed recovery and any attempted append still need verification.
+    if (appendMayHaveWritten) {
+      queues.unverified.set(ledgerPath, ++queues.nextToken);
+    }
+    debugLog("warn", "completion_consumption_ledger_write_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    reportCompletionDeliveryFailure(state, "consumption_persistence", 0);
+    if (queues.unverified.has(ledgerPath)) {
+      scheduleConsumptionRecoveryRetry(state);
+    }
     throw new Error(
       "Could not persist the result consumption receipt. The result is retained; retry collection when storage is available.",
+      { cause: error },
     );
+  } finally {
+    const pending = (queues.pending.get(ledgerPath) ?? 1) - 1;
+    if (pending > 0) queues.pending.set(ledgerPath, pending);
+    else queues.pending.delete(ledgerPath);
+    if (queues.tails.get(ledgerPath) === settled) {
+      queues.tails.delete(ledgerPath);
+    }
+    state.pendingConsumptionWrites = Math.max(
+      0,
+      state.pendingConsumptionWrites - 1,
+    );
+    if (isCoordinatorOwnerCurrent(state)) scheduleFlush(state);
   }
-  return true;
 }
 
 export function markCompletionHumanInput(owner?: SessionOwnerToken): void {
@@ -1968,6 +2191,10 @@ export function settleCompletionParentTurn(
     return;
   }
   state.humanInputPending = false;
+  if (consumptionLedgerQueues().unverified.has(state.consumptionLedgerPath)) {
+    scheduleFlush(state);
+    return;
+  }
   flushCompletionManifests(state.owner);
 }
 
@@ -1988,6 +2215,20 @@ function releaseManifestTurnFenceAfterWakeExhaustion(
 export function prepareCompletionManifest(
   owner?: SessionOwnerToken,
 ): ReturnType<typeof manifestMessage> | undefined {
+  if (resolveLiveSessionScope(owner)?.recoveryPending) return undefined;
+  const existingState = getState(owner, { reconcile: false });
+  if (
+    existingState &&
+    (existingState.pendingConsumptionWrites > 0 ||
+      consumptionLedgerQueues().pending.has(
+        existingState.consumptionLedgerPath,
+      ) ||
+      consumptionLedgerQueues().unverified.has(
+        existingState.consumptionLedgerPath,
+      ) ||
+      hasStaleConsumptionRevision(existingState))
+  )
+    return undefined;
   const state = getState(owner);
   if (!state) return undefined;
   reconcileState(state);
@@ -2016,7 +2257,16 @@ export function prepareCompletionManifest(
 }
 
 export function flushCompletionManifests(owner?: SessionOwnerToken): void {
+  if (resolveLiveSessionScope(owner)?.recoveryPending) return;
   const state = getState(owner);
+  if (
+    state &&
+    (state.pendingConsumptionWrites > 0 ||
+      consumptionLedgerQueues().pending.has(state.consumptionLedgerPath) ||
+      consumptionLedgerQueues().unverified.has(state.consumptionLedgerPath) ||
+      hasStaleConsumptionRevision(state))
+  )
+    return;
   if (
     !state ||
     state.humanInputPending ||

@@ -45,6 +45,7 @@ import {
   clearCompletionCoordinator,
   flushCompletionManifests,
   prepareCompletionManifest,
+  prepareCompletionRecovery,
   publishCompletion,
   registerCompletionMember,
   settleCompletionParentTurn,
@@ -190,7 +191,7 @@ describe("coordinated completion delivery", () => {
             ),
         ).toHaveLength(0);
         clearCompletionCoordinator(owner);
-        expect(prepareCompletionManifest(owner)).toBeDefined();
+        expect(prepareCompletionManifest(owner)).toBeUndefined();
       }
       rmSync(receiptPath, { recursive: true });
       if (blockPiStorage) {
@@ -206,9 +207,11 @@ describe("coordinated completion delivery", () => {
         "subagentura-completion-consumed",
       );
       clearCompletionCoordinator(owner);
+      await prepareCompletionRecovery(owner);
       expect(prepareCompletionManifest(owner)).toBeUndefined();
       scope.sessionManager = SessionManager.open(sessionFile);
       clearCompletionCoordinator(owner);
+      await prepareCompletionRecovery(owner);
       expect(prepareCompletionManifest(owner)).toBeUndefined();
     },
   );
@@ -303,7 +306,7 @@ describe("coordinated completion delivery", () => {
               ),
           ).toHaveLength(0);
           clearCompletionCoordinator(owner);
-          expect(prepareCompletionManifest(owner)).toBeDefined();
+          expect(prepareCompletionManifest(owner)).toBeUndefined();
         }
         rmSync(receiptPath, { recursive: true });
         if (blockPiStorage) {
@@ -316,6 +319,7 @@ describe("coordinated completion delivery", () => {
         expect(readFileSync(receiptPath, "utf8")).toContain(job.id);
         expect(job.resultRetrieved).toBe(true);
         clearCompletionCoordinator(owner);
+        await prepareCompletionRecovery(owner);
         expect(prepareCompletionManifest(owner)).toBeUndefined();
       } finally {
         removeInProcessJob(job.id, owner);

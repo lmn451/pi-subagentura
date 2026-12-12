@@ -2233,7 +2233,7 @@ describe("pollArtifactChanges", () => {
           completionSource: "explicit",
         },
       });
-      mod.rehydrateInteractiveSubagents(cwd, "pi", [], fixtureScope);
+      await mod.rehydrateInteractiveSubagents(cwd, "pi", [], fixtureScope);
       const state = fixtureScope.interactiveStates.get(id)!;
       expect(state.status).toBe("idle");
       const setStatus = vi.fn();
@@ -2474,6 +2474,51 @@ describe("pollArtifactChanges — terminal cleanup of state.json", () => {
     const loaded = loadInteractiveStates(cwd);
     expect(loaded?.states[id]).toBeDefined();
     expect(state.status).toBe("idle");
+  });
+
+  it("retains persisted stop uncertainty after a terminal cancellation event", async () => {
+    vi.resetModules();
+    vi.doMock("node:child_process", () => ({
+      execFileSync: () => Buffer.from("%99\n"),
+      execFile: (
+        _file: string,
+        _args: string[],
+        _options: object,
+        callback: (error: Error | null, stdout?: string) => void,
+      ) => callback(null, "%99\n"),
+    }));
+    const mod =
+      await importFresh<typeof import("../src/subagent")>("../src/subagent");
+    const { cwd, id, state } = makePersistedState();
+    state.stopUnverified = true;
+    fixtureScope.interactiveStates.set(id, state);
+    const art = artifactPath(join(state.artifactDir, ".."), id);
+    appendTestTurnStarted(art, 1, `turn-${id}`);
+    appendTestCompletion(art, 2, "cancelled", `turn-${id}`);
+
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+    const deliveryId = state.pendingDeliveries?.[0]?.deliveryId;
+    expect(deliveryId).toBeDefined();
+    fixtureScope.sessionManager = {
+      getSessionId: () => "pi",
+      getEntries: () => [
+        {
+          type: "custom",
+          customType: "subagentura-completion",
+          data: {
+            schemaVersion: 1,
+            source: "interactive",
+            sourceId: id,
+            completionId: deliveryId,
+          },
+        },
+      ],
+    } as any;
+
+    await pollFixture(mod, { sendMessage: vi.fn() } as any);
+
+    expect(loadInteractiveStates(cwd)?.states[id]?.stopUnverified).toBe(true);
+    expect(state.pendingDeliveries).toEqual([]);
   });
 
   it("keeps a live pane idle after a v2 error completion", async () => {

@@ -53,6 +53,7 @@ import {
 } from "./telemetry";
 import { parseJsonRecord, parseJsonValue } from "./json-input";
 import { assertNever } from "./assert-never";
+import { readRecoveryFile } from "./recovery-files";
 export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
@@ -1515,6 +1516,7 @@ export interface InteractiveSubagentPersistedStateV2 {
   activeTurnId?: string;
   pendingDeliveries?: PersistedDeliveryIntent[];
   deliveryReceipts?: string[];
+  stopUnverified?: boolean;
   lifecycle?: PersistedLifecycleFold;
 }
 
@@ -1733,8 +1735,15 @@ function hasRemovedInteractiveStateFields(
 }
 
 function loadInteractiveStatesResult(cwd: string): StateLoadResult {
-  const file = stateFilePath(cwd);
-  const read = readStateFileSnapshot(file);
+  return parseInteractiveStateReadResult(
+    readStateFileSnapshot(stateFilePath(cwd)),
+  );
+}
+
+function parseInteractiveStateReadResult(
+  read: StateReadResult,
+  onObject?: (obj: Record<string, unknown>) => void,
+): StateLoadResult {
   if (read.kind !== "ok") {
     return read.kind === "missing"
       ? { kind: "missing" }
@@ -1752,6 +1761,7 @@ function loadInteractiveStatesResult(cwd: string): StateLoadResult {
   }
 
   const obj = parsed as Record<string, unknown>;
+  onObject?.(obj);
   const rawStates = obj.states;
   if (
     rawStates &&
@@ -1788,6 +1798,25 @@ export function loadInteractiveStates(
   const result = loadInteractiveStatesResult(cwd);
   return result.kind === "valid" ? result.payload : null;
 }
+
+export async function loadInteractiveRecoverySnapshot(cwd: string): Promise<{
+  payload: InteractiveSubagentStateFile | null;
+  hasTelemetryField: boolean;
+}> {
+  const read = await readRecoveryFile(
+    stateFilePath(cwd),
+    MAX_PERSISTED_STATE_FILE_BYTES,
+  );
+  let hasTelemetryField = false;
+  const result = parseInteractiveStateReadResult(read, (obj) => {
+    hasTelemetryField = Object.hasOwn(obj, "telemetry");
+  });
+  return {
+    payload: result.kind === "valid" ? result.payload : null,
+    hasTelemetryField,
+  };
+}
+
 function validatedWorkingCwd(value: unknown): string | undefined {
   return typeof value === "string" &&
     value.length > 0 &&
@@ -2295,6 +2324,7 @@ function normalizeV2StatePayload(
           : {}),
         pendingDeliveries,
         deliveryReceipts,
+        ...(entry.stopUnverified === true ? { stopUnverified: true } : {}),
         ...(lifecycle ? { lifecycle } : {}),
         ...(entryTelemetry ? { telemetry: entryTelemetry } : {}),
       };

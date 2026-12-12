@@ -60,9 +60,21 @@ describe("delivery receipt turn scoping", () => {
       expect(child.deliveryReceipts).toEqual([]);
     },
   );
-  it("acknowledges only the specified turn", () => {
+  it("does not acknowledge a manual receipt from Pi's in-memory mirror", () => {
     const child = state();
     reconcileDeliveryReceipts(child, [receipt({ turnId: "old-turn" })]);
+    expect(child.pendingDeliveries?.map((intent) => intent.turnId)).toEqual([
+      "old-turn",
+      "new-turn",
+    ]);
+    expect(child.deliveryReceipts).toEqual([]);
+  });
+
+  it("acknowledges only the specified turn on a manifest receipt", () => {
+    const child = state();
+    reconcileDeliveryReceipts(child, [
+      receipt({ turnId: "old-turn", reason: "manifest" }),
+    ]);
     expect(child.pendingDeliveries?.map((intent) => intent.turnId)).toEqual([
       "new-turn",
     ]);

@@ -84,7 +84,7 @@ interface SessionStartHandler {
         getEntries: () => unknown[];
       };
     },
-  ): void;
+  ): Promise<void> | undefined;
 }
 
 interface Registration {
@@ -94,7 +94,7 @@ interface Registration {
     sessionId?: string,
     ui?: Record<string, unknown>,
     reason?: string,
-  ) => void;
+  ) => Promise<void> | undefined;
   shutdown: (
     event?: { reason?: string },
     ctx?: {
@@ -147,7 +147,7 @@ function setupExtension(
     ui = options.ui ?? {},
     reason = "new",
   ) => {
-    sessionStartHandler(
+    const start = sessionStartHandler(
       { reason },
       {
         cwd: options.cwd ?? "/tmp",
@@ -158,10 +158,11 @@ function setupExtension(
         },
       },
     );
+    return scope.recoveryTask ?? start;
   };
 
   const registration = { api, scope, start, shutdown: shutdownHandler };
-  if (options.startSession !== false) start();
+  if (options.startSession !== false) void start();
   return registration;
 }
 
@@ -285,7 +286,7 @@ describe("session_shutdown handler", () => {
       interactiveTmux,
       "cancelInteractiveSubagentByState",
     );
-    cancelByStateSpy.mockImplementation(() => undefined);
+    cancelByStateSpy.mockImplementation(() => true);
   });
 
   afterEach(() => {
@@ -460,15 +461,21 @@ describe("session_shutdown handler", () => {
     ).toBeUndefined();
   });
 
-  it.each(["new", "fork"])(
-    "stops panes on %s even when cancellation persistence fails",
-    (reason) => {
+  it.each([
+    { reason: "new", afterKill: "dead", retained: false },
+    { reason: "fork", afterKill: "unknown", retained: true },
+  ] as const)(
+    "preserves fresh-cleanup tracking only until pane stop is verified (%s)",
+    ({ reason, afterKill, retained }) => {
       cancelByStateSpy.mockRestore();
       tmpRoot = mkdtempSync(join(tmpdir(), "cancel-persistence-"));
-      mkdirSync(join(tmpRoot, "events.ndjson"));
       const killPane = vi.fn();
+      const getPaneLiveness = vi
+        .fn()
+        .mockReturnValueOnce("alive")
+        .mockReturnValueOnce(afterKill);
       __setTmuxMultiplexer({
-        getPaneLiveness: () => "alive",
+        getPaneLiveness,
         killPane,
       } as unknown as Multiplexer);
       const registration = setupExtension({ cwd: tmpRoot });
@@ -480,7 +487,8 @@ describe("session_shutdown handler", () => {
       expect(() => registration.shutdown({ reason })).not.toThrow();
 
       expect(killPane).toHaveBeenCalledWith(state.paneId, state.muxSession);
-      expect(registration.scope.interactiveStates.size).toBe(0);
+      expect(getPaneLiveness).toHaveBeenCalledTimes(2);
+      expect(registration.scope.interactiveStates.has(state.id)).toBe(retained);
     },
   );
 
@@ -563,7 +571,7 @@ describe("session_shutdown handler", () => {
     },
   );
 
-  it("preserves a completed idle pane and permits a same-pane follow-up across repeated startup", () => {
+  it("preserves a completed idle pane and permits a same-pane follow-up across repeated startup", async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), "pi-repeated-startup-"));
     const id = "a1b2c3d4e5f60718";
     const sessionId = "session-a";
@@ -618,9 +626,9 @@ describe("session_shutdown handler", () => {
       cwd: tmpRoot,
     });
 
-    registration.start(sessionId, {}, "startup");
+    await registration.start(sessionId, {}, "startup");
     expect(registration.scope.interactiveStates.get(id)?.status).toBe("idle");
-    registration.start(sessionId, {}, "startup");
+    await registration.start(sessionId, {}, "startup");
 
     const rehydrated = registration.scope.interactiveStates.get(id);
     expect(existsSync(join(art.dir, ".cancelled"))).toBe(false);
@@ -639,7 +647,7 @@ describe("session_shutdown handler", () => {
     expect(sendEnter).toHaveBeenCalledWith("%42", undefined);
   });
 
-  it("labels repeated-startup cleanup of workflow panes with its exact origin", () => {
+  it("labels repeated-startup cleanup of workflow panes with its exact origin", async () => {
     const registration = setupExtension({ sessionId: "session-a" });
     const workflowChild = ownedInteractive(
       registration.scope,
@@ -648,7 +656,7 @@ describe("session_shutdown handler", () => {
       { completionOwner: "workflow", workflowId: "workflow-a" },
     );
 
-    registration.start("session-a", {}, "startup");
+    await registration.start("session-a", {}, "startup");
 
     expect(cancelByStateSpy).toHaveBeenCalledWith(workflowChild, {
       origin: "session_start",

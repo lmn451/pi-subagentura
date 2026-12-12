@@ -5,7 +5,7 @@ import {
 } from "../identifier-types";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { registerToolWithDefaultGuidance } from "../tool-guidance";
+import { registerRecoveryScopedTool } from "../tool-guidance";
 import { Type } from "typebox";
 import {
   MAX_ORCHESTRATOR_ROUTING_ALIASES,
@@ -201,7 +201,7 @@ export function registerOrchestratorTools(
       modelRegistry: ctx?.modelRegistry,
     });
   };
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "list_orchestrator_agents",
     label: "List Orchestrator Agents",
     description:
@@ -308,7 +308,7 @@ export function registerOrchestratorTools(
     },
   });
 
-  registerToolWithDefaultGuidance(pi, {
+  registerRecoveryScopedTool(pi, toolToken, {
     name: "update_orchestrator_agent_description",
     label: "Update Orchestrator Agent Description",
     description:

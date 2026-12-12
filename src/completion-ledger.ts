@@ -14,7 +14,17 @@ import {
   renameSync,
   unlinkSync,
   writeSync,
+  type Stats,
 } from "node:fs";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  realpath,
+  type FileHandle,
+} from "node:fs/promises";
+import { setImmediate as yieldToParent } from "node:timers/promises";
 import { randomUUID, createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, parse, resolve, sep } from "node:path";
@@ -124,6 +134,52 @@ function assertRegularLedger(path: string): void {
   const linkStat = lstatSync(path);
   if (!linkStat.isFile())
     throw new Error(`Ledger is not a regular file: ${path}`);
+}
+
+async function ensureLedgerParentAsync(
+  path: string,
+  create = true,
+): Promise<void> {
+  const parent = dirname(resolve(path));
+  const root = parse(parent).root;
+  const relative = parent.slice(root.length);
+  let current = root;
+  for (const part of relative.split(sep).filter(Boolean)) {
+    const next = join(current, part);
+    let stat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      stat = await lstat(next);
+    } catch (error) {
+      if (!create || (error as NodeJS.ErrnoException).code !== "ENOENT")
+        throw error;
+      try {
+        await mkdir(next, { mode: 0o700 });
+      } catch (mkdirError) {
+        if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST")
+          throw mkdirError;
+      }
+      stat = await lstat(next);
+    }
+    if (stat.isSymbolicLink()) {
+      const alias =
+        process.platform === "darwin" &&
+        current === root &&
+        (part === "tmp" || part === "var") &&
+        (await realpath(next)) === `/private/${part}`;
+      if (!alias) throw new Error(`Ledger parent is not a directory: ${next}`);
+      current = `/private/${part}`;
+      continue;
+    }
+    if (!stat.isDirectory())
+      throw new Error(`Ledger parent is not a directory: ${next}`);
+    if (part === ".pi") await chmod(next, 0o700);
+    current = next;
+  }
+}
+
+async function assertRegularLedgerAsync(path: string): Promise<void> {
+  const stat = await lstat(path);
+  if (!stat.isFile()) throw new Error(`Ledger is not a regular file: ${path}`);
 }
 
 function openLedger(path: string, flags: number, mode?: number): number {
@@ -303,6 +359,240 @@ export function appendLedgerLineLossless(path: string, line: string): void {
     fsyncSync(fd);
   } finally {
     if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export async function appendLedgerLineLosslessAsync(
+  path: string,
+  line: string,
+  beforeWrite?: () => void,
+): Promise<void> {
+  await ensureLedgerParentAsync(path);
+  try {
+    await assertRegularLedgerAsync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const handle = await open(
+    path,
+    constants.O_RDWR |
+      constants.O_APPEND |
+      constants.O_CREAT |
+      noFollow() |
+      (constants.O_NONBLOCK ?? 0),
+    0o600,
+  );
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile())
+      throw new Error(`Ledger is not a regular file: ${path}`);
+    await handle.chmod(0o600);
+    if (stat.size > 0) {
+      const tail = Buffer.alloc(1);
+      const { bytesRead } = await handle.read(tail, 0, 1, stat.size - 1);
+      if (bytesRead !== 1)
+        throw new Error(`Ledger tail read made no progress: ${path}`);
+      if (tail[0] !== 0x0a) {
+        beforeWrite?.();
+        await handle.writeFile("\n", { encoding: "utf8" });
+      }
+    }
+    beforeWrite?.();
+    await handle.writeFile(`${line}\n`, { encoding: "utf8" });
+    await handle.sync();
+    const current = await lstat(path);
+    if (current.dev !== stat.dev || current.ino !== stat.ino) {
+      throw new Error(`Ledger changed while persisting a receipt: ${path}`);
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function openLedgerSnapshot(
+  path: string,
+  isCurrent: () => boolean,
+): Promise<{ handle: FileHandle; snapshot: Stats } | undefined> {
+  let pathStat: Stats;
+  try {
+    await ensureLedgerParentAsync(path, false);
+    pathStat = await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (!isCurrent()) return undefined;
+  if (!pathStat.isFile())
+    throw new Error(`Ledger is not a regular file: ${path}`);
+  const handle = await open(
+    path,
+    constants.O_RDONLY | noFollow() | (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const snapshot = await handle.stat();
+    if (
+      !snapshot.isFile() ||
+      pathStat.dev !== snapshot.dev ||
+      pathStat.ino !== snapshot.ino
+    ) {
+      throw new Error(`Ledger changed while opening: ${path}`);
+    }
+    if (!Number.isSafeInteger(snapshot.size) || snapshot.size < 0) {
+      throw new Error(`Ledger snapshot size is unsupported: ${path}`);
+    }
+    if (isCurrent()) await handle.chmod(0o600);
+    if (isCurrent()) await handle.sync();
+    return { handle, snapshot };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+interface LedgerLineFold {
+  parts: Buffer[];
+  bytes: number;
+  dropping: boolean;
+}
+
+function foldLedgerLine(
+  state: LedgerLineFold,
+  part: Buffer,
+  complete: boolean,
+  maxLineBytes: number,
+): string | undefined {
+  if (state.bytes + part.length > maxLineBytes) {
+    state.parts = [];
+    state.bytes = 0;
+    state.dropping = true;
+  }
+  if (!complete) {
+    if (!state.dropping && part.length > 0) {
+      state.parts.push(Buffer.from(part));
+      state.bytes += part.length;
+    }
+    return undefined;
+  }
+  const line = state.dropping
+    ? undefined
+    : (state.parts.length === 0
+        ? part
+        : Buffer.concat([...state.parts, part], state.bytes + part.length)
+      ).toString("utf8");
+  state.parts = [];
+  state.bytes = 0;
+  state.dropping = false;
+  return line;
+}
+
+interface AsyncLedgerScanOptions {
+  maxScanBytes: number;
+  maxRecords: number;
+  isCurrent?: () => boolean;
+}
+
+/** Verify one descriptor before reading. Deliver bounded batches in physical byte order. */
+export async function scanLedgerLinesAsync(
+  path: string,
+  maxLineBytes: number,
+  onLines: (lines: string[]) => void,
+  options: AsyncLedgerScanOptions,
+): Promise<LedgerScanResult | undefined> {
+  const { maxScanBytes, maxRecords, isCurrent = () => true } = options;
+  for (const limit of [maxLineBytes, maxScanBytes, maxRecords]) {
+    if (!Number.isSafeInteger(limit) || limit <= 0)
+      throw new RangeError("Invalid ledger scan limit");
+  }
+  if (!isCurrent()) return undefined;
+  const opened = await openLedgerSnapshot(path, isCurrent);
+  if (!opened) {
+    return isCurrent()
+      ? {
+          snapshotSize: 0,
+          nextOffset: 0,
+          dropping: false,
+          scannedBytes: 0,
+          acceptedRecords: 0,
+          truncated: false,
+        }
+      : undefined;
+  }
+  const { handle, snapshot } = opened;
+  try {
+    const size = snapshot.size;
+    const chunk = Buffer.alloc(Math.min(64 * 1024, maxScanBytes));
+    const line: LedgerLineFold = { parts: [], bytes: 0, dropping: false };
+    let offset = 0;
+    let nextOffset = 0;
+    let acceptedRecords = 0;
+    let batchBytes = 0;
+    let batch: string[] = [];
+    const flush = () => {
+      if (batch.length > 0) onLines(batch);
+      batch = [];
+      batchBytes = 0;
+    };
+    while (offset < size && isCurrent()) {
+      const length = Math.min(
+        chunk.length,
+        size - offset,
+        maxScanBytes - batchBytes,
+      );
+      const { bytesRead } = await handle.read(chunk, 0, length, offset);
+      if (!isCurrent()) return undefined;
+      if (bytesRead <= 0)
+        throw new Error(`Ledger snapshot shortened while reading: ${path}`);
+      const data = chunk.subarray(0, bytesRead);
+      for (let cursor = 0; cursor < data.length;) {
+        const newline = data.indexOf(0x0a, cursor);
+        const end = newline === -1 ? data.length : newline;
+        const complete = newline !== -1;
+        const receipt = foldLedgerLine(
+          line,
+          data.subarray(cursor, end),
+          complete,
+          maxLineBytes,
+        );
+        const consumed = end + (complete ? 1 : 0);
+        batchBytes += consumed - cursor;
+        cursor = consumed;
+        if (complete) nextOffset = offset + consumed;
+        if (receipt !== undefined) {
+          batch.push(receipt);
+          acceptedRecords++;
+        }
+        if (batch.length === maxRecords) {
+          flush();
+          // A dense read can contain several record batches without any more I/O.
+          await yieldToParent();
+          if (!isCurrent()) return undefined;
+        }
+      }
+      offset += bytesRead;
+      if (batchBytes === maxScanBytes) flush();
+    }
+    if (!isCurrent()) return undefined;
+    flush();
+    const current = await lstat(path);
+    if (!isCurrent()) return undefined;
+    if (
+      current.dev !== snapshot.dev ||
+      current.ino !== snapshot.ino ||
+      current.size < size
+    ) {
+      throw new Error(`Ledger changed during recovery scan: ${path}`);
+    }
+    // A trailing partial append is scanned but never accepted as a receipt.
+    return {
+      snapshotSize: size,
+      nextOffset,
+      dropping: line.dropping,
+      scannedBytes: offset,
+      acceptedRecords,
+      truncated: false,
+    };
+  } finally {
+    await handle.close();
   }
 }
 

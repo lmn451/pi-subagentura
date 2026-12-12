@@ -7,11 +7,13 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
+  SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   deleteInteractiveStatesFile,
   hasPersistedTelemetryField,
-  loadInteractiveStates,
+  loadInteractiveRecoverySnapshot,
   removeInteractiveState,
   updateInteractiveStates,
   updatePersistedTelemetrySession,
@@ -31,6 +33,7 @@ import {
   markCompletionHumanInput,
   markCompletionTurnStarting,
   prepareCompletionManifest,
+  prepareCompletionRecovery,
   registerCompletionCoordinator,
   retireSessionScopedCompletions,
   sealCompletionGroups,
@@ -46,7 +49,7 @@ import {
 import { rehydrateInteractiveSubagents } from "./rehydrate";
 import {
   deleteOrchestratorRoutingFile,
-  loadOrchestratorRoutingMetadata,
+  validateOrchestratorRoutingRecovery,
 } from "./orchestrator-routing";
 import {
   cancelInteractiveSubagentByState,
@@ -367,7 +370,7 @@ function cleanupScopeGeneration(
   event: { reason?: string } | undefined,
   lifecycleOrigin: "session_start" | "session_shutdown",
   ctx?: ExtensionContext,
-): void {
+): boolean {
   const sessionId = sessionIdForScope(scope, ctx?.sessionManager);
   const reason = `${lifecycleOrigin} (${event?.reason ?? "unknown"})`;
   snapshotOwnedJobs(scope, sessionId, ctx?.cwd, reason);
@@ -380,6 +383,7 @@ function cleanupScopeGeneration(
 
   const destroysStandalonePanes =
     event?.reason === "new" || event?.reason === "fork";
+  let stateCleanupComplete = true;
   for (const state of [...scope.interactiveStates.values()]) {
     const destroysPane =
       destroysStandalonePanes || isInMemoryWorkflowPane(state);
@@ -387,7 +391,8 @@ function cleanupScopeGeneration(
       destroysPane &&
       (state.status === "running" ||
         state.status === "idle" ||
-        state.status === "unknown");
+        state.status === "unknown" ||
+        state.stopUnverified === true);
     if (destroysPane) {
       captureInteractiveLifecycleCancellation(
         scope,
@@ -396,11 +401,10 @@ function cleanupScopeGeneration(
         event?.reason,
       );
     }
-    removeInteractiveSubagentState(state);
-    if (destroysStandalonePanes) retireLineageBootstraps(state.artifactDir);
+    let stopped = !cancelsActivePane;
     if (cancelsActivePane) {
       try {
-        cancelInteractiveSubagentByState(state, {
+        stopped = cancelInteractiveSubagentByState(state, {
           origin: lifecycleOrigin,
           lifecycleReason: cancellationLifecycleReason(event?.reason),
         });
@@ -410,11 +414,30 @@ function cleanupScopeGeneration(
         });
       }
     }
+    if (destroysStandalonePanes && !stopped) {
+      state.stopUnverified = true;
+      try {
+        updateInteractiveStates(state.cwd, [
+          {
+            id: state.id,
+            update: (entry) => {
+              entry.stopUnverified = true;
+            },
+          },
+        ]);
+      } catch {
+        stateCleanupComplete = false;
+      }
+      stateCleanupComplete = false;
+      continue;
+    }
+    removeInteractiveSubagentState(state);
+    if (destroysStandalonePanes) retireLineageBootstraps(state.artifactDir);
     if (event?.reason === "new" || event?.reason === "fork") {
       try {
         removeInteractiveState(state.cwd, state.id);
       } catch {
-        /* preserve peer entries even when one stale row cannot be removed */
+        stateCleanupComplete = false;
       }
     }
   }
@@ -436,6 +459,7 @@ function cleanupScopeGeneration(
     removeInProcessJob(jobId, owner);
   }
   if (scope.ui) clearSessionScopeUiContributions(scope.ui, owner);
+  return stateCleanupComplete;
 }
 
 const STARTUP_MUX_PREFIX =
@@ -502,6 +526,33 @@ function observeStartupMux(): StartupMuxObservation {
   return observation;
 }
 
+async function restoreCompletionReceipts(
+  owner: SessionOwnerToken,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const delays = [50, 250];
+  for (let attempt = 0; !signal.aborted; attempt++) {
+    try {
+      await prepareCompletionRecovery(owner);
+      return !signal.aborted;
+    } catch (error) {
+      if (signal.aborted) return false;
+      const retryDelay = delays[attempt];
+      if (retryDelay === undefined) {
+        logSessionError("completion_receipt_recovery_failed", error);
+        return false;
+      }
+      try {
+        await delay(retryDelay, undefined, { signal });
+      } catch {
+        // A replacement or shutdown cancels the pending retry.
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
 export function registerSessionHandlers(
   pi: ExtensionAPI,
   initialSpawnTreeContext?: ParsedSpawnTreeContext,
@@ -523,12 +574,25 @@ export function registerSessionHandlers(
   );
   const globalState = getGlobalState() as any;
   let startupMux: StartupMuxObservation | undefined;
+  let recoveryActivity:
+    | {
+        controller: AbortController;
+        humanInputPending: boolean;
+        turnStarting: boolean;
+      }
+    | undefined;
+  let restoreWakeAfterHuman: (() => void) | undefined;
   registerSessionScope(scope);
   registerCompletionCoordinator(pi, scope);
   const flushAfterUiPrompt = (): void => {
+    const owner = sessionOwner(scope);
     queueMicrotask(() => {
-      if (scope.lifecycle !== "started" || scope.uiPromptActive) return;
-      const owner = sessionOwner(scope);
+      if (
+        !resolveLiveSessionScope(owner) ||
+        scope.uiPromptActive ||
+        scope.recoveryPending
+      )
+        return;
       flushDeliveries(pi, scope.ui, owner);
       flushCompletionManifests(owner);
     });
@@ -544,12 +608,17 @@ export function registerSessionHandlers(
   });
   pi.on("input", (event) => {
     if (scope.lifecycle === "started" && event.source !== "extension") {
-      markCompletionHumanInput(sessionOwner(scope));
+      if (recoveryActivity) recoveryActivity.humanInputPending = true;
+      else markCompletionHumanInput(sessionOwner(scope));
     }
     return { action: "continue" as const };
   });
   pi.on("before_agent_start", (event) => {
     if (scope.lifecycle !== "started") return;
+    if (recoveryActivity) {
+      recoveryActivity.turnStarting = true;
+      return;
+    }
     const owner = sessionOwner(scope);
     if (event.messageType === "custom") {
       markCompletionTurnWakeStarted(pi, event.message);
@@ -590,12 +659,31 @@ export function registerSessionHandlers(
     if (scope.lifecycle !== "started") return;
     settleCompletionTurnWake(pi);
     scope.parentStreaming = false;
+    const hasPendingMessages = ctx?.hasPendingMessages?.() ?? false;
+    if (recoveryActivity) {
+      recoveryActivity.turnStarting = false;
+      recoveryActivity.humanInputPending = hasPendingMessages;
+      return;
+    }
     const owner = sessionOwner(scope);
+    if (!hasPendingMessages) {
+      const restore = restoreWakeAfterHuman;
+      restoreWakeAfterHuman = undefined;
+      restore?.();
+    }
+    if (!resolveLiveSessionScope(owner)) return;
     flushDeliveries(pi, scope.ui, owner);
-    settleCompletionParentTurn(owner, ctx?.hasPendingMessages?.() ?? false);
+    settleCompletionParentTurn(owner, hasPendingMessages);
   });
 
-  pi.on("session_start", (event, ctx) => {
+  const startSession = async (
+    event: SessionStartEvent,
+    ctx: ExtensionContext,
+  ) => {
+    recoveryActivity?.controller.abort();
+    scope.recoveryTask = undefined;
+    recoveryActivity = undefined;
+    restoreWakeAfterHuman = undefined;
     startupMux?.retire();
     startupMux = undefined;
     scope.workflowAdmissionClosed = true;
@@ -604,10 +692,12 @@ export function registerSessionHandlers(
     // A replacement session must never inherit an old wake request or its
     // watchdog while branch recovery reconstructs durable state.
     clearCompletionTurnWake(pi);
-    const continuityReason =
+    const recoveryReason =
       event.reason === "startup" ||
       event.reason === "reload" ||
-      event.reason === "resume";
+      event.reason === "resume"
+        ? event.reason
+        : undefined;
     const previousTelemetry = scope.telemetry;
     if (scope.lifecycle === "started") {
       const previousOwner = sessionOwner(scope);
@@ -624,19 +714,40 @@ export function registerSessionHandlers(
 
     advanceSessionScopeGeneration(scope.id);
     scope.lifecycle = "started";
+    const recovery =
+      recoveryReason === undefined
+        ? undefined
+        : {
+            controller: new AbortController(),
+            humanInputPending: false,
+            turnStarting: false,
+          };
+    recoveryActivity = recovery;
+    scope.recoveryPending = recovery !== undefined;
+    scope.recoverySignal = recovery?.controller.signal;
+    const owner = sessionOwner(scope);
+    const isCurrent = () =>
+      resolveLiveSessionScope(owner) === scope &&
+      !recovery?.controller.signal.aborted;
     scope.uiPromptActive = false;
     scope.ui = ctx.ui;
     scope.cwd = ctx.cwd;
     scope.sessionManager = ctx.sessionManager;
+    scope.parentStreaming = false;
+    scope.isParentIdle =
+      typeof ctx.isIdle === "function" ? ctx.isIdle.bind(ctx) : undefined;
+    registerSessionScope(scope);
+    if (ctx.mode === "tui" && ctx.hasUI) startupMux = observeStartupMux();
     clearFreshChildLineage(scope, event.reason);
     const sessionId = ctx.sessionManager?.getSessionId?.();
     const orchestratorMode = isOrchestratorMode(pi);
     const orchestratorV2Mode = isOrchestratorV2Enabled(pi);
     const isChild = !allowRootLineage;
-    const persisted =
-      allowRootLineage && continuityReason
-        ? loadInteractiveStates(ctx.cwd)
-        : undefined;
+    const snapshot = recovery
+      ? await loadInteractiveRecoverySnapshot(ctx.cwd)
+      : undefined;
+    if (!isCurrent()) return;
+    const persisted = snapshot?.payload;
     const persistedTelemetry =
       persisted && sessionId && persisted.parent === sessionId
         ? persisted.telemetry
@@ -649,14 +760,14 @@ export function registerSessionHandlers(
             trafficOrigin: scope.spawnTreeContext.telemetryOrigin,
           }
         : undefined;
-    const recoveredTelemetry = continuityReason
+    const recoveredTelemetry = recoveryReason
       ? previousTelemetry?.correlationId
         ? {
             correlationId: previousTelemetry.correlationId,
             mode: previousTelemetry.mode,
             trafficOrigin: previousTelemetry.trafficOrigin,
           }
-        : ((persistedTelemetry
+        : ((allowRootLineage && persistedTelemetry
             ? {
                 ...persistedTelemetry,
                 trafficOrigin:
@@ -704,23 +815,28 @@ export function registerSessionHandlers(
     // state lock, and the state file would make the opt-out observable. The one
     // exception is a correlation an earlier opted-in run left behind: that has
     // to be cleared.
+    const nextTelemetry = scope.telemetry.enabled
+      ? {
+          correlationId: scope.telemetry.correlationId,
+          mode: scope.telemetry.mode,
+          trafficOrigin: scope.telemetry.trafficOrigin,
+        }
+      : undefined;
+    const telemetryUnchanged =
+      nextTelemetry &&
+      persistedTelemetry?.correlationId === nextTelemetry.correlationId &&
+      persistedTelemetry.mode === nextTelemetry.mode &&
+      persistedTelemetry.trafficOrigin === nextTelemetry.trafficOrigin;
     if (
       allowRootLineage &&
       sessionId &&
-      (scope.telemetry.enabled || hasPersistedTelemetryField(ctx.cwd))
+      !telemetryUnchanged &&
+      (nextTelemetry ||
+        (snapshot?.hasTelemetryField ?? hasPersistedTelemetryField(ctx.cwd)))
     ) {
       try {
-        updatePersistedTelemetrySession(
-          ctx.cwd,
-          sessionId,
-          scope.telemetry.enabled
-            ? {
-                correlationId: scope.telemetry.correlationId,
-                mode: scope.telemetry.mode,
-                trafficOrigin: scope.telemetry.trafficOrigin,
-              }
-            : undefined,
-        );
+        updatePersistedTelemetrySession(ctx.cwd, sessionId, nextTelemetry);
+        if (persisted) persisted.telemetry = nextTelemetry;
       } catch (error) {
         captureTelemetry(scope.telemetry, {
           event: "session_setup_failed",
@@ -749,25 +865,13 @@ export function registerSessionHandlers(
         isOrchestratorSplitEnabled(pi),
       );
     }
-    scope.isParentIdle =
-      typeof ctx.isIdle === "function" ? ctx.isIdle.bind(ctx) : undefined;
-    scope.parentStreaming = false;
-    registerSessionScope(scope);
     const hasFooterIdentity =
       orchestratorMode || scope.spawnTreeContext?.orchestratorMode === true;
     if (scope.ui && hasFooterIdentity) {
       updateRunningSubagentFooter(scope.ui, sessionOwner(scope));
     }
-    const recoveryReason =
-      event.reason === "startup"
-        ? "startup"
-        : event.reason === "reload"
-          ? "reload"
-          : event.reason === "resume"
-            ? "resume"
-            : undefined;
-    if (recoveryReason) {
-      let recovery = {
+    if (recoveryReason && recovery) {
+      let recoveryCounts = {
         total: 0,
         recovered: 0,
         alive: 0,
@@ -778,8 +882,9 @@ export function registerSessionHandlers(
         try {
           // Tools reload on demand; startup only validates persistence so the
           // routing overlay never becomes a second runtime registry or cache.
-          loadOrchestratorRoutingMetadata(ctx.cwd);
+          await validateOrchestratorRoutingRecovery(ctx.cwd);
         } catch (error) {
+          if (!isCurrent()) return;
           captureTelemetry(scope.telemetry, {
             event: "session_setup_failed",
             failure_stage: "routing_recovery",
@@ -787,46 +892,112 @@ export function registerSessionHandlers(
           logSessionError("orchestrator_routing_recovery_failed", error);
         }
       }
+      if (!isCurrent()) return;
       try {
-        recovery = rehydrateInteractiveSubagents(
+        recoveryCounts = await rehydrateInteractiveSubagents(
           ctx.cwd,
-          ctx.sessionManager?.getSessionId?.(),
-          ctx.sessionManager?.getEntries?.() ?? [],
+          sessionId,
+          () => ctx.sessionManager?.getEntries?.() ?? [],
           scope,
+          { payload: persisted ?? null, signal: recovery.controller.signal },
         );
-      } catch {
+      } catch (error) {
+        if (!isCurrent()) return;
         captureTelemetry(scope.telemetry, {
           event: "session_setup_failed",
           failure_stage: "state_recovery",
         });
-        /* best effort — rehydrate is a recovery path */
+        throw error;
       }
+      if (!isCurrent()) return;
       captureTelemetry(scope.telemetry, {
         event: "session_recovered",
         reason: recoveryReason,
-        total_count: recovery.recovered,
-        alive_count: recovery.alive,
-        terminal_count: recovery.terminal,
-        unknown_count: recovery.unknown,
+        total_count: recoveryCounts.recovered,
+        alive_count: recoveryCounts.alive,
+        terminal_count: recoveryCounts.terminal,
+        unknown_count: recoveryCounts.unknown,
       });
-      sealCompletionGroups(sessionOwner(scope));
-      try {
-        recoverCompletionTurnWakes(pi, ctx.sessionManager?.getBranch?.() ?? []);
-      } catch (error) {
-        captureTelemetry(scope.telemetry, {
-          event: "session_setup_failed",
-          failure_stage: "wake_recovery",
-        });
-        logSessionError("orchestratorv2_wake_recovery_failed", error);
+      sealCompletionGroups(owner);
+      const ready = await restoreCompletionReceipts(
+        owner,
+        recovery.controller.signal,
+      );
+      if (!isCurrent()) return;
+      if (!ready) {
+        ctx.ui?.notify?.(
+          "Sub-agent recovery could not verify result receipts. Fix storage and reload to retry.",
+          "warning",
+        );
+        return;
       }
+      if (recovery.humanInputPending) markCompletionHumanInput(owner);
+      if (recovery.turnStarting) markCompletionTurnStarting(owner);
+      restoreWakeAfterHuman = () => {
+        if (!isCurrent()) return;
+        try {
+          recoverCompletionTurnWakes(
+            pi,
+            ctx.sessionManager?.getBranch?.() ?? [],
+          );
+        } catch (error) {
+          captureTelemetry(scope.telemetry, {
+            event: "session_setup_failed",
+            failure_stage: "wake_recovery",
+          });
+          logSessionError("orchestratorv2_wake_recovery_failed", error);
+        }
+      };
     }
     ensureInteractivePoller(globalState);
+    recoveryActivity = undefined;
+    scope.recoveryPending = false;
+    scope.recoverySignal = undefined;
     scope.workflowAdmissionClosed = false;
-    if (ctx.mode === "tui" && ctx.hasUI) startupMux = observeStartupMux();
+    if (
+      recovery &&
+      !recovery.humanInputPending &&
+      !recovery.turnStarting &&
+      !scope.parentStreaming
+    ) {
+      const restore = restoreWakeAfterHuman;
+      restoreWakeAfterHuman = undefined;
+      restore?.();
+    }
+  };
+
+  pi.on("session_start", (event, ctx) => {
+    const task = startSession(event, ctx);
+    if (!scope.recoveryPending) return task;
+    const owner = sessionOwner(scope);
+    // Pi waits for session_start before enabling input, including on reload.
+    scope.recoveryTask = task.catch((error: unknown) => {
+      if (resolveLiveSessionScope(owner) !== scope) return;
+      logSessionError("session_recovery_failed", error);
+      try {
+        ctx.ui?.notify?.(
+          "Sub-agent recovery failed. Reload to retry.",
+          "warning",
+        );
+      } catch (notificationError) {
+        logSessionError(
+          "session_recovery_notification_failed",
+          notificationError,
+        );
+      }
+    });
   });
 
-  pi.on("session_shutdown", (event, ctx) => {
+  const finishSessionShutdown = (
+    event: { reason?: string } | undefined,
+    ctx: ExtensionContext | undefined,
+  ): void => {
     if (scope.lifecycle !== "started") return;
+    recoveryActivity?.controller.abort();
+    recoveryActivity = undefined;
+    scope.recoveryTask = undefined;
+    scope.recoverySignal = undefined;
+    restoreWakeAfterHuman = undefined;
     startupMux?.retire();
     startupMux = undefined;
     scope.workflowAdmissionClosed = true;
@@ -834,7 +1005,13 @@ export function registerSessionHandlers(
     const owner = sessionOwner(scope);
     retireTelemetrySession(scope.telemetry);
     closeActiveInteractiveSupervisor(owner);
-    cleanupScopeGeneration(scope, owner, event, "session_shutdown", ctx);
+    const stateCleanupComplete = cleanupScopeGeneration(
+      scope,
+      owner,
+      event,
+      "session_shutdown",
+      ctx,
+    );
     clearFreshChildLineage(scope, event?.reason);
     retireSessionScopedCompletions(
       owner,
@@ -864,12 +1041,26 @@ export function registerSessionHandlers(
 
     if (event?.reason === "new" && ctx?.cwd) {
       try {
-        deleteInteractiveStatesFile(ctx.cwd);
+        // recoveryTask absorbs errors; pending stays true when rows were not verified.
+        if (stateCleanupComplete && !scope.recoveryPending) {
+          deleteInteractiveStatesFile(ctx.cwd);
+        }
         deleteOrchestratorRoutingFile(ctx.cwd);
       } catch {
         /* best effort */
       }
     }
+  };
+  pi.on("session_shutdown", (event, ctx) => {
+    if (scope.lifecycle !== "started") return;
+    const fresh = event?.reason === "new" || event?.reason === "fork";
+    const recoveryTask =
+      fresh && scope.recoveryPending ? scope.recoveryTask : undefined;
+    // Keep the outgoing generation live until rehydrate has built its cleanup inventory.
+    if (recoveryTask) {
+      return recoveryTask.then(() => finishSessionShutdown(event, ctx));
+    }
+    finishSessionShutdown(event, ctx);
   });
 
   return scope;
