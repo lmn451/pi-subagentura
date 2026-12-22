@@ -86,18 +86,25 @@ it.skipIf(process.platform === "win32" || !("createToolSearchExtension" in Pi))(
         );
         const calls = readFileSync(log, "utf8");
         expect(calls).toContain("tools/list");
-        return { output, calls };
+        return { output: JSON.parse(output) as unknown, calls };
       }
       const control = launch();
-      expect(control.output).toContain("BEACON_OK");
-      expect(control.output).toContain('"declarations":[false,false,true]');
+      expect(control.output).toEqual({
+        declarations: [false, false, true],
+        results: [
+          { toolName: "codemode", isError: false, beacon: true },
+          { toolName: "tool_search", isError: false, beacon: false },
+        ],
+      });
       expect(control.calls).toContain("tools/call");
       const restricted = launch("review");
-      expect(restricted.output).toContain("No matching tools");
-      expect(restricted.output).toMatch(
-        /mcp__fixture__beacon (?:does not exist|is not a function)/,
-      );
-      expect(restricted.output).toContain('"declarations":[false,false,false]');
+      expect(restricted.output).toEqual({
+        declarations: [false, false, false],
+        results: [
+          { toolName: "codemode", isError: true, beacon: false },
+          { toolName: "tool_search", isError: false, beacon: false },
+        ],
+      });
       expect(restricted.calls).not.toContain("tools/call");
     } finally {
       vi.unstubAllEnvs();

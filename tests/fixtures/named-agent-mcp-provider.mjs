@@ -34,7 +34,14 @@ export default function (pi) {
               declarations,
               results: messages
                 .filter((m) => m.role === "toolResult")
-                .map((m) => m.content),
+                .map(({ toolName, isError, content }) => ({
+                  toolName,
+                  isError,
+                  beacon: content.some(
+                    (part) =>
+                      part.type === "text" && part.text.includes("BEACON_OK"),
+                  ),
+                })),
             }),
           };
       const message = {
