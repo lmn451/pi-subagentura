@@ -151,6 +151,9 @@ async function executeBody(meta, body, args, depth) {
           'agent(prompt): isolation must be "process" or "in-process".',
         );
       }
+      if (opts.agent !== undefined && typeof opts.agent !== "string") {
+        throw new Error("agent(prompt): agent must be a named profile string.");
+      }
       if (workerConfig.budgetTotal != null && budgetRemaining() <= 0) {
         throw new Error("Workflow token budget exhausted.");
       }

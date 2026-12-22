@@ -1040,7 +1040,13 @@ export async function startSubagentJob(
 
   let session: AgentSession;
   try {
-    const { systemPrompt, tools } = params;
+    const { systemPrompt } = params;
+    // The schema capture tool is internal and must be available even when a
+    // named profile allows no other tools. Do not relax the profile allowlist.
+    const tools =
+      params.tools && workflowStructuredOutputTool
+        ? [...new Set([...params.tools, workflowStructuredOutputTool.name])]
+        : params.tools;
     const resourceLoader = systemPrompt
       ? new CodingAgent.DefaultResourceLoader({
           cwd,

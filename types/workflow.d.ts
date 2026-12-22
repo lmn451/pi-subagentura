@@ -56,6 +56,8 @@ export interface WorkflowAgentOptions {
   readonly schema?: WorkflowJSONSchema;
   readonly label?: string;
   readonly phase?: string;
+  /** Select a named profile; explicit model and thinking level override its defaults. */
+  readonly agent?: string;
   readonly model?: string;
   readonly persona?: string;
   readonly isolation?: "process" | "in-process";

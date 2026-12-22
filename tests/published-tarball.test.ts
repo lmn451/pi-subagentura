@@ -298,6 +298,8 @@ describe("published tarball", () => {
       expect.arrayContaining([
         "docs/workflows.md",
         "examples/workflows/README.md",
+        "examples/workflows/deliver.mjs",
+        "examples/workflows/delivery/verify.mjs",
         "examples/workflows/package-to-skill.mjs",
         "examples/workflows/ralplan-consensus.mjs",
         "examples/workflows/ralplan-from-skill.mjs",

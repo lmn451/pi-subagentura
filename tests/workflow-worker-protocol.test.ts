@@ -56,6 +56,8 @@ describe("workflow RPC narrowing", () => {
     });
 
     expect(isWorkerParentMessage(request({}))).toBe(true);
+    expect(isWorkerParentMessage(request({ agent: "reviewer" }))).toBe(true);
+    expect(isWorkerParentMessage(request({ agent: null }))).toBe(false);
     for (const isolation of Object.keys(validOptions)) {
       expect(isWorkerParentMessage(request({ isolation }))).toBe(true);
     }

@@ -1,17 +1,21 @@
 import type {
   ExtensionAPI,
-  ExtensionToolContext,
+  ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { resolveNamedAgent, type NamedAgent } from "./named-agents";
 
 export const CAPTURE_RESPONSE_FILE = ".capture-response";
+
+type LaunchContext = Pick<ExtensionContext, "cwd" | "modelRegistry"> & {
+  isProjectTrusted?: () => boolean;
+};
 
 type SpawnOptions = Pick<NamedAgent, "model" | "thinkingLevel"> & {
   agent?: string;
   persona?: string;
 };
 
-function resolveNamedModel(ctx: ExtensionToolContext, requested: string) {
+function resolveNamedModel(ctx: LaunchContext, requested: string) {
   if (!requested.trim()) throw new Error("Named agent model cannot be empty.");
   const qualified = requested.includes("/");
   const matches = ctx.modelRegistry
@@ -36,7 +40,7 @@ function resolveNamedModel(ctx: ExtensionToolContext, requested: string) {
 
 export function resolveAgentLaunch(
   pi: ExtensionAPI,
-  ctx: ExtensionToolContext,
+  ctx: LaunchContext,
   params: SpawnOptions,
 ) {
   const profile =

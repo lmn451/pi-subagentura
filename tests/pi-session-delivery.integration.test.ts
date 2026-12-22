@@ -40,6 +40,7 @@ import {
   type SubagentResult,
 } from "../src/helpers";
 import { sessionLedgerPath } from "../src/completion-ledger";
+import { registerWorkflowTool } from "../src/workflow-tool";
 import { registerInProcessSubagentTools } from "../src/tools/in-process";
 import { createTestSessionScope } from "./session-scope-fixture";
 
@@ -710,6 +711,65 @@ ${prompt}
       });
     },
   );
+
+  it("runs a named schema workflow with only the internal capture tool", async () => {
+    const { harness } = await setupCoordinatorHarness();
+    const api = {
+      registerTool: vi.fn(),
+      registerCommand: vi.fn(),
+      sendMessage: vi.fn(),
+      sendUserMessage: vi.fn(),
+    };
+    const scope = createTestSessionScope({ pi: api as never });
+    scope.sessionManager = harness.sessionManager;
+    registerWorkflowTool(api as never, scope);
+    const workflow = api.registerTool.mock.calls
+      .map(([tool]) => tool)
+      .find((tool) => tool.name === "workflow");
+    await withIsolatedPiRuntime(async ({ cwd, agentDir }) => {
+      mkdirSync(join(agentDir, "agents"));
+      writeFileSync(
+        join(agentDir, "agents/reviewer.md"),
+        "---\nname: reviewer\ndescription: Review patches\nmodel: subagentura-faux/faux-model\nthinkingLevel: low\ntools: []\n---\nUse an independent review.",
+      );
+      const result = workflow.execute(
+        "named-schema",
+        {
+          script: `export const meta = { name: "review", description: "d" };
+        return await agent("Review", { agent: "reviewer", isolation: "in-process",
+          schema: { type: "object", properties: { verdict: { enum: ["PASS", "FAIL"] } }, required: ["verdict"] } });`,
+          async: false,
+        },
+        undefined,
+        undefined,
+        {
+          cwd,
+          model: harness.session.model,
+          modelRegistry: new ModelRegistry(harness.session.modelRuntime),
+          sessionManager: harness.sessionManager,
+          ui: harness.session.extensionRunner.getUIContext(),
+        },
+      );
+      await vi.waitFor(() => expect(harness.contexts).toHaveLength(1), {
+        timeout: 10_000,
+      });
+      const messages = harness.contexts[0]!.messages;
+      expect(getCurrentTools(messages).map((tool) => tool.name)).toEqual([
+        "structured_output",
+      ]);
+      expect(getCurrentSystemPrompt(messages)).toContain(
+        "Use an independent review.",
+      );
+      expect(harness.thinkingLevels[0]).toBe("low");
+      expect(harness.requestedModels[0]).toBe("subagentura-faux/faux-model");
+      harness.completeToolNext("structured_output", {
+        value: { verdict: "PASS" },
+      });
+      const response = await result;
+      expect(JSON.stringify(response)).toContain("PASS");
+      expect(response.isError).not.toBe(true);
+    });
+  }, 30_000);
 
   it("copies a registered provider into a child ModelRuntime", async () => {
     const { harness, scope } = await setupCoordinatorHarness();
