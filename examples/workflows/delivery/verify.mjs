@@ -1,33 +1,71 @@
 // Run only from a trusted caller in a disposable, trusted checkout.
 // No agent-generated commands are accepted by the workflow itself.
-import { spawnSync, execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
-const [command, ...argv] = process.argv.slice(2);
-if (!command)
-  throw new Error("Usage: node verify.mjs <trusted command> [args...]");
-const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
-const candidate = git("rev-parse", "HEAD");
-const runId = randomUUID();
-const clean = () => !git("status", "--porcelain", "--untracked-files=all");
-if (!clean())
-  throw new Error("Verification requires a clean disposable checkout.");
-const result = spawnSync(command, argv, {
-  stdio: ["ignore", 2, 2],
-  timeout: 300_000,
-  shell: false,
-});
-const finished =
-  result.error === undefined &&
-  Number.isSafeInteger(result.status) &&
-  git("rev-parse", "HEAD") === candidate &&
-  clean();
-const evidence = {
-  candidate,
-  runId,
-  status: finished ? "finished" : "unconfirmed",
-  exitCode: finished ? result.status : null,
-};
-console.log(JSON.stringify(evidence));
-if (!finished) process.exitCode = 2;
-else process.exitCode = result.status;
+export function inspectCandidate(cwd) {
+  const git = (...args) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  return {
+    candidate: git("rev-parse", "HEAD"),
+    clean: !git("status", "--porcelain", "--untracked-files=all"),
+  };
+}
+
+export async function verifyCandidate(cwd, command, argv, signal) {
+  if (!command) throw new Error("A trusted verification command is required.");
+  const { candidate, clean } = inspectCandidate(cwd);
+  const runId = randomUUID();
+  if (!clean || signal?.aborted)
+    return { candidate, runId, status: "unconfirmed", exitCode: null };
+
+  const exitCode = await new Promise((resolve) => {
+    execFile(
+      command,
+      argv,
+      {
+        cwd,
+        timeout: 300_000,
+        maxBuffer: 8 * 1024 * 1024,
+        signal,
+        shell: false,
+      },
+      (error) =>
+        resolve(
+          error
+            ? Number.isSafeInteger(error.code) && !error.killed
+              ? error.code
+              : null
+            : 0,
+        ),
+    );
+  });
+  let finished = false;
+  try {
+    const current = inspectCandidate(cwd);
+    finished =
+      !signal?.aborted &&
+      Number.isSafeInteger(exitCode) &&
+      current.candidate === candidate &&
+      current.clean;
+  } catch {
+    // A deleted or invalid checkout cannot certify the earlier revision.
+  }
+  return {
+    candidate,
+    runId,
+    status: finished ? "finished" : "unconfirmed",
+    exitCode: finished ? exitCode : null,
+  };
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const [command, ...argv] = process.argv.slice(2);
+  const evidence = await verifyCandidate(process.cwd(), command, argv);
+  console.log(JSON.stringify(evidence));
+  process.exitCode = evidence.status === "finished" ? evidence.exitCode : 2;
+}

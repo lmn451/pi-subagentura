@@ -488,6 +488,10 @@ async function runRequest(
       systemPrompt,
     ]).includes("PARENT_CONTEXT_SENTINEL"),
     contextToolNames: tools.map((tool) => tool.name),
+    namedWorkflowProfile: systemPrompt.includes(
+      "NAMED_WORKFLOW_PROFILE_SENTINEL",
+    ),
+    requestedReasoning: options?.reasoning,
   });
 
   const isChild = marker.includes("CHILD_");
@@ -817,7 +821,7 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       ? "[E2E:CHILD_WORKFLOW_PROCESS]"
       : "[E2E:CHILD_WORKFLOW]";
     return toolCall("e2e-workflow-1", "workflow", {
-      script: `export const meta = { name: "e2e-workflow", description: "terminal fixture", phases: [{ title: "phase" }] }; phase("phase"); return await agent("${childMarker} Return the workflow fixture.", { label: "e2e-worker", model: "subagentura-e2e/mock", isolation: "${marker.includes("PROCESS") ? "process" : "in-process"}" });`,
+      script: `export const meta = { name: "e2e-workflow", description: "terminal fixture", phases: [{ title: "phase" }] }; phase("phase"); return await agent("${childMarker} Return the workflow fixture.", { label: "e2e-worker", ${marker.includes("PROCESS") ? 'agent: "workflow-reviewer"' : 'model: "subagentura-e2e/mock"'}, isolation: "${marker.includes("PROCESS") ? "process" : "in-process"}" });`,
       async: marker.includes("ASYNC"),
     });
   }

@@ -138,6 +138,11 @@ import {
 } from "../src/workflow-jobs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { registerWorkflowTool } from "../src/workflow-tool";
+import {
+  registerNamedAgents,
+  RUNTIME_AGENT_REGISTER_EVENT,
+} from "../src/named-agents";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { createTelemetrySession } from "../src/telemetry";
 import {
   clearCompletionCoordinator,
@@ -440,6 +445,7 @@ describe("workflow supervisor integration", () => {
     { agent: "missing", message: "Named agent not found", model: undefined },
     { agent: "reviewer", message: "Unknown model", model: "unavailable" },
     { agent: "reviewer", message: "Ambiguous model", model: "shared" },
+    { agent: "reviewer", message: "Ambiguous named agent", model: undefined },
   ])(
     "rejects invalid named launch $message without either backend",
     async ({ agent, model, message }) => {
@@ -455,6 +461,16 @@ describe("workflow supervisor integration", () => {
         sessionId: "unknown-workflow",
       });
       const { pi, findTool } = makePi();
+      if (message === "Ambiguous named agent") {
+        const events = createEventBus();
+        Object.assign(pi, { events });
+        registerNamedAgents(pi as never);
+        events.emit(RUNTIME_AGENT_REGISTER_EVENT, {
+          version: 1,
+          name: "reviewer",
+          definition: { description: "Review", systemPrompt: "runtime" },
+        });
+      }
       registerWorkflowTool(pi as never, context);
       try {
         const response = await findTool().execute(

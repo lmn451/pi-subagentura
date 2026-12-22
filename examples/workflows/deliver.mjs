@@ -15,6 +15,7 @@ const task = input.task;
 if (typeof task !== "string" || !task.trim()) {
   return { status: "needs-human", reason: "Supply a scoped task." };
 }
+const isolation = input.isolation === "in-process" ? "in-process" : "process";
 const profiles = { analyst: "analyst", worker: "worker", reviewer: "reviewer" };
 const decisionSchema = {
   type: "object",
@@ -39,6 +40,7 @@ if (input.stage === undefined || input.stage === "implement") {
     "Assess scope and acceptance criteria. Do not edit. Task: " + task,
     {
       agent: profiles.analyst,
+      isolation,
       schema: decisionSchema,
     },
   );
@@ -54,7 +56,11 @@ if (input.stage === undefined || input.stage === "implement") {
       task +
       "\nPlan: " +
       triage.summary,
-    { agent: profiles.worker },
+    {
+      agent: profiles.worker,
+      isolation,
+      ...(input.workerModel ? { model: input.workerModel } : {}),
+    },
   );
   if (implementation === null)
     return { status: "failed", reason: "Implementation agent failed." };
@@ -108,7 +114,12 @@ const review = await agent(
     candidate +
     " against the task. Inspect the commit by SHA, not working-tree contents. Do not edit. Task: " +
     task,
-  { agent: profiles.reviewer, schema: reviewSchema },
+  {
+    agent: profiles.reviewer,
+    isolation,
+    schema: reviewSchema,
+    ...(input.reviewerModel ? { model: input.reviewerModel } : {}),
+  },
 );
 if (review?.verdict === "PASS") {
   return { status: "completed", candidate, verification, review };
@@ -138,7 +149,11 @@ const fix = await agent(
     task +
     "\nReview: " +
     review.summary,
-  { agent: profiles.worker },
+  {
+    agent: profiles.worker,
+    isolation,
+    ...(input.workerModel ? { model: input.workerModel } : {}),
+  },
 );
 if (fix === null)
   return { status: "failed", reason: "Fix agent failed.", candidate };

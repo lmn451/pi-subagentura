@@ -341,7 +341,7 @@ describe("real Pi terminal E2E", () => {
   );
 
   it(
-    "runs a process-isolated workflow in a retained tmux pane",
+    "runs a named process-isolated workflow in a retained tmux pane",
     async () => {
       await runGatedScenario("process-workflow");
       const pane = childPane();
@@ -365,6 +365,18 @@ describe("real Pi terminal E2E", () => {
               event.afterStage === "complete",
           ),
       ).toBe(true);
+      const firstRequest = harness
+        .providerEvents()
+        .find(
+          (event) =>
+            event.marker === "[E2E:CHILD_WORKFLOW_PROCESS]" &&
+            event.beforeStage === "initial",
+        );
+      expect(firstRequest).toMatchObject({
+        namedWorkflowProfile: true,
+        contextToolNames: ["read"],
+        requestedReasoning: "low",
+      });
     },
     timeout,
   );

@@ -63,7 +63,7 @@
     "docs/protocol-v1-compatibility.md",
     "examples/workflows/README.md",
     "examples/workflows/*.mjs",
-    "examples/workflows/delivery/verify.mjs",
+    "examples/workflows/delivery/*.mjs",
     "skills/pi-subagentura-debug",
     "types/workflow.d.ts",
     "src/named-agent-launch.ts",

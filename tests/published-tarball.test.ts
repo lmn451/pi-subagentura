@@ -300,6 +300,8 @@ describe("published tarball", () => {
         "examples/workflows/README.md",
         "examples/workflows/deliver.mjs",
         "examples/workflows/delivery/verify.mjs",
+        "examples/workflows/delivery/extension.mjs",
+        "examples/workflows/delivery/driver.mjs",
         "examples/workflows/package-to-skill.mjs",
         "examples/workflows/ralplan-consensus.mjs",
         "examples/workflows/ralplan-from-skill.mjs",
