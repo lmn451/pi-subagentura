@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.0] - 2026-12-22
+
+### Added
+
+- Use optional named agent profiles to select an exact model and limit which
+  tools each agent can use. Omit `agent` to keep anonymous agents working as
+  before (#333).
+
 ## [4.6.0] - 2026-12-12
 
 ### Added
