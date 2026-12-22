@@ -170,16 +170,17 @@ See the [workflow guide](./docs/workflows.md) and
 
 These commands are intended for people at the Pi prompt.
 
-| Command             | Purpose                                                           |
-| ------------------- | ----------------------------------------------------------------- |
-| `/workflow`         | Create, save, and run a reusable workflow from a task             |
-| `/workflows`        | Select and run a saved workflow                                   |
-| `/list-workflows`   | Alias for `/workflows`                                            |
-| `/workflow-status`  | List workflow jobs and their live or terminal status              |
-| `/workflow-tree`    | Open the specialized workflow progress tree                       |
-| `/subagents`        | Supervise all async work (`Ctrl+Alt+A`)                           |
-| `/delete-workflow`  | Delete a saved workflow by name or picker                         |
-| `/cancel-all-flows` | Cancel active jobs, workflows, and running interactive sub-agents |
+| Command               | Purpose                                                           |
+| --------------------- | ----------------------------------------------------------------- |
+| `/workflow`           | Create, save, and run a reusable workflow from a task             |
+| `/workflows`          | Select and run a saved workflow                                   |
+| `/list-workflows`     | Alias for `/workflows`                                            |
+| `/workflow-status`    | List workflow jobs and their live or terminal status              |
+| `/workflow-tree`      | Open the specialized workflow progress tree                       |
+| `/subagentura-agents` | List available named agent profiles                               |
+| `/subagents`          | Supervise all async work (`Ctrl+Alt+A`)                           |
+| `/delete-workflow`    | Delete a saved workflow by name or picker                         |
+| `/cancel-all-flows`   | Cancel active jobs, workflows, and running interactive sub-agents |
 
 ## Agent-facing tools
 
@@ -620,6 +621,87 @@ Snapshots use schema version 1, temp-file + rename writes, deterministic per-ses
 
 ## Tools
 
+### Named agents
+
+Save a profile as `~/.pi/agent/agents/reviewer.md` (or under `agents/` in
+Pi's configured agent directory):
+
+```markdown
+---
+name: reviewer
+description: Check code changes for defects
+tools: [read, grep, find, ls]
+thinkingLevel: high
+---
+
+Report each defect with the file, line number, and a way to reproduce it.
+```
+
+Run `/subagentura-agents` to see available names and descriptions. For example,
+call `subagent_isolated` with:
+
+```json
+{ "agent": "reviewer", "task": "Review the changes in src/settings.ts." }
+```
+
+- `subagent_with_context` and `subagent_interactive` accept the same `agent` field.
+  Interactive `name` is a display label, not a profile selector. An explicit
+  `model` or `thinkingLevel` overrides the profile value. Pi appends the call's
+  `persona` after the profile prompt.
+- For named agents, specify an exact registered `provider/id`, including any
+  slashes in the model ID. A bare ID must match exactly one provider. Empty,
+  unknown, or ambiguous values stop the launch. An ambiguity error lists the
+  matching choices. Omit the model from both the call and the profile to keep
+  the usual defaults. If an interactive child selects a different model at
+  startup, it reports an error instead of sending the task to that model.
+- Use a regular file named `<name>.md`, up to 64 KiB. The YAML header must contain
+  the matching `name` and a one-line `description`. The Markdown body is the required
+  system prompt. The only optional fields are `model`, `thinkingLevel` (`off`,
+  `minimal`, `low`, `medium`, `high`, `xhigh` or `max`) and `tools`. Other fields,
+  including `tool` and `excludeTools`, cause an error.
+- Use up to 128 literal tool names in a YAML list or comma-separated string.
+  Agent and tool names start with an ASCII letter, digit or underscore. They
+  can also contain `.`, `:` and `-` after the first character (128 characters total).
+  Omit `tools` for the usual tools. Use `tools: []` to disable tools. Pi applies the
+  list through the SDK or child CLI. **This is not an OS sandbox.** Extensions
+  can still run. Use only trusted profiles and extensions.
+- If an interactive profile's tool list omits `bash` or `write`, the child returns
+  its result in its final response. The extension saves the final text without
+  enabling more tools. It does not save reasoning or partial error responses.
+- Project profiles are off by default. Set `PI_SUBAGENTURA_PROJECT_AGENTS=1`
+  before starting Pi to enable them. Pi must also report the parent project as
+  trusted. Only then can `.pi/agents/<name>.md` in that project override a user
+  profile. The child's `cwd` does not change this location. An invalid project
+  file or a symbolic link blocks the lookup instead of selecting the user file.
+- A call with `agent` checks only that name. The list command scans up to 256
+  Markdown files per directory and omits invalid or ambiguous profiles.
+  No bundled or package profiles are loaded. The workflow API is unchanged.
+
+Extensions such as a pstack adapter can register profiles on the Pi event bus
+after pi-subagentura loads. Use `pi-subagentura:runtime-agent-register:v1`,
+not the separate `pi-subagents:runtime-agent-register:v1` event:
+
+```js
+const request = {
+  version: 1,
+  name: "pistack-reviewer",
+  definition: {
+    description: "Review a change",
+    systemPrompt: "Report defects with file and line numbers.",
+    tools: ["read", "grep"],
+  },
+};
+pi.events.emit("pi-subagentura:runtime-agent-register:v1", request);
+if (!request.result) throw new Error("pi-subagentura is not loaded");
+if (!request.result.ok) throw request.result.error;
+const { registration } = request.result;
+```
+
+Call `registration.dispose()` to remove the profile. Runtime definitions take
+an optional tool array, `model` and `thinkingLevel`. A second registration with
+the same name fails. If a file has the same name, lookup fails instead of
+silently selecting one definition.
+
 ### `subagent_with_context`
 
 Starts a sub-agent with the parent's canonical projected conversation included
@@ -629,6 +711,7 @@ directly rather than serializing raw branch entries.
 Parameters:
 
 - `task` — required task for the sub-agent
+- `agent` — optional [named agent](#named-agents) profile
 - `persona` — optional system-style persona
 - `model` — optional model override like `anthropic/claude-sonnet-4-5`
 - `cwd` — optional working directory override
@@ -651,6 +734,7 @@ Starts a sub-agent with no inherited conversation history.
 Parameters:
 
 - `task` — required task for the sub-agent
+- `agent` — optional [named agent](#named-agents) profile
 - `persona` — optional system-style persona
 - `model` — optional model override like `anthropic/claude-sonnet-4-5`
 - `cwd` — optional working directory override
@@ -746,6 +830,7 @@ Starts a separate interactive `pi` process in the selected multiplexer and retur
 Parameters:
 
 - `task` — required initial task
+- `agent` — optional [named agent](#named-agents) profile
 - `name` — optional display name for the pane/session
 - `persona` — optional system prompt appended to the child session
 - `model` — optional model override

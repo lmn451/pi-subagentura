@@ -574,6 +574,7 @@ describe("InteractiveParams", () => {
     expect(providerSchema.required).toEqual(["task"]);
     expect(Object.keys(providerSchema.properties).sort()).toEqual(
       [
+        "agent",
         "background",
         "completionGroupId",
         "completionPolicy",
@@ -590,6 +591,7 @@ describe("InteractiveParams", () => {
         "thinkingLevel",
       ].sort(),
     );
+    expect(providerSchema.properties.agent.type).toBe("string");
     expect(providerSchema.properties.includeContext.type).toBe("boolean");
     expect(providerSchema.properties.context.type).toBe("string");
     expect(providerSchema.properties.routingAliases.description).toContain(

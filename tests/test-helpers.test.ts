@@ -377,6 +377,15 @@ describe("resolveModel", () => {
     expect(resolveModel(undefined, defaultModel)).toBe(defaultModel);
   });
 
+  it("preserves legacy model lookup for anonymous and workflow calls", () => {
+    const id = "org";
+    const target = { provider: "vendor", id };
+    const find = vi.fn().mockReturnValue(target);
+    const registry = { find } as unknown as Parameters<typeof resolveModel>[2];
+    expect(resolveModel("vendor/org/model", undefined, registry)).toBe(target);
+    expect(find).toHaveBeenCalledWith("vendor", id);
+  });
+
   it("should parse provider/id format correctly", () => {
     const provider = getBuiltinProviders()[0];
     const expected = getBuiltinModels(provider)[0];

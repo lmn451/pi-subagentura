@@ -41,6 +41,9 @@ launches, and schema retries can request further child work. Rejected pre-start
 launches need not produce a task completion. Daily start and terminal events are
 not a linked cohort. A runtime success does not measure answer usefulness.
 
+For `/subagentura-agents`, the operation name is always `subagentura-agents`.
+Telemetry excludes command arguments, agent names, descriptions, and prompts.
+
 ### Child backend versus terminal host
 
 `mux` attributes the extension-managed child execution backend, not the terminal

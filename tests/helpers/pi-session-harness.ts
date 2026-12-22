@@ -46,6 +46,7 @@ export interface PiSessionHarness {
   session: AgentSession;
   sessionManager: SessionManager;
   contexts: TranscriptContext[];
+  requestedModels: string[];
   thinkingLevels: Array<string | undefined>;
   completeNext(text?: string): void;
   configureTestAuth(): void;
@@ -143,6 +144,7 @@ export async function createPiSessionHarness(
     };
     providerErrorUrl?: string;
     missingAuth?: boolean;
+    additionalModels?: Record<string, string[]>;
   } = {},
 ): Promise<PiSessionHarness> {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-subagentura-session-"));
@@ -152,6 +154,7 @@ export async function createPiSessionHarness(
     modelsPath: null,
   });
   const contexts: TranscriptContext[] = [];
+  const requestedModels: string[] = [];
   const thinkingLevels: Array<string | undefined> = [];
   const pending: Array<ReturnType<typeof createAssistantMessageEventStream>> =
     [];
@@ -177,10 +180,11 @@ export async function createPiSessionHarness(
       },
     ],
     streamSimple: (
-      _model: unknown,
+      model: Model<any>,
       context: TranscriptContext,
       requestOptions?: { reasoning?: string },
     ) => {
+      requestedModels.push(`${model.provider}/${model.id}`);
       contexts.push(context);
       thinkingLevels.push(requestOptions?.reasoning);
       const stream = createAssistantMessageEventStream();
@@ -203,8 +207,23 @@ export async function createPiSessionHarness(
       return stream;
     },
   };
-  const registerFauxProvider = () =>
+  const registerFauxProvider = () => {
     sessionRuntime.registerProvider("subagentura-faux", fauxProvider);
+    for (const [provider, ids] of Object.entries(
+      options.additionalModels ?? {},
+    )) {
+      sessionRuntime.registerProvider(provider, {
+        ...fauxProvider,
+        api: provider,
+        models: ids.map((id) => ({
+          ...fauxProvider.models[0],
+          api: provider,
+          id,
+          name: id,
+        })),
+      });
+    }
+  };
   registerFauxProvider();
   const sessionManager = options.sessionManager ?? SessionManager.inMemory();
   const settingsManager = SettingsManager.create(cwd, agentDir);
@@ -300,6 +319,7 @@ export async function createPiSessionHarness(
     session,
     sessionManager,
     contexts,
+    requestedModels,
     thinkingLevels,
     configureTestAuth() {
       sessionRuntime.registerProvider("subagentura-faux", {

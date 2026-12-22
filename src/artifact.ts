@@ -627,6 +627,7 @@ export function appendCompletionEvent(
     turnId: string;
     outcome: CompletionOutcome;
     source: CompletionSource;
+    capturedOutput?: string;
     cancellationOrigin?: ParentCancellationOrigin;
     cancellationLifecycleReason?: ParentCancellationLifecycleReason;
     exitCode?: number;
@@ -647,7 +648,23 @@ export function appendCompletionEvent(
     );
     if (existing) return null;
     const eventId = params.eventId ?? newEventId();
-    const snapshot = snapshotOutputForEvent(art, eventId);
+    let captureFailed = false;
+    if (params.capturedOutput !== undefined) {
+      try {
+        writeOutput(art, params.capturedOutput);
+      } catch {
+        captureFailed = true;
+        const message = "Could not save the final assistant response.";
+        params = {
+          ...params,
+          outcome: "error",
+          exitCode: 1,
+          message,
+          errorMessage: message,
+        };
+      }
+    }
+    const snapshot = captureFailed ? {} : snapshotOutputForEvent(art, eventId);
     const message = boundedOptionalEventText(params.message);
     const errorMessage = boundedOptionalEventText(params.errorMessage);
     const isParentCancellation =
