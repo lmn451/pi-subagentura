@@ -1752,6 +1752,21 @@ describe("interactive-tmux", () => {
   });
 
   describe("buildPiInteractiveCommand", () => {
+    it("passes a named model provider separately without truncating its id", async () => {
+      const { buildPiInteractiveCommand } =
+        await import("../src/interactive-tmux");
+      const cmd = buildPiInteractiveCommand({
+        sessionFile: "/s",
+        name: "n",
+        promptFile: "/p",
+        cwd: "/c",
+        modelProvider: "vendor",
+        model: "vendor/org/model-v2.1:free",
+      });
+      expect(cmd).toContain(
+        "--provider 'vendor' --model 'org/model-v2.1:free'",
+      );
+    });
     it.each([
       { tools: [], flags: "--no-tools" },
       {

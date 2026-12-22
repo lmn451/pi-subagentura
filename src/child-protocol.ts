@@ -316,6 +316,32 @@ export function registerChildProtocol(
   const art = getArtifact(ownership);
   const captureResponse = existsSync(join(art.dir, CAPTURE_RESPONSE_FILE));
   let startupAgentStarted = false;
+  const expectedModel = process.env.PI_SUBAGENTURA_EXPECTED_MODEL;
+  if (expectedModel) {
+    pi.on("input", (_event, ctx) => {
+      if (
+        startupAgentStarted ||
+        (ctx.model && `${ctx.model.provider}/${ctx.model.id}` === expectedModel)
+      )
+        return;
+      const message =
+        "The child model does not match the requested named agent model.";
+      try {
+        appendCompletionEvent(art, {
+          turnId: "process",
+          outcome: "error",
+          source: "explicit",
+          exitCode: 1,
+          message,
+          errorMessage: message,
+        });
+        ctx.ui.notify(message, "error");
+      } catch {
+        debugLog("warn", "child_model_mismatch_report_failed");
+      }
+      return { action: "handled" };
+    });
+  }
   let deferredBind: ReturnType<typeof setTimeout> | undefined;
   const cancelDeferredBind = () => {
     clearTimeout(deferredBind);

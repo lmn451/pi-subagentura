@@ -740,7 +740,6 @@ export function resolveModel(
   modelId: string | undefined,
   defaultModel: Model<Api> | undefined,
   parentModelRegistry?: ModelRegistry,
-  named = false,
 ): Model<Api> | undefined {
   if (!modelId) return defaultModel;
 
@@ -753,7 +752,7 @@ export function resolveModel(
   const separator = modelId.indexOf("/");
   if (separator !== -1) {
     const provider = modelId.slice(0, separator);
-    const id = named ? modelId.slice(separator + 1) : modelId.split("/", 2)[1];
+    const id = modelId.split("/", 2)[1];
     return (
       parentModelRegistry?.find(provider, id) ??
       lookup(provider as BuiltinProvider, id) ??
@@ -828,6 +827,7 @@ export function buildLiveUpdate(
 // ── startSubagentJob ────────────────────────────────────────────────
 
 export interface StartSubagentJobParams {
+  resolvedModel?: Model<Api>;
   systemPrompt?: string;
   tools?: string[];
   task: string;
@@ -941,16 +941,11 @@ export async function startSubagentJob(
     );
   }
 
-  // Resolve model: exact match only, fallback to default
-  // Uses parent's modelRegistry to find extension-added models (e.g. minimax)
   let targetModel: Model<Api> | undefined;
   try {
-    targetModel = resolveModel(
-      modelOverride,
-      defaultModel,
-      parentModelRegistry,
-      params.systemPrompt !== undefined,
-    );
+    targetModel =
+      params.resolvedModel ??
+      resolveModel(modelOverride, defaultModel, parentModelRegistry);
     if (targetModel) {
       copyProviderConfig(
         sessionRuntime,

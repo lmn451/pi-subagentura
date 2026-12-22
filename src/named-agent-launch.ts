@@ -11,6 +11,29 @@ type SpawnOptions = Pick<NamedAgent, "model" | "thinkingLevel"> & {
   persona?: string;
 };
 
+function resolveNamedModel(ctx: ExtensionToolContext, requested: string) {
+  if (!requested.trim()) throw new Error("Named agent model cannot be empty.");
+  const qualified = requested.includes("/");
+  const matches = ctx.modelRegistry
+    .getAll()
+    .filter(
+      ({ provider, id }) =>
+        (qualified ? provider + "/" + id : id) === requested,
+    );
+  if (matches.length === 1) return matches[0];
+  const label = JSON.stringify(requested.slice(0, 256));
+  if (!matches.length)
+    throw new Error(
+      `Unknown model ${label}. Use list_available_models to select an exact provider/id.`,
+    );
+  const candidates = matches
+    .map(({ provider, id }) => provider + "/" + id)
+    .sort();
+  throw new Error(
+    `Ambiguous model ${label}. Specify one of: ${candidates.join(", ")}.`,
+  );
+}
+
 export function resolveAgentLaunch(
   pi: ExtensionAPI,
   ctx: ExtensionToolContext,
@@ -20,11 +43,16 @@ export function resolveAgentLaunch(
     params.agent === undefined
       ? undefined
       : resolveNamedAgent(pi, ctx, params.agent);
-  const model = profile?.model;
-  const provider =
-    model && !model.includes("/") ? ctx.model?.provider : undefined;
+  const requested = params.model ?? profile?.model;
+  const resolvedModel =
+    profile && requested !== undefined
+      ? resolveNamedModel(ctx, requested)
+      : undefined;
   return {
-    model: params.model ?? (provider ? `${provider}/${model}` : model),
+    resolvedModel,
+    model: resolvedModel
+      ? resolvedModel.provider + "/" + resolvedModel.id
+      : requested,
     thinkingLevel: params.thinkingLevel ?? profile?.thinkingLevel,
     persona: profile ? undefined : params.persona,
     systemPrompt: profile

@@ -88,9 +88,11 @@ function resolveHarnessScope(
   return scope;
 }
 
-async function setupCoordinatorHarness() {
+async function setupCoordinatorHarness(
+  additionalModels?: Record<string, string[]>,
+) {
   const existingScopeIds = new Set(getSessionScopes().map(({ id }) => id));
-  const harness = await createPiSessionHarness(repoRoot);
+  const harness = await createPiSessionHarness(repoRoot, { additionalModels });
   harnesses.push(harness);
   const scope = resolveHarnessScope(harness, existingScopeIds);
   return { harness, scope };
@@ -506,6 +508,81 @@ describe("coordinated completion delivery", () => {
 });
 
 describe("child protocol lifecycle integration", () => {
+  it.each([
+    ["review-model", undefined, "review-provider/review-model"],
+    ["review-provider/review-model", undefined, "review-provider/review-model"],
+    ["review-provider/team/nested", undefined, "review-provider/team/nested"],
+    [
+      "review-model",
+      "review-provider/team/nested",
+      "review-provider/team/nested",
+    ],
+    ["missing-model", undefined, undefined],
+    ["review-provider/missing", undefined, undefined],
+    ["faux-model", undefined, undefined],
+    ["review-provider/faux-model", undefined, "review-provider/faux-model"],
+  ] as const)(
+    "resolves profile model %s with override %s",
+    async (model, override, expected) => {
+      const { harness, scope } = await setupCoordinatorHarness({
+        "review-provider": ["review-model", "team/nested", "faux-model"],
+      });
+      const api = { registerTool: vi.fn() };
+      registerInProcessSubagentTools(api as never, scope);
+      const spawn = api.registerTool.mock.calls.find(
+        ([tool]) => tool.name === "subagent_isolated",
+      )![0];
+      await withIsolatedPiRuntime(async ({ cwd, agentDir }) => {
+        mkdirSync(join(agentDir, "agents"));
+        writeFileSync(
+          join(agentDir, "agents", "reviewer.md"),
+          `---
+name: reviewer
+description: Review patches
+model: ${model}
+---
+Review the patch.
+`,
+        );
+        const launched = spawn.execute(
+          "profile-model",
+          {
+            agent: "reviewer",
+            task: "Review this change.",
+            async: false,
+            ...(override && { model: override }),
+          },
+          undefined,
+          undefined,
+          {
+            cwd,
+            model: harness.session.model,
+            modelRegistry: new ModelRegistry(harness.session.modelRuntime),
+            sessionManager: harness.sessionManager,
+            ui: harness.session.extensionRunner.getUIContext(),
+          },
+        );
+        let settled = false;
+        const result = launched.finally(() => {
+          settled = true;
+        });
+        await vi.waitFor(() =>
+          expect(settled || harness.requestedModels.length > 0).toBe(true),
+        );
+        if (!settled) harness.completeNext();
+        const response = await result;
+        expect(harness.requestedModels).toEqual(expected ? [expected] : []);
+        expect(response.details.status).toBe(expected ? "done" : "error");
+        if (!expected) {
+          expect(response.isError).toBe(true);
+          expect(response.content[0].text).toMatch(
+            model === "faux-model" ? /ambiguous model/i : /unknown model/i,
+          );
+        }
+      });
+    },
+  );
+
   it.each([
     ["subagent_with_context", false, undefined],
     ["subagent_with_context", true, undefined],

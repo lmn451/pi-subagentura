@@ -377,16 +377,12 @@ describe("resolveModel", () => {
     expect(resolveModel(undefined, defaultModel)).toBe(defaultModel);
   });
 
-  it.each([
-    { named: true, id: "org/model" },
-    { named: undefined, id: "org" },
-  ])("looks up vendor/org/model as $id (named=$named)", ({ named, id }) => {
+  it("preserves legacy model lookup for anonymous and workflow calls", () => {
+    const id = "org";
     const target = { provider: "vendor", id };
     const find = vi.fn().mockReturnValue(target);
     const registry = { find } as unknown as Parameters<typeof resolveModel>[2];
-    expect(resolveModel("vendor/org/model", undefined, registry, named)).toBe(
-      target,
-    );
+    expect(resolveModel("vendor/org/model", undefined, registry)).toBe(target);
     expect(find).toHaveBeenCalledWith("vendor", id);
   });
 

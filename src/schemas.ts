@@ -31,7 +31,7 @@ const agentProfile = Type.Optional(
     minLength: 1,
     maxLength: 128,
     description:
-      "Named agent profile. Its instructions precede persona. Explicit model and thinkingLevel override profile defaults.",
+      "Named agent profile. Its instructions precede persona. Explicit model and thinkingLevel override profile defaults. Named agents require an exact registered provider/id or a unique bare ID.",
   }),
 );
 

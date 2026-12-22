@@ -648,6 +648,12 @@ call `subagent_isolated` with:
   Interactive `name` is a display label, not a profile selector. An explicit
   `model` or `thinkingLevel` overrides the profile value. Pi appends the call's
   `persona` after the profile prompt.
+- For named agents, specify an exact registered `provider/id`, including any
+  slashes in the model ID. A bare ID must match exactly one provider. Empty,
+  unknown, or ambiguous values stop the launch. An ambiguity error lists the
+  matching choices. Omit the model from both the call and the profile to keep
+  the usual defaults. If an interactive child selects a different model at
+  startup, it reports an error instead of sending the task to that model.
 - Use a regular file named `<name>.md`, up to 64 KiB. The YAML header must contain
   the matching `name` and a one-line `description`. The Markdown body is the required
   system prompt. The only optional fields are `model`, `thinkingLevel` (`off`,

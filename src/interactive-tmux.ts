@@ -478,6 +478,7 @@ export function buildPiInteractiveCommand(params: {
   promptFile: string;
   systemPromptFile?: string;
   tools?: string[];
+  modelProvider?: string;
   model?: string;
   cwd: string;
   thinkingLevel?: ThinkingLevel;
@@ -490,7 +491,14 @@ export function buildPiInteractiveCommand(params: {
     "--name",
     escape(params.name),
   ];
-  if (params.model) {
+  if (params.modelProvider && params.model) {
+    parts.push(
+      "--provider",
+      escape(params.modelProvider),
+      "--model",
+      escape(params.model.slice(params.modelProvider.length + 1)),
+    );
+  } else if (params.model) {
     parts.push("--model", escape(params.model));
   }
   if (params.thinkingLevel) {
@@ -641,6 +649,7 @@ export async function launchInteractiveSubagent(params: {
   task: string;
   persona?: string;
   tools?: string[];
+  modelProvider?: string;
   model?: string;
   cwd: string;
   contextText?: string | null;
@@ -1206,6 +1215,7 @@ export async function launchInteractiveSubagent(params: {
       promptFile: paths.promptFile,
       systemPromptFile,
       tools: params.tools,
+      modelProvider: params.modelProvider,
       model: params.model,
       cwd,
       thinkingLevel: params.thinkingLevel,
@@ -1247,6 +1257,9 @@ export async function launchInteractiveSubagent(params: {
   try {
     writeLaunchScript(paths.launchScriptFile, command, paths.artifactDir, {
       PI_SUBAGENTURA_MUX: mux.name,
+      PI_SUBAGENTURA_EXPECTED_MODEL: params.modelProvider
+        ? (params.model ?? "")
+        : "",
       // Independent app terminals may not load the parent's shell startup files.
       // Preserve the parent's executable search path for this local wrapper.
       ...(needsShellPath && process.env.PATH !== undefined

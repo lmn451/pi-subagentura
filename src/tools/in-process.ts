@@ -498,7 +498,8 @@ function formatResolvedCompletionBehavior(
 
 function inProcessOptions(launch: ReturnType<typeof resolveAgentLaunch>) {
   return {
-    modelOverride: launch.model,
+    modelOverride: launch.resolvedModel ? undefined : launch.model,
+    resolvedModel: launch.resolvedModel,
     thinkingLevel: launch.thinkingLevel,
     persona: launch.persona,
     systemPrompt: launch.systemPrompt,

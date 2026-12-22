@@ -890,6 +890,7 @@ export function registerInteractiveSubagentTools(
           persona: launch.systemPrompt ?? launch.persona,
           tools: launch.tools,
           model: launch.model,
+          modelProvider: launch.resolvedModel?.provider,
           cwd: targetCwd,
           contextText,
           background: params.background, // defaults to true (hidden) inside the helper
