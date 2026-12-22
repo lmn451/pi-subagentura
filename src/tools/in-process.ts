@@ -1,3 +1,4 @@
+import { resolveAgentLaunch } from "../named-agent-launch";
 import {
   convertToLlm,
   serializeConversation,
@@ -5,10 +6,7 @@ import {
   type ExtensionToolContext,
   type ModelRegistry,
 } from "@earendil-works/pi-coding-agent";
-import type {
-  AgentToolResult,
-  ThinkingLevel,
-} from "@earendil-works/pi-agent-core";
+import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { homedir } from "node:os";
@@ -498,17 +496,25 @@ function formatResolvedCompletionBehavior(
     : "Completion will notify the user immediately and resume the parent with a compact result reference when safely idle.";
 }
 
+function inProcessOptions(launch: ReturnType<typeof resolveAgentLaunch>) {
+  return {
+    modelOverride: launch.model,
+    thinkingLevel: launch.thinkingLevel,
+    persona: launch.persona,
+    systemPrompt: launch.systemPrompt,
+    tools: launch.tools,
+  };
+}
+
 async function runSubagent(
   task: string,
-  persona: string | undefined,
-  modelOverride: string | undefined,
+  launch: ReturnType<typeof resolveAgentLaunch>,
   cwd: string,
   contextText: string | null,
   signal: AbortSignal | undefined,
   onUpdate: StartSubagentJobParams["onUpdate"],
   defaultModel: StartSubagentJobParams["defaultModel"],
   parentModelRegistry: ModelRegistry | undefined,
-  thinkingLevel: ThinkingLevel | undefined,
   depth: number | undefined,
   rootSessionId: string | undefined,
   owner: SessionOwnerToken | undefined,
@@ -520,15 +526,13 @@ async function runSubagent(
   try {
     const { jobPromise, modelWarning, start } = await startSubagentJob({
       task,
-      persona,
-      modelOverride,
+      ...inProcessOptions(launch),
       cwd,
       contextText,
       signal,
       onUpdate,
       defaultModel,
       parentModelRegistry,
-      thinkingLevel,
       depth,
       rootSessionId,
       owner,
@@ -675,8 +679,10 @@ function registerSubagentWithContextTool(
         return unavailableSessionResult();
       }
       const { owner } = execution;
+      let launch: ReturnType<typeof resolveAgentLaunch>;
       let completion: ResolvedCompletionPolicy;
       try {
+        launch = resolveAgentLaunch(pi, ctx, params);
         completion = resolveAsyncCompletionPolicy(params, runAsync, owner);
         assertCompletionGroupOpen(completion.policy, completion.groupId, owner);
       } catch (error) {
@@ -796,8 +802,7 @@ function registerSubagentWithContextTool(
         const abort = new AbortController();
         const startResult = await startSubagentJob({
           task: params.task,
-          persona: params.persona,
-          modelOverride: params.model,
+          ...inProcessOptions(launch),
           cwd: targetCwd,
           contextText: conversationText,
           signal: abort.signal,
@@ -805,7 +810,6 @@ function registerSubagentWithContextTool(
           defaultModel: ctx.model,
           maxAge: params.maxAge,
           parentModelRegistry: ctx.modelRegistry,
-          thinkingLevel: params.thinkingLevel,
           depth: spawn.childDepth,
           rootSessionId: spawn.rootSessionId,
           owner,
@@ -968,15 +972,13 @@ function registerSubagentWithContextTool(
       const targetCwd = params.cwd ?? ctx.cwd;
       const result = await runSubagent(
         params.task,
-        params.persona,
-        params.model,
+        launch,
         targetCwd,
         conversationText,
         signal,
         onUpdate,
         ctx.model,
         ctx.modelRegistry,
-        params.thinkingLevel,
         spawn.childDepth,
         spawn.rootSessionId,
         owner,
@@ -1038,7 +1040,7 @@ function registerSubagentIsolatedTool(
     label: "Sub-Agent (isolated)",
     description: [
       "Spawn an in-process sub-agent with a fresh, empty context window.",
-      "Only receives the task and optional persona. No conversation history.",
+      "Only receives the task and optional agent instructions and persona. No conversation history.",
       "By default, prefer the current/parent provider and model.",
       "Honor any provider or model explicitly requested by the user.",
       "If a requested model omits its provider, qualify it with the current/parent provider unless the user explicitly requested another provider.",
@@ -1111,8 +1113,10 @@ function registerSubagentIsolatedTool(
         return unavailableSessionResult();
       }
       const { owner } = execution;
+      let launch: ReturnType<typeof resolveAgentLaunch>;
       let completion: ResolvedCompletionPolicy;
       try {
+        launch = resolveAgentLaunch(pi, ctx, params);
         completion = resolveAsyncCompletionPolicy(params, runAsync, owner);
         assertCompletionGroupOpen(completion.policy, completion.groupId, owner);
       } catch (error) {
@@ -1194,8 +1198,7 @@ function registerSubagentIsolatedTool(
         const abort = new AbortController();
         const startResult = await startSubagentJob({
           task: params.task,
-          persona: params.persona,
-          modelOverride: params.model,
+          ...inProcessOptions(launch),
           cwd: targetCwd,
           contextText: null,
           signal: abort.signal,
@@ -1203,7 +1206,6 @@ function registerSubagentIsolatedTool(
           defaultModel: ctx.model,
           maxAge: params.maxAge,
           parentModelRegistry: ctx.modelRegistry,
-          thinkingLevel: params.thinkingLevel,
           depth: spawn.childDepth,
           rootSessionId: spawn.rootSessionId,
           owner,
@@ -1344,15 +1346,13 @@ function registerSubagentIsolatedTool(
 
       const result = await runSubagent(
         params.task,
-        params.persona,
-        params.model,
+        launch,
         params.cwd ?? ctx.cwd,
         null,
         signal,
         onUpdate,
         ctx.model,
         ctx.modelRegistry,
-        params.thinkingLevel,
         spawn.childDepth,
         spawn.rootSessionId,
         owner,

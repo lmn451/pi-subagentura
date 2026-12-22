@@ -1,3 +1,7 @@
+import {
+  CAPTURE_RESPONSE_FILE,
+  resolveAgentLaunch,
+} from "../named-agent-launch";
 import { readArtifactDocument } from "../artifact-read";
 import {
   artifactOutputContent,
@@ -21,7 +25,13 @@ import { Text } from "@earendil-works/pi-tui";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Type, type Static } from "typebox";
 import isPathInside from "is-path-inside";
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
@@ -786,6 +796,20 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
+      let launch: ReturnType<typeof resolveAgentLaunch>;
+      try {
+        launch = resolveAgentLaunch(pi, ctx, params);
+      } catch (error) {
+        reportSpawnFailure("context");
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [
+            { type: "text", text: `Sub-agent not started: ${message}` },
+          ],
+          details: { status: "error", error: message },
+          isError: true,
+        };
+      }
       const launchOwner = sessionOwner(registration.scope!);
       let completionReservation: CompletionGroupReservation | undefined;
       try {
@@ -852,7 +876,10 @@ export function registerInteractiveSubagentTools(
       }
 
       const taskPreview = params.task.replace(/\s+/g, " ").slice(0, 48);
-      const name = params.name ?? `Subagent: ${taskPreview || "interactive"}`;
+      const name =
+        params.name ??
+        params.agent ??
+        `Subagent: ${taskPreview || "interactive"}`;
       const targetCwd = params.cwd ?? ctx.cwd;
 
       try {
@@ -860,8 +887,9 @@ export function registerInteractiveSubagentTools(
           signal,
           name,
           task: params.task,
-          persona: params.persona,
-          model: params.model,
+          persona: launch.systemPrompt ?? launch.persona,
+          tools: launch.tools,
+          model: launch.model,
           cwd: targetCwd,
           contextText,
           background: params.background, // defaults to true (hidden) inside the helper
@@ -870,7 +898,7 @@ export function registerInteractiveSubagentTools(
           muxPreference: params.mux, // pass through user's mux preference
           parentCwd: ctx.cwd,
           parentSessionId,
-          thinkingLevel: params.thinkingLevel,
+          thinkingLevel: launch.thinkingLevel,
           sessionScope: registration.scope,
           spawnTreeContext: registration.scope?.spawnTreeContext,
           requireActivePaneForUserAttention: topLevelOrchestratorV2,
@@ -1219,8 +1247,8 @@ export function registerInteractiveSubagentTools(
       "only after its completed turn is idle and its workflow runner has consumed the result. It is",
       "promoted to standalone only after that follow-up is sent successfully. An idle follow-up resets",
       "future completion delivery to independent each; a source can satisfy a group only once, so later",
-      "turns from that source/group are also independent. The child will run the new turn and (per its",
-      "system prompt) call '$ARTIFACT_DIR/cli.mjs done 0' again when it finishes. Use",
+      "turns from that source/group are also independent. The child will run the new turn and follow its",
+      "system prompt to report completion. Use",
       "get_interactive_subagent_status to check the pane state first if you're not sure it's still alive.",
     ].join("\n"),
     parameters: Type.Object({
@@ -1350,7 +1378,12 @@ export function registerInteractiveSubagentTools(
       // Wrap so the parent gets a structured error instead of an exception trace.
       const startsNewTurn = state.status === "idle";
       try {
-        sendCommandToPane(state, params.message + FOLLOWUP_COMPLETION_REMINDER);
+        const reminder =
+          state.artifactDir &&
+          existsSync(join(state.artifactDir, CAPTURE_RESPONSE_FILE))
+            ? ""
+            : FOLLOWUP_COMPLETION_REMINDER;
+        sendCommandToPane(state, params.message + reminder);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return {

@@ -150,6 +150,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
   function setupExtension() {
     const _api = {
+      events: { on: vi.fn() },
       registerTool: vi.fn(),
       registerMessageRenderer: vi.fn(),
       registerFlag: vi.fn(),
@@ -207,6 +208,52 @@ describe("subagent_interactive tool lifecycle", () => {
     );
     mockLaunchInteractiveSubagent.mockReturnValue(mockInteractiveState());
   });
+
+  it.each([undefined, "Custom label"])(
+    "applies the profile separately from label %s",
+    async (name) => {
+      const register = api.events.on.mock.calls.find(
+        ([event]) => event === "pi-subagentura:runtime-agent-register:v1",
+      )![1];
+      register({
+        version: 1,
+        name: "reviewer",
+        definition: {
+          description: "Review",
+          systemPrompt: "Review changes.",
+          model: "default",
+          thinkingLevel: "low",
+          tools: [],
+        },
+      });
+      const overrides = name
+        ? { model: "vendor/override", thinkingLevel: "high" }
+        : {};
+      await getInteractiveToolDef(api).execute(
+        "id",
+        {
+          agent: "reviewer",
+          name,
+          task: "test",
+          persona: "Be concise.",
+          ...overrides,
+        },
+        undefined,
+        undefined,
+        { ...mockCtx(), model: { provider: "vendor" } },
+      );
+      expect(mockLaunchInteractiveSubagent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: name ?? "reviewer",
+          model: "vendor/default",
+          thinkingLevel: "low",
+          ...overrides,
+          persona: "Review changes.\n\nBe concise.",
+          tools: [],
+        }),
+      );
+    },
+  );
 
   it.each([false, true])(
     "renders launch failures from the host error context (expanded=%s)",

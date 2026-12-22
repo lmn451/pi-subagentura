@@ -25,7 +25,9 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
+import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -505,13 +507,17 @@ describe("coordinated completion delivery", () => {
 
 describe("child protocol lifecycle integration", () => {
   it.each([
-    ["subagent_with_context", false],
-    ["subagent_with_context", true],
-    ["subagent_isolated", false],
-    ["subagent_isolated", true],
+    ["subagent_with_context", false, undefined],
+    ["subagent_with_context", true, undefined],
+    ["subagent_isolated", false, undefined],
+    ["subagent_isolated", true, undefined],
+    ["subagent_with_context", false, ["read", "grep"]],
+    ["subagent_with_context", true, []],
+    ["subagent_isolated", false, []],
+    ["subagent_isolated", true, ["read", "grep"]],
   ] as const)(
-    "%s applies an explicit thinking level on the %s path using a real child session",
-    async (toolName, runAsync) => {
+    "%s applies child settings in a real session (async=%s, profile tools=%j)",
+    async (toolName, runAsync, tools) => {
       const { harness } = await setupCoordinatorHarness();
       const api = {
         registerTool: vi.fn(),
@@ -536,7 +542,25 @@ describe("child protocol lifecycle integration", () => {
       harness.completeNext("parent ready");
       await parentTurn;
 
-      await withIsolatedPiRuntime(async ({ cwd }) => {
+      await withIsolatedPiRuntime(async ({ cwd, agentDir }) => {
+        const prompt = "Review the patch for missing error checks.";
+        if (tools) {
+          mkdirSync(join(agentDir, "agents"));
+          writeFileSync(
+            join(agentDir, "agents", "reviewer.md"),
+            `---
+name: reviewer
+description: Review patches
+tools: ${JSON.stringify(tools)}
+thinkingLevel: low
+---
+${prompt}
+`,
+          );
+        }
+        const useDefault = tools && !runAsync;
+        const expectedLevel = useDefault ? "low" : "high";
+        const reply = `child completed at ${expectedLevel} thinking level`;
         const context = {
           cwd,
           model: harness.session.model,
@@ -550,7 +574,8 @@ describe("child protocol lifecycle integration", () => {
           {
             task: "Return the child provider response.",
             async: runAsync,
-            thinkingLevel: "high",
+            ...(tools && { agent: "reviewer" }),
+            ...(!useDefault && { thinkingLevel: "high" }),
             model: "subagentura-faux/faux-model",
           },
           undefined,
@@ -562,7 +587,7 @@ describe("child protocol lifecycle integration", () => {
           await vi.waitFor(() =>
             expect(harness.contexts).toHaveLength(priorChildRequests + 1),
           );
-          harness.completeNext("child completed at high thinking level");
+          harness.completeNext(reply);
         };
 
         if (runAsync) {
@@ -580,26 +605,31 @@ describe("child protocol lifecycle integration", () => {
           const result = await pendingResult;
           expect(result.details).toMatchObject({
             status: "done",
-            thinkingLevel: "high",
+            thinkingLevel: expectedLevel,
           });
-          expect(result.content[0]?.text).toContain(
-            "child completed at high thinking level",
-          );
+          expect(result.content[0]?.text).toContain(reply);
         } else {
           await childExecution();
           const launched = await launchedPromise;
           expect(launched.details).toMatchObject({
             status: "done",
-            thinkingLevel: "high",
+            thinkingLevel: expectedLevel,
           });
-          expect(launched.content[0]?.text).toContain(
-            "child completed at high thinking level",
-          );
+          expect(launched.content[0]?.text).toContain(reply);
         }
         expect(JSON.stringify(harness.contexts.at(-1)?.messages)).toContain(
           "Return the child provider response.",
         );
-        expect(harness.thinkingLevels.at(-1)).toBe("high");
+        expect(harness.thinkingLevels.at(-1)).toBe(expectedLevel);
+        if (tools) {
+          const { messages } = harness.contexts.at(-1)!;
+          expect(getCurrentSystemPrompt(messages)).toContain(prompt);
+          expect(
+            getCurrentTools(messages)
+              .map((tool) => tool.name)
+              .sort(),
+          ).toEqual([...tools].sort());
+        }
       });
     },
   );

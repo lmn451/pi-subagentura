@@ -26,8 +26,18 @@ function thinkingLevelSchema(description: string) {
   });
 }
 
+const agentProfile = Type.Optional(
+  Type.String({
+    minLength: 1,
+    maxLength: 128,
+    description:
+      "Named agent profile. Its instructions precede persona. Explicit model and thinkingLevel override profile defaults.",
+  }),
+);
+
 export const BaseParams = Type.Object(
   {
+    agent: agentProfile,
     task: Type.String({ description: "Task to delegate to the sub-agent" }),
     persona: Type.Optional(
       Type.String({
@@ -123,10 +133,11 @@ export const CancelParams = Type.Object({
 });
 
 const InteractiveSpawnFields = Type.Object({
+  agent: agentProfile,
   name: Type.Optional(
     Type.String({
       description:
-        "Display name for the sub-agent session. Defaults to a task preview.",
+        "Display name for the sub-agent session. Defaults to the agent profile name or a task preview.",
     }),
   ),
   task: Type.String({

@@ -255,6 +255,7 @@ export const TELEMETRY_OPERATION_NAMES = {
     "workflow-tree",
     "delete-workflow",
     "subagents",
+    "subagentura-agents",
     "cancel-all-flows",
   ],
   shortcut: ["ctrl+alt+a", "ctrl+alt+x"],

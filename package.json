@@ -65,6 +65,8 @@
     "examples/workflows/*.mjs",
     "skills/pi-subagentura-debug",
     "types/workflow.d.ts",
+    "src/named-agent-launch.ts",
+    "src/named-agents.ts",
     "src/notifications.ts",
     "src/rendering.ts",
     "src/schemas.ts",

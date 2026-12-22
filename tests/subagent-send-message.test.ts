@@ -10,6 +10,9 @@
  * and the registration-captured SessionScope state map — both stay hermetic
  * here, so the test doesn't require a live tmux server.
  */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InteractiveSubagentState } from "../src/interactive-tmux";
 import {
@@ -212,7 +215,24 @@ describe("send_interactive_subagent_message", () => {
     expect(firstLine).not.toContain("x".repeat(152));
   });
 
-  it("appends the mandatory done reminder to every follow-up turn", async () => {
+  it("sends restricted follow-ups without a CLI reminder", async () => {
+    const artifactDir = mkdtempSync(join(tmpdir(), "restricted-followup-"));
+    try {
+      writeFileSync(join(artifactDir, ".capture-response"), "");
+      const state = registerState(api.sessionScope, {
+        status: "idle",
+        artifactDir,
+      });
+      const tool = getToolDef(api, "send_interactive_subagent_message");
+      const message = "Review the next change";
+      await tool.execute("followup", { id: state.id, message });
+      expect(mockSendCommandToPane).toHaveBeenCalledWith(state, message);
+    } finally {
+      rmSync(artifactDir, { recursive: true, force: true });
+    }
+  });
+
+  it("appends the mandatory done reminder to legacy follow-up turns", async () => {
     registerState(api.sessionScope, { status: "idle" });
     mockSendCommandToPane.mockReturnValue(undefined);
 

@@ -377,6 +377,19 @@ describe("resolveModel", () => {
     expect(resolveModel(undefined, defaultModel)).toBe(defaultModel);
   });
 
+  it.each([
+    { named: true, id: "org/model" },
+    { named: undefined, id: "org" },
+  ])("looks up vendor/org/model as $id (named=$named)", ({ named, id }) => {
+    const target = { provider: "vendor", id };
+    const find = vi.fn().mockReturnValue(target);
+    const registry = { find } as unknown as Parameters<typeof resolveModel>[2];
+    expect(resolveModel("vendor/org/model", undefined, registry, named)).toBe(
+      target,
+    );
+    expect(find).toHaveBeenCalledWith("vendor", id);
+  });
+
   it("should parse provider/id format correctly", () => {
     const provider = getBuiltinProviders()[0];
     const expected = getBuiltinModels(provider)[0];

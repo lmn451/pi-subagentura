@@ -25,6 +25,10 @@
  */
 
 import {
+  CAPTURE_RESPONSE_FILE,
+  excludeImplicitMcp,
+} from "./named-agent-launch";
+import {
   findSessionScope,
   markPendingInteractiveLaunchCancelled,
   sessionOwner,
@@ -161,12 +165,21 @@ const CHILD_COORDINATION_PROMPT = readFileSync(
 export function buildChildSubagentProtocol(
   artifactDir: string,
   requireActivePaneForUserAttention = false,
+  captureResponse = false,
 ): string {
   const cliPath = `${artifactDir}/cli.mjs`;
   const outputPath = `${artifactDir}/output.md`;
   const userAttentionGuidance = requireActivePaneForUserAttention
     ? "USER ATTENTION AND PANE ACTIVITY. Before calling any tool or extension that may wait for user input, call get_current_pane_activity immediately first. If it reports active, continue with the user-attention call in this pane. If it reports inactive or unknown, do not open a prompt here; include the exact decision needed in your result so the orchestrator can ask the user."
     : "";
+  if (captureResponse) {
+    return [
+      "You are a Pi sub-agent. Return your complete result in your final reply each turn. The parent receives it automatically. Stay in the session for follow-up messages.",
+      userAttentionGuidance,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
   return `You are running inside a Pi sub-agent launched by a parent agent. The parent agent reads your work from two files in your artifact directory and from one CLI command. You MUST follow this protocol or your work will be lost.
 
 BE BRIEF. The parent does not need a play-by-play of your reasoning — it needs a concise final answer in output.md and a one-sentence summary after the lifecycle command succeeds. Skip the recap, the apology, and the "let me know if..." closer. Long preambles waste tokens and delay the done signal.
@@ -429,17 +442,19 @@ export function createInteractiveSubagentPaths(params: {
 }
 
 export function buildInteractivePrompt(params: {
+  captureResponse?: boolean;
   task: string;
   contextText?: string | null;
 }): string {
-  const footer =
-    "\n\n" +
-    "MANDATORY COMPLETION PROTOCOL: before sending your final assistant response, " +
-    "write your result to output.md (path from the system prompt), run the command below, " +
-    "and wait for it to succeed. Repeat this for every turn:\n" +
-    '  "$ARTIFACT_DIR/cli.mjs" done 0\n' +
-    "After completion is recorded, remain in the Pi REPL and wait for follow-up. " +
-    "Do not intentionally exit or close the pane unless explicitly asked.";
+  const footer = params.captureResponse
+    ? ""
+    : "\n\n" +
+      "MANDATORY COMPLETION PROTOCOL: before sending your final assistant response, " +
+      "write your result to output.md (path from the system prompt), run the command below, " +
+      "and wait for it to succeed. Repeat this for every turn:\n" +
+      '  "$ARTIFACT_DIR/cli.mjs" done 0\n' +
+      "After completion is recorded, remain in the Pi REPL and wait for follow-up. " +
+      "Do not intentionally exit or close the pane unless explicitly asked.";
 
   if (!params.contextText) return params.task + footer;
   return (
@@ -462,6 +477,7 @@ export function buildPiInteractiveCommand(params: {
   name: string;
   promptFile: string;
   systemPromptFile?: string;
+  tools?: string[];
   model?: string;
   cwd: string;
   thinkingLevel?: ThinkingLevel;
@@ -479,6 +495,12 @@ export function buildPiInteractiveCommand(params: {
   }
   if (params.thinkingLevel) {
     parts.push("--thinking", escape(params.thinkingLevel));
+  }
+  if (params.tools?.length === 0) parts.push("--no-tools");
+  else if (params.tools) {
+    parts.push("--tools", escape(params.tools.join(",")));
+    if (excludeImplicitMcp(params.tools))
+      parts.push("--exclude-tools", escape("mcp__*"));
   }
   if (params.systemPromptFile) {
     parts.push("--append-system-prompt", escape(params.systemPromptFile));
@@ -618,6 +640,7 @@ export async function launchInteractiveSubagent(params: {
   name: string;
   task: string;
   persona?: string;
+  tools?: string[];
   model?: string;
   cwd: string;
   contextText?: string | null;
@@ -903,12 +926,20 @@ export async function launchInteractiveSubagent(params: {
     }
   };
   ensureLineageCapacity();
+  const captureResponse =
+    params.tools !== undefined &&
+    (!params.tools.includes("bash") || !params.tools.includes("write"));
   const prompt = buildInteractivePrompt({
+    captureResponse,
     task: params.task,
     contextText: params.contextText,
   });
   try {
     mkdirSync(paths.artifactDir, { recursive: true });
+    if (captureResponse)
+      writeFileSync(join(paths.artifactDir, CAPTURE_RESPONSE_FILE), "", {
+        mode: 0o600,
+      });
     if (artifactOwnerSessionId) {
       writeFileSync(
         join(paths.artifactDir, INTERACTIVE_ARTIFACT_OWNER_FILE),
@@ -937,6 +968,7 @@ export async function launchInteractiveSubagent(params: {
     const protocol = buildChildSubagentProtocol(
       paths.artifactDir,
       params.requireActivePaneForUserAttention,
+      captureResponse,
     );
     const systemPromptContent = params.persona
       ? `# Persona\n\n${params.persona}\n\n`
@@ -1173,6 +1205,7 @@ export async function launchInteractiveSubagent(params: {
       name: params.name,
       promptFile: paths.promptFile,
       systemPromptFile,
+      tools: params.tools,
       model: params.model,
       cwd,
       thinkingLevel: params.thinkingLevel,

@@ -232,6 +232,44 @@ describe("interactive-tmux", () => {
     ).toBe(false);
   });
 
+  it("uses automatic result capture for a read-only agent", async () => {
+    const tmp = makeTmp();
+    process.env.PI_CODING_AGENT_SESSION_DIR = tmp;
+    process.env.TMUX = makeArgs().TMUX;
+    process.env.TMUX_PANE = "%9";
+    installMockExec((_file, args) => {
+      if (args[0] === "new-window") return MOCK_PANE_ID + "\n";
+      if (args[0] === "display-message") return MOCK_LOCATION;
+      if (args[0] === "show-options") return "0\n";
+      return "";
+    });
+    const mod = await importFresh<typeof import("../src/interactive-tmux")>(
+      "../src/interactive-tmux",
+    );
+    const state = await mod.launchInteractiveSubagent({
+      name: "Review",
+      task: "Check changes",
+      persona: "Read only.",
+      tools: ["read"],
+      cwd: tmp,
+      sessionScope: scope,
+    });
+    expect(readFileSync(state.launchScriptFile, "utf8")).toContain(
+      "--tools 'read' --exclude-tools 'mcp__*'",
+    );
+    expect(existsSync(join(state.artifactDir, ".capture-response"))).toBe(true);
+    const system = readFileSync(
+      join(state.artifactDir, "review-system.md"),
+      "utf8",
+    );
+    expect(system).toContain("Read only.");
+    expect(system).toContain("final reply");
+    expect(
+      system +
+        readFileSync(join(state.artifactDir, "review-prompt.md"), "utf8"),
+    ).not.toMatch(/cli\.mjs|output\.md/);
+  });
+
   it("launches in background mode by default (new-window) and stores index-based attach commands", async () => {
     const tmp = makeTmp();
     process.env.PI_CODING_AGENT_SESSION_DIR = tmp;
@@ -1714,6 +1752,25 @@ describe("interactive-tmux", () => {
   });
 
   describe("buildPiInteractiveCommand", () => {
+    it.each([
+      { tools: [], flags: "--no-tools" },
+      {
+        tools: ["read", "grep"],
+        flags: "--tools 'read,grep' --exclude-tools 'mcp__*'",
+      },
+      { tools: ["mcp__repo__read"], flags: "--tools 'mcp__repo__read'" },
+    ])("limits tools for $tools", async ({ tools, flags }) => {
+      const { buildPiInteractiveCommand } =
+        await import("../src/interactive-tmux");
+      const cmd = buildPiInteractiveCommand({
+        sessionFile: "/s",
+        name: "reviewer",
+        promptFile: "/p",
+        cwd: "/c",
+        tools,
+      });
+      expect(cmd).toContain(flags + " '@/p'");
+    });
     it("starts with `cd <cwd> &&` and shell-escapes the cwd", async () => {
       const { buildPiInteractiveCommand } = await importFresh<
         typeof import("../src/interactive-tmux")
