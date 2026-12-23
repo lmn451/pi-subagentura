@@ -857,7 +857,7 @@ export function registerWorkflowTool(
         Type.String({
           pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
           description:
-            'Opt in to manual replay. Reuse this ID with the same script and args in this Pi session to recover. Only sequential text agent calls with stable id and isolation: "in-process" are supported. Interrupted calls can repeat.',
+            'Opt in to manual replay. Reuse this ID with the same script and args in this Pi session to recover. Sequential and concurrent text calls need a stable id and isolation: "in-process". Interrupted calls can repeat.',
         }),
       ),
       budget: Type.Optional(

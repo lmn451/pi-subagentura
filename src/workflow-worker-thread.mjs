@@ -79,7 +79,6 @@ port.on("message", (/** @type {unknown} */ msg) => {
 
   if ("type" in msg && msg.type === "init") {
     workerConfig = {
-      sequentialCheckpoint: msg.sequentialCheckpoint === true,
       syncTimeoutMs: msg.syncTimeoutMs,
       maxItemsPerCall: msg.maxItemsPerCall,
       maxWorkflowDepth: msg.maxWorkflowDepth,
@@ -141,13 +140,6 @@ async function executeBody(meta, body, args, depth) {
   function agent(prompt, opts = {}) {
     const call = (async () => {
       checkAbort();
-      // A fast replay can finish in the parent before the second RPC arrives.
-      // Check overlap here, while the first promise is still visible to the script.
-      if (workerConfig.sequentialCheckpoint && outstandingAgentCalls.size) {
-        const error = "Checkpoint requires sequential agent calls.";
-        post({ type: "error", error });
-        throw new Error(error);
-      }
       if (typeof prompt !== "string" || prompt.trim() === "") {
         throw new Error("agent(prompt): prompt must be a non-empty string.");
       }

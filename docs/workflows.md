@@ -19,11 +19,10 @@ An in-process sub-agent orchestration context cannot invoke the `workflow` tool.
 This topology is unsupported until cross-registry cancellation is implemented; see
 GitHub issue [#62](https://github.com/lmn451/pi-subagentura/issues/62).
 
-## Manual recovery for sequential workflows (experimental)
+## Manual recovery for text workflows (experimental)
 
 Set `checkpointId` on the `workflow` tool call, for example `review-42`.
-Use a new ID for each new run. Give each text agent a stable ID and await it
-before the next call:
+Use a new ID for each new run. Give each text agent a stable ID:
 
 ```js
 export const meta = { name: "review", description: "Review a change" };
@@ -45,8 +44,13 @@ including their side effects. Usage excludes work lost before a save.
 A changed definition or request stops replay. A different session or directory
 starts independent work. No job restarts automatically.
 
-Do not use parallel calls, nested workflows, schemas or process agents with
-checkpoints. An agent error stops the run. Without a checkpoint ID, the normal
+Concurrent calls can finish in any order. Replay releases saved responses in
+that same order, including the winner of a `Promise.race`. The script must
+issue the same requests in the same order. A missing expected dispatch can
+stop replay after five seconds. Matching calls with the same ID share one
+result and one charge. Use different IDs for independent tasks.
+
+Do not use nested workflows, schemas or process agents with checkpoints. An agent error stops the run. Without a checkpoint ID, the normal
 workflow rules apply. Checkpoints store unencrypted output in private files
 under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
 run). Use local storage. There is no automatic deletion.

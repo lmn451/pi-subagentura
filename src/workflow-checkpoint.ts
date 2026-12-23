@@ -63,13 +63,21 @@ const entry = Type.Union([
     exact,
   ),
   Type.Object(
-    { kind: Type.Literal("result"), value: Type.String(), usage },
+    {
+      kind: Type.Literal("result"),
+      id: Type.Optional(id),
+      value: Type.String(),
+      usage,
+    },
     exact,
   ),
 ]);
 type Entry = Static<typeof entry>;
+type Result = Extract<Entry, { kind: "result" }>;
+type Reply = { result: Result; duplicate: boolean };
 type Operation = Extract<Entry, { kind: "start" }> & {
-  result?: Extract<Entry, { kind: "result" }>;
+  result?: Result;
+  waiters?: Array<(reply: Reply | undefined) => void>;
 };
 export interface CheckpointOptions {
   runId: string;
@@ -142,6 +150,9 @@ export function openCheckpoint(
   let owner: number | undefined;
   const operations: Operation[] = [];
   const seen = new Map<string, Operation>();
+  // The physical position of a result gives both its response ordinal and
+  // the number of dispatches that must precede its delivery on cold replay.
+  const responses: { operation: Operation; after: number }[] = [];
   const invalid = () =>
     new Error(
       "replay_diverged: invalid checkpoint or changed workflow inputs.",
@@ -185,15 +196,18 @@ export function openCheckpoint(
         owner = undefined;
         break;
       case "start":
-        if (!owner || seen.has(record.id) || (last && !last.result))
-          throw invalid();
+        if (!owner || seen.has(record.id)) throw invalid();
         operations.push(record);
         seen.set(record.id, record);
         break;
-      case "result":
-        if (!owner || !last || last.result) throw invalid();
-        last.result = record;
+      case "result": {
+        // Sequential stage-1 records referred to the last start implicitly.
+        const operation = record.id === undefined ? last : seen.get(record.id);
+        if (!owner || !operation || operation.result) throw invalid();
+        operation.result = record;
+        responses.push({ operation, after: operations.length });
         break;
+      }
       default:
         return assertNever(record);
     }
@@ -207,7 +221,7 @@ export function openCheckpoint(
     if (
       !Value.Check(entry, record) ||
       size > maxRecord ||
-      bytes + size > maxHistory
+      bytes + size + (record.kind === "release" ? 0 : 128) > maxHistory
     )
       throw new Error("Invalid or oversized workflow checkpoint.");
     const temp = join(dir, randomUUID() + ".tmp");
@@ -229,12 +243,37 @@ export function openCheckpoint(
     syncDirectory(dir);
   }
   append({ kind: "claim", pid: process.pid });
+  const historyLength = operations.length;
   let cursor = 0;
-  let pending: Operation | undefined;
+  let responseCursor = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const waiting = new Set<Operation>();
+  const blocked = new Set<(error: Error) => void>();
+  function deliver(operation: Operation) {
+    if (!operation.result || !operation.waiters) throw invalid();
+    const result = operation.result;
+    operation.waiters.forEach((resolve, index) =>
+      resolve({ result, duplicate: index !== 0 }),
+    );
+    operation.waiters = [];
+  }
+  function advance() {
+    if (closed) return;
+    while (
+      responseCursor < responses.length &&
+      responses[responseCursor].after <= cursor
+    ) {
+      deliver(responses[responseCursor++].operation);
+    }
+    if (cursor < historyLength) return;
+    // Do not let unfinished attempts overtake any recorded response.
+    for (const op of waiting) op.waiters![0](undefined);
+    waiting.clear();
+    blocked.clear();
+  }
   return {
-    begin(prompt: string, opts: WorkflowAgentOpts) {
-      if (pending)
-        throw new Error("Checkpoint requires sequential agent calls.");
+    begin(prompt: string, opts: WorkflowAgentOpts): Promise<Reply | undefined> {
       if (
         !Value.Check(id, opts.id) ||
         opts.isolation !== "in-process" ||
@@ -253,43 +292,64 @@ export function openCheckpoint(
         opts.agentType,
         opts.isolation,
       ]);
-      const existing = seen.get(opts.id);
-      if (existing && operations.indexOf(existing) < cursor) {
-        if (existing.request !== request || !existing.result) throw invalid();
-        return { result: existing.result, duplicate: true };
+      let operation = seen.get(opts.id);
+      if (operation && operation.request !== request) {
+        if (operation.waiters && !operation.result)
+          throw new Error("duplicate_operation_id: request changed");
+        throw invalid();
       }
-      if (cursor < operations.length) {
-        if (
-          !existing ||
-          existing !== operations[cursor] ||
-          existing.request !== request
-        )
-          throw invalid();
-        if (existing.result) {
-          cursor++;
-          return { result: existing.result, duplicate: false };
-        }
-        pending = existing;
+      if (operation?.waiters) {
+        if (operation.result && !operation.waiters.length)
+          return Promise.resolve({ result: operation.result, duplicate: true });
+        const joined = operation;
+        return new Promise((resolve) => joined.waiters!.push(resolve));
+      }
+      if (cursor < historyLength) {
+        if (!operation || operation !== operations[cursor]) throw invalid();
       } else {
-        pending = { kind: "start", id: opts.id, request };
-        append(pending);
-        operations.push(pending);
-        seen.set(opts.id, pending);
+        if (operation) throw invalid();
+        operation = { kind: "start", id: opts.id, request };
+        append(operation);
+        seen.set(opts.id, operation);
+        operations.push(operation);
       }
-      return undefined;
-    },
-    commit(value: string, usage: WorkflowUsage) {
-      if (!pending) throw invalid();
-      const result = { kind: "result" as const, value, usage: { ...usage } };
-      append(result);
-      pending.result = result;
-      pending = undefined;
       cursor++;
+      const op = operation;
+      op.waiters = [];
+      if (!op.result) waiting.add(op);
+      clearTimeout(timer);
+      return new Promise((resolve, reject) => {
+        op.waiters!.push(resolve);
+        if (cursor < historyLength) {
+          blocked.add(reject);
+          timer = setTimeout(() => {
+            for (const fail of blocked) fail(invalid());
+          }, 5000);
+        }
+        // Register the caller's await before releasing multiple responses.
+        queueMicrotask(advance);
+      });
+    },
+    commit(operationId: string, value: string, usage: WorkflowUsage) {
+      const op = seen.get(operationId);
+      if (closed || !op?.waiters || op.result) throw invalid();
+      const result = {
+        kind: "result" as const,
+        id: operationId,
+        value,
+        usage: { ...usage },
+      };
+      append(result);
+      op.result = result;
+      deliver(op);
     },
     finish() {
-      if (pending || cursor !== operations.length) throw invalid();
+      if (cursor !== operations.length || operations.some((op) => !op.result))
+        throw invalid();
     },
     close() {
+      closed = true;
+      clearTimeout(timer);
       append({ kind: "release" });
     },
   };

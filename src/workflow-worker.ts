@@ -85,6 +85,12 @@ import { parseJsonValue } from "./json-input";
 
 // ── Engine (shared across nested workflows) ──────────────────────────
 
+interface AgentResponse {
+  value: unknown;
+  tokensDelta: number;
+  checkpointUsage?: WorkflowUsage;
+}
+
 interface ActiveAgentRun {
   promise: Promise<SubagentResult>;
   liveUsage?: WorkflowUsage;
@@ -287,7 +293,19 @@ export async function runWorkflow(
     );
   } finally {
     opts.signal?.removeEventListener("abort", forwardAbort);
-    engine.checkpoint?.close();
+    const checkpoint = engine.checkpoint;
+    if (checkpoint) {
+      // Cancellation is bounded, but an in-process runner can ignore abort.
+      // Retain the writer claim until it is safe to retry its effects.
+      const active = [...engine.activeAgentRuns].map((run) => run.promise);
+      if (!active.length) checkpoint.close();
+      else
+        void Promise.allSettled(active)
+          .then(() => checkpoint.close())
+          .catch(() => {
+            // Fail closed: the unreleased claim blocks retries in this process.
+          });
+    }
   }
 }
 
@@ -342,7 +360,7 @@ async function executeScript(
   const runAgentCall = async (payload: {
     prompt: unknown;
     opts?: WorkflowAgentOpts;
-  }): Promise<{ value: unknown; tokensDelta: number }> => {
+  }): Promise<AgentResponse> => {
     if (typeof payload.prompt !== "string" || payload.prompt.trim() === "") {
       throw new Error("agent(prompt): prompt must be a non-empty string.");
     }
@@ -498,7 +516,14 @@ async function executeScript(
             engine.counters.errorCount++;
             return { value: null, tokensDelta };
           }
-          if (!hasSchema) return { value: res.output, tokensDelta };
+          if (!hasSchema)
+            return {
+              value: res.output,
+              tokensDelta,
+              checkpointUsage: engine.checkpoint
+                ? { ...engine.usage }
+                : undefined,
+            };
           if (!isProcess && res.workflowStructuredOutput != null) {
             const schemaCapture = res.workflowStructuredOutput;
             if (!schemaCapture?.called) {
@@ -597,7 +622,7 @@ function runWorkflowWorker(
   runAgentCall: (payload: {
     prompt: unknown;
     opts?: WorkflowAgentOpts;
-  }) => Promise<{ value: unknown; tokensDelta: number }>,
+  }) => Promise<AgentResponse>,
 ): Promise<{ meta: WorkflowMeta; result: unknown }> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -707,7 +732,6 @@ function runWorkflowWorker(
     });
     worker.postMessage({
       type: "init",
-      sequentialCheckpoint: !!engine.checkpoint,
       script,
       args,
       cwd: engine.cwd,
@@ -726,12 +750,15 @@ async function handleWorkerRpc(
   runAgentCall: (payload: {
     prompt: unknown;
     opts?: WorkflowAgentOpts;
-  }) => Promise<{ value: unknown; tokensDelta: number }>,
+  }) => Promise<AgentResponse>,
 ): Promise<void> {
   if (msg.method === "agent") {
     const checkpoint = engine.checkpoint;
-    const saved = checkpoint?.begin(msg.payload.prompt, msg.payload.opts ?? {});
-    let response: { value: unknown; tokensDelta: number };
+    const saved = checkpoint
+      ? await checkpoint.begin(msg.payload.prompt, msg.payload.opts ?? {})
+      : undefined;
+    if (checkpoint && (engine.closed || engine.signal.aborted)) return;
+    let response: AgentResponse;
     if (saved) {
       const { value, usage } = saved.result;
       const tokensDelta = saved.duplicate
@@ -748,11 +775,19 @@ async function handleWorkerRpc(
       response = await runAgentCall(msg.payload);
       if (checkpoint) {
         if (engine.closed || engine.signal.aborted) return;
-        if (typeof response.value !== "string")
+        if (
+          typeof response.value !== "string" ||
+          !response.checkpointUsage ||
+          !msg.payload.opts?.id
+        )
           throw new Error(
             "Checkpoint agent did not return a successful text result.",
           );
-        checkpoint.commit(response.value, engine.usage);
+        checkpoint.commit(
+          msg.payload.opts.id,
+          response.value,
+          response.checkpointUsage,
+        );
       }
     }
     postWorkerResponse(worker, {
