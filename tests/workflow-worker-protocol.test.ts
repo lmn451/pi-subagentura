@@ -137,7 +137,10 @@ describe("published raw workflow worker protocol", () => {
         init(`
         let reads = 0;
         class Options {
-          get agent() { return ++reads === 1 ? "reviewer" : undefined; }
+          get agent() {
+            if (++reads > 1) throw new Error("Profile read twice");
+            return "reviewer";
+          }
         }
         return await agent("Review", new Options());
       `),
