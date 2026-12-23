@@ -216,7 +216,9 @@ Identify the minimal change and any unresolved product decisions. Do not edit.
 3. Re-run the same workflow with the returned `nextArgs`, plus the actual
    `candidate` SHA and `verification` receipt. A failed or missing check never
    reaches review; a passing check triggers an independent review of that SHA.
-4. If review finds a defect, the worker gets one fix pass. Run the verifier
+4. If review finds a defect, confirm the checkout is clean and HEAD still matches
+   the verified SHA. Run the workflow with the returned `fix` stage `nextArgs`
+   for one repair. Reject the original baseline and the reviewed SHA. Run the verifier
    again on the new candidate and use the new receipt with the returned
    `nextArgs`. The prior SHA cannot certify the fix.
 
@@ -259,7 +261,7 @@ identities are loaded from the user-selected configuration at session start.
 Requires Pi with nested tool execution support (feature-detected). Configure
 the analyst, worker and reviewer profiles as above. The host requires a new
 clean committed candidate, verifies it before review, and independently
-checks the candidate again after a passing review. A fix gets a new
+checks the candidate again after each review, before any repair. A fix gets a new
 verification on a different SHA; there is no second fix. Cancelled, timed-out,
 dirty or mismatched checks never become success. Only successful checks plus
 an advisory review can produce `completed`.

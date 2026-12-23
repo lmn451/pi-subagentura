@@ -55,7 +55,11 @@ export async function deliverOnce({
   for (let attempt = 0; attempt <= 1; attempt++) {
     if (!live()) return blocked("Delivery cancelled.");
     const current = inspectCandidate();
-    if (!current.clean || current.candidate === previousCandidate)
+    if (
+      !current.clean ||
+      current.candidate === initial.candidate ||
+      current.candidate === previousCandidate
+    )
       return blocked("A new clean committed candidate is required.");
     const verification = await verify();
     if (
@@ -88,20 +92,27 @@ export async function deliverOnce({
       ...(attempt === 1 ? { previousCandidate } : {}),
     });
     if (!live()) return blocked("Delivery cancelled.");
+    if (!unchanged(verification))
+      return blocked("The reviewed candidate changed after verification.");
     if (result?.status === "completed") {
-      if (
-        result.candidate !== verification.candidate ||
-        !unchanged(verification)
-      )
-        return blocked("The reviewed candidate changed after verification.");
+      if (result.candidate !== verification.candidate)
+        return blocked("The review does not match the verified candidate.");
       return { ...result, verification };
     }
-    if (
-      attempt !== 0 ||
-      result?.nextArgs?.stage !== "review" ||
-      result.nextArgs.attempt !== 1
-    )
+    if (attempt !== 0 || result?.nextArgs?.stage !== "fix")
       return result ?? blocked("Review returned no result.");
+    const fix = await runStage({
+      ...base,
+      stage: "fix",
+      attempt,
+      candidate: verification.candidate,
+      verification,
+      summary: result.nextArgs.summary,
+    });
+    if (fix?.nextArgs?.stage !== "review" || fix.nextArgs.attempt !== 1)
+      return fix?.status === "failed"
+        ? fix
+        : blocked("Fix did not request verification.");
     previousCandidate = verification.candidate;
   }
   return blocked("Delivery ended without a verified result.");

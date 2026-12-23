@@ -12,6 +12,43 @@ afterEach(() => {
 });
 
 describe("trusted one-call delivery extension", () => {
+  it.skipIf(process.platform === "win32")(
+    "does not certify a timed-out check that exits successfully on SIGTERM",
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "delivery-timeout-"));
+      dirs.push(cwd);
+      execFileSync("git", ["init", "-q"], { cwd });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit",
+          "--allow-empty",
+          "-qm",
+          "initial",
+        ],
+        { cwd },
+      );
+      const { verifyCandidate } = await import(
+        join(process.cwd(), "examples/workflows/delivery/verify.mjs")
+      );
+      const receipt = await verifyCandidate(
+        cwd,
+        process.execPath,
+        [
+          "-e",
+          "process.on('SIGTERM',()=>process.exit(0));setTimeout(()=>process.exit(0),2000)",
+        ],
+        undefined,
+        1000,
+      );
+      expect(receipt).toMatchObject({ status: "unconfirmed", exitCode: null });
+    },
+  );
+
   it.each([
     "green",
     "red",
@@ -19,6 +56,8 @@ describe("trusted one-call delivery extension", () => {
     "failed-fix",
     "blocked",
     "same-model",
+    "rollback",
+    "changed-failing-review",
     "changed-review",
     "null-review",
   ])(
@@ -83,13 +122,16 @@ describe("trusted one-call delivery extension", () => {
           };
         else if (agent === "worker") {
           workers++;
-          commit(
-            scenario === "red" || (scenario === "failed-fix" && workers === 2)
-              ? "red"
-              : workers === 1
-                ? "green"
-                : "fixed",
-          );
+          if (workers === 2 && scenario === "rollback")
+            git("switch", "--detach", "HEAD^");
+          else if (workers === 1 || scenario !== "changed-failing-review")
+            commit(
+              scenario === "red" || (scenario === "failed-fix" && workers === 2)
+                ? "red"
+                : workers === 1
+                  ? "green"
+                  : "fixed",
+            );
           output = "implemented";
         } else {
           reviews++;
@@ -107,10 +149,19 @@ describe("trusted one-call delivery extension", () => {
                 turns: 1,
               },
             };
-          if (scenario === "changed-review") commit("unexpected");
+          if (
+            scenario === "changed-review" ||
+            (scenario === "changed-failing-review" && reviews === 1)
+          )
+            commit("unexpected");
           output = {
             verdict:
-              ["fix", "failed-fix"].includes(scenario) && reviews === 1
+              [
+                "fix",
+                "failed-fix",
+                "rollback",
+                "changed-failing-review",
+              ].includes(scenario) && reviews === 1
                 ? "FAIL"
                 : "PASS",
             summary: "reviewed",
@@ -192,7 +243,7 @@ describe("trusted one-call delivery extension", () => {
       expect(workers).toBe(
         scenario === "same-model" || scenario === "blocked"
           ? 0
-          : ["fix", "failed-fix"].includes(scenario)
+          : ["fix", "failed-fix", "rollback"].includes(scenario)
             ? 2
             : 1,
       );
@@ -210,10 +261,11 @@ describe("trusted one-call delivery extension", () => {
           call.agent === "worker" ? "a/worker" : "b/reviewer",
         );
       if (scenario === "fix") {
+        expect(stages[2].stage).toBe("fix");
         expect(stages[1].verification.candidate).not.toBe(
-          stages[2].verification.candidate,
+          stages[3].verification.candidate,
         );
-        expect(stages[2].previousCandidate).toBe(
+        expect(stages[3].previousCandidate).toBe(
           stages[1].verification.candidate,
         );
       }

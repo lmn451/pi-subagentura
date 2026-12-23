@@ -13,22 +13,29 @@ export function inspectCandidate(cwd) {
   };
 }
 
-export async function verifyCandidate(cwd, command, argv, signal) {
+export async function verifyCandidate(
+  cwd,
+  command,
+  argv,
+  signal,
+  timeoutMs = 300_000,
+) {
   if (!command) throw new Error("A trusted verification command is required.");
   const { candidate, clean } = inspectCandidate(cwd);
   const runId = randomUUID();
   if (!clean || signal?.aborted)
     return { candidate, runId, status: "unconfirmed", exitCode: null };
 
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const cancellation = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const exitCode = await new Promise((resolve) => {
     execFile(
       command,
       argv,
       {
         cwd,
-        timeout: 300_000,
         maxBuffer: 8 * 1024 * 1024,
-        signal,
+        signal: cancellation,
         shell: false,
       },
       (error) =>
@@ -45,7 +52,7 @@ export async function verifyCandidate(cwd, command, argv, signal) {
   try {
     const current = inspectCandidate(cwd);
     finished =
-      !signal?.aborted &&
+      !cancellation.aborted &&
       Number.isSafeInteger(exitCode) &&
       current.candidate === candidate &&
       current.clean;
