@@ -5,6 +5,7 @@ export interface WorkerAgentOpts {
   schema?: unknown;
   label?: string;
   phase?: string;
+  agent?: string;
   model?: string;
   persona?: string;
   isolation?: WorkflowAgentOpts["isolation"];

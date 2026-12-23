@@ -24,7 +24,7 @@ function options(value) {
   ) {
     return false;
   }
-  const strings = ["label", "phase", "model", "persona", "agentType"];
+  const strings = ["label", "phase", "model", "persona", "agentType", "agent"];
   if (
     !strings.every(
       (key) => value[key] === undefined || typeof value[key] === "string",

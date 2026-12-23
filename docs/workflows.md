@@ -343,6 +343,31 @@ interrupted result wait (`wait_cancelled`) remain distinct from child cancellati
 - Progress event coalescing/rate limiting is still basic.
 - Per-agent rows do not include full tool-call history.
 
+### Named agent profiles
+
+Use the same named profiles as direct sub-agent tools:
+
+```js
+const result = await agent("Review the change", {
+  agent: "reviewer",
+  isolation: "in-process",
+  schema: {
+    type: "object",
+    properties: { verdict: { enum: ["PASS", "FAIL"] } },
+    required: ["verdict"],
+  },
+});
+```
+
+The host resolves the profile with the parent's project trust and registered
+definitions. Explicit model and thinking-level options override the profile;
+persona is appended to the named system prompt. The tool allowlist applies to
+both isolation modes. For in-process schema calls only, the internal
+`structured_output` tool is added to the allowlist so the response can be
+captured, without granting other tools. Missing profiles or invalid/ambiguous
+model choices fail; they never silently become anonymous agents. Existing
+anonymous calls and the legacy `agentType` no-op are unchanged.
+
 ### Process isolation
 
 By default, each `agent()` call spawns a separate `pi` process inside tmux,

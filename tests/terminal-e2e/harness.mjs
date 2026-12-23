@@ -292,6 +292,11 @@ export class TerminalHarness {
       }),
       { mode: 0o600 },
     );
+    mkdirSync(join(this.agentDir, "agents"), { recursive: true });
+    writeFileSync(
+      join(this.agentDir, "agents/workflow-reviewer.md"),
+      "---\nname: workflow-reviewer\ndescription: Named workflow fixture\nmodel: subagentura-e2e/mock\nthinkingLevel: low\ntools: [read]\n---\nNAMED_WORKFLOW_PROFILE_SENTINEL",
+    );
     const wrapper = join(this.wrapperBin, "pi");
     cpSync(join(HERE, "fixtures/pi-child-wrapper.sh"), wrapper);
     chmodSync(wrapper, 0o700);

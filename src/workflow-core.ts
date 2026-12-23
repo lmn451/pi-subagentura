@@ -265,6 +265,7 @@ export interface WorkflowAgentOpts {
   schema?: unknown;
   label?: string;
   phase?: string;
+  agent?: string;
   model?: string;
   persona?: string;
   /** Defaults to "process" (attachable multiplexer); use "in-process" to opt out. */
@@ -297,6 +298,7 @@ export type WorkflowAgentProgress =
 /** Injectable spawn function — wraps in-process or process-backed agents. */
 export type WorkflowAgentRunner = (req: {
   prompt: string;
+  agent?: string;
   persona?: string;
   model?: string;
   signal?: AbortSignal;

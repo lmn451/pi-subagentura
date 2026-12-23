@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -65,6 +66,7 @@ describe("bundled workflow examples", () => {
       .sort();
 
     expect(files).toEqual([
+      "deliver.mjs",
       "package-to-skill.mjs",
       "ralplan-consensus.mjs",
       "ralplan-from-skill.mjs",
@@ -417,4 +419,133 @@ describe("bundled workflow examples", () => {
       expect(existsSync(join(skillDir, "package.json"))).toBe(true);
     },
   );
+});
+
+const describePosix = describe.skipIf(process.platform === "win32");
+describePosix("verified delivery example", () => {
+  it("requires actual check evidence for every candidate and stops after one fix", async () => {
+    const cwd = tempDir("deliver-fixture-");
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("config", "user.email", "fixture@example.invalid");
+    git("config", "user.name", "Fixture");
+    function commit(value: string) {
+      writeFileSync(join(cwd, "value.txt"), value);
+      git("add", "value.txt");
+      git("commit", "-qm", "candidate " + value);
+      return git("rev-parse", "HEAD");
+    }
+    const check = () => {
+      const result = spawnSync(
+        process.execPath,
+        [
+          join(EXAMPLES, "delivery/verify.mjs"),
+          process.execPath,
+          "-e",
+          "process.exit(require('node:fs').readFileSync('value.txt','utf8')==='red'?1:0)",
+        ],
+        { cwd, encoding: "utf8" },
+      );
+      expect(result.error).toBeUndefined();
+      const verification = JSON.parse(result.stdout);
+      expect(verification.exitCode).toBe(result.status);
+      return { candidate: verification.candidate, verification };
+    };
+    let reviewVerdict = "FAIL";
+    let workerCalls = 0;
+    let reviewCalls = 0;
+    let blocked = false;
+    const runner: WorkflowAgentRunner = async ({ agent }) => {
+      if (agent === "analyst")
+        return json({
+          verdict: blocked ? "BLOCK" : "PROCEED",
+          summary: "scope",
+        });
+      if (agent === "worker") {
+        workerCalls++;
+        commit(workerCalls === 1 ? "green" : "fixed");
+        return ok("candidate prepared");
+      }
+      if (agent === "reviewer") {
+        reviewCalls++;
+        return json({ verdict: reviewVerdict, summary: "review" });
+      }
+      throw new Error("unexpected profile");
+    };
+    const run = async (args: unknown) =>
+      (
+        await runWorkflow(script("deliver.mjs"), {
+          cwd,
+          args,
+          runAgent: runner,
+        })
+      ).result as {
+        status: string;
+        reason?: string;
+        nextArgs?: Record<string, unknown>;
+      };
+
+    blocked = true;
+    expect(await run({ task: "improve" })).toMatchObject({
+      status: "needs-human",
+    });
+    expect(workerCalls).toBe(0);
+    blocked = false;
+    const initial = await run({ task: "improve" });
+    expect(initial).toMatchObject({
+      status: "needs-human",
+      nextArgs: { attempt: 0 },
+    });
+    expect(await run(initial.nextArgs)).toMatchObject({
+      status: "needs-human",
+    });
+    expect(reviewCalls).toBe(0);
+    const green = check();
+    const review = await run({ ...initial.nextArgs, ...green });
+    expect(review.nextArgs).toMatchObject({
+      stage: "fix",
+      candidate: green.candidate,
+    });
+    expect(workerCalls).toBe(1);
+    const fix = await run(review.nextArgs);
+    expect(fix).toMatchObject({
+      status: "needs-human",
+      nextArgs: { attempt: 1, previousCandidate: green.candidate },
+    });
+    expect(workerCalls).toBe(2);
+    expect(reviewCalls).toBe(1);
+    expect(await run({ ...fix.nextArgs, ...green })).toMatchObject({
+      status: "needs-human",
+    });
+    expect(reviewCalls).toBe(1);
+    const fixed = check();
+    expect(fixed.candidate).not.toBe(green.candidate);
+    expect(await run({ ...fix.nextArgs, ...fixed })).toMatchObject({
+      status: "failed",
+    });
+    expect(workerCalls).toBe(2);
+    reviewVerdict = "PASS";
+    expect(await run({ ...fix.nextArgs, ...fixed })).toMatchObject({
+      status: "completed",
+    });
+    commit("red");
+    const red = check();
+    const previousReviewCalls = reviewCalls;
+    expect(await run({ ...initial.nextArgs, ...red })).toMatchObject({
+      status: "failed",
+    });
+    expect(reviewCalls).toBe(previousReviewCalls);
+    expect(
+      await run({
+        ...initial.nextArgs,
+        candidate: red.candidate,
+        verification: green.verification,
+      }),
+    ).toMatchObject({ status: "needs-human" });
+    git("checkout", "--detach", green.candidate);
+    expect(await run({ ...initial.nextArgs, ...green })).toMatchObject({
+      status: "completed",
+    });
+  }, 60_000);
 });

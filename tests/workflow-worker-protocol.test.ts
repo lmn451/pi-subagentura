@@ -56,6 +56,8 @@ describe("workflow RPC narrowing", () => {
     });
 
     expect(isWorkerParentMessage(request({}))).toBe(true);
+    expect(isWorkerParentMessage(request({ agent: "reviewer" }))).toBe(true);
+    expect(isWorkerParentMessage(request({ agent: null }))).toBe(false);
     for (const isolation of Object.keys(validOptions)) {
       expect(isWorkerParentMessage(request({ isolation }))).toBe(true);
     }
@@ -128,6 +130,28 @@ describe("workflow RPC narrowing", () => {
 });
 
 describe("published raw workflow worker protocol", () => {
+  it("forwards the inherited profile name after a single read", async () => {
+    await withWorker(async (worker) => {
+      const request = message(worker);
+      worker.postMessage(
+        init(`
+        let reads = 0;
+        class Options {
+          get agent() {
+            if (++reads > 1) throw new Error("Profile read twice");
+            return "reviewer";
+          }
+        }
+        return await agent("Review", new Options());
+      `),
+      );
+      expect(await request).toMatchObject({
+        method: "agent",
+        payload: { opts: { agent: "reviewer" } },
+      });
+    });
+  });
+
   it("ignores malformed responses and completes a typed RPC", async () => {
     await withWorker(async (worker) => {
       const requestPromise = message(worker);

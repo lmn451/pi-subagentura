@@ -405,6 +405,9 @@ async function executeScript(
           const agentRun = Promise.resolve().then(() =>
             engine.runAgent({
               prompt: finalPrompt,
+              ...(agentOpts.agent === undefined
+                ? {}
+                : { agent: agentOpts.agent }),
               persona: agentOpts.persona,
               model: agentOpts.model,
               signal: engine.signal,

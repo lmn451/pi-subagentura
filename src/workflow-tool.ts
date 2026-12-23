@@ -1,4 +1,5 @@
 import { Type } from "typebox";
+import { resolveAgentLaunch } from "./named-agent-launch";
 import { abortableWait } from "./abortable-wait";
 import {
   debugLog,
@@ -324,7 +325,9 @@ export function registerWorkflowTool(
     sessionScope ? sessionOwner(sessionScope) : undefined;
   // Build the real spawn function from the tool ctx. Switches backend on `isolation`.
   function makeRunAgent(
-    ctx: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry">,
+    ctx: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry"> & {
+      isProjectTrusted?: () => boolean;
+    },
     ownedWorkflowId: string,
     supervisorOwner: SessionOwnerToken | undefined,
     workflowAsync: boolean,
@@ -338,6 +341,7 @@ export function registerWorkflowTool(
   ): WorkflowAgentRunner {
     return async ({
       prompt,
+      agent,
       persona,
       model,
       signal,
@@ -406,6 +410,19 @@ export function registerWorkflowTool(
         );
       }
 
+      let launch: ReturnType<typeof resolveAgentLaunch>;
+      try {
+        launch = resolveAgentLaunch(pi, ctx, {
+          agent,
+          persona,
+          model,
+          thinkingLevel,
+        });
+      } catch (error) {
+        resolveFailedLaunch("rejected");
+        throw error;
+      }
+
       let lastUpdateTs = 0;
       const THROTTLE_MS = 2000;
 
@@ -424,12 +441,14 @@ export function registerWorkflowTool(
             signal,
             name: (label || "wf-agent").slice(0, 40),
             task: prompt,
-            persona,
-            model,
+            persona: launch.systemPrompt ?? launch.persona,
+            model: launch.model,
+            modelProvider: launch.resolvedModel?.provider,
+            tools: launch.tools,
             cwd: ctx.cwd,
             contextText: null,
             background: true,
-            thinkingLevel,
+            thinkingLevel: launch.thinkingLevel,
             supervisorOwner,
             sessionScope: childScope,
             spawnTreeContext: childScope?.spawnTreeContext,
@@ -530,8 +549,11 @@ export function registerWorkflowTool(
       try {
         prepared = await startSubagentJob({
           task: prompt,
-          persona,
-          modelOverride: model,
+          persona: launch.persona,
+          systemPrompt: launch.systemPrompt,
+          tools: launch.tools,
+          resolvedModel: launch.resolvedModel,
+          modelOverride: launch.resolvedModel ? undefined : launch.model,
           cwd: ctx.cwd,
           contextText: null,
           signal: abort.signal,
@@ -554,7 +576,7 @@ export function registerWorkflowTool(
           parentModelRegistry: ctx.modelRegistry,
           onCancellationSnapshot,
           cancellationSource: "workflow",
-          thinkingLevel,
+          thinkingLevel: launch.thinkingLevel,
           // The child binds this depth into its own orchestration context, so a
           // sub-agent it spawns counts from here. Left unset, the child bound
           // depth 0 and its own children reported depth 1 — the same value as
@@ -796,7 +818,7 @@ export function registerWorkflowTool(
       "",
       "Injected helpers/globals:",
       "  agent(prompt, opts?)   -> spawn one isolated sub-agent. opts: { schema?, label?, phase?,",
-      "                            model?, persona?, isolation?, agentType? (compatibility no-op), thinkingLevel? (off|minimal|low|medium|high|xhigh|max) }. Without schema returns the final text;",
+      "                            agent? (named profile), model?, persona?, isolation?, agentType? (compatibility no-op), thinkingLevel? (off|minimal|low|medium|high|xhigh|max) }. Without schema returns the final text;",
       "                            with schema returns a value validated against the supported JSON Schema",
       "                            subset (type, enum, required/properties, additionalProperties, items,",
       "                            minItems, maxItems), or null after retries. Returns null on error",
