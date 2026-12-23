@@ -151,7 +151,8 @@ async function executeBody(meta, body, args, depth) {
           'agent(prompt): isolation must be "process" or "in-process".',
         );
       }
-      if (opts.agent !== undefined && typeof opts.agent !== "string") {
+      const { agent, ...options } = opts;
+      if (agent !== undefined && typeof agent !== "string") {
         throw new Error("agent(prompt): agent must be a named profile string.");
       }
       if (workerConfig.budgetTotal != null && budgetRemaining() <= 0) {
@@ -165,7 +166,7 @@ async function executeBody(meta, body, args, depth) {
         hasExplicitPhase && opts.phase != null
           ? String(opts.phase)
           : currentPhase;
-      const callOpts = { ...opts, phase: resolvedPhase };
+      const callOpts = { ...options, agent, phase: resolvedPhase };
       return await rpc({
         method: "agent",
         payload: {

@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -14,7 +15,9 @@ import { expect, it } from "vitest";
 it.skipIf(process.platform === "win32" || !("createToolSearchExtension" in Pi))(
   "executes the one-call example through a real Pi session with distinct named models",
   () => {
-    const root = mkdtempSync(join(tmpdir(), "verified-delivery-pi-"));
+    const root = mkdtempSync(
+      join(realpathSync(tmpdir()), "verified-delivery-pi-"),
+    );
     const cwd = join(root, "repo");
     const agentDir = join(root, "agent");
     try {
