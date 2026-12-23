@@ -19,6 +19,38 @@ An in-process sub-agent orchestration context cannot invoke the `workflow` tool.
 This topology is unsupported until cross-registry cancellation is implemented; see
 GitHub issue [#62](https://github.com/lmn451/pi-subagentura/issues/62).
 
+## Manual recovery for sequential workflows (experimental)
+
+Set `checkpointId` on the `workflow` tool call, for example `review-42`.
+Use a new ID for each new run. Give each text agent a stable ID and await it
+before the next call:
+
+```js
+export const meta = { name: "review", description: "Review a change" };
+const notes = await agent(args.prompt, {
+  id: "review",
+  isolation: "in-process",
+});
+return await agent("Summarize: " + notes, {
+  id: "summary",
+  isolation: "in-process",
+});
+```
+
+After interruption, call the tool again with the same checkpoint ID, script,
+JSON arguments, budget and parent model in the same Pi session and working
+directory. The new job starts the script from the beginning. It reuses saved
+text and token counts in order. Interrupted or failed calls can run again,
+including their side effects. Usage excludes work lost before a save.
+A changed definition or request stops replay. A different session or directory
+starts independent work. No job restarts automatically.
+
+Do not use parallel calls, nested workflows, schemas or process agents with
+checkpoints. An agent error stops the run. Without a checkpoint ID, the normal
+workflow rules apply. Checkpoints store unencrypted output in private files
+under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
+run). Use local storage. There is no automatic deletion.
+
 ## Authoring contract
 
 Submit raw JavaScript without markdown fences. Include a top-level pure-literal

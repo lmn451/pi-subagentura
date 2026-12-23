@@ -81,6 +81,8 @@ export function isParentWorkerMessage(value) {
   if (value.type === "abort") return true;
   if (value.type === "init")
     return (
+      (value.sequentialCheckpoint === undefined ||
+        typeof value.sequentialCheckpoint === "boolean") &&
       typeof value.script === "string" &&
       typeof value.cwd === "string" &&
       (value.budgetTotal === null || nonnegative(value.budgetTotal)) &&

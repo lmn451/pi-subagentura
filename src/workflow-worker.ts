@@ -1,3 +1,4 @@
+import { openCheckpoint } from "./workflow-checkpoint";
 import { Worker } from "node:worker_threads";
 import { open, type FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
@@ -91,6 +92,7 @@ interface ActiveAgentRun {
 }
 
 interface Engine {
+  checkpoint?: ReturnType<typeof openCheckpoint>;
   runAgent: WorkflowAgentRunner;
   abort: AbortController;
   signal: AbortSignal;
@@ -249,7 +251,16 @@ export async function runWorkflow(
     phases: [],
   };
   try {
+    if (opts.checkpoint)
+      engine.checkpoint = openCheckpoint(
+        opts.checkpoint,
+        engine.cwd,
+        script,
+        opts.args,
+        budgetTotal,
+      );
     const { meta, result } = await executeScript(script, engine, opts.args, 0);
+    engine.checkpoint?.finish();
     return {
       meta,
       result,
@@ -276,6 +287,7 @@ export async function runWorkflow(
     );
   } finally {
     opts.signal?.removeEventListener("abort", forwardAbort);
+    engine.checkpoint?.close();
   }
 }
 
@@ -668,6 +680,10 @@ function runWorkflowWorker(
         }
       }
       handleWorkerRpc(msg, worker, engine, runAgentCall).catch((err) => {
+        if (engine.checkpoint) {
+          fail(err);
+          return;
+        }
         if (err instanceof WorkerRpcFailure && err.runnerFailure) {
           runnerFailures.set(msg.id, err.runnerFailure.cause);
         } else if (workflowFailureClassification(err)) {
@@ -691,6 +707,7 @@ function runWorkflowWorker(
     });
     worker.postMessage({
       type: "init",
+      sequentialCheckpoint: !!engine.checkpoint,
       script,
       args,
       cwd: engine.cwd,
@@ -712,7 +729,32 @@ async function handleWorkerRpc(
   }) => Promise<{ value: unknown; tokensDelta: number }>,
 ): Promise<void> {
   if (msg.method === "agent") {
-    const response = await runAgentCall(msg.payload);
+    const checkpoint = engine.checkpoint;
+    const saved = checkpoint?.begin(msg.payload.prompt, msg.payload.opts ?? {});
+    let response: { value: unknown; tokensDelta: number };
+    if (saved) {
+      const { value, usage } = saved.result;
+      const tokensDelta = saved.duplicate
+        ? 0
+        : usage.output - engine.usage.output;
+      if (!saved.duplicate) {
+        engine.usage = { ...usage };
+        engine.counters.tokensSpent = usage.output;
+        engine.counters.agentsSpawned++;
+        engine.nextAgentAttemptId++;
+      }
+      response = { value, tokensDelta };
+    } else {
+      response = await runAgentCall(msg.payload);
+      if (checkpoint) {
+        if (engine.closed || engine.signal.aborted) return;
+        if (typeof response.value !== "string")
+          throw new Error(
+            "Checkpoint agent did not return a successful text result.",
+          );
+        checkpoint.commit(response.value, engine.usage);
+      }
+    }
     postWorkerResponse(worker, {
       id: msg.id,
       ok: true,
@@ -722,6 +764,8 @@ async function handleWorkerRpc(
     return;
   }
   if (msg.method === "loadWorkflow") {
+    if (engine.checkpoint)
+      throw new Error("Nested workflows do not support checkpoints.");
     const script = loadWorkflowRef(msg.payload, engine);
     if (script == null && typeof msg.payload === "string") {
       throw new Error(`workflow(): no saved workflow named "${msg.payload}".`);

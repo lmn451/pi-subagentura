@@ -262,6 +262,8 @@ export function formatWorkflowUsageLegend(ascii = false): string {
 
 /** Options accepted by the injected `agent()` helper. */
 export interface WorkflowAgentOpts {
+  /** Stable operation ID for opt-in sequential checkpoints. */
+  id?: string;
   schema?: unknown;
   label?: string;
   phase?: string;
@@ -529,6 +531,7 @@ export class WorkflowWallTimeoutError extends Error {
 }
 
 export interface RunWorkflowOptions {
+  checkpoint?: import("./workflow-checkpoint").CheckpointOptions;
   args?: unknown;
   /** Parent execution directory exposed to workflow scripts as immutable `cwd`. */
   cwd?: string;

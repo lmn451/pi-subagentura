@@ -53,6 +53,8 @@ export type WorkflowThinkingLevel =
   | "max";
 
 export interface WorkflowAgentOptions {
+  /** Stable operation ID for opt-in sequential checkpoints. */
+  readonly id?: string;
   readonly schema?: WorkflowJSONSchema;
   readonly label?: string;
   readonly phase?: string;

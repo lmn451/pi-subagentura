@@ -2,6 +2,8 @@ import type { ParsedWorkflowMeta } from "./workflow-script";
 import type { WorkflowAgentOpts } from "./workflow-core";
 
 export interface WorkerAgentOpts {
+  /** Stable operation ID for opt-in sequential checkpoints. */
+  id?: string;
   schema?: unknown;
   label?: string;
   phase?: string;
@@ -30,6 +32,7 @@ export type WorkerRpcResponse =
   | { id: number; ok: true; value: unknown; tokensDelta: number }
   | { id: number; ok: false; error: string; tokensDelta: number };
 export interface WorkerInit {
+  sequentialCheckpoint?: boolean;
   type: "init";
   script: string;
   args: unknown;

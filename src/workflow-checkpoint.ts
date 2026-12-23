@@ -1,0 +1,296 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { Type, type Static } from "typebox";
+import { Value } from "typebox/value";
+import { assertNever } from "./assert-never";
+import type { WorkflowAgentOpts, WorkflowUsage } from "./workflow-core";
+
+const idPattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$";
+const id = Type.String({ pattern: idPattern });
+const count = Type.Number({ minimum: 0 });
+const exact = { additionalProperties: false };
+const usage = Type.Object(
+  {
+    input: count,
+    output: count,
+    cacheRead: count,
+    cacheWrite: count,
+    totalTokens: count,
+    turns: count,
+    costUsd: count,
+    costSource: Type.Optional(
+      Type.Union([
+        Type.Literal("provider"),
+        Type.Literal("estimated"),
+        Type.Literal("mixed"),
+        Type.Literal("unavailable"),
+      ]),
+    ),
+  },
+  exact,
+);
+const entry = Type.Union([
+  Type.Object(
+    {
+      kind: Type.Literal("claim"),
+      pid: Type.Integer({ minimum: 1, maximum: 2147483647 }),
+    },
+    exact,
+  ),
+  Type.Object({ kind: Type.Literal("release") }, exact),
+  Type.Object(
+    {
+      kind: Type.Literal("start"),
+      id,
+      request: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+    },
+    exact,
+  ),
+  Type.Object(
+    { kind: Type.Literal("result"), value: Type.String(), usage },
+    exact,
+  ),
+]);
+type Entry = Static<typeof entry>;
+type Operation = Extract<Entry, { kind: "start" }> & {
+  result?: Extract<Entry, { kind: "result" }>;
+};
+export interface CheckpointOptions {
+  runId: string;
+  sessionId: string;
+  model: string;
+  root?: string;
+}
+const maxRecord = 4 * 1024 * 1024;
+const maxHistory = 64 * 1024 * 1024;
+function digest(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+function ensureDirectory(path: string) {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (!lstatSync(path).isDirectory())
+    throw new Error("Unsafe workflow checkpoint directory.");
+}
+function syncDirectory(path: string) {
+  const fd = openSync(
+    path,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+function live(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+/** Immutable numbered records. Competing writers must claim the same next slot;
+ * link never replaces a winner. A dead owner's last start can be retried. */
+export function openCheckpoint(
+  options: CheckpointOptions,
+  cwd: string,
+  script: string,
+  args: unknown,
+  budget: number | null,
+) {
+  const { runId, sessionId, model } = options;
+  if (!Value.Check(id, runId) || !sessionId || !model)
+    throw new Error(
+      "Checkpoint requires a valid run ID, Pi session and model.",
+    );
+  const root = options.root ?? join(homedir(), ".pi-subagentura");
+  const base = join(root, "workflow-checkpoints");
+  const dir = join(base, digest([realpathSync(cwd), sessionId, runId]));
+  for (const path of [root, base, dir]) ensureDirectory(path);
+  syncDirectory(root);
+  syncDirectory(base);
+  const definition = digest([
+    1,
+    script,
+    args === undefined,
+    args,
+    budget,
+    model,
+  ]);
+  let previous = definition;
+  let bytes = 0;
+  let index = 0;
+  let owner: number | undefined;
+  const operations: Operation[] = [];
+  const seen = new Map<string, Operation>();
+  const invalid = () =>
+    new Error(
+      "replay_diverged: invalid checkpoint or changed workflow inputs.",
+    );
+  const files = readdirSync(dir)
+    .filter((name) => name.endsWith(".json"))
+    .sort();
+  const filename = () => String(index).padStart(8, "0") + ".json";
+  for (const name of files) {
+    if (name !== filename()) throw invalid();
+    const fd = openSync(
+      join(dir, name),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    let decoded: unknown;
+    try {
+      const stat = fstatSync(fd);
+      bytes += stat.size;
+      if (!stat.isFile() || stat.size > maxRecord || bytes > maxHistory)
+        throw invalid();
+      decoded = JSON.parse(readFileSync(fd, "utf8"));
+    } finally {
+      closeSync(fd);
+    }
+    if (!Array.isArray(decoded) || decoded.length !== 2) throw invalid();
+    const record: unknown = decoded[0];
+    if (
+      !Value.Check(entry, record) ||
+      decoded[1] !== digest([previous, record])
+    )
+      throw invalid();
+    previous = decoded[1];
+    index++;
+    const last = operations.at(-1);
+    switch (record.kind) {
+      case "claim":
+        owner = record.pid;
+        break;
+      case "release":
+        if (!owner) throw invalid();
+        owner = undefined;
+        break;
+      case "start":
+        if (!owner || seen.has(record.id) || (last && !last.result))
+          throw invalid();
+        operations.push(record);
+        seen.set(record.id, record);
+        break;
+      case "result":
+        if (!owner || !last || last.result) throw invalid();
+        last.result = record;
+        break;
+      default:
+        return assertNever(record);
+    }
+  }
+  if (owner && live(owner))
+    throw new Error("Workflow checkpoint already in use.");
+  function append(record: Entry) {
+    const hash = digest([previous, record]);
+    const data = JSON.stringify([record, hash]);
+    const size = Buffer.byteLength(data);
+    if (
+      !Value.Check(entry, record) ||
+      size > maxRecord ||
+      bytes + size > maxHistory
+    )
+      throw new Error("Invalid or oversized workflow checkpoint.");
+    const temp = join(dir, randomUUID() + ".tmp");
+    const fd = openSync(temp, "wx", 0o600);
+    try {
+      try {
+        writeFileSync(fd, data);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      linkSync(temp, join(dir, filename()));
+      index++;
+      previous = hash;
+      bytes += size;
+    } finally {
+      unlinkSync(temp);
+    }
+    syncDirectory(dir);
+  }
+  append({ kind: "claim", pid: process.pid });
+  let cursor = 0;
+  let pending: Operation | undefined;
+  return {
+    begin(prompt: string, opts: WorkflowAgentOpts) {
+      if (pending)
+        throw new Error("Checkpoint requires sequential agent calls.");
+      if (
+        !Value.Check(id, opts.id) ||
+        opts.isolation !== "in-process" ||
+        opts.schema != null
+      )
+        throw new Error(
+          "Checkpoint requires an explicit agent id, in-process isolation and text output.",
+        );
+      const request = digest([
+        prompt,
+        opts.phase,
+        opts.label,
+        opts.model,
+        opts.persona,
+        opts.thinkingLevel,
+        opts.agentType,
+        opts.isolation,
+      ]);
+      const existing = seen.get(opts.id);
+      if (existing && operations.indexOf(existing) < cursor) {
+        if (existing.request !== request || !existing.result) throw invalid();
+        return { result: existing.result, duplicate: true };
+      }
+      if (cursor < operations.length) {
+        if (
+          !existing ||
+          existing !== operations[cursor] ||
+          existing.request !== request
+        )
+          throw invalid();
+        if (existing.result) {
+          cursor++;
+          return { result: existing.result, duplicate: false };
+        }
+        pending = existing;
+      } else {
+        pending = { kind: "start", id: opts.id, request };
+        append(pending);
+        operations.push(pending);
+        seen.set(opts.id, pending);
+      }
+      return undefined;
+    },
+    commit(value: string, usage: WorkflowUsage) {
+      if (!pending) throw invalid();
+      const result = { kind: "result" as const, value, usage: { ...usage } };
+      append(result);
+      pending.result = result;
+      pending = undefined;
+      cursor++;
+    },
+    finish() {
+      if (pending || cursor !== operations.length) throw invalid();
+    },
+    close() {
+      append({ kind: "release" });
+    },
+  };
+}

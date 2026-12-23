@@ -853,6 +853,13 @@ export function registerWorkflowTool(
           description: "JSON value exposed to the script as `args`.",
         }),
       ),
+      checkpointId: Type.Optional(
+        Type.String({
+          pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
+          description:
+            'Opt in to manual replay. Reuse this ID with the same script and args in this Pi session to recover. Only sequential text agent calls with stable id and isolation: "in-process" are supported. Interrupted calls can repeat.',
+        }),
+      ),
       budget: Type.Optional(
         Type.Number({
           minimum: 0,
@@ -959,7 +966,26 @@ export function registerWorkflowTool(
       // always comes from the fallback; resolving both properly keeps the
       // values correct if that restriction is ever lifted.
       const spawn = resolveWorkflowSpawn(ctx);
+      const checkpoint =
+        params.checkpointId === undefined
+          ? undefined
+          : {
+              runId: params.checkpointId,
+              sessionId: ctx.sessionManager?.getSessionId?.() ?? "",
+              model: ctx.model
+                ? JSON.stringify([ctx.model.provider, ctx.model.id])
+                : "",
+            };
+      if (checkpoint && (!checkpoint.sessionId || !checkpoint.model)) {
+        const error = "Workflow checkpoints require a Pi session and model.";
+        return {
+          content: [{ type: "text", text: error }],
+          details: { status: "error", error },
+          isError: true,
+        };
+      }
       const baseOpts = (workflowId: string) => ({
+        checkpoint,
         args: params.args,
         cwd: ctx.cwd,
         budgetTotal: params.budget ?? DEFAULT_WORKFLOW_OUTPUT_BUDGET,
