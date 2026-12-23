@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runWorkflow, type WorkflowAgentRunner } from "../src/workflow";
@@ -12,8 +18,77 @@ afterEach(() => {
 });
 
 describe("trusted one-call delivery extension", () => {
+  it.runIf(process.platform === "win32")(
+    "refuses checks without process group support",
+    async () => {
+      const { inspectCandidate } = await import(
+        join(process.cwd(), "examples/workflows/delivery/verify.mjs")
+      );
+      expect(() => inspectCandidate(process.cwd())).toThrow(
+        "POSIX process groups",
+      );
+    },
+  );
   it.skipIf(process.platform === "win32")(
-    "does not certify a timed-out check that exits successfully on SIGTERM",
+    "stops the whole verification group before a late write and permits a clean retry",
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "delivery-late-"));
+      dirs.push(cwd);
+      execFileSync("git", ["init", "-q"], { cwd });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit",
+          "--allow-empty",
+          "-qm",
+          "initial",
+        ],
+        { cwd },
+      );
+      const { verifyCandidate, inspectCandidate } = await import(
+        join(process.cwd(), "examples/workflows/delivery/verify.mjs")
+      );
+      const child = `process.on('SIGTERM',()=>{});setTimeout(()=>require('node:fs').writeFileSync('late-child','bad'),1500)`;
+      const parent = `process.on('SIGTERM',()=>{});require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(child)}],{stdio:'ignore'});setTimeout(()=>require('node:fs').writeFileSync('late-parent','bad'),1500)`;
+      const receipt = await verifyCandidate(
+        cwd,
+        process.execPath,
+        ["-e", parent],
+        undefined,
+        800,
+      );
+      expect(receipt.status).toBe("unconfirmed");
+      await new Promise((resolve) => setTimeout(resolve, 1800));
+      for (const file of ["late-parent", "late-child"])
+        expect(existsSync(join(cwd, file))).toBe(false);
+      expect(
+        (
+          await verifyCandidate(cwd, process.execPath, [
+            "-e",
+            "process.exit(0)",
+          ])
+        ).status,
+      ).toBe("finished");
+      mkdirSync(join(cwd, ".git", "delivery-verification.lock"));
+      expect(inspectCandidate(cwd).clean).toBe(false);
+      expect(
+        (
+          await verifyCandidate(cwd, process.execPath, [
+            "-e",
+            "process.exit(0)",
+          ])
+        ).status,
+      ).toBe("unconfirmed");
+    },
+    15000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "does not certify a timed-out check with a successful SIGTERM handler",
     async () => {
       const cwd = mkdtempSync(join(tmpdir(), "delivery-timeout-"));
       dirs.push(cwd);
@@ -49,18 +124,20 @@ describe("trusted one-call delivery extension", () => {
     },
   );
 
-  it.each([
-    "green",
-    "red",
-    "fix",
-    "failed-fix",
-    "blocked",
-    "same-model",
-    "rollback",
-    "changed-failing-review",
-    "changed-review",
-    "null-review",
-  ])(
+  it
+    .skipIf(process.platform === "win32")
+    .each([
+      "green",
+      "red",
+      "fix",
+      "failed-fix",
+      "blocked",
+      "same-model",
+      "rollback",
+      "changed-failing-review",
+      "changed-review",
+      "null-review",
+    ])(
     "executes %s without a model-supplied verification receipt",
     async (scenario) => {
       const cwd = mkdtempSync(join(tmpdir(), "delivery-driver-"));
