@@ -421,7 +421,8 @@ describe("bundled workflow examples", () => {
   );
 });
 
-describe("verified delivery example", () => {
+const describePosix = describe.skipIf(process.platform === "win32");
+describePosix("verified delivery example", () => {
   it("requires actual check evidence for every candidate and stops after one fix", async () => {
     const cwd = tempDir("deliver-fixture-");
     const git = (...args: string[]) =>

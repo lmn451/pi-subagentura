@@ -266,6 +266,13 @@ verification on a different SHA; there is no second fix. Cancelled, timed-out,
 dirty or mismatched checks never become success. Only successful checks plus
 an advisory review can produce `completed`.
 
+This example requires POSIX process groups and refuses to start on Windows.
+The verifier locks the Git checkout during checks. Cancellation or
+timeout stops the check's process group. Do not run checks that detach from
+that group. If cleanup cannot be confirmed,
+the lock remains under the Git directory. Discard the disposable checkout;
+do not remove the lock and retry there.
+
 This example runs checks without a shell (not a security sandbox); choose a
 trusted check command and preferably keep its acceptance criteria outside the
 agent-editable checkout. No persistent queue, auto-merge or deploy.
