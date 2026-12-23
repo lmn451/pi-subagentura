@@ -501,7 +501,13 @@ describe("verified delivery example", () => {
     });
     expect(reviewCalls).toBe(0);
     const green = check();
-    const fix = await run({ ...initial.nextArgs, ...green });
+    const review = await run({ ...initial.nextArgs, ...green });
+    expect(review.nextArgs).toMatchObject({
+      stage: "fix",
+      candidate: green.candidate,
+    });
+    expect(workerCalls).toBe(1);
+    const fix = await run(review.nextArgs);
     expect(fix).toMatchObject({
       status: "needs-human",
       nextArgs: { attempt: 1, previousCandidate: green.candidate },

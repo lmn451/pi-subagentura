@@ -72,7 +72,14 @@ if (input.stage === undefined || input.stage === "implement") {
   };
 }
 
-if (input.stage !== "review" || ![0, 1].includes(input.attempt)) {
+if (
+  !(input.stage === "review" && [0, 1].includes(input.attempt)) &&
+  !(
+    input.stage === "fix" &&
+    input.attempt === 0 &&
+    typeof input.summary === "string"
+  )
+) {
   return { status: "needs-human", reason: "Invalid review stage." };
 }
 
@@ -105,6 +112,36 @@ if (verification.exitCode !== 0) {
     reason: "External check failed.",
     candidate,
     verification,
+  };
+}
+
+if (input.stage === "fix") {
+  phase("Fix");
+  const fix = await agent(
+    "Fix the concrete review findings for candidate " +
+      candidate +
+      ". Commit the corrected candidate locally. Do not push, merge or deploy. Task: " +
+      task +
+      "\nReview: " +
+      input.summary,
+    {
+      agent: profiles.worker,
+      isolation,
+      ...(input.workerModel ? { model: input.workerModel } : {}),
+    },
+  );
+  if (fix === null)
+    return { status: "failed", reason: "Fix agent failed.", candidate };
+  return {
+    status: "needs-human",
+    reason: "Fix requires fresh external verification and a new review.",
+    fix,
+    nextArgs: {
+      task,
+      stage: "review",
+      attempt: 1,
+      previousCandidate: candidate,
+    },
   };
 }
 
@@ -141,25 +178,15 @@ if (input.attempt === 1) {
     reason: "Fix budget exhausted.",
   };
 }
-phase("Fix");
-const fix = await agent(
-  "Fix the concrete review findings for candidate " +
-    candidate +
-    ". Commit the corrected candidate locally. Do not push, merge or deploy. Task: " +
-    task +
-    "\nReview: " +
-    review.summary,
-  {
-    agent: profiles.worker,
-    isolation,
-    ...(input.workerModel ? { model: input.workerModel } : {}),
-  },
-);
-if (fix === null)
-  return { status: "failed", reason: "Fix agent failed.", candidate };
 return {
   status: "needs-human",
-  reason: "Fix requires fresh external verification and a new review.",
-  fix,
-  nextArgs: { task, stage: "review", attempt: 1, previousCandidate: candidate },
+  reason: "Confirm the reviewed checkout is unchanged before the fix.",
+  nextArgs: {
+    task,
+    stage: "fix",
+    attempt: 0,
+    candidate,
+    verification,
+    summary: review.summary,
+  },
 };
