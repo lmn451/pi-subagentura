@@ -100,8 +100,12 @@ multiplexer and terminal suites. These separate checks used isolated sessions.
   delivery. The adapter uses asynchronous CLI calls for pane allocation, writes
   the command once and checks cancellation before Enter. Allocations for the
   same session are serialized on the adapter. An isolated unit test checks
-  overlap across two sessions. Explicit pane cleanup and manual key operations
-  still use synchronous calls.
+  overlap across two sessions.
+- Stage 33: Zellij cancellation records intent before requesting an asynchronous
+  pane close. Concurrent closes share one request per session and terminal ID.
+  Failed launches await cleanup without blocking the event loop. A close is
+  best effort, not proof of process exit. Missing sessions and plugin IDs
+  never target the ambient terminal. Manual key operations remain synchronous.
 
 ## Stage 32: local SDK matrix
 

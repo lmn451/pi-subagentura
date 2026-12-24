@@ -40,6 +40,7 @@ import type {
 } from "./multiplexer-contracts";
 import {
   validateMuxLaunchContext,
+  isZellijSessionName,
   boundCaptureOutput,
   commandExists,
   execMuxOrThrow,
@@ -811,21 +812,43 @@ export class ZellijMultiplexer implements Multiplexer {
    * Kill the pane. Best-effort — no throw on already-dead panes.
    */
   killPane(paneId: string, session?: string): void {
-    try {
-      execFileSync(
-        "zellij",
-        [
-          ...this.sessionFlag(session),
-          "action",
-          "close-pane",
-          "--pane-id",
-          normalizePaneId(paneId),
-        ],
-        { stdio: "ignore", timeout: 5000 },
-      );
-    } catch {
-      // Best effort — pane may already be dead.
-    }
+    void this.killPaneAsync(paneId, session);
+  }
+
+  private readonly closing = new Map<string, Promise<void>>();
+  killPaneAsync(paneId: string, session?: string): Promise<void> {
+    // Never fall back to the parent's ambient session or a colliding plugin ID.
+    if (!isZellijSessionName(session) || !/^(?:terminal_)?\d+$/.test(paneId))
+      return Promise.resolve();
+    const target = normalizePaneId(paneId);
+    const key = JSON.stringify([session, target]);
+    const pending = this.closing.get(key);
+    if (pending) return pending;
+    // A missing pane is already stopped. Send the scoped command directly,
+    // without blocking on a synchronous (or cached) liveness observation.
+    const close = this.launchCli(
+      "close-pane",
+      [
+        ...this.sessionFlag(session),
+        "action",
+        "close-pane",
+        "--pane-id",
+        target,
+      ],
+      5000,
+    )
+      .then(
+        () => {},
+        () => {
+          /* best effort, including already closed panes */
+        },
+      )
+      .finally(() => {
+        this.closing.delete(key);
+        this.paneListingProbes.delete(session);
+      });
+    this.closing.set(key, close);
+    return close;
   }
 
   focusPane(ref: PaneRef): Promise<void> {

@@ -342,7 +342,7 @@ describe.skipIf(!hasZellij)("zellij backend against the real binary", () => {
     const pane = await spawnPane(mux, "Kill child");
     expect(mux.getPaneLiveness(pane.paneId, pane.session)).toBe("alive");
 
-    mux.killPane(pane.paneId, pane.session);
+    await mux.killPaneAsync(pane.paneId, pane.session);
     await waitFor(
       () => mux.getPaneLiveness(pane.paneId, pane.session) === "dead",
       "pane never reported dead after killPane",
@@ -350,7 +350,9 @@ describe.skipIf(!hasZellij)("zellij backend against the real binary", () => {
     await expect(
       mux.getPaneLivenessAsync(pane.paneId, pane.session),
     ).resolves.toBe("dead");
-    expect(() => mux.killPane(pane.paneId, pane.session)).not.toThrow();
+    await expect(
+      mux.killPaneAsync(pane.paneId, pane.session),
+    ).resolves.toBeUndefined();
   });
 
   it("showNativeViewer declines when the process is not inside zellij", async () => {

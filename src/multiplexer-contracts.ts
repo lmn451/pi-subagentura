@@ -492,6 +492,12 @@ export interface Multiplexer {
    *                 tmux ignores it).
    */
   killPane(paneId: string, session?: string, server?: string): void;
+  /** Best-effort, explicitly addressed close. Does not confirm process exit. */
+  killPaneAsync?(
+    paneId: string,
+    session?: string,
+    server?: string,
+  ): Promise<void>;
 
   /** `killPane` throws unless the backend accepts the stop or the pane is gone. */
   readonly confirmsPaneStop?: true;

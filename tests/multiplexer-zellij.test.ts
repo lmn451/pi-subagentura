@@ -625,7 +625,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    mux.killPane("42");
+    await mux.killPaneAsync("42", "main");
 
     const closeCall = calls.find((a) => a.includes("close-pane"));
     expect(closeCall).toBeDefined();
@@ -643,7 +643,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    expect(() => mux.killPane("42")).not.toThrow();
+    await expect(mux.killPaneAsync("42", "main")).resolves.toBeUndefined();
   });
 
   /* ------------------------------------------------------------------ */
@@ -1221,7 +1221,7 @@ describe("multiplexer-zellij", () => {
     expect(w).not.toContain("plugin_7");
   });
 
-  it("killPane normalizes plugin_<n> prefix in pane id", async () => {
+  it("killPane refuses a plugin id or missing session rather than closing an unrelated terminal", async () => {
     process.env.ZELLIJ = "0";
     const calls: string[][] = [];
     installMockExec((_f, args) => {
@@ -1233,11 +1233,10 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    mux.killPane("plugin_7");
-
-    const cp = calls.find((a) => a.includes("close-pane"));
-    expect(cp).toEqual(expect.arrayContaining(["--pane-id", "7"]));
-    expect(cp).not.toContain("plugin_7");
+    mux.killPane("plugin_7", "main");
+    mux.killPane("7");
+    mux.killPane("7", "-other");
+    expect(calls).toHaveLength(0);
   });
 
   /* ------------------------------------------------------------------ */

@@ -1074,13 +1074,17 @@ export async function launchInteractiveSubagent(params: {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     throw new Error("multiplexer returned an invalid pane id");
   }
+  const closeAllocatedPane = () =>
+    mux.killPaneAsync
+      ? mux.killPaneAsync(paneId, muxSession, ...muxServerArgs(muxServer))
+      : mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
   if (waitedForAllocation) {
     try {
       assertLaunchCurrent(mux.name);
       ensureLineageCapacity();
     } catch (error) {
       try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+        await closeAllocatedPane();
       } catch {
         /* Best effort for a verified pane. Preserve the admission error. */
       }
@@ -1123,7 +1127,7 @@ export async function launchInteractiveSubagent(params: {
         "interactive_state_write",
       );
       try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+        await closeAllocatedPane();
       } catch {
         /* best effort — preserve the original persistence error */
       }
@@ -1171,7 +1175,7 @@ export async function launchInteractiveSubagent(params: {
         }
       }
       try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+        await closeAllocatedPane();
       } catch {
         /* best effort — preserve the lineage error */
       }
@@ -1179,7 +1183,7 @@ export async function launchInteractiveSubagent(params: {
     }
   }
   let attach: { attachCommand: string; focusCommand: string };
-  const cleanupFailedSpawn = (): void => {
+  const cleanupFailedSpawn = async (): Promise<void> => {
     if (persistedState && params.parentSessionId) {
       try {
         removeInteractiveState(stateCwd, id);
@@ -1209,7 +1213,7 @@ export async function launchInteractiveSubagent(params: {
       }
     }
     try {
-      mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      await closeAllocatedPane();
     } catch {
       /* best effort — preserve the original spawn error */
     }
@@ -1236,7 +1240,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "child_command_build");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   if (spawnTreeContext) {
@@ -1255,7 +1259,7 @@ export async function launchInteractiveSubagent(params: {
         mux.name,
         "lineage_bootstrap_write",
       );
-      cleanupFailedSpawn();
+      await cleanupFailedSpawn();
       throw err;
     }
   }
@@ -1263,7 +1267,7 @@ export async function launchInteractiveSubagent(params: {
     childArtifactBootstrapPath = writeChildArtifactBootstrap(paths.artifactDir);
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "artifact_write");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   const needsShellPath =
@@ -1297,7 +1301,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "launch_script_write");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   let releasePendingLaunch: (() => void) | undefined;
@@ -1348,7 +1352,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   } finally {
     releasePendingLaunch?.();
@@ -1421,7 +1425,7 @@ export async function launchInteractiveSubagent(params: {
       }
     }
     try {
-      mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      await closeAllocatedPane();
     } catch {
       /* best effort */
     }
@@ -1766,7 +1770,15 @@ function cancelInteractivePane(
   } finally {
     state.status = "cancelled";
     // Keep the durable intent before teardown on best-effort backends.
-    if (!mux.confirmsPaneStop) stop();
+    if (!mux.confirmsPaneStop) {
+      if (mux.killPaneAsync) {
+        // Cancellation and shutdown callers are synchronous. The durable
+        // intent is already recorded; do not hold up the parent on the CLI.
+        void mux
+          .killPaneAsync(paneId, muxSession, ...serverArgs)
+          .catch(() => {});
+      } else stop();
+    }
   }
 }
 
