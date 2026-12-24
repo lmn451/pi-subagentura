@@ -670,7 +670,11 @@ async function executeScript(
             engine.signal.aborted ||
             (failed && !recordFailure)
           )
-            dispatch?.fail();
+            dispatch?.fail(
+              plan && !engine.closed && !engine.signal.aborted
+                ? terminal
+                : undefined,
+            );
           const outTokens = agentUsage?.output ?? 0;
           tokensDelta += outTokens;
           accountAgentUsage(

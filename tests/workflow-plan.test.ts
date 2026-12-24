@@ -1,4 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  appendEvent,
+  appendCompletionEvent,
+  artifactPath,
+} from "../src/artifact";
+import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -512,3 +517,70 @@ it("rechecks live ownership at the atomic publication boundary", async () => {
   expect(inspectCheckpoint(checkpoint, process.cwd())?.plan?.revision).toBe(1);
   expect(change("skip", "last")).toBe(2);
 });
+
+it.each(["error", "cancelled"] as const)(
+  "retries a verified process %s only on the next plan resume",
+  async (outcome) => {
+    const body: WorkflowPlan = {
+      name: "retry",
+      phases: [
+        { title: "Check", mode: "sequence", tasks: [task("check", "process")] },
+      ],
+    };
+    vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", checkpoint.root);
+    try {
+      const parent = join(checkpoint.root, "subagentura", "repo-abcdef");
+      const childId = "0123456789abcdef";
+      const art = artifactPath(join(parent, "artifacts"), childId);
+      mkdirSync(art.dir, { recursive: true });
+      const runner = vi
+        .fn<WorkflowAgentRunner>()
+        .mockImplementationOnce(async ({ processJournal }) => {
+          const nonce = processJournal!.intent({
+            childId,
+            artifactDir: art.dir,
+            sessionFile: join(parent, "test-" + childId + ".jsonl"),
+          });
+          processJournal!.assigned({ mux: "tmux", paneId: "%1" });
+          processJournal!.submit();
+          writeFileSync(
+            join(art.dir, ".workflow-started"),
+            nonce + " " + process.pid + " fixture\n",
+          );
+          throw new Error("lost parent");
+        })
+        .mockResolvedValue(answer("fixed"));
+      const inspect = () => inspectCheckpoint(checkpoint, process.cwd());
+      await expect(run(runner, body)).rejects.toThrow("lost parent");
+      await expect(run(runner, body)).rejects.toThrow(
+        /unconfirmed|identity|exited/,
+      );
+      expect(runner).toHaveBeenCalledOnce();
+      expect(inspect()?.usage.attempts).toBe(1);
+      appendEvent(art, {
+        version: 2,
+        eventId: "start",
+        turnId: "turn",
+        ts: 1,
+        type: "turn_started",
+        status: "running",
+      });
+      appendCompletionEvent(art, {
+        turnId: "turn",
+        outcome,
+        source: "agent_settled",
+      });
+      await expect(run(runner, body)).rejects.toThrow("Workflow task failed");
+      expect(runner).toHaveBeenCalledOnce();
+      expect(inspect()?.plan?.tasks[0].status).toBe("failed");
+      for (let i = 0; i < 2; i++)
+        expect(await run(runner, body)).toMatchObject({
+          usage: { attempts: 2, output: 2 },
+        });
+      expect(runner).toHaveBeenCalledTimes(2);
+      expect(inspect()?.status).toBe("done");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);

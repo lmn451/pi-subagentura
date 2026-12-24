@@ -363,7 +363,14 @@ const entry = Type.Union([
     exact,
   ),
   Type.Object(
-    { kind: Type.Literal("failed"), id: operationId, attempt: attemptNumber },
+    {
+      kind: Type.Literal("failed"),
+      id: operationId,
+      attempt: attemptNumber,
+      childOutcome: Type.Optional(
+        Type.Union([Type.Literal("error"), Type.Literal("cancelled")]),
+      ),
+    },
     exact,
   ),
   Type.Object(
@@ -1500,6 +1507,10 @@ function readJournal(
           throw invalid();
         if (record.kind === "observe") op.observed = record.usage;
         else {
+          if (record.childOutcome) {
+            if (!savedPlan || !op.child?.submitted) throw invalid();
+            op.child = undefined;
+          } else if (op.child) throw invalid();
           op.failed = true;
           settle(op, false);
         }
@@ -2248,10 +2259,19 @@ function readJournal(
             op.observed = { ...next };
             return op.observed;
           },
-          fail() {
-            if (op.child) return;
+          fail(childOutcome?: "error" | "cancelled") {
             if (closed || !op.active || op.attempt !== attempt) return;
-            append({ kind: "failed", id: operationId, attempt });
+            // Only a verified terminal event can release a submitted plan child.
+            if (op.child && !(plan && op.child.submitted && childOutcome))
+              return;
+            append({
+              kind: "failed",
+              id: operationId,
+              attempt,
+              ...(op.child ? { childOutcome } : {}),
+            });
+            op.child = undefined;
+            op.failed = true;
             settle(op, false);
           },
         };
