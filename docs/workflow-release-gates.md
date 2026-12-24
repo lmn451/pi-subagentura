@@ -1,7 +1,33 @@
 # Workflow recovery: release checks for #82
 
 **Do not enable automatic routing by default.** The local regression suite is
-not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for current results. No provider or production traffic was used.
+not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for the routing sample and stage 61 for release checks. No provider or production traffic was used.
+
+## Stage 61: release matrix at 6cb83cb1
+
+This snapshot supersedes earlier measurements, not their historical context.
+The SDK checks used separate archives of the same commit on macOS, Node
+26.2.0. Each installed the four matching Pi packages. Both offline help
+checks reported the requested version and the workflow routing flag.
+
+| Pi SDK                               | Type checks | Default tests            | Terminal E2E |
+| ------------------------------------ | ----------- | ------------------------ | ------------ |
+| 1.2.0 (minimum)                      | pass        | 3,791 passed, 16 skipped | 52 passed    |
+| 1.11.0 (registry latest at run time) | pass        | 3,791 passed, 16 skipped | 52 passed    |
+
+- Packed tarball: 12/12. Strict routing: 22/22 test cases. Formatting and
+  package dry run passed. Keep automatic routing off by default.
+- Real tmux 3.8a: 22/22 on rerun. The first run failed the duplicate-window
+  base-index test while other suites were running. No timeout was changed.
+- Real Zellij 0.44.3: 20/20 on Linux in a disposable Node 24 container,
+  using the CI-pinned x86-64 musl binary on an ARM host. This was a local
+  check, not a hosted CI run. The minimum SDK terminal suite ran separately.
+
+The crash tests use fixture agents and local storage. Unconfirmed launches
+remain blocked, not automatically retried. The segmented format for new
+runs and legacy compatibility are described in stage 60. Do not interpret
+these results as proof of safe automatic removal of stale panes, power-loss
+recovery on every filesystem, or exactly-once external side effects.
 
 ## Routing measurements
 
