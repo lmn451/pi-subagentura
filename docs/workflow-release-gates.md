@@ -3,6 +3,22 @@
 **Do not enable automatic routing by default.** The local regression suite is
 not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for the routing sample and stage 61 for release checks. No provider or production traffic was used.
 
+## Stage 63: acceptance review and child identity
+
+The new journal publishes creation before dispatch and retains old histories.
+Stage 62 covers six publication boundaries. On a second interruption, the
+parent previously checked the nonce and turn but could accept a changed
+wrapper PID or start time. New child-start records bind the marker bytes to
+the turn. Recovery checks a bounded file descriptor without following the
+final symlink and verifies the marker again after reading terminal usage.
+The tests change the PID or start time while keeping the nonce, turn and
+completed output intact. Both must fail without a new launch. Legacy records
+without marker hashes cannot prove the original bytes retroactively.
+
+Remaining limits: ambiguous panes are not automatically removed or retried,
+only explicitly certified exceptions replay, and no device power-loss claim
+is made. The matrix below predates the marker change.
+
 ## Stage 61: release matrix at 6cb83cb1
 
 This snapshot supersedes earlier measurements, not their historical context.

@@ -338,7 +338,10 @@ launch intent. The journal records this as `fallback`.
 
 After a parent crash, use the same session, directory and local session root.
 Resume checks the start marker and waits for the original child or reads its
-verified output. It does not send another command or control a saved pane.
+verified output. When recovery first observes the child turn, it records a
+digest of the wrapper marker. Later recovery must match that digest as well
+as the turn. Older recorded turns without a digest retain their original
+checks. Recovery does not send another command or control a saved pane.
 If ownership or submission is uncertain, recovery stops. Check the original
 child before starting a new run. Missing or ambiguous evidence never permits
 a second launch. A cancelled recovery stops waiting but does not kill a child

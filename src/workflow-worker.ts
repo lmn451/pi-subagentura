@@ -9,11 +9,11 @@ import {
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { defaultSpawnTreeSessionRoot } from "./spawn-tree-context";
-import { lstatSync, readFileSync } from "node:fs";
+import { constants, lstatSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { openCheckpoint, type ProcessEvidence } from "./workflow-checkpoint";
 import { Worker } from "node:worker_threads";
-import { open, type FileHandle } from "node:fs/promises";
+import { lstat, open, type FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 import { join, dirname, basename } from "node:path";
 import {
@@ -1432,7 +1432,7 @@ export async function parseUsageFromSessionFile(
 async function awaitRecordedChild(
   child: ProcessEvidence,
   signal: AbortSignal,
-  started: (turn: string) => void,
+  started: (turn: string, wrapperHash: string) => void,
 ): Promise<SubagentResult> {
   const root = join(defaultSpawnTreeSessionRoot(), "subagentura");
   const parent = dirname(child.sessionFile);
@@ -1456,6 +1456,43 @@ async function awaitRecordedChild(
     statusFile: join(dir, "events.ndjson"),
     outputFile: join(dir, "output.md"),
   };
+  async function readProof() {
+    const file = await open(
+      marker,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = await file.stat({ bigint: true });
+      if (!stat.isFile() || stat.size > 128n) throw mismatch();
+      const buffer = Buffer.alloc(129);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      // Reject replacement, truncation or mutation during the descriptor read.
+      const current = await lstat(marker, { bigint: true });
+      if (
+        current.dev !== stat.dev ||
+        current.ino !== stat.ino ||
+        current.ctimeNs !== stat.ctimeNs ||
+        current.size !== stat.size ||
+        bytesRead !== Number(stat.size) ||
+        !bytesRead ||
+        buffer[bytesRead - 1] !== 10
+      )
+        throw mismatch();
+      const bytes = buffer.subarray(0, bytesRead);
+      if (
+        bytes.indexOf(10) !== bytesRead - 1 ||
+        bytes.includes(0) ||
+        bytes.includes(13)
+      )
+        throw mismatch();
+      return {
+        text: bytes.toString("utf8"),
+        hash: createHash("sha256").update(bytes).digest("hex"),
+      };
+    } finally {
+      await file.close();
+    }
+  }
   let offset = 0,
     turn: string | undefined,
     misses = 0,
@@ -1471,12 +1508,13 @@ async function awaitRecordedChild(
       if (stat && !stat.isFile()) throw mismatch();
     }
     const proof = lstatSync(marker, { throwIfNoEntry: false });
+    if (!proof && (child.wrapperHash || wrapperPid)) throw mismatch();
     let alive = false;
     if (proof) {
       if (!proof.isFile() || proof.size > 128) throw mismatch();
-      const [nonce, pid, ...fields] = readFileSync(marker, "utf8")
-        .trim()
-        .split(" ");
+      const { text, hash } = await readProof();
+      if (child.wrapperHash && child.wrapperHash !== hash) throw mismatch();
+      const [nonce, pid, ...fields] = text.trim().split(" ");
       if (
         nonce !== child.nonce ||
         (wrapperStart !== undefined && fields.join(" ") !== wrapperStart) ||
@@ -1499,7 +1537,7 @@ async function awaitRecordedChild(
             if (turn !== undefined)
               throw new Error("Ambiguous process turn history.");
             turn = event.turnId;
-            started(turn);
+            started(turn, hash);
           } else if (event.type === "completion") {
             if (!turn || event.turnId !== turn || completion)
               throw new Error("Mismatched process turn.");
@@ -1512,6 +1550,7 @@ async function awaitRecordedChild(
       }
       if (completion) {
         const usage = await parseUsageFromSessionFile(child.sessionFile);
+        if ((await readProof()).hash !== hash) throw mismatch();
         if (
           completion.outcome === "error" ||
           completion.outcome === "cancelled"

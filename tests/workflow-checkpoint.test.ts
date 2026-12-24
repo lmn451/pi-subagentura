@@ -1297,3 +1297,69 @@ it("replays a pre-v2 committed run without rewriting the legacy slots", async ()
   expect(runAgent).toHaveBeenCalledOnce();
   expect(slots.map((file) => readFileSync(file, "utf8"))).toEqual(original);
 });
+
+it.each(["pid", "start time"])(
+  "rejects a changed wrapper %s after a second interruption",
+  async (field) => {
+    const child = await submitted();
+    const controller = new AbortController();
+    const runAgent = vi.fn();
+    const pending = runWorkflow(childBody, {
+      checkpoint,
+      runAgent,
+      signal: controller.signal,
+    });
+    try {
+      await vi.waitFor(
+        () => expect(inspect()?.processes?.[0].stage).toBe("started"),
+        { timeout: 3000 },
+      );
+    } finally {
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+    }
+    const original = readFileSync(child.marker, "utf8");
+    const [nonce, pid, ...start] = original.trim().split(" ");
+    writeFileSync(
+      child.marker,
+      field === "pid"
+        ? [nonce, Number(pid) + 1, ...start].join(" ") + "\n"
+        : nonce + " " + pid + " changed\n",
+    );
+    child.complete();
+    const run = () => runWorkflow(childBody, { checkpoint, runAgent });
+    await expect(run()).rejects.toThrow(/identity/);
+    expect(inspect()?.status).toBe("interrupted");
+    writeFileSync(child.marker, original);
+    expect((await run()).result).toBe("original answer");
+    expect(runAgent).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["truncated", "multiple lines", "oversized", "symlink"])(
+  "rejects %s launch evidence even with a valid completion",
+  async (mode) => {
+    const child = await submitted();
+    const original = readFileSync(child.marker, "utf8");
+    child.complete();
+    if (mode === "symlink") {
+      const other = child.marker + "-other";
+      writeFileSync(other, original);
+      rmSync(child.marker);
+      symlinkSync(other, child.marker);
+    } else
+      writeFileSync(
+        child.marker,
+        mode === "truncated"
+          ? original.trimEnd()
+          : mode === "multiple lines"
+            ? original + "second\n"
+            : original.trimEnd() + " ".repeat(129) + "\n",
+      );
+    const runAgent = vi.fn();
+    await expect(
+      runWorkflow(childBody, { checkpoint, runAgent }),
+    ).rejects.toThrow(/identity/);
+    expect(runAgent).not.toHaveBeenCalled();
+  },
+);

@@ -87,6 +87,7 @@ export type ProcessEvidence = Static<typeof childIntent> & {
   pane?: Static<typeof assignment>;
   submitted?: boolean;
   turn?: string;
+  wrapperHash?: string;
 };
 export interface ProcessLaunchJournal {
   intent(
@@ -268,6 +269,7 @@ const entry = Type.Union([
       attempt: attemptNumber,
       epoch: attemptNumber,
       nonce: Type.String(),
+      wrapperHash: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       turn: Type.String({ minLength: 1, maxLength: 512 }),
     },
     exact,
@@ -1439,6 +1441,7 @@ function readJournal(
         )
           throw invalid();
         op.child.turn = record.turn;
+        op.child.wrapperHash = record.wrapperHash;
         break;
       }
       case "intent":
@@ -2142,7 +2145,7 @@ function readJournal(
         return {
           recovery,
           priorUsage: recovery ? op.observed : undefined,
-          started(turn: string) {
+          started(turn: string, wrapperHash: string) {
             if (
               closed ||
               terminal ||
@@ -2151,6 +2154,8 @@ function readJournal(
               !recovery?.submitted
             )
               throw invalid();
+            if (recovery.wrapperHash && recovery.wrapperHash !== wrapperHash)
+              throw new Error("Recorded wrapper identity changed.");
             if (recovery.turn) {
               if (recovery.turn !== turn)
                 throw new Error("Recorded child turn changed.");
@@ -2162,9 +2167,11 @@ function readJournal(
               attempt,
               epoch: recovery.epoch,
               nonce: recovery.nonce,
+              wrapperHash,
               turn,
             });
             recovery.turn = turn;
+            recovery.wrapperHash = wrapperHash;
           },
           launch: processMode && !recovery ? launch : undefined,
           observe(next: WorkflowUsage) {
