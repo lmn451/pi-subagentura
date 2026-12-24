@@ -25,6 +25,14 @@ export const FlowTaskSchema = Type.Object(
             Type.Object({ mode: Type.Literal("create") }, exact),
             Type.Object(
               {
+                mode: Type.Literal("reassign"),
+                instanceId,
+                onMissing: instanceId,
+              },
+              exact,
+            ),
+            Type.Object(
+              {
                 mode: Type.Union([
                   Type.Literal("require"),
                   Type.Literal("prefer"),
@@ -55,6 +63,11 @@ export function validateFlowTask(value: unknown): FlowTask {
   if (!Value.Check(FlowTaskSchema, value))
     throw new Error("Invalid Flow task or unsupported assignment.");
   const { id, version, goal, acceptance, owner, consultation: c } = value;
+  if (
+    owner.assignment?.mode === "reassign" &&
+    owner.assignment.instanceId === owner.assignment.onMissing
+  )
+    throw new Error("Reassignment requires a different instance.");
   if (c && (c.profile === owner.profile || c.role === owner.role))
     throw new Error("Flow consultation requires a distinct role and profile.");
   return {
@@ -107,6 +120,7 @@ export class FlowRun {
   }
   get currentId() {
     const a = this.task.owner.assignment;
+    if (a?.mode === "reassign" && this.generation === 2) return a.onMissing;
     return a && a.mode !== "create" && this.generation === 1
       ? a.instanceId
       : this.newId;
@@ -188,7 +202,8 @@ export class FlowRun {
     ) {
       outcome = "missing";
       if (
-        this.task.owner.assignment?.mode === "prefer" &&
+        (this.task.owner.assignment?.mode === "prefer" ||
+          this.task.owner.assignment?.mode === "reassign") &&
         this.generation === 1
       )
         this.generation++;

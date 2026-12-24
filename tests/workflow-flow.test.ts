@@ -472,3 +472,67 @@ it.each(["prefer", "require", "create"])(
     }
   },
 );
+
+it("routes corrections to the selected instance and restores the saved proposal on explicit reassignment", async () => {
+  const f = fixture();
+  try {
+    const instanceId = "00000000-0000-4000-8000-000000000001",
+      onMissing = "00000000-0000-4000-8000-000000000002";
+    const args = {
+      ...task,
+      consultation,
+      owner: {
+        ...task.owner,
+        assignment: { mode: "reassign", instanceId, onMissing },
+      },
+    };
+    const runner = vi.fn<WorkflowAgentRunner>(
+      async ({ flowInstance, prompt }) => {
+        const { step, previous, feedback } = JSON.parse(prompt.split("\n")[1]);
+        const { operation, attempt, revision } = step;
+        if (step.kind === "consult") {
+          expect(flowInstance).toBeUndefined();
+          return reply({
+            operation,
+            revision,
+            verdict: attempt === 2 ? "changes" : "approved",
+            feedback: "rounding",
+          });
+        }
+        expect(flowInstance).toEqual({
+          id: attempt < 4 ? instanceId : onMissing,
+          create: false,
+        });
+        if (attempt === 3)
+          throw new WorkflowAgentRejection(
+            "Flow instance missing before launch.",
+          );
+        if (attempt === 4) {
+          expect(previous).toBe("proposal");
+          expect(feedback).toBe("rounding");
+        }
+        return reply({
+          operation,
+          revision: "r" + attempt,
+          output: attempt === 1 ? "proposal" : "fixed",
+        });
+      },
+    );
+    for (let i = 0; i < 2; i++)
+      expect(
+        await runWorkflow(script, {
+          args,
+          checkpoint: f.options,
+          runAgent: runner,
+        }),
+      ).toMatchObject({
+        result: [
+          { ownerGeneration: 2, instanceId: onMissing, output: "fixed" },
+          8,
+        ],
+      });
+    expect(runner).toHaveBeenCalledTimes(5);
+  } finally {
+    f.clean();
+  }
+});

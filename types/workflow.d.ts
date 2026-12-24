@@ -117,6 +117,7 @@ export interface FlowTask {
   readonly owner: FlowRole & {
     readonly assignment?:
       | { mode: "create" }
+      | { mode: "reassign"; instanceId: string; onMissing: string }
       | { mode: "require" | "prefer"; instanceId: string };
   };
   readonly consultation?: FlowRole & {

@@ -173,12 +173,12 @@ after the first 32, only the user command can create more. Appending phases
 requires the direct command with the full phase. Checkpoints created without
 a saved budget cannot increase it.
 
-## Flow: fresh roles and consultations (experimental)
+## Flow: owner sessions and consultations (experimental)
 
 In a trusted project workflow, return one `flow()` call at the root. Give the
 `workflow` tool a new `checkpointId` per task, for example `refund-17`. Use
 that ID in the arguments too. Define the named agents `returns` and
-`payments` first. Both run as fresh in-process agents with their profile's
+`payments` first. By default, both run as fresh in-process agents with their profile's
 model, instructions and tool restrictions. No existing session is reused.
 
 ```js
@@ -220,8 +220,32 @@ Resume with the original script, arguments, session, directory and budget.
 Recorded checks are reused. An interrupted dispatch without a result is
 **uncertain**: inspect the work before starting a new task. Flow does not
 retry it automatically. Do not mix Flow and other agent or nested workflow
-calls in one run. Pinned instances, transfers, human waits, parallel checks
+calls in one run. Cross-profile transfers, human waits, parallel checks
 and aggregate timing reports are not supported yet.
+
+### Pin the owner to a conversation
+
+Set `owner.assignment` in the task above. Omit it for a fresh conversation
+on each turn. The reviewer always starts fresh.
+
+- `{mode: "create"}` starts a conversation. Save the returned `instanceId`.
+- `{mode: "require", instanceId}` continues that conversation. If it is gone,
+  the task stops with `instance_missing`. It does not start a replacement.
+- `{mode: "prefer", instanceId}` permits one new conversation if the original
+  is missing. The result includes the new ID.
+- `{mode: "reassign", instanceId, onMissing: backupId}` permits only that
+  specific backup. Set this policy before starting the task. If both are
+  missing, the task stops. A replacement receives the brief, last proposal
+  and feedback, not the previous conversation. Check `ownerGeneration` and
+  the `missing` event in the history. Uncertain work never triggers transfer.
+
+Use a different checkpoint and task ID for each request. Turns for the same
+instance wait in arrival order. Other instances can run independently.
+Only reuse a conversation for tasks that can share all prior messages.
+The parent keeps up to 32 conversations in memory, with up to 64 outstanding
+turns each. A restart loses the conversations, not the checkpoint results.
+The workspace, named profile and launch settings must match. A changed
+binding is an error, not permission to switch agents.
 
 ## Manual recovery for text workflows (experimental)
 
