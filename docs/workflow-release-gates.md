@@ -151,6 +151,14 @@ English and 4 Russian requests; always missed 1 Russian request. There were
 no false starts. Keep routing off by default. The host starts the plan only
 on the supported input path; model-policy receipts are not host enforcement.
 
+### Stage 54: terminal rejections
+
+A runner can explicitly certify a terminal rejection with
+`WorkflowAgentRejection`. Checkpoint tests cover caught, uncaught and joined
+rejections, a concurrent schema call, an interruption and a late abort.
+Unmarked exceptions remain retryable interruptions. This does not infer
+settlement from a failed launch, storage error or missing process evidence.
+
 ### Stage 53: compound requests
 
 The stage 29 holdout is now regression coverage. The matcher recognizes
@@ -174,7 +182,7 @@ of production accuracy or a reason to enable routing by default.
 | Ownership                        | Tests exercise stale generations, epochs, approvals and revisions.                                      | Local writers share a session lease. Older clients do not enforce it.                                   |
 | Sequential and parallel recovery | Tests cover interruptions, response order, races, phase barriers and partial retry.                     | No exhaustive crash injection at each publication boundary.                                             |
 | Process recovery                 | Tests cover launch intent, assignment, submitted state, proof and terminal adoption with fake children. | Not a real child crash matrix. Ambiguous evidence stops recovery.                                       |
-| JavaScript                       | Tests cover root script changes, deletion and replay of saved child scripts.                            | One child level only. Returned errors and cancellations replay. Thrown exceptions do not.               |
+| JavaScript                       | Tests cover root script changes, deletion and replay of saved child scripts.                            | One child level only. Only explicitly certified thrown rejections replay.                               |
 | Result and delivery              | Background checkpoints recover unacknowledged individual and grouped notices.                           | Older checkpoints and members without durable records cannot reconstruct a group.                       |
 | Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                         | No real device power loss or exhaustive filesystem fault matrix.                                        |
 | Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                  |

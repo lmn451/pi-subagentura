@@ -305,6 +305,18 @@ export type WorkflowAgentProgress =
       liveUsage?: WorkflowUsage;
     };
 
+/** A runner can certify a final rejection. Ordinary throws are not proof of settlement.
+ * The message is visible to workflow code and stored in the checkpoint; omit secrets. */
+export class WorkflowAgentRejection extends Error {
+  constructor(
+    message: string,
+    readonly usage?: Usage,
+  ) {
+    super(message.slice(0, 4096) || "Agent rejected.");
+    this.name = "WorkflowAgentRejection";
+  }
+}
+
 /** Injectable spawn function — wraps in-process or process-backed agents. */
 export type WorkflowAgentRunner = (req: {
   processJournal?: import("./workflow-checkpoint").ProcessLaunchJournal;

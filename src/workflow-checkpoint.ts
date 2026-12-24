@@ -378,7 +378,11 @@ const entry = Type.Union([
     {
       kind: Type.Literal("result"),
       agentOutcome: Type.Optional(
-        Type.Union([Type.Literal("error"), Type.Literal("cancelled")]),
+        Type.Union([
+          Type.Literal("error"),
+          Type.Literal("cancelled"),
+          Type.Literal("rejected"),
+        ]),
       ),
       schemaOutcome: Type.Optional(
         Type.Union([Type.Literal("valid"), Type.Literal("exhausted")]),
@@ -396,6 +400,14 @@ type Entry = Static<typeof entry>;
 type RequestRecord = Extract<Entry, { kind: "approval_request" }>;
 type DecisionRecord = Extract<Entry, { kind: "approval_decision" }>;
 type Result = Extract<Entry, { kind: "result" }>;
+function validAgentOutcome(
+  outcome: NonNullable<Result["agentOutcome"]>,
+  value: string,
+) {
+  return outcome === "rejected"
+    ? value.length > 0 && value.length <= 4096
+    : value === "null";
+}
 type Reply = { result: Result; duplicate: boolean };
 type Operation = Extract<Entry, { kind: "start" }> & {
   result?: Result;
@@ -408,7 +420,7 @@ type Operation = Extract<Entry, { kind: "start" }> & {
   child?: ProcessEvidence;
   fallback?: boolean;
   observed?: WorkflowUsage;
-  joined?: Array<(value: string | null) => void>;
+  joined?: Array<(value: string | null, rejection?: string) => void>;
   waiters?: Array<(reply: Reply | undefined) => void>;
 };
 export interface CheckpointOptions {
@@ -1465,7 +1477,7 @@ function readJournal(
           (record.agentOutcome
             ? savedPlan ||
               !record.attempt ||
-              record.value !== "null" ||
+              !validAgentOutcome(record.agentOutcome, record.value) ||
               record.schemaOutcome
             : !!operation.structured !== !!record.schemaOutcome) ||
           (record.schemaOutcome === "exhausted" &&
@@ -2161,7 +2173,7 @@ function readJournal(
       begin(
         prompt: string,
         opts: WorkflowAgentOpts,
-        join?: (value: string | null) => void,
+        join?: (value: string | null, rejection?: string) => void,
         nested = false,
       ): Promise<Reply | undefined> | null {
         if (closed) throw new Error("Workflow checkpoint closed.");
@@ -2269,7 +2281,7 @@ function readJournal(
           terminal ||
           !op?.waiters ||
           (agentOutcome
-            ? plan || value !== "null" || schemaOutcome
+            ? plan || !validAgentOutcome(agentOutcome, value) || schemaOutcome
             : !!op.structured !== !!schemaOutcome) ||
           op.result ||
           !op.active ||
@@ -2297,7 +2309,10 @@ function readJournal(
         const op = seen.get(operationId);
         if (!op?.result) throw invalid();
         for (const send of op.joined ?? [])
-          send(op.result.agentOutcome ? null : op.result.value);
+          send(
+            op.result.agentOutcome ? null : op.result.value,
+            op.result.agentOutcome === "rejected" ? op.result.value : undefined,
+          );
         op.joined = undefined;
       },
       finish(result: unknown) {

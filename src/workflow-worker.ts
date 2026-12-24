@@ -40,6 +40,7 @@ import {
 } from "./usage";
 import {
   WORKFLOWS_DIR,
+  WorkflowAgentRejection,
   sanitizeWorkflowName,
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
   INTERACTIVE_DEAD_GRACE_TICKS,
@@ -105,6 +106,7 @@ import { parseJsonValue } from "./json-input";
 const terminalFailures = new WeakMap<SubagentResult, "error" | "cancelled">();
 interface AgentResponse {
   agentOutcome?: "error" | "cancelled";
+  rejection?: string;
   value: unknown;
   tokensDelta: number;
   checkpointUsage?: WorkflowUsage;
@@ -611,6 +613,25 @@ async function executeScript(
               tokensDelta += agentUsage?.output ?? 0;
               accountAgentUsage(engine, activeRun, partialUsage);
               if (agentUsage) dispatch?.observe(agentUsage);
+              if (
+                error instanceof WorkflowAgentRejection &&
+                engine.checkpoint &&
+                !plan &&
+                !engine.closed &&
+                !engine.signal.aborted &&
+                agentOpts.id &&
+                !engine.checkpoint.recovering(agentOpts.id)
+              ) {
+                status = "error";
+                engine.counters.errorCount++;
+                return {
+                  value: null,
+                  rejection: error.message,
+                  tokensDelta,
+                  partial: !terminalAgentUsage,
+                  checkpointUsage: { ...engine.usage },
+                };
+              }
               dispatch?.fail();
               const failure = workflowFailureClassification(error);
               if (failure && engine.failure === undefined)
@@ -1042,14 +1063,21 @@ async function handleWorkerRpc(
     const pending = checkpoint?.begin(
       msg.payload.prompt,
       msg.payload.opts ?? {},
-      (value) =>
-        postWorkerResponse(worker, {
-          id: msg.id,
-          ok: true,
-          value:
-            schema != null && value !== null ? parseJsonValue(value) : value,
-          tokensDelta: 0,
-        }),
+      (value, rejection) =>
+        postWorkerResponse(
+          worker,
+          rejection !== undefined
+            ? { id: msg.id, ok: false, error: rejection, tokensDelta: 0 }
+            : {
+                id: msg.id,
+                ok: true,
+                value:
+                  schema != null && value !== null
+                    ? parseJsonValue(value)
+                    : value,
+                tokensDelta: 0,
+              },
+        ),
       !!msg.payload.scope,
     );
     if (pending === null) return;
@@ -1079,6 +1107,7 @@ async function handleWorkerRpc(
         if (saved.result.agentOutcome === "cancelled")
           engine.counters.cancelledCount++;
         if (
+          saved.result.agentOutcome === "rejected" ||
           saved.result.agentOutcome === "error" ||
           saved.result.schemaOutcome === "exhausted"
         )
@@ -1086,6 +1115,7 @@ async function handleWorkerRpc(
       }
       response = {
         value: decoded,
+        rejection: saved.result.agentOutcome === "rejected" ? value : undefined,
         tokensDelta: 0,
         ...(!saved.duplicate ? { checkpointUsage: usage } : {}),
       };
@@ -1094,7 +1124,8 @@ async function handleWorkerRpc(
       if (checkpoint) {
         if (engine.closed || engine.signal.aborted) return;
         if (
-          (!response.agentOutcome &&
+          (response.rejection === undefined &&
+            !response.agentOutcome &&
             !response.schemaOutcome &&
             typeof response.value !== "string") ||
           !response.checkpointUsage ||
@@ -1104,9 +1135,10 @@ async function handleWorkerRpc(
             "Checkpoint agent did not return a successful text result.",
           );
         const stored =
-          response.agentOutcome || response.schemaOutcome
+          response.rejection ??
+          (response.agentOutcome || response.schemaOutcome
             ? JSON.stringify(response.value)
-            : response.value;
+            : response.value);
         if (typeof stored !== "string")
           throw new Error("Checkpoint requires a JSON-compatible value.");
         if (response.schemaOutcome) {
@@ -1124,7 +1156,7 @@ async function handleWorkerRpc(
           response.checkpointUsage,
           response.partial,
           response.schemaOutcome,
-          response.agentOutcome,
+          response.rejection !== undefined ? "rejected" : response.agentOutcome,
         );
       }
     }
@@ -1133,12 +1165,22 @@ async function handleWorkerRpc(
         response.checkpointUsage.output - engine.reportedOutput;
       engine.reportedOutput = response.checkpointUsage.output;
     }
-    postWorkerResponse(worker, {
-      id: msg.id,
-      ok: true,
-      value: response.value,
-      tokensDelta: response.tokensDelta,
-    });
+    postWorkerResponse(
+      worker,
+      response.rejection !== undefined
+        ? {
+            id: msg.id,
+            ok: false,
+            error: response.rejection,
+            tokensDelta: response.tokensDelta,
+          }
+        : {
+            id: msg.id,
+            ok: true,
+            value: response.value,
+            tokensDelta: response.tokensDelta,
+          },
+    );
     if (checkpoint && msg.payload.opts?.id)
       checkpoint.flushJoined(msg.payload.opts.id);
     return;

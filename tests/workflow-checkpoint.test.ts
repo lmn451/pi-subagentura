@@ -22,7 +22,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { DEFAULT_WORKFLOW_OUTPUT_BUDGET } from "../src/workflow-core";
+import {
+  WorkflowAgentRejection,
+  DEFAULT_WORKFLOW_OUTPUT_BUDGET,
+} from "../src/workflow-core";
 import { runWorkflow } from "../src/workflow-worker";
 import { inspectCheckpoint, openCheckpoint } from "../src/workflow-checkpoint";
 
@@ -1065,3 +1068,94 @@ it.each(["error", "cancelled"] as const)(
     expect(runAgent).not.toHaveBeenCalled();
   },
 );
+
+it("replays a settled rejection to joined and repeated callers with one charge", async () => {
+  const body =
+    header +
+    "const f=()=>" +
+    first +
+    ".catch(e=>e.message);return [await Promise.all([f(),f()]),await f(),budget.spent()];";
+  const runAgent = vi.fn(async () => {
+    throw new WorkflowAgentRejection("denied", answer("").usage);
+  });
+  for (let i = 0; i < 2; i++)
+    expect(await runWorkflow(body, { checkpoint, runAgent })).toMatchObject({
+      result: [["denied", "denied"], "denied", 3],
+      errorCount: 1,
+      agentsSpawned: 1,
+      usage: { attempts: 1, output: 3, completeness: "exact" },
+    });
+  expect(runAgent).toHaveBeenCalledOnce();
+});
+it("keeps an uncaught terminal rejection across resume, but retries an interruption", async () => {
+  const body = header + "return await " + first + ";";
+  const runAgent = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("interrupted"))
+    .mockRejectedValueOnce(new WorkflowAgentRejection("terminal"));
+  const run = () => runWorkflow(body, { checkpoint, runAgent });
+  await expect(run()).rejects.toThrow("interrupted");
+  for (let i = 0; i < 2; i++) await expect(run()).rejects.toThrow("terminal");
+  expect(runAgent).toHaveBeenCalledTimes(2);
+  expect(inspect()?.usage).toMatchObject({
+    attempts: 2,
+    completeness: "lower_bound",
+  });
+});
+it("preserves rejection order across a schema race and a later interruption", async () => {
+  const body =
+    header +
+    'const a=agent("schema",{id:"schema",isolation:"in-process",schema:{type:"object"}}).catch(e=>e.message);const b=' +
+    first +
+    ';const winner=await Promise.race([a,b]);await Promise.all([a,b]);return [winner,await agent("after",{id:"after",isolation:"in-process"}),budget.spent()];';
+  let interrupted = false;
+  const runAgent = vi.fn(async ({ prompt }: { prompt: string }) => {
+    if (prompt.startsWith("schema"))
+      throw new WorkflowAgentRejection("invalid", answer("").usage);
+    if (prompt === "after" && !interrupted) {
+      interrupted = true;
+      throw new Error("lost");
+    }
+    return answer(prompt);
+  });
+  const run = () => runWorkflow(body, { checkpoint, runAgent });
+  await expect(run()).rejects.toThrow("lost");
+  for (let i = 0; i < 2; i++)
+    expect(await run()).toMatchObject({
+      result: ["invalid", "after", 9],
+      errorCount: 1,
+      usage: { attempts: 4 },
+    });
+  expect(runAgent).toHaveBeenCalledTimes(4);
+});
+
+it("does not commit a late rejection after the parent aborts", async () => {
+  const controller = new AbortController();
+  const body = header + "return await " + first + ".catch(e=>e.message);";
+  const runAgent = vi
+    .fn()
+    .mockImplementationOnce(async () => {
+      controller.abort(new Error("shutdown"));
+      throw new WorkflowAgentRejection("late");
+    })
+    .mockResolvedValue(answer("new"));
+  await expect(
+    runWorkflow(body, { checkpoint, runAgent, signal: controller.signal }),
+  ).rejects.toThrow();
+  expect((await runWorkflow(body, { checkpoint, runAgent })).result).toBe(
+    "new",
+  );
+  expect(runAgent).toHaveBeenCalledTimes(2);
+});
+it("keeps only the bounded public rejection message on replay", async () => {
+  const body = header + "return await " + first + ".catch(e=>e.message);";
+  const runAgent = vi.fn(async () => {
+    throw new WorkflowAgentRejection("x".repeat(4096) + "suffix");
+  });
+  for (let i = 0; i < 2; i++)
+    expect(await runWorkflow(body, { checkpoint, runAgent })).toMatchObject({
+      result: "x".repeat(4096),
+      usage: { attempts: 1, completeness: "lower_bound" },
+    });
+  expect(runAgent).toHaveBeenCalledOnce();
+});

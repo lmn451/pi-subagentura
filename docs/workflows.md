@@ -397,8 +397,18 @@ not declarative plan tasks.
 If an agent returns an error or cancellation, the JavaScript call returns
 `null`. Replay restores the count and usage without calling the agent again.
 The checkpoint does not store the failed response or its error message.
-A thrown runner exception, missing process evidence or an unverified output
-still stops the run. Explicit workflow cancellation stops the whole workflow.
+
+A custom runner can throw `WorkflowAgentRejection` to certify a final agent
+rejection. The parent saves the public message (up to 4,096 UTF-16 code units)
+before the script can catch it. Do not include secrets. Replay rejects the
+same call without dispatch or another usage charge. Without final usage,
+the checkpoint reports a lower bound. An uncaught rejection
+stops the script and rejects again on resume. The built-in runner normally
+returns errors instead.
+
+An ordinary exception is not proof of settlement. It stops the run and can
+lead to a retry. Missing process evidence or unverified output also stops
+the run. Explicit workflow cancellation stops the whole workflow.
 Declarative plan failures still stop the plan. Without a checkpoint ID, the normal
 workflow rules apply. Checkpoints store unencrypted output in private files
 under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
