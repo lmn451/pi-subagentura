@@ -1,7 +1,29 @@
 # Workflow recovery: release checks for #82
 
 **Do not enable automatic routing by default.** The local regression suite is
-not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for the routing sample and stage 61 for release checks. No provider or production traffic was used.
+not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for the routing sample and stage 65 for release checks. No provider or production traffic was used.
+
+## Stage 65: final local acceptance evidence
+
+Runtime commit: `ee888de2`. The following test-only commit `58e75b5b` adds
+one cross-process race test. It passed in the full development suite:
+3,818 passed, 16 skipped. No timeout or retry policy changed.
+
+| Check                      | Result                                                                                     |
+| -------------------------- | ------------------------------------------------------------------------------------------ |
+| Pi 1.2.0, minimum          | Offline load, type checks, 3,817 passed, 16 skipped; terminal 52/52                        |
+| Pi 1.11.0, latest at check | Offline load, type checks, 3,817 passed, 16 skipped; terminal 52/52                        |
+| Zellij 0.44.3              | 20/20 on Linux, CI-pinned x86-64 binary in a local Node 24 container                       |
+| tmux 3.8a                  | 22/22 in isolation. Three tests failed when run concurrently with the two terminal suites. |
+| Package and routing        | Packed imports 12/12; strict routing 22/22                                                 |
+
+Both SDK lanes ran from separate archives of the runtime commit. After adding
+the stage 64 test and helper to each archive, the root checkpoint suite passed
+14/14 on each SDK, including the new cross-process race. The tmux
+failures affected initial launch, background window creation and detached
+activity. Run that suite separately from terminal E2E. The isolated pass
+does not explain the failures under load. This is local evidence, not a
+hosted CI result. Keep routing opt-in and retain the recovery limits below.
 
 ## Stage 64: concurrent replay after writer exit
 
@@ -30,7 +52,7 @@ is made. The matrix below predates the marker change.
 
 ## Stage 61: release matrix at 6cb83cb1
 
-This snapshot supersedes earlier measurements, not their historical context.
+Historical snapshot before the stage 63 wrapper identity checks.
 The SDK checks used separate archives of the same commit on macOS, Node
 26.2.0. Each installed the four matching Pi packages. Both offline help
 checks reported the requested version and the workflow routing flag.
