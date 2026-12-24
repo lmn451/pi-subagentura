@@ -211,6 +211,59 @@ it("keeps the epoch unchanged if the first claim exceeds the host limit", () => 
   job.close();
 });
 
+function rootWriter() {
+  const fixture = fileURLToPath(
+    new URL("./helpers/workflow-root-crash.mjs", import.meta.url),
+  );
+  return (step: string) =>
+    spawnSync(process.execPath, [fixture, step], {
+      cwd,
+      env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+}
+
+it("replays a race winner across writer exit and retries only the unfinished branches", () => {
+  const dir = join(cwd, ".pi-subagentura", "workflows");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "original.js");
+  writeFileSync(
+    file,
+    `export const meta={name:"race",description:"test"};
+ const order=[];
+ const calls=['slow','fast'].map(id=>agent(id,{id,isolation:'in-process'}).then(value=>{order.push(id);return value}));
+ const winner=await Promise.race(calls);
+ const spent=budget.spent();
+ const last=await agent('race:'+winner+':'+spent+':'+order.join(','),{id:'last',isolation:'in-process'});
+ await Promise.all(calls);
+ return [winner,order,spent,last,budget.spent()];`,
+  );
+  const call = rootWriter();
+  const first = call("start");
+  expect(first.status, first.error?.message ?? first.stderr).toBe(77);
+  expect(inspect()).toMatchObject({
+    status: "interrupted",
+    runEpoch: 1,
+    usage: { attempts: 3, output: 2, completeness: "lower_bound" },
+  });
+  unlinkSync(file);
+  const next = call("resume");
+  expect(next.status, next.error?.message ?? next.stderr).toBe(0);
+  const replay = JSON.parse(next.stdout);
+  expect(replay.calls.sort()).toEqual(["race:cached:2:fast", "slow"]);
+  expect(replay).toMatchObject({
+    output: ["cached", ["fast", "slow"], 2, "complete", 6],
+    attempts: 5,
+    tokens: 6,
+  });
+  expect(inspect()).toMatchObject({
+    status: "done",
+    runEpoch: 2,
+    usage: { attempts: 5, output: 6, completeness: "lower_bound" },
+  });
+}, 35000);
+
 it("replays a committed child after a writer exits and both saved files disappear", () => {
   const dir = join(cwd, ".pi-subagentura", "workflows");
   mkdirSync(dir, { recursive: true });
@@ -227,16 +280,7 @@ it("replays a committed child after a writer exits and both saved files disappea
     header +
       'return await agent(args.value,{id:"first",isolation:"in-process"});',
   );
-  const fixture = fileURLToPath(
-    new URL("./helpers/workflow-root-crash.mjs", import.meta.url),
-  );
-  const call = (step: string) =>
-    spawnSync(process.execPath, [fixture, step], {
-      cwd,
-      env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
-      encoding: "utf8",
-      timeout: 15000,
-    });
+  const call = rootWriter();
   const first = call("start");
   expect(first.status, first.error?.message ?? first.stderr).toBe(77);
   expect(inspect()).toMatchObject({

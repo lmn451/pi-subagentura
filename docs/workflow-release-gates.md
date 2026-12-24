@@ -3,6 +3,15 @@
 **Do not enable automatic routing by default.** The local regression suite is
 not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for the routing sample and stage 61 for release checks. No provider or production traffic was used.
 
+## Stage 64: concurrent replay after writer exit
+
+The root checkpoint suite starts two concurrent calls in a separate process.
+The first stays pending. The second wins `Promise.race` and triggers a third
+call, which exits the writer. A new process resumes after the root file is
+removed. It must reuse the winner, preserve the order of mutations and the
+budget seen at the race, and retry only the two unfinished calls. The final
+five attempts include the two interrupted ones. Their usage is a lower bound.
+
 ## Stage 63: acceptance review and child identity
 
 The new journal publishes creation before dispatch and retains old histories.

@@ -1,5 +1,5 @@
-// Run in an isolated test home. The first writer exits after one agent
-// result and before the second result. A new process resumes using snapshots.
+// Run in an isolated test home. The first writer exits after one committed
+// result. A new process resumes unfinished work using snapshots.
 import { createRequire } from "node:module";
 import { realpathSync } from "node:fs";
 import { basename } from "node:path";
@@ -37,6 +37,7 @@ const result = await runWorkflow(input.script, {
     ...(first ? { savedName: "original" } : { expectedEpoch: 1 }),
   },
   args,
+  concurrency: 3,
   budgetTotal: input.budget,
   loadWorkflow: (name) => {
     if (!first) throw new Error("Unexpected child file read");
@@ -44,8 +45,15 @@ const result = await runWorkflow(input.script, {
   },
   runAgent: async ({ prompt }) => {
     calls.push(prompt);
-    if (first && prompt === "finish:cached") process.exit(77);
-    if (!first && prompt !== "finish:cached")
+    // Hold the slow branch until the writer exits; no timing assumption.
+    if (first && prompt === "slow") return new Promise(() => {});
+    // The exit code proves the original worker saw this order and budget too.
+    const finish =
+      prompt === "finish:cached" || prompt === "race:cached:2:fast";
+    if (first && finish) process.exit(77);
+    if (first && prompt.startsWith("race:"))
+      throw new Error("Unexpected race state");
+    if (!first && !finish && prompt !== "slow")
       throw new Error("Repeated completed call");
     return {
       output: first ? "cached" : "complete",
