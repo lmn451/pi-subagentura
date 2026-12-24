@@ -1,4 +1,11 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  readFileSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -370,4 +377,84 @@ it("does not dispatch a retry when the failed attempt used the budget", async ()
   await expect(run()).rejects.toThrow("interrupted");
   await expect(run()).rejects.toThrow("budget exhausted");
   expect(runAgent).toHaveBeenCalledTimes(1);
+});
+
+function acquire() {
+  return openCheckpoint(checkpoint, process.cwd(), script, undefined, 10);
+}
+function replaceClaim(change: (claim: Record<string, unknown>) => void) {
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  const path = join(base, readdirSync(base)[0], "00000000.json");
+  const [claim] = JSON.parse(readFileSync(path, "utf8"));
+  change(claim);
+  const hash = (value: unknown) =>
+    createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const definition = hash([1, script, true, undefined, 10, checkpoint.model]);
+  writeFileSync(path, JSON.stringify([claim, hash([definition, claim])]));
+}
+
+it("fences closed handles and advances the epoch on every claim", async () => {
+  const old = acquire();
+  expect(old.runEpoch).toBe(1);
+  const opts = { id: "one", isolation: "in-process" as const };
+  await old.begin("review", opts);
+  const attempt = old.dispatch("one");
+  old.close();
+  expect(() => old.begin("later", { ...opts, id: "later" })).toThrow("closed");
+  const current = acquire();
+  expect(current.runEpoch).toBe(2);
+  old.close();
+  attempt.fail();
+  expect(acquire).toThrow("already in use");
+  current.close();
+  const third = acquire();
+  expect(third.runEpoch).toBe(3);
+  third.close();
+});
+
+it.runIf(["darwin", "linux"].includes(process.platform))(
+  "recovers when a live PID has a different start identity",
+  () => {
+    acquire();
+    replaceClaim((claim) => {
+      expect(claim.processStart).toMatch(/^[a-f0-9]{64}$/);
+      claim.processStart = "0".repeat(64);
+    });
+    const current = acquire();
+    expect(current.runEpoch).toBe(2);
+    expect(acquire).toThrow("already in use");
+    current.close();
+  },
+);
+
+it("does not reclaim a live PID from a legacy checkpoint", () => {
+  acquire();
+  replaceClaim((claim) => {
+    delete claim.processStart;
+    delete claim.runEpoch;
+  });
+  expect(acquire).toThrow("already in use");
+});
+
+it("rejects an epoch gap even with a valid record hash", () => {
+  acquire();
+  replaceClaim((claim) => {
+    claim.runEpoch = 2;
+  });
+  expect(acquire).toThrow("replay_diverged");
+});
+
+it("settles pending replay when the checkpoint closes", async () => {
+  const opts = { id: "first", isolation: "in-process" as const };
+  const old = acquire();
+  await old.begin("one", opts);
+  await old.begin("two", { ...opts, id: "second" });
+  old.close();
+  const current = acquire();
+  const pending = current.begin("one", opts);
+  current.close();
+  await expect(pending).rejects.toThrow("closed");
+  const next = acquire();
+  expect(next.runEpoch).toBe(3);
+  next.close();
 });

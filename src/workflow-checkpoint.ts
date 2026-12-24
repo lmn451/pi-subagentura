@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -59,6 +60,8 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("claim"),
+      runEpoch: Type.Optional(attemptNumber),
+      processStart: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       pid: Type.Integer({ minimum: 1, maximum: 2147483647 }),
     },
     exact,
@@ -135,10 +138,59 @@ function syncDirectory(path: string) {
     closeSync(fd);
   }
 }
-function live(pid: number) {
+// Never treat an unavailable start identity as evidence that a PID was reused.
+// Local checkpoints require one host and one PID namespace.
+function processStart(pid: number): string | undefined {
+  try {
+    if (process.platform === "linux") {
+      const boot = readFileSync(
+        "/proc/sys/kernel/random/boot_id",
+        "utf8",
+      ).trim();
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // The command name can contain spaces and parentheses. Field 22 counts
+      // clock ticks since boot; the first field after the closing ')' is 3.
+      const end = stat.lastIndexOf(")");
+      const ticks = stat
+        .slice(end + 1)
+        .trim()
+        .split(/\s+/)[19];
+      if (end > 0 && /^[a-f0-9-]{36}$/.test(boot) && /^\d+$/.test(ticks ?? ""))
+        return digest(["linux", boot, ticks]);
+    } else if (process.platform === "darwin") {
+      const start = execFileSync(
+        "/bin/ps",
+        ["-p", String(pid), "-o", "lstart="],
+        {
+          env: { TZ: "UTC0", LC_ALL: "C" },
+          encoding: "utf8",
+          timeout: 1000,
+          maxBuffer: 1024,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      )
+        .trim()
+        .replace(/\s+/g, " ");
+      if (
+        /^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(
+          start,
+        )
+      )
+        return digest(["darwin", start]);
+    }
+  } catch {
+    // A failed probe must not transfer ownership.
+    return undefined;
+  }
+  return undefined;
+}
+function live(owner: Extract<Entry, { kind: "claim" }>) {
+  const { pid } = owner;
   try {
     process.kill(pid, 0);
-    return true;
+    if (!owner.processStart) return true;
+    const start = processStart(pid);
+    return !start || start === owner.processStart;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
     throw error;
@@ -176,7 +228,9 @@ export function openCheckpoint(
   let previous = definition;
   let bytes = 0;
   let index = 0;
-  let owner: number | undefined;
+  let owner: Extract<Entry, { kind: "claim" }> | undefined;
+  let runEpoch = 0;
+  let versioned = false;
   // Keep provider totals separate from the workflow's replay-time budget cursor.
   let settled = zeroWorkflowUsage();
   let attempts = 0;
@@ -244,7 +298,12 @@ export function openCheckpoint(
     const last = operations.at(-1);
     switch (record.kind) {
       case "claim":
-        owner = record.pid;
+        runEpoch++;
+        if (record.runEpoch !== undefined) {
+          if (record.runEpoch !== runEpoch) throw invalid();
+          versioned = true;
+        } else if (versioned || record.processStart) throw invalid();
+        owner = record;
         break;
       case "release":
         if (!owner) throw invalid();
@@ -343,7 +402,15 @@ export function openCheckpoint(
     if (op.active) settle(op, false);
     if (!op.tracked) incomplete = true;
   }
-  append({ kind: "claim", pid: process.pid });
+  // Linking the next immutable slot selects one winner. Every subsequent
+  // record is bound to that claim by the hash chain, including release.
+  runEpoch++;
+  append({
+    kind: "claim",
+    pid: process.pid,
+    processStart: processStart(process.pid),
+    runEpoch,
+  });
   const historyLength = calls.length;
   let cursor = 0;
   let responseCursor = 0;
@@ -374,6 +441,7 @@ export function openCheckpoint(
     blocked.clear();
   }
   return {
+    runEpoch,
     usage(): WorkflowUsage {
       let total = settled;
       let partial = incomplete;
@@ -415,6 +483,7 @@ export function openCheckpoint(
       opts: WorkflowAgentOpts,
       join?: (value: string) => void,
     ): Promise<Reply | undefined> | null {
+      if (closed) throw new Error("Workflow checkpoint closed.");
       if (
         !Value.Check(id, opts.id) ||
         opts.isolation !== "in-process" ||
@@ -509,6 +578,7 @@ export function openCheckpoint(
       deliver(op);
     },
     flushJoined(operationId: string) {
+      if (closed) return;
       // Send joined replies in the same turn as the primary reply, live and cold.
       const op = seen.get(operationId);
       if (!op?.result) throw invalid();
@@ -516,12 +586,19 @@ export function openCheckpoint(
       op.joined = undefined;
     },
     finish() {
+      if (closed) throw new Error("Workflow checkpoint closed.");
       if (cursor !== calls.length || operations.some((op) => !op.result))
         throw invalid();
     },
+    // The worker coordinator calls close only after all provider promises
+    // settle. A saved dispatch without a result can then be retried.
     close() {
+      if (closed) return;
       closed = true;
       clearTimeout(timer);
+      for (const reject of blocked)
+        reject(new Error("Workflow checkpoint closed."));
+      blocked.clear();
       append({ kind: "release" });
     },
   };

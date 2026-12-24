@@ -56,6 +56,13 @@ these tokens. Replayed responses show the budget as it was at each response.
 A changed definition or request stops replay. A different session or directory
 starts independent work. No job restarts automatically.
 
+Keep each checkpoint on one host in one PID namespace. Each claim increments
+`runEpoch`. Only one writer can claim the next record. On Linux and macOS,
+the writer saves a hash of its process start identity when available. A new
+process can recover a run if the old PID is gone or its start identity has
+changed. If the PID is live and either identity is missing, recovery stops.
+This includes old checkpoints that only saved a PID.
+
 Concurrent calls can finish in any order. Replay releases saved responses in
 that same order, including the winner of a `Promise.race`. The script must
 issue the same requests in the same order. A missing expected dispatch can
