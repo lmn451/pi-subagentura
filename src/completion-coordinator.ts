@@ -1819,6 +1819,7 @@ export function beginWorkflowNoticeScan(owner: SessionOwnerToken) {
   if (!state) return;
   state.workflowScans = (state.workflowScans ?? 0) + 1;
   const restoring = new Set<string>();
+  const verifiedGroups = new Set<string>();
   for (const record of state.records.values())
     if (
       record.source === "workflow" &&
@@ -1851,13 +1852,18 @@ export function beginWorkflowNoticeScan(owner: SessionOwnerToken) {
       if (!group.members.has(key) && group.members.size >= MAX_GROUP_MEMBERS)
         throw new Error("Recovered group is full");
       group.members.add(key);
+      verifiedGroups.add(normalized);
       if (received) group.terminalMembers.add(key);
     },
     finish(complete: boolean) {
       if (finished) return;
       finished = true;
-      if (complete) state.incompleteWorkflowGroups = undefined;
-      else {
+      if (complete) {
+        // Only journal-backed groups seen in this pass can leave quarantine.
+        // A transcript entry alone does not verify recovered membership.
+        for (const groupId of verifiedGroups)
+          state.incompleteWorkflowGroups?.delete(groupId);
+      } else {
         const blocked = (state.incompleteWorkflowGroups ??= new Set());
         for (const groupId of restoring) blocked.add(groupId);
       }

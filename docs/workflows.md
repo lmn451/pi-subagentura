@@ -233,6 +233,7 @@ the group barrier as in live delivery. Use a new group ID for a new batch.
 If an indexed checkpoint cannot be read, Pi defers recovered groups rather
 than send a partial success notice. Independent notices can still be sent.
 After restoring access to the checkpoint, reload the original session to retry.
+A successful check of a different group does not release a deferred group.
 
 This path does not reconstruct members without durable checkpoints, inline
 results or checkpoints created before the relevant notification records were

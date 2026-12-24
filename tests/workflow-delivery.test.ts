@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import {
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
   symlinkSync,
@@ -536,10 +537,22 @@ it("does not publish a partial group after a journal read failure and can retry"
   await expect(host.recover()).rejects.toThrow("incomplete");
   expect(host.manifests()).toHaveLength(0);
   expect(prepareCompletionManifest(host.owner)).toBeUndefined();
-  writeFileSync(path, saved);
+  // A clean scan of another group cannot establish the missing membership.
+  const directory = join(cwd, ".pi-subagentura", "workflow-notices");
+  const previous = join(cwd, "offline-index");
+  renameSync(directory, previous);
+  const other = member(3, "independent");
+  other.finish("ok");
+  other.close();
   await host.recover();
-  expect(host.manifests()).toHaveLength(1);
-  expect(host.manifests()[0].details.completionIds).toHaveLength(2);
+  expect(host.manifests()[0].details.groups).toEqual(["independent"]);
+  renameSync(directory, join(cwd, "new-index"));
+  renameSync(previous, directory);
+  writeFileSync(path, saved);
+  settleCompletionParentTurn(host.owner, false);
+  await host.recover();
+  expect(host.manifests()).toHaveLength(2);
+  expect(host.manifests()[1].details.completionIds).toHaveLength(2);
 });
 
 it("recovers one group after a separate writer exits without publishing or releasing claims", async () => {
