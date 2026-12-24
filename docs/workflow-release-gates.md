@@ -68,6 +68,82 @@ always. Examples with a second deliverable but no second imperative are
 particularly easy to miss. Zero false starts in this sample does not establish
 safety outside the sample. Do not change the default based on these results.
 
+## Stage 51: acceptance audit of 513da5f6
+
+**Keep #82 open.** This checks the implementation against the issue, not just
+against the default test command. Evidence below is local. No real provider,
+remote host, daemon, or arbitrary side-effect deduplication is assumed.
+
+1. **Creation and dispatch — contract differs.** The first claim precedes
+   start and dispatch. The parent publishes immutable numbered JSON records,
+   not a versioned physical NDJSON stream with a separate `run_created`.
+   Agree on the format or implement migration and torn-tail recovery before
+   claiming conformance. Do not reinterpret existing files as NDJSON.
+2. **Identity and replay — partial.** Checkpoint and nested tests cover
+   explicit IDs, joins, changed requests, immutable definitions and replay
+   before runner acquisition. Nested request comparison uses JSON member
+   order (`workflow-worker-thread.mjs`), unlike schema comparison. Reordered
+   object keys can reject an otherwise equivalent nested invocation.
+3. **Authority — tested locally.** Lease, approval, owner-boundary and plan
+   tests cover competing writers, stale epochs, revisions, single-use decisions
+   and historical task IDs. Reload tickets require opt-in and a matching live
+   session. After a process exit, use trusted resume, not automatic execution.
+4. **Sequence and parallelism — partial.** Plan and checkpoint tests cover
+   phase barriers, draining siblings, replay and stable result order. They do
+   not exercise a real crash at every scheduler or response boundary.
+5. **Accounting — tested locally.** Usage, schema and cap tests distinguish
+   exact totals from lower bounds. Retries count against the dispatch cap.
+   Work before settlement can repeat. Do not promise exact external billing.
+6. **Process windows — partial.** Intent, assignment, submission and verified
+   child completion have fixture coverage. Missing proof stops adoption; it
+   does not prove that a stale pane was fenced. Exercise real crashes on both
+   sides of pane creation, assignment and command submission before release.
+7. **JavaScript ordering — partial.** Tests cover concurrent awaits, races,
+   one nested level, returned errors, cancellation and schema exhaustion.
+   Agent results use journal order and nested returns use boundary checks.
+   A thrown runner exception stops the durable worker instead of replaying
+   a worker-visible rejection. Do not treat interruption as a settled error.
+8. **Results and delivery — partial.** The delivery tests recover individual
+   and grouped intents after writer exit. A send before receipt can repeat.
+   A missing group record cannot be inferred from the transcript alone.
+9. **Storage — partial.** Fault tests cover unsafe paths, corrupt records,
+   quota, ENOSPC and interrupted publication. Cleanup applies to old temporary
+   files only. Committed history is retained; there is no automatic eviction.
+10. **Legacy behavior — regression tested.** Non-checkpointed script and
+    named calls do not require operation IDs. Keep this path opt-in for durability.
+11. **Release matrix — incomplete.** See the stage 51 measurements below.
+    The local Zellij version is not the CI pin. Do not infer release readiness
+    from a passing default suite.
+
+### Cross-cutting checks
+
+- `workflow-checkpoint.ts` reads at most three validated checkpoint hints from
+  the last 128 branch entries. Reminder scans stop at 128 directory entries
+  or 256 KiB. Hints do not authorize resume. Normal reads enforce exact record
+  schemas and 4 MiB per record, 64 MiB per run. These are storage limits, not
+  a guarantee about memory used to construct an oversized input.
+- `workflow-worker.ts` commits a new result before posting its RPC reply.
+  `workflow-tool.ts` reads saved status and results from the journal, not a
+  delivery receipt. The implementation maintains a leased projection; it does
+  not reread the physical prefix on every RPC as the issue describes.
+- `workflow-eager.ts` checks interactive origin, child context, busy state,
+  slash commands and text exclusions before routing. Launch exceptions show
+  the cause and `/workflow-plan create <task>`. A missing receipt reports
+  `routing_unconfirmed`. The matcher tests do not prove these lifecycle guards.
+
+### Stage 51 measurements
+
+Isolated source archives at `513da5f6` used Pi 1.2.0 (minimum) and 1.11.0
+(registry latest at audit time). Both passed offline extension loading, type
+checks and the default suite (3,761 passed, 16 skipped per SDK, two workers).
+
+Node 26.2.0, macOS. On the development SDK, packed-package smoke passed
+12/12, isolated tmux 3.8a passed 13/13 and isolated Zellij 0.46.2 passed
+15/15. The strict routing check failed 3 of 16 tests: preferred missed 3
+English and 4 Russian requests; always missed 1 Russian request. There were
+no false starts. Keep routing off by default. The host starts the plan only
+on the supported input path; model-policy receipts are not host enforcement.
+
 ## Acceptance evidence
 
 | Gate                             | Local evidence                                                                                          | What is missing                                                                                         |
