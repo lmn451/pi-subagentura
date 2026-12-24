@@ -200,18 +200,20 @@ it("never starts an agent if the dispatch record cannot be published", async () 
   expect(read()?.status).toBe("interrupted");
 });
 
-it.each([
+const crashPoints = [
   ["partial", 71, false],
   ["before-link", 72, false],
   ["after-link", 73, true],
   ["after-sync", 74, true],
-] as const)(
-  "reopens after writer exit at %s",
-  async (point, code, published) => {
-    const file = fileURLToPath(
-      new URL("./helpers/workflow-storage-crash.mjs", import.meta.url),
-    );
-    const child = spawnSync(process.execPath, [file, checkpoint.root, point], {
+] as const;
+function crashAt(point: string, code: number, target: string) {
+  const file = fileURLToPath(
+    new URL("./helpers/workflow-storage-crash.mjs", import.meta.url),
+  );
+  const child = spawnSync(
+    process.execPath,
+    [file, checkpoint.root, point, target],
+    {
       env: {
         ...process.env,
         HOME: checkpoint.root,
@@ -219,8 +221,79 @@ it.each([
       },
       encoding: "utf8",
       timeout: 15000,
-    });
-    expect(child.status, child.error?.message ?? child.stderr).toBe(code);
+    },
+  );
+  expect(child.status, child.error?.message ?? child.stderr).toBe(code);
+}
+for (const target of [
+  "run_created",
+  "start",
+  "dispatch",
+  "observe",
+  "done",
+] as const) {
+  it.each(crashPoints)(
+    "reopens " + target + " after writer exit at %s",
+    async (point, code, published) => {
+      crashAt(point, code, target);
+      const interrupted =
+        target === "observe" || (target === "dispatch" && published);
+      const previousOutput = target === "observe" && published ? 3 : 0;
+      const before = prefix();
+      if (target === "run_created" && !published) {
+        expect(before).toEqual([]);
+        expect(read()).toBeUndefined();
+      } else
+        expect(read()).toMatchObject({
+          status: target === "done" && published ? "done" : "interrupted",
+          usage: {
+            attempts: target === "done" ? 2 : interrupted ? 1 : 0,
+            output: target === "done" ? 6 : previousOutput,
+          },
+        });
+      const job = open();
+      try {
+        if (target === "done") {
+          expect((await job.begin("first", task))?.result.value).toBe("saved");
+          expect(
+            (await job.begin("second", { ...task, id: "b" }))?.result.value,
+          ).toBe("published");
+        } else {
+          expect(await job.begin("first", task)).toBeUndefined();
+          job.dispatch("a").observe(usage);
+          job.commit("a", "saved", {
+            ...usage,
+            output: 3 + previousOutput,
+            totalTokens: 4 + previousOutput,
+          });
+        }
+        job.finish("complete");
+      } finally {
+        job.close();
+      }
+      expect(read()).toMatchObject({
+        status: "done",
+        result: "complete",
+        usage: {
+          attempts: target === "done" || interrupted ? 2 : 1,
+          output: target === "done" ? 6 : 3 + previousOutput,
+          completeness: interrupted ? "lower_bound" : "exact",
+        },
+      });
+      const after = prefix();
+      expect(after.slice(0, before.length)).toEqual(before);
+      expect(
+        after.filter((line) => line.startsWith('{"kind":"run_created"')),
+      ).toHaveLength(1);
+      if (target === "done" && published) expect(after).toEqual(before);
+    },
+    20000,
+  );
+}
+it.each(crashPoints)(
+  "reopens after writer exit at %s",
+  async (point, code, published) => {
+    crashAt(point, code, "result");
     const before = prefix();
     expect(read()).toMatchObject({
       status: "interrupted",

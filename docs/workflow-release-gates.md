@@ -177,6 +177,18 @@ English and 4 Russian requests; always missed 1 Russian request. There were
 no false starts. Keep routing off by default. The host starts the plan only
 on the supported input path; model-policy receipts are not host enforcement.
 
+### Stage 62: process-exit matrix
+
+The storage suite now tests six publication boundaries in separate writer
+processes: creation, operation start, dispatch, usage observation, result and
+terminal outcome. Each writer exits during a partial write, before linking,
+after linking or after directory sync. The reader verifies that all previously
+published bytes survive. A start without a dispatch costs no attempt. An
+interrupted dispatch counts as an attempt and yields lower-bound accounting.
+An observed sample survives retry only if published. Completed results are
+reused even if the terminal record was not published. These 24 scenarios
+cover process exits, not device power loss.
+
 ### Stage 60: creation and physical record order
 
 New runs use version 2 segmented NDJSON. The first immutable slot contains
@@ -208,7 +220,8 @@ The writer exits before or after recording pane assignment, before sending
 the command, or after the CLI accepts the text or Enter. The first four cases
 must not start Pi. The last case must recover and replay the saved output
 with one fixture start. No recovery may invoke the runner again. This is
-local coverage on Zellij 0.46.2, not CI evidence for Linux 0.44.3.
+local coverage on Zellij 0.46.2. Stage 61 repeated the suite with the
+CI-pinned Linux 0.44.3 binary in a container.
 
 ### Stage 55: parent exit during real tmux launch
 

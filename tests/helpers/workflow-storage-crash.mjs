@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import { basename } from "node:path";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-const [root, point] = process.argv.slice(2);
+const [root, point, target = "result"] = process.argv.slice(2);
 if (
   !root ||
   basename(root).indexOf("workflow-fault-") !== 0 ||
@@ -13,11 +13,16 @@ const requireSdk = createRequire(
   import.meta.resolve("@earendil-works/pi-coding-agent"),
 );
 const loader = requireSdk("jiti").createJiti(import.meta.url);
-// Install the hooks before the loader captures fs bindings. Only the final
-// commit is armed; all earlier calls use the original implementations.
+// Arm on the selected segment write, not an earlier directory sync.
 let armed = false;
 const { writeFileSync, linkSync, fsyncSync } = fs;
 fs.writeFileSync = (fd, data, ...rest) => {
+  if (
+    target === "run_created" &&
+    typeof data === "string" &&
+    data.startsWith('{"kind":"run_created"')
+  )
+    armed = true;
   if (armed && point === "partial") {
     writeFileSync(fd, data.slice(0, 13));
     process.exit(71);
@@ -55,14 +60,18 @@ const usage = {
   costUsd: 0,
 };
 for (const id of ["a", "b"]) {
+  if (target === "start" && id === "a") armed = true;
   await job.begin(id === "a" ? "first" : "second", {
     id,
     isolation: "in-process",
   });
-  job.dispatch(id).observe(usage);
+  if (target === "dispatch" && id === "a") armed = true;
+  const attempt = job.dispatch(id);
+  if (target === "observe" && id === "a") armed = true;
+  attempt.observe(usage);
   if (id === "a") job.commit(id, "saved", usage);
 }
-armed = true;
+armed = target === "result";
 job.commit("b", "published", {
   ...usage,
   input: 2,
@@ -70,4 +79,8 @@ job.commit("b", "published", {
   totalTokens: 8,
   turns: 2,
 });
+if (target === "done") {
+  armed = true;
+  job.finish("complete");
+}
 throw new Error("Did not reach the selected crash point");
