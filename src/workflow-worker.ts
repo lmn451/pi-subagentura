@@ -1555,6 +1555,15 @@ async function awaitRecordedChild(
       if (completion) {
         const usage = await parseUsageFromSessionFile(child.sessionFile);
         if ((await readProof()).hash !== hash) throw mismatch();
+        // The parent can publish cancellation before best-effort pane teardown.
+        // Its intent alone cannot certify that the original child stopped.
+        if (completion.source === "parent")
+          throw Object.assign(
+            new Error(
+              "Process stop unconfirmed after parent cancellation. Inspect the original child.",
+            ),
+            { usage },
+          );
         if (
           completion.outcome === "error" ||
           completion.outcome === "cancelled"
@@ -1804,7 +1813,8 @@ export async function awaitInteractiveResult(
                 terminal.message ??
                 `interactive sub-agent ${terminal.outcome}`,
             };
-            terminalFailures.set(result, terminal.outcome);
+            if (terminal.source !== "parent")
+              terminalFailures.set(result, terminal.outcome);
             return result;
           }
           default:

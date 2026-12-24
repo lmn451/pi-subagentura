@@ -12,7 +12,8 @@ import {
   type WorkflowPlan,
   type PlanTask,
 } from "../src/workflow-plan";
-import { runWorkflow } from "../src/workflow-worker";
+import type { InteractiveSubagentState } from "../src/interactive-tmux";
+import { awaitInteractiveResult, runWorkflow } from "../src/workflow-worker";
 import {
   inspectCheckpoint,
   openCheckpoint,
@@ -583,4 +584,76 @@ it.each(["error", "cancelled"] as const)(
       vi.unstubAllEnvs();
     }
   },
+);
+
+it.each(["live", "recovered"])(
+  "does not retry a %s child on parent cancellation intent alone",
+  async (mode) => {
+    const body: WorkflowPlan = {
+      name: "stop",
+      phases: [
+        { title: "Check", mode: "sequence", tasks: [task("check", "process")] },
+      ],
+    };
+    vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", checkpoint.root);
+    try {
+      const dir = join(checkpoint.root, "subagentura", "repo-abcdef");
+      const childId = "0123456789abcdef";
+      const art = artifactPath(join(dir, "artifacts"), childId);
+      mkdirSync(art.dir, { recursive: true });
+      const sessionFile = join(dir, "test-" + childId + ".jsonl");
+      const runner = vi
+        .fn<WorkflowAgentRunner>()
+        .mockImplementationOnce(async ({ processJournal }) => {
+          const nonce = processJournal!.intent({
+            childId,
+            artifactDir: art.dir,
+            sessionFile,
+          });
+          processJournal!.assigned({ mux: "tmux", paneId: "%1" });
+          processJournal!.submit();
+          writeFileSync(
+            join(art.dir, ".workflow-started"),
+            nonce + " " + process.pid + " fixture\n",
+          );
+          appendEvent(art, {
+            version: 2,
+            eventId: "start",
+            turnId: "turn",
+            ts: 1,
+            type: "turn_started",
+            status: "running",
+          });
+          appendCompletionEvent(art, {
+            turnId: "turn",
+            outcome: "cancelled",
+            source: "parent",
+            cancellationOrigin: "workflow",
+          });
+          if (mode === "recovered") throw new Error("lost parent");
+          return awaitInteractiveResult(
+            {
+              id: childId,
+              artifactDir: art.dir,
+              sessionFile,
+            } as InteractiveSubagentState,
+            undefined,
+            5,
+          );
+        })
+        .mockResolvedValue(answer("duplicate"));
+      await expect(run(runner, body)).rejects.toThrow();
+      for (let i = 0; i < 2; i++)
+        await expect(run(runner, body)).rejects.toThrow(/unconfirmed/);
+      expect(runner).toHaveBeenCalledOnce();
+      expect(inspectCheckpoint(checkpoint, process.cwd())).toMatchObject({
+        status: "interrupted",
+        runEpoch: 3,
+        usage: { attempts: 1 },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+  10000,
 );
