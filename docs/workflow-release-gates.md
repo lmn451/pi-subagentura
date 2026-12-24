@@ -82,6 +82,19 @@ safety outside the sample. Do not change the default based on these results.
 | Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                         | No real device power loss or exhaustive filesystem fault matrix.                                        |
 | Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                  |
 
+### Storage failure checks
+
+Run `npm test -- tests/workflow-storage-faults.test.ts`. The tests inject
+write, sync, link and scratch cleanup errors without filling a real disk.
+They also check that a failed approval write does not consume the request.
+
+A separate Node process exits at one of four points during its second result
+write: after a partial scratch write, before the link, after the link, or after
+the directory sync. The reader checks the original record bytes and usage.
+It retries only an unpublished result. After publication, the reader reuses
+the result. A visible link before directory sync does not prove that the
+record would survive power loss. These tests cover process exit only.
+
 ### Group delivery after a writer exits
 
 Run `npm test -- tests/workflow-delivery.test.ts`. A separate Node process

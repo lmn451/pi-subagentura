@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   mkdtempSync,
   rmSync,
@@ -12,7 +14,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
-import { inspectCheckpoint, openCheckpoint } from "../src/workflow-checkpoint";
+import {
+  approvalJournal,
+  inspectCheckpoint,
+  openCheckpoint,
+} from "../src/workflow-checkpoint";
 import { runWorkflow } from "../src/workflow-worker";
 
 // Inject failures at file boundaries. All other operations use the real temp filesystem.
@@ -192,4 +198,94 @@ it("never starts an agent if the dispatch record cannot be published", async () 
   ).rejects.toThrow("ENOSPC");
   expect(runner).not.toHaveBeenCalled();
   expect(read()?.status).toBe("interrupted");
+});
+
+it.each([
+  ["partial", 71, false],
+  ["before-link", 72, false],
+  ["after-link", 73, true],
+  ["after-sync", 74, true],
+] as const)(
+  "reopens after writer exit at %s",
+  async (point, code, published) => {
+    const file = fileURLToPath(
+      new URL("./helpers/workflow-storage-crash.mjs", import.meta.url),
+    );
+    const child = spawnSync(process.execPath, [file, checkpoint.root, point], {
+      env: {
+        ...process.env,
+        HOME: checkpoint.root,
+        USERPROFILE: checkpoint.root,
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    expect(child.status, child.error?.message ?? child.stderr).toBe(code);
+    const before = prefix();
+    expect(read()).toMatchObject({
+      status: "interrupted",
+      usage: {
+        attempts: 2,
+        output: 6,
+        completeness: published ? "exact" : "lower_bound",
+      },
+    });
+    const retry = open();
+    expect((await retry.begin("first", task))?.result.value).toBe("saved");
+    const second = await retry.begin("second", { ...task, id: "b" });
+    if (published) expect(second?.result.value).toBe("published");
+    else {
+      expect(second).toBeUndefined();
+      retry.dispatch("b").observe(usage);
+      retry.commit("b", "repeated", {
+        ...usage,
+        input: 3,
+        output: 9,
+        totalTokens: 12,
+        turns: 3,
+      });
+    }
+    retry.finish("ok");
+    retry.close();
+    expect(prefix().slice(0, before.length)).toEqual(before);
+    expect(read()).toMatchObject({
+      status: "done",
+      usage: { output: published ? 6 : 9, attempts: published ? 2 : 3 },
+    });
+  },
+  20000,
+);
+it("does not consume a human approval when its publication runs out of space", () => {
+  const plan = {
+    name: "demo",
+    phases: [
+      {
+        mode: "sequence" as const,
+        title: "Work",
+        tasks: [{ id: "a", prompt: "first", isolation: "in-process" as const }],
+      },
+    ],
+  };
+  openCheckpoint(checkpoint, cwd, "workflow-plan:v1", plan, 100, plan).close();
+  const approvals = approvalJournal(
+    checkpoint,
+    cwd,
+    { id: 1, generation: 1 },
+    () => true,
+  );
+  const request = approvals.request(1, 1, { action: "budget", budget: 200 });
+  const before = prefix();
+  vi.mocked(linkSync).mockImplementationOnce(() => {
+    throw failure();
+  });
+  expect(() => approvals.decide(request, true)).toThrow("ENOSPC");
+  expect(prefix()).toEqual(before);
+  expect(read()).toMatchObject({
+    budgetTotal: 100,
+    plan: { revision: 1 },
+    approvals: [{ status: "pending" }],
+  });
+  expect(approvals.decide(request, true)).toBe(2);
+  expect(read()?.budgetTotal).toBe(200);
+  expect(() => approvals.decide(request, true)).toThrow();
 });
