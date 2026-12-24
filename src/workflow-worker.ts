@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { abortableWait } from "./abortable-wait";
 import {
   validateWorkflowPlan,
@@ -38,6 +39,8 @@ import {
   type Usage,
 } from "./usage";
 import {
+  WORKFLOWS_DIR,
+  sanitizeWorkflowName,
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
   INTERACTIVE_DEAD_GRACE_TICKS,
   INTERACTIVE_POLL_MS,
@@ -932,6 +935,7 @@ function runWorkflowWorker(
     });
     worker.postMessage({
       type: "init",
+      durable: !!engine.checkpoint,
       script,
       args,
       cwd: engine.cwd,
@@ -954,6 +958,18 @@ async function handleWorkerRpc(
 ): Promise<void> {
   if (msg.method === "agent") {
     const checkpoint = engine.checkpoint;
+    if (checkpoint && msg.payload.scope) {
+      const local = msg.payload.opts?.id;
+      if (
+        typeof local !== "string" ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(local)
+      )
+        throw new Error("Checkpoint child requires a valid agent id.");
+      msg.payload.opts = {
+        ...msg.payload.opts,
+        id: "~" + nestedDigest([msg.payload.scope, local]),
+      };
+    }
     const pending = checkpoint?.begin(
       msg.payload.prompt,
       msg.payload.opts ?? {},
@@ -964,6 +980,7 @@ async function handleWorkerRpc(
           value,
           tokensDelta: 0,
         }),
+      !!msg.payload.scope,
     );
     if (pending === null) return;
     const saved = pending ? await pending : undefined;
@@ -1013,9 +1030,24 @@ async function handleWorkerRpc(
     return;
   }
   if (msg.method === "loadWorkflow") {
-    if (engine.checkpoint)
-      throw new Error("Nested workflows do not support checkpoints.");
-    const script = loadWorkflowRef(msg.payload, engine);
+    let script: string | null;
+    if (engine.checkpoint) {
+      if (!msg.invocation)
+        throw new Error(
+          "Checkpoint workflow requires an explicit invocation id.",
+        );
+      const path = join(
+        WORKFLOWS_DIR,
+        sanitizeWorkflowName(msg.payload) + ".js",
+      );
+      engine.checkpoint.boundary(
+        "enter:" + msg.invocation,
+        nestedDigest([path, msg.childArgs === undefined, msg.childArgs]),
+      );
+      script = engine.checkpoint.definition(path, () =>
+        loadWorkflowRef(msg.payload, engine),
+      );
+    } else script = loadWorkflowRef(msg.payload, engine);
     if (script == null && typeof msg.payload === "string") {
       throw new Error(`workflow(): no saved workflow named "${msg.payload}".`);
     }
@@ -1027,7 +1059,25 @@ async function handleWorkerRpc(
     });
     return;
   }
+  if (msg.method === "nestedReturn") {
+    if (!engine.checkpoint)
+      throw new Error("Unexpected nested checkpoint response.");
+    engine.checkpoint.boundary(
+      "return:" + msg.payload,
+      nestedDigest([msg.value === undefined, msg.value]),
+    );
+    postWorkerResponse(worker, {
+      id: msg.id,
+      ok: true,
+      value: msg.value,
+      tokensDelta: 0,
+    });
+    return;
+  }
   assertNever(msg);
+}
+function nestedDigest(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
 function postWorkerResponse(worker: Worker, msg: WorkerRpcResponse): void {

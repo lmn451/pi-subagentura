@@ -70,17 +70,17 @@ safety outside the sample. Do not change the default based on these results.
 
 ## Acceptance evidence
 
-| Gate                             | Local evidence                                                                                          | What is missing                                                                                         |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Write before dispatch            | Claim, start and dispatch records precede the runner.                                                   | No separate run_created event. The store is numbered JSON files, not the requested physical NDJSON log. |
-| Replay and accounting            | Tests cover stable IDs, joined calls, failed attempts, retries and lower-bound usage.                   | Idempotence does not cover external work before commit.                                                 |
-| Ownership                        | Tests exercise stale generations, epochs, approvals and revisions.                                      | Local writers share a session lease. Older clients do not enforce it.                                   |
-| Sequential and parallel recovery | Tests cover interruptions, response order, races, phase barriers and partial retry.                     | No exhaustive crash injection at each publication boundary.                                             |
-| Process recovery                 | Tests cover launch intent, assignment, submitted state, proof and terminal adoption with fake children. | Not a real child crash matrix. Ambiguous evidence stops recovery.                                       |
-| JavaScript                       | Text calls with explicit IDs and isolation are supported.                                               | Nested workflows, schema retries and replay of all error or cancellation outcomes are not supported.    |
-| Result and delivery              | Background checkpoints recover unacknowledged individual and grouped notices.                           | Older checkpoints and members without durable records cannot reconstruct a group.                       |
-| Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                         | No real device power loss or exhaustive filesystem fault matrix.                                        |
-| Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                  |
+| Gate                             | Local evidence                                                                                          | What is missing                                                                                          |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Write before dispatch            | Claim, start and dispatch records precede the runner.                                                   | No separate run_created event. The store is numbered JSON files, not the requested physical NDJSON log.  |
+| Replay and accounting            | Tests cover stable IDs, joined calls, failed attempts, retries and lower-bound usage.                   | Idempotence does not cover external work before commit.                                                  |
+| Ownership                        | Tests exercise stale generations, epochs, approvals and revisions.                                      | Local writers share a session lease. Older clients do not enforce it.                                    |
+| Sequential and parallel recovery | Tests cover interruptions, response order, races, phase barriers and partial retry.                     | No exhaustive crash injection at each publication boundary.                                              |
+| Process recovery                 | Tests cover launch intent, assignment, submitted state, proof and terminal adoption with fake children. | Not a real child crash matrix. Ambiguous evidence stops recovery.                                        |
+| JavaScript                       | Text calls with explicit IDs and isolation are supported.                                               | One child level only. Schema retries and replay of all error or cancellation outcomes are not supported. |
+| Result and delivery              | Background checkpoints recover unacknowledged individual and grouped notices.                           | Older checkpoints and members without durable records cannot reconstruct a group.                        |
+| Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                         | No real device power loss or exhaustive filesystem fault matrix.                                         |
+| Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                   |
 
 ### Session writer checks
 

@@ -25,14 +25,22 @@ export type WorkerRpcRequest =
   | {
       id: number;
       method: "agent";
-      payload: { prompt: string; opts?: WorkerAgentOpts };
+      payload: { prompt: string; opts?: WorkerAgentOpts; scope?: string };
     }
-  | { id: number; method: "loadWorkflow"; payload: string };
+  | {
+      id: number;
+      method: "loadWorkflow";
+      payload: string;
+      invocation?: string;
+      childArgs?: unknown;
+    }
+  | { id: number; method: "nestedReturn"; payload: string; value: unknown };
 export type WorkerRpcResponse =
   | { id: number; ok: true; value: unknown; tokensDelta: number }
   | { id: number; ok: false; error: string; tokensDelta: number };
 export interface WorkerInit {
   type: "init";
+  durable?: boolean;
   script: string;
   args: unknown;
   cwd: string;

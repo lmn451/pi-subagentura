@@ -344,7 +344,21 @@ child before starting a new run. Missing or ambiguous evidence never permits
 a second launch. A cancelled recovery stops waiting but does not kill a child
 through a saved pane ID. Recovered usage is a lower bound.
 
-Do not use nested workflows or schemas with checkpoints. An agent error stops
+### Saved child workflows
+
+Call `await workflow("review", {file: "api.ts"}, {id: "review-api"})` to run
+a saved child. Give each invocation a stable ID. Repeated calls with the same
+ID and inputs share one invocation. Use a different ID for independent work.
+Child agents still require IDs and explicit isolation. Their IDs are local to
+the invocation. Only one level of nesting is supported.
+
+The first load saves the child script in the private journal. Later calls and
+replays use that copy, even if the saved file changes. Keep the original root
+script for recovery. Child arguments and results must be JSON values. Replay
+checks invocation order and child results before returning to the caller.
+Script bodies run again, but completed agent calls reuse their recorded output.
+
+Do not use schemas with checkpoints. An agent error stops
 the run. Without a checkpoint ID, the normal
 workflow rules apply. Checkpoints store unencrypted output in private files
 under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per

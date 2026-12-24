@@ -182,6 +182,7 @@ declare global {
   function workflow(
     name: string,
     childArgs?: WorkflowJSONValue,
+    options?: { readonly id: string },
   ): Promise<unknown>;
   function phase(title: string): void;
   function log(message: unknown): void;

@@ -65,12 +65,20 @@ export function isWorkerParentMessage(value) {
       );
     default:
       if (!id(value.id)) return false;
-      if (value.method === "loadWorkflow")
+      if (value.method === "nestedReturn")
         return typeof value.payload === "string";
+      if (value.method === "loadWorkflow")
+        return (
+          typeof value.payload === "string" &&
+          (value.invocation === undefined ||
+            typeof value.invocation === "string")
+        );
       return (
         value.method === "agent" &&
         record(value.payload) &&
         typeof value.payload.prompt === "string" &&
+        (value.payload.scope === undefined ||
+          typeof value.payload.scope === "string") &&
         options(value.payload.opts)
       );
   }

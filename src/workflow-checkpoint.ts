@@ -202,7 +202,30 @@ const groupMemberSchema = Type.Object(
   { jobId: noticeSchema.properties.jobId, groupId: id, registeredAt: count },
   exact,
 );
+// '~' is invalid in a user ID. Separate nested leaves and boundaries from
+// root agents without restricting existing root names.
+const operationId = Type.Union([
+  id,
+  Type.String({ pattern: "^~[a-f0-9]{64}$" }),
+]);
 const entry = Type.Union([
+  Type.Object(
+    {
+      kind: Type.Literal("definition"),
+      path: Type.String(),
+      script: Type.String(),
+      hash: Type.String(),
+    },
+    exact,
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal("boundary"),
+      key: Type.String(),
+      request: Type.String(),
+    },
+    exact,
+  ),
   Type.Object(
     {
       kind: Type.Literal("approval_request"),
@@ -232,7 +255,7 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("child_started"),
-      id,
+      id: operationId,
       attempt: attemptNumber,
       epoch: attemptNumber,
       nonce: Type.String(),
@@ -243,7 +266,7 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("intent"),
-      id,
+      id: operationId,
       attempt: attemptNumber,
       child: childIntent,
     },
@@ -252,18 +275,22 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("assigned"),
-      id,
+      id: operationId,
       attempt: attemptNumber,
       pane: assignment,
     },
     exact,
   ),
   Type.Object(
-    { kind: Type.Literal("submitted"), id, attempt: attemptNumber },
+    {
+      kind: Type.Literal("submitted"),
+      id: operationId,
+      attempt: attemptNumber,
+    },
     exact,
   ),
   Type.Object(
-    { kind: Type.Literal("fallback"), id, attempt: attemptNumber },
+    { kind: Type.Literal("fallback"), id: operationId, attempt: attemptNumber },
     exact,
   ),
   Type.Object(
@@ -283,7 +310,7 @@ const entry = Type.Union([
     },
     exact,
   ),
-  Type.Object({ kind: Type.Literal("join"), id }, exact),
+  Type.Object({ kind: Type.Literal("join"), id: operationId }, exact),
   Type.Object(
     {
       kind: Type.Literal("claim"),
@@ -304,21 +331,26 @@ const entry = Type.Union([
     {
       kind: Type.Literal("start"),
       tracked: Type.Optional(Type.Literal(true)),
-      id,
+      id: operationId,
       request: Type.String({ pattern: "^[a-f0-9]{64}$" }),
     },
     exact,
   ),
   Type.Object(
-    { kind: Type.Literal("dispatch"), id, attempt: attemptNumber },
+    { kind: Type.Literal("dispatch"), id: operationId, attempt: attemptNumber },
     exact,
   ),
   Type.Object(
-    { kind: Type.Literal("observe"), id, attempt: attemptNumber, usage },
+    {
+      kind: Type.Literal("observe"),
+      id: operationId,
+      attempt: attemptNumber,
+      usage,
+    },
     exact,
   ),
   Type.Object(
-    { kind: Type.Literal("failed"), id, attempt: attemptNumber },
+    { kind: Type.Literal("failed"), id: operationId, attempt: attemptNumber },
     exact,
   ),
   Type.Object(
@@ -326,7 +358,7 @@ const entry = Type.Union([
       kind: Type.Literal("result"),
       attempt: Type.Optional(attemptNumber),
       partial: Type.Optional(Type.Boolean()),
-      id: Type.Optional(id),
+      id: Type.Optional(operationId),
       value: Type.String(),
       usage,
     },
@@ -965,6 +997,9 @@ function readJournal(
     op.active = false;
     op.observed = undefined;
   }
+  const definitions = new Map<string, string>();
+  // Boundary records occupy dispatch slots but never count as model calls.
+  const boundaries = new Map<number, { key: string; request: string }>();
   const operations: Operation[] = [];
   function checkPlanStart(plan: PlanIndex | undefined, id: string) {
     if (!plan) return;
@@ -1224,6 +1259,23 @@ function readJournal(
         if (!owner) throw invalid();
         owner = undefined;
         break;
+      case "definition":
+        if (
+          !owner ||
+          savedPlan ||
+          definitions.has(record.path) ||
+          record.hash !== digest([record.path, record.script])
+        )
+          throw invalid();
+        definitions.set(record.path, record.script);
+        break;
+      case "boundary":
+        if (!owner || savedPlan) throw invalid();
+        boundaries.set(calls.length + boundaries.size, {
+          key: record.key,
+          request: record.request,
+        });
+        break;
       case "start":
         if (!owner || seen.has(record.id)) throw invalid();
         checkPlanStart(savedPlan, record.id);
@@ -1333,7 +1385,7 @@ function readJournal(
           incomplete = true;
         }
         operation.result = record;
-        responses.push({ operation, after: calls.length });
+        responses.push({ operation, after: calls.length + boundaries.size });
         break;
       }
       default:
@@ -1751,7 +1803,8 @@ function readJournal(
         ),
       };
     }
-    const historyLength = calls.length;
+    const historyLength = calls.length + boundaries.size;
+    let boundaryCount = 0;
     let cursor = 0;
     let responseCursor = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1783,6 +1836,37 @@ function readJournal(
     return {
       runEpoch,
       isSkipped: (taskId: string) => skipped.has(taskId),
+      definition(path: string, load: () => string | null) {
+        if (closed) throw invalid();
+        const saved = definitions.get(path);
+        if (saved !== undefined) return saved;
+        if (terminal) throw invalid();
+        const script = load();
+        if (script == null)
+          throw new Error("Checkpoint: saved workflow not found.");
+        append({
+          kind: "definition",
+          path,
+          script,
+          hash: digest([path, script]),
+        });
+        definitions.set(path, script);
+        return script;
+      },
+      boundary(key: string, request: string) {
+        if (closed || plan || terminal?.kind === "cancelled") throw invalid();
+        if (cursor < historyLength) {
+          const expected = boundaries.get(cursor);
+          if (expected?.key !== key || expected.request !== request)
+            throw invalid();
+        } else {
+          if (terminal) throw invalid();
+          append({ kind: "boundary", key, request });
+        }
+        cursor++;
+        boundaryCount++;
+        queueMicrotask(advance);
+      },
       usage,
       cancel() {
         if (closed || terminal) return;
@@ -1930,12 +2014,16 @@ function readJournal(
         prompt: string,
         opts: WorkflowAgentOpts,
         join?: (value: string) => void,
+        nested = false,
       ): Promise<Reply | undefined> | null {
         if (closed) throw new Error("Workflow checkpoint closed.");
         if (terminal?.kind === "cancelled")
           throw new Error("Workflow checkpoint cancelled.");
         if (
-          !Value.Check(id, opts.id) ||
+          typeof opts.id !== "string" ||
+          !(nested
+            ? Value.Check(operationId, opts.id)
+            : Value.Check(id, opts.id)) ||
           (opts.isolation !== "in-process" && opts.isolation !== "process") ||
           opts.schema != null
         )
@@ -1952,6 +2040,8 @@ function readJournal(
           opts.agentType,
           opts.isolation,
         ]);
+        if (boundaries.has(cursor) && !seen.get(opts.id)?.result)
+          throw invalid();
         let operation = seen.get(opts.id);
         if (operation && operation.request !== request) {
           if (operation.waiters && !operation.result)
@@ -1966,7 +2056,7 @@ function readJournal(
             });
           if (operation.tracked) {
             if (cursor < historyLength) {
-              if (calls[cursor] !== operation) throw invalid();
+              if (calls[cursor - boundaryCount] !== operation) throw invalid();
             } else {
               if (terminal) throw invalid();
               append({ kind: "join", id: operation.id });
@@ -1983,7 +2073,8 @@ function readJournal(
           return new Promise((resolve) => joined.waiters!.push(resolve));
         }
         if (cursor < historyLength) {
-          if (!operation || operation !== calls[cursor]) throw invalid();
+          if (!operation || operation !== calls[cursor - boundaryCount])
+            throw invalid();
         } else {
           if (operation || terminal) throw invalid();
           checkPlanStart(plan, opts.id);
@@ -2051,7 +2142,7 @@ function readJournal(
         if (closed) throw new Error("Workflow checkpoint closed.");
         if (
           (plan && operations.length + skipped.size !== plan.tasks.length) ||
-          cursor !== calls.length ||
+          cursor !== calls.length + boundaryCount ||
           operations.some((op) => !op.result)
         )
           throw invalid();
