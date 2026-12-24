@@ -2832,7 +2832,7 @@ describe("registerWorkflowTool", () => {
     expect(result.details.errorCount).toBe(0);
   });
 
-  it("registers 6 tools with the Pi SDK", () => {
+  it("registers workflow tools with the Pi SDK", () => {
     const tools: Array<{ name: string }> = [];
     const pi = {
       registerTool: vi.fn((def: any) => tools.push(def)),
@@ -2841,11 +2841,12 @@ describe("registerWorkflowTool", () => {
       on: vi.fn(),
     };
     registerWorkflowTool(pi as any, workflowScope);
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(8);
     expect(tools.map((t) => t.name)).toEqual([
       "workflow",
       "get_workflow_status",
       "get_workflow_result",
+      "request_workflow_approval",
       "cancel_workflow",
       "save_workflow",
       "list_workflows",
@@ -2867,6 +2868,7 @@ describe("registerWorkflowTool", () => {
     registerWorkflowTool(pi as any, workflowScope);
 
     expect(commands.map((c) => c.name)).toEqual([
+      "workflow-plan",
       "workflow",
       "workflows",
       "list-workflows",

@@ -1,3 +1,8 @@
+import {
+  validateWorkflowPlan,
+  WorkflowPhaseSchema,
+  type WorkflowPlan,
+} from "./workflow-plan";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -21,6 +26,7 @@ import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { assertNever } from "./assert-never";
 import {
+  MAX_TOTAL_AGENTS,
   addWorkflowUsage,
   zeroWorkflowUsage,
   type WorkflowAgentOpts,
@@ -88,7 +94,132 @@ export interface ProcessLaunchJournal {
   submit(): void;
   fallback(): void;
 }
+const planIndex = Type.Object(
+  {
+    name: id,
+    promptBytes: Type.Integer({ minimum: 0, maximum: 1024 * 1024 }),
+    tasks: Type.Array(
+      Type.Object(
+        {
+          id,
+          phase: Type.Integer({ minimum: 1 }),
+          mode: Type.Union([
+            Type.Literal("sequence"),
+            Type.Literal("parallel"),
+          ]),
+        },
+        exact,
+      ),
+      { minItems: 1, maxItems: MAX_TOTAL_AGENTS },
+    ),
+  },
+  exact,
+);
+type PlanIndex = Static<typeof planIndex>;
+const futureChange = Type.Object(
+  {
+    action: Type.Union([
+      Type.Literal("block"),
+      Type.Literal("unblock"),
+      Type.Literal("skip"),
+    ]),
+    taskId: id,
+  },
+  exact,
+);
+export const PlanChangeSchema = Type.Union([
+  futureChange,
+  Type.Object(
+    { action: Type.Literal("append"), phase: WorkflowPhaseSchema },
+    exact,
+  ),
+]);
+export type PlanChange = Static<typeof PlanChangeSchema>;
+const appendedPhase = Type.Object(
+  {
+    action: Type.Literal("append"),
+    mode: Type.Union([Type.Literal("sequence"), Type.Literal("parallel")]),
+    ids: Type.Array(id, { minItems: 1, maxItems: MAX_TOTAL_AGENTS }),
+    promptBytes: Type.Integer({ minimum: 1, maximum: 1024 * 1024 }),
+    phaseHash: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+  },
+  exact,
+);
+function promptBytes(plan: WorkflowPlan) {
+  return plan.phases.reduce(
+    (sum, phase) =>
+      sum +
+      phase.tasks.reduce((n, task) => n + Buffer.byteLength(task.prompt), 0),
+    0,
+  );
+}
+function storedChange(change: PlanChange) {
+  if (!Value.Check(PlanChangeSchema, change))
+    throw new Error("Invalid plan change.");
+  if (change.action !== "append") return change;
+  const normalized = validateWorkflowPlan({
+    name: "append",
+    phases: [change.phase],
+  });
+  const phase = normalized.phases[0]!;
+  return {
+    action: "append" as const,
+    mode: phase.mode,
+    ids: phase.tasks.map((task) => task.id),
+    promptBytes: promptBytes(normalized),
+    phaseHash: digest(phase),
+  };
+}
+const budgetChange = Type.Object(
+  {
+    action: Type.Literal("budget"),
+    budget: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+  },
+  exact,
+);
+export const ApprovalProposal = Type.Union([futureChange, budgetChange]);
+export type Proposal = Static<typeof ApprovalProposal>;
+const approvalLimit = 64;
+const approvalOwner = Type.Object({ id: count, generation: count }, exact);
+export type ApprovalOwner = Static<typeof approvalOwner>;
+const approvalBinding = {
+  requestId: Type.String({ pattern: "^[a-f0-9-]{36}$" }),
+  runEpoch: attemptNumber,
+  baseRevision: attemptNumber,
+  version: attemptNumber,
+  owner: approvalOwner,
+  policyHash: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+};
+// Invalidate old UI authority even if Pi reuses numeric scope IDs after restart.
+let hostGeneration: string | undefined;
+
 const entry = Type.Union([
+  Type.Object(
+    {
+      kind: Type.Literal("approval_request"),
+      ...approvalBinding,
+      change: Type.Union([ApprovalProposal, appendedPhase]),
+    },
+    exact,
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal("approval_decision"),
+      ...approvalBinding,
+      approved: Type.Boolean(),
+      requestHash: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+    },
+    exact,
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal("revision"),
+      runEpoch: attemptNumber,
+      baseRevision: attemptNumber,
+      change: Type.Union([futureChange, appendedPhase]),
+    },
+    exact,
+  ),
   Type.Object(
     {
       kind: Type.Literal("child_started"),
@@ -145,6 +276,8 @@ const entry = Type.Union([
       definition: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       runEpoch: Type.Optional(attemptNumber),
       resumeOnReload: Type.Optional(Type.Literal(true)),
+      planBudget: Type.Optional(count),
+      plan: Type.Optional(planIndex),
       processStart: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       pid: Type.Integer({ minimum: 1, maximum: 2147483647 }),
     },
@@ -185,12 +318,16 @@ const entry = Type.Union([
   ),
 ]);
 type Entry = Static<typeof entry>;
+type RequestRecord = Extract<Entry, { kind: "approval_request" }>;
+type DecisionRecord = Extract<Entry, { kind: "approval_decision" }>;
 type Result = Extract<Entry, { kind: "result" }>;
 type Reply = { result: Result; duplicate: boolean };
 type Operation = Extract<Entry, { kind: "start" }> & {
   result?: Result;
   attempt?: number;
   active?: boolean;
+  failed?: boolean;
+  dispatchEpoch?: number;
   child?: ProcessEvidence;
   fallback?: boolean;
   observed?: WorkflowUsage;
@@ -203,6 +340,7 @@ export interface CheckpointOptions {
   model: string;
   root?: string;
   expectedEpoch?: number;
+  expectedRevision?: number;
   /** Host policy, never supplied by workflow scripts. */
   resumeOnReload?: boolean;
 }
@@ -294,6 +432,7 @@ export function openCheckpoint(
   script: string,
   args: unknown,
   budget: number | null,
+  plan?: WorkflowPlan,
 ) {
   const { model } = options;
   if (!model) throw new Error("Checkpoint requires a model.");
@@ -310,9 +449,24 @@ export function openCheckpoint(
     cwd,
     definition,
     options.expectedEpoch === undefined,
+    plan ? { plan, script, budget, model } : undefined,
   );
   if (!journal) throw new Error("Checkpoint epoch is stale.");
-  return journal.claim(options.expectedEpoch, options.resumeOnReload);
+  const index = plan
+    ? {
+        name: plan.name,
+        promptBytes: promptBytes(plan),
+        tasks: plan.phases.flatMap((phase, i) =>
+          phase.tasks.map(({ id }) => ({ id, phase: i + 1, mode: phase.mode })),
+        ),
+      }
+    : undefined;
+  return journal.claim(
+    options.expectedEpoch,
+    options.resumeOnReload,
+    index,
+    options.expectedRevision,
+  );
 }
 
 type Location = Pick<CheckpointOptions, "sessionId" | "runId" | "root">;
@@ -320,14 +474,56 @@ export function inspectCheckpoint(
   location: Location,
   cwd: string,
   cancelEpoch?: number,
+  viewer?: ApprovalOwner,
 ) {
-  return readJournal(location, cwd)?.inspect(cancelEpoch);
+  return readJournal(location, cwd)?.inspect(cancelEpoch, viewer);
+}
+// Each call reopens the journal. A failed validation or publication discards
+// the temporary projection; only the atomic decision record changes the plan.
+export function approvalJournal(
+  location: Location,
+  cwd: string,
+  owner: ApprovalOwner,
+  authorized: () => boolean,
+) {
+  const open = () => {
+    if (!authorized()) throw new Error("The plan owner changed.");
+    const journal = readJournal(location, cwd);
+    if (!journal) throw new Error("Plan not found.");
+    return journal;
+  };
+  return {
+    request: (
+      epoch: number,
+      revision: number,
+      change: PlanChange | Proposal,
+      source: "tool" | "command" = "command",
+    ) =>
+      open().requestApproval(
+        epoch,
+        revision,
+        change,
+        owner,
+        authorized,
+        source,
+      ),
+    review: (epoch: number, revision: number, requestId: string) =>
+      open().reviewApproval(epoch, revision, requestId, owner),
+    decide: (request: RequestRecord, approved: boolean) =>
+      open().decideApproval(request, approved, owner, authorized),
+  };
 }
 function readJournal(
   options: Location,
   cwd: string,
   definition?: string,
   create = false,
+  supplied?: {
+    plan: WorkflowPlan;
+    script: string;
+    budget: number | null;
+    model: string;
+  },
 ) {
   const { runId, sessionId } = options;
   if (!Value.Check(id, runId) || !sessionId)
@@ -363,6 +559,23 @@ function readJournal(
   let index = 0;
   let owner: Extract<Entry, { kind: "claim" }> | undefined;
   let runEpoch = 0;
+  let savedPlan: PlanIndex | undefined;
+  let revision = 1;
+  let planBudget: number | undefined;
+  function approvalPolicy() {
+    return digest([
+      1,
+      approvalLimit,
+      (hostGeneration ??= randomUUID()),
+      dir,
+      seed,
+      planBudget,
+    ]);
+  }
+  const requests = new Map<string, RequestRecord>();
+  const decisions = new Map<string, boolean>();
+  const blockedIds = new Set<string>();
+  const skipped = new Set<string>();
   let versioned = false;
   let resumeOnReload = false;
   // Keep provider totals separate from the workflow's replay-time budget cursor.
@@ -391,6 +604,22 @@ function readJournal(
     op.observed = undefined;
   }
   const operations: Operation[] = [];
+  function checkPlanStart(plan: PlanIndex | undefined, id: string) {
+    if (!plan) return;
+    const eligible = skipped.size
+      ? plan.tasks.filter((task) => !skipped.has(task.id))
+      : plan.tasks;
+    const task = eligible[operations.length];
+    if (!task || task.id !== id) throw invalid();
+    // Tasks within one parallel phase can start together. Every earlier
+    // phase and every preceding sequential task must have committed first.
+    const previous = eligible[operations.length - 1];
+    if (
+      (task.mode === "sequence" || previous?.phase !== task.phase) &&
+      operations.some((op) => !op.result)
+    )
+      throw invalid();
+  }
   const calls: Operation[] = [];
   const seen = new Map<string, Operation>();
   // The physical position of a result gives both its response ordinal and
@@ -400,6 +629,109 @@ function readJournal(
     new Error(
       "replay_diverged: invalid checkpoint or changed workflow inputs.",
     );
+  function applyRevision(record: Extract<Entry, { kind: "revision" }>) {
+    if (
+      !savedPlan ||
+      terminal ||
+      record.runEpoch !== runEpoch ||
+      record.baseRevision !== revision
+    )
+      throw invalid();
+    if (record.change.action === "append") {
+      const { ids, mode, phaseHash, promptBytes } = record.change;
+      const known = new Set(savedPlan.tasks.map((task) => task.id));
+      if (ids.some((id) => known.has(id)) || new Set(ids).size !== ids.length)
+        throw new Error("Task ID already used in this plan.");
+      if (
+        known.size + ids.length > MAX_TOTAL_AGENTS ||
+        savedPlan.promptBytes + promptBytes > 1024 * 1024
+      )
+        throw new Error("Plan exceeds task or prompt limits.");
+      const phase = savedPlan.tasks.at(-1)!.phase + 1;
+      if (supplied) {
+        const proposed = supplied.plan.phases[phase - 1];
+        if (!proposed || digest(proposed) !== phaseHash) throw invalid();
+      }
+      savedPlan.tasks.push(...ids.map((id) => ({ id, phase, mode })));
+      savedPlan.promptBytes += promptBytes;
+      revision++;
+      return;
+    }
+    const { action, taskId } = record.change;
+    const op = seen.get(taskId);
+    if (
+      !savedPlan.tasks.some((task) => task.id === taskId) ||
+      op?.attempt ||
+      op?.result ||
+      skipped.has(taskId)
+    )
+      throw new Error("Only pending or blocked tasks can change.");
+    if (action === "block") {
+      if (blockedIds.has(taskId)) throw new Error("Task already blocked.");
+      blockedIds.add(taskId);
+    } else if (action === "unblock") {
+      if (!blockedIds.delete(taskId)) throw new Error("Task is not blocked.");
+    } else {
+      blockedIds.delete(taskId);
+      skipped.add(taskId);
+      // A parallel task may have registered its start but never acquired a
+      // dispatcher permit. Remove just that slot from the replay projection.
+      if (op) {
+        const slot = calls.indexOf(op);
+        if (slot < 0) throw invalid();
+        calls.splice(slot, 1);
+        operations.splice(operations.indexOf(op), 1);
+        for (const item of responses) if (item.after > slot) item.after--;
+      }
+    }
+    revision++;
+  }
+  function applyApproval(record: RequestRecord | DecisionRecord) {
+    if (
+      !savedPlan ||
+      terminal ||
+      record.runEpoch !== runEpoch ||
+      record.baseRevision !== revision
+    )
+      throw invalid();
+    if (record.kind === "approval_request") {
+      if (
+        requests.has(record.requestId) ||
+        record.version !== requests.size + 1 ||
+        record.version > approvalLimit
+      )
+        throw invalid();
+      requests.set(record.requestId, record);
+      return;
+    }
+    const request = requests.get(record.requestId);
+    if (
+      !request ||
+      decisions.has(record.requestId) ||
+      record.requestHash !== digest(request) ||
+      record.version !== request.version ||
+      record.policyHash !== request.policyHash ||
+      record.owner.id !== request.owner.id ||
+      record.owner.generation !== request.owner.generation ||
+      record.baseRevision !== request.baseRevision ||
+      record.runEpoch !== request.runEpoch
+    )
+      throw invalid();
+    decisions.set(record.requestId, record.approved);
+    if (!record.approved) return;
+    if (request.change.action === "budget") {
+      if (planBudget === undefined || request.change.budget <= planBudget)
+        throw invalid();
+      planBudget = request.change.budget;
+      revision++;
+    } else
+      applyRevision({
+        kind: "revision",
+        runEpoch,
+        baseRevision: revision,
+        change: request.change,
+      });
+  }
   const files = readdirSync(dir)
     .filter((name) => name.endsWith(".json"))
     .sort();
@@ -434,6 +766,26 @@ function readJournal(
       )
     )
       throw invalid();
+    // The chain is rooted in the original plan. Appended phases have their
+    // own digest; neither original nor appended prompts are stored here.
+    if (!index && supplied && record.kind === "claim" && record.plan) {
+      const { plan, script, budget, model } = supplied;
+      const original = {
+        name: plan.name,
+        phases: plan.phases.slice(0, record.plan.tasks.at(-1)!.phase),
+      };
+      previous =
+        seed =
+        definition =
+          digest([
+            1,
+            script,
+            false,
+            original,
+            record.planBudget ?? budget,
+            model,
+          ]);
+    }
     if (record.kind === "claim" && record.definition) {
       if (seed && record.definition !== seed) throw invalid();
       seed = record.definition;
@@ -453,18 +805,47 @@ function readJournal(
     index++;
     const last = operations.at(-1);
     switch (record.kind) {
+      case "approval_request":
+      case "approval_decision":
+        applyApproval(record);
+        break;
+      case "revision":
+        applyRevision(record);
+        break;
       case "done":
       case "cancelled":
         if (
           !runEpoch ||
           record.runEpoch !== runEpoch ||
           (record.kind === "done" &&
-            (!owner || operations.some((op) => !op.result)))
+            (!owner ||
+              (savedPlan &&
+                operations.length + skipped.size !== savedPlan.tasks.length) ||
+              operations.some((op) => !op.result)))
         )
           throw invalid();
         terminal = record;
         break;
       case "claim":
+        if (blockedIds.size) throw invalid();
+        if (record.plan) {
+          if (
+            runEpoch !== 0 ||
+            record.plan.tasks.some((task, i, tasks) => {
+              const prior = tasks[i - 1];
+              return !prior
+                ? task.phase !== 1
+                : task.phase === prior.phase
+                  ? task.mode !== prior.mode
+                  : task.phase !== prior.phase + 1;
+            }) ||
+            new Set(record.plan.tasks.map((task) => task.id)).size !==
+              record.plan.tasks.length
+          )
+            throw invalid();
+          savedPlan = record.plan;
+          planBudget = record.planBudget;
+        }
         runEpoch++;
         if (record.runEpoch !== undefined) {
           if (record.runEpoch !== runEpoch) throw invalid();
@@ -479,13 +860,14 @@ function readJournal(
         break;
       case "start":
         if (!owner || seen.has(record.id)) throw invalid();
+        checkPlanStart(savedPlan, record.id);
         operations.push(record);
         calls.push(record);
         seen.set(record.id, record);
         break;
       case "join": {
         const op = seen.get(record.id);
-        if (!owner || !op || op.result) throw invalid();
+        if (savedPlan || !owner || !op || op.result) throw invalid();
         calls.push(op);
         break;
       }
@@ -495,6 +877,7 @@ function readJournal(
           !owner ||
           !op ||
           op.result ||
+          skipped.has(record.id) ||
           op.child ||
           record.attempt !== (op.attempt ?? 0) + 1
         )
@@ -502,6 +885,8 @@ function readJournal(
         if (op.active && !op.child) settle(op, false);
         op.fallback = false;
         op.attempt = record.attempt;
+        op.dispatchEpoch = runEpoch;
+        op.failed = false;
         op.active = true;
         attempts++;
         break;
@@ -560,7 +945,10 @@ function readJournal(
         if (!owner || !op?.active || op.attempt !== record.attempt)
           throw invalid();
         if (record.kind === "observe") op.observed = record.usage;
-        else settle(op, false);
+        else {
+          op.failed = true;
+          settle(op, false);
+        }
         break;
       }
       case "result": {
@@ -589,7 +977,7 @@ function readJournal(
   if (legacy)
     throw new Error("Legacy checkpoint needs manual replay before inspection.");
   const running = !!owner && live(owner);
-  function append(record: Entry) {
+  function append(record: Entry, authorized?: () => boolean) {
     const hash = digest([previous, record]);
     const data = JSON.stringify([record, hash]);
     const size = Buffer.byteLength(data);
@@ -609,6 +997,13 @@ function readJournal(
         closeSync(fd);
       }
       try {
+        if (
+          (record.kind === "revision" ||
+            record.kind === "approval_request" ||
+            record.kind === "approval_decision") &&
+          !authorized?.()
+        )
+          throw new Error("The plan owner changed.");
         linkSync(temp, join(dir, filename()));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST")
@@ -626,7 +1021,7 @@ function readJournal(
     syncDirectory(dir);
   }
   for (const op of operations) {
-    if (op.active && !op.child) settle(op, false);
+    if (!running && op.active && !op.child) settle(op, false);
     if (!op.tracked) incomplete = true;
   }
   function usage(includeActive = true): WorkflowUsage {
@@ -643,7 +1038,7 @@ function readJournal(
       completeness: partial ? "lower_bound" : "exact",
     };
   }
-  function inspect(cancelEpoch?: number) {
+  function inspect(cancelEpoch?: number, viewer?: ApprovalOwner) {
     if (!runEpoch) return undefined;
     if (cancelEpoch !== undefined) {
       if (cancelEpoch !== runEpoch)
@@ -659,6 +1054,57 @@ function readJournal(
       status: terminal?.kind ?? (running ? "running" : "interrupted"),
       runEpoch,
       usage: usage(),
+      ...(planBudget !== undefined ? { budgetTotal: planBudget } : {}),
+      ...(requests.size
+        ? {
+            approvals: [...requests.values()].map((r) => ({
+              requestId: r.requestId,
+              action: r.change.action,
+              version: r.version,
+              status: decisions.has(r.requestId)
+                ? decisions.get(r.requestId)
+                  ? "approved"
+                  : "denied"
+                : terminal ||
+                    r.runEpoch !== runEpoch ||
+                    r.baseRevision !== revision ||
+                    (viewer &&
+                      (viewer.id !== r.owner.id ||
+                        viewer.generation !== r.owner.generation)) ||
+                    r.policyHash !== approvalPolicy()
+                  ? "stale"
+                  : "pending",
+            })),
+          }
+        : {}),
+      ...(savedPlan
+        ? {
+            plan: {
+              name: savedPlan.name,
+              revision,
+              tasks: savedPlan.tasks.map((task) => {
+                const op = seen.get(task.id);
+                let status = "pending";
+                if (skipped.has(task.id)) status = "skipped";
+                else if (op?.result) status = "done";
+                else if (terminal?.kind === "cancelled") status = "cancelled";
+                else if (blockedIds.has(task.id)) status = "blocked";
+                else if (op?.failed) status = "failed";
+                else if (op?.attempt)
+                  status =
+                    running && op.active && op.dispatchEpoch === runEpoch
+                      ? "running"
+                      : "interrupted";
+                return {
+                  id: task.id,
+                  phase: task.phase,
+                  status,
+                  attempts: op?.attempt ?? 0,
+                };
+              }),
+            },
+          }
+        : {}),
       ...(resumeOnReload ? { resumeOnReload: true } : {}),
       ...(operations.some((op) => op.fallback || op.child)
         ? {
@@ -684,7 +1130,113 @@ function readJournal(
       ...(terminal?.kind === "done" ? { result: terminal.result } : {}),
     };
   }
-  return { inspect, claim };
+  function checkApproval(epoch: number, base: number) {
+    if (
+      !savedPlan ||
+      terminal ||
+      running ||
+      epoch !== runEpoch ||
+      base !== revision
+    )
+      throw new Error(
+        "Stale epoch or revision, or the plan is not interrupted.",
+      );
+  }
+  function requestApproval(
+    epoch: number,
+    base: number,
+    change: PlanChange | Proposal,
+    owner: ApprovalOwner,
+    authorized: () => boolean,
+    source: "tool" | "command",
+  ) {
+    checkApproval(epoch, base);
+    if (
+      requests.size >= (source === "tool" ? approvalLimit / 2 : approvalLimit)
+    )
+      throw new Error("Approval request limit reached.");
+    const proposed = change.action === "budget" ? change : storedChange(change);
+    if (proposed.action === "budget") {
+      if (
+        !Value.Check(budgetChange, proposed) ||
+        planBudget === undefined ||
+        proposed.budget <= planBudget
+      )
+        throw new Error("Supply a higher total output budget.");
+    } else {
+      // Validate using this disposable projection. Only the request is written.
+      applyRevision({
+        kind: "revision",
+        runEpoch,
+        baseRevision: base,
+        change: proposed,
+      });
+    }
+    const record: RequestRecord = {
+      kind: "approval_request",
+      owner: { id: owner.id, generation: owner.generation },
+      requestId: randomUUID(),
+      runEpoch,
+      baseRevision: base,
+      version: requests.size + 1,
+      policyHash: approvalPolicy(),
+      change: proposed,
+    };
+    append(record, authorized);
+    return record;
+  }
+  function reviewApproval(
+    epoch: number,
+    base: number,
+    requestId: string,
+    owner: ApprovalOwner,
+  ) {
+    checkApproval(epoch, base);
+    const request = requests.get(requestId);
+    if (
+      !request ||
+      decisions.has(requestId) ||
+      request.owner.id !== owner.id ||
+      request.owner.generation !== owner.generation ||
+      request.policyHash !== approvalPolicy() ||
+      request.runEpoch !== epoch ||
+      request.baseRevision !== base
+    )
+      throw new Error("Missing, stale or consumed approval request.");
+    return request;
+  }
+  function decideApproval(
+    input: RequestRecord,
+    approved: boolean,
+    owner: ApprovalOwner,
+    authorized: () => boolean,
+  ) {
+    const request = reviewApproval(
+      input.runEpoch,
+      input.baseRevision,
+      input.requestId,
+      owner,
+    );
+    if (digest(request) !== digest(input))
+      throw new Error("Approval request changed.");
+    const { change, kind, ...binding } = request;
+    const record: DecisionRecord = {
+      ...binding,
+      kind: "approval_decision",
+      requestHash: digest(request),
+      approved,
+    };
+    applyApproval(record);
+    append(record, authorized);
+    return revision;
+  }
+  return {
+    inspect,
+    claim,
+    requestApproval,
+    reviewApproval,
+    decideApproval,
+  };
   function validateClaim(expectedEpoch?: number) {
     if (expectedEpoch !== undefined) {
       if (!runEpoch || runEpoch !== expectedEpoch)
@@ -695,7 +1247,32 @@ function readJournal(
     if (terminal?.kind === "cancelled")
       throw new Error("Workflow checkpoint cancelled.");
   }
-  function claim(expectedEpoch?: number, allowReload = false) {
+  function claim(
+    expectedEpoch?: number,
+    allowReload = false,
+    plan?: PlanIndex,
+    expectedRevision?: number,
+  ) {
+    if (
+      (expectedRevision !== undefined || revision > 1) &&
+      (!plan ||
+        !runEpoch ||
+        expectedEpoch === undefined ||
+        expectedRevision !== revision)
+    )
+      throw new Error(
+        "Stale or missing plan revision. Read status before retrying.",
+      );
+    if (blockedIds.size)
+      throw new Error("Plan is blocked. Unblock or skip blocked tasks first.");
+    if (
+      runEpoch &&
+      (savedPlan || plan) &&
+      (!plan || !savedPlan || digest(plan) !== digest(savedPlan))
+    )
+      throw invalid();
+    if (planBudget !== undefined && supplied?.budget !== planBudget)
+      throw new Error("Use the approved workflow budget.");
     validateClaim(expectedEpoch);
     // Linking the next immutable slot selects one winner. Every subsequent
     // record is bound to that claim by the hash chain, including release.
@@ -703,6 +1280,9 @@ function readJournal(
       runEpoch++;
       append({
         kind: "claim",
+        ...(runEpoch === 1 && plan
+          ? { plan, planBudget: supplied?.budget ?? undefined }
+          : {}),
         definition,
         pid: process.pid,
         processStart: processStart(process.pid),
@@ -741,6 +1321,7 @@ function readJournal(
     }
     return {
       runEpoch,
+      isSkipped: (taskId: string) => skipped.has(taskId),
       usage,
       cancel() {
         if (closed || terminal) return;
@@ -940,6 +1521,7 @@ function readJournal(
           if (!operation || operation !== calls[cursor]) throw invalid();
         } else {
           if (operation || terminal) throw invalid();
+          checkPlanStart(plan, opts.id);
           operation = { kind: "start", id: opts.id, request, tracked: true };
           append(operation);
           seen.set(opts.id, operation);
@@ -1002,7 +1584,11 @@ function readJournal(
       },
       finish(result: unknown) {
         if (closed) throw new Error("Workflow checkpoint closed.");
-        if (cursor !== calls.length || operations.some((op) => !op.result))
+        if (
+          (plan && operations.length + skipped.size !== plan.tasks.length) ||
+          cursor !== calls.length ||
+          operations.some((op) => !op.result)
+        )
           throw invalid();
         const text =
           typeof result === "string" ? result : (JSON.stringify(result) ?? "");

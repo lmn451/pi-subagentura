@@ -1,3 +1,4 @@
+import type { WorkflowPlan } from "./workflow-plan";
 import { realpathSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -15,11 +16,13 @@ import {
 // Never evaluate script text read from a checkpoint. Only a live, admitted job
 // can hand its original inputs to the next generation in this Pi process.
 interface Inputs {
-  script: string;
+  script?: string;
+  plan?: WorkflowPlan;
   args?: unknown;
   budget?: number;
   checkpointId: string;
   resumeEpoch: number;
+  planRevision?: number;
 }
 const handoffMs = 30_000;
 interface Ticket {
@@ -50,17 +53,20 @@ export function trackWorkflowReload(
   script: string,
   args: unknown,
   budget?: number,
+  plan?: WorkflowPlan,
 ) {
   if (!checkpoint.resumeOnReload || !reloadEnabled()) return;
   try {
     const record = inspectCheckpoint(checkpoint, cwd);
     if (!record?.resumeOnReload || record.status !== "running") return;
     const inputs = {
-      script,
-      args: structuredClone(args),
+      ...(plan
+        ? { plan: structuredClone(plan) }
+        : { script, args: structuredClone(args) }),
       budget,
       checkpointId: checkpoint.runId,
       resumeEpoch: record.runEpoch,
+      ...(record.plan ? { planRevision: record.plan.revision } : {}),
     };
     const drained = job.promise.then(
       () => {},
@@ -183,6 +189,7 @@ async function continueReload(
     performance.now() >= ticket.expires ||
     !record?.resumeOnReload ||
     record.runEpoch !== ticket.inputs.resumeEpoch ||
+    record.plan?.revision !== ticket.inputs.planRevision ||
     record.status !== "interrupted" ||
     record.processes?.length ||
     !ctx.model ||

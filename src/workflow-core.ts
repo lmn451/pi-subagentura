@@ -541,6 +541,7 @@ export class WorkflowWallTimeoutError extends Error {
 }
 
 export interface RunWorkflowOptions {
+  plan?: import("./workflow-plan").WorkflowPlan;
   checkpoint?: import("./workflow-checkpoint").CheckpointOptions;
   args?: unknown;
   /** Parent execution directory exposed to workflow scripts as immutable `cwd`. */

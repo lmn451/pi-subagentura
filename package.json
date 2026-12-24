@@ -134,6 +134,7 @@
     "src/subagent-artifact-cli.ts",
     "src/workflow.ts",
     "src/workflow-core.ts",
+    "src/workflow-plan.ts",
     "src/workflow-checkpoint.ts",
     "src/workflow-reload.ts",
     "src/workflow-script.ts",

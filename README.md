@@ -172,6 +172,7 @@ These commands are intended for people at the Pi prompt.
 
 | Command               | Purpose                                                           |
 | --------------------- | ----------------------------------------------------------------- |
+| `/workflow-plan`      | Confirm edits to future tasks in an interrupted workflow plan     |
 | `/workflow`           | Create, save, and run a reusable workflow from a task             |
 | `/workflows`          | Select and run a saved workflow                                   |
 | `/list-workflows`     | Alias for `/workflows`                                            |
@@ -194,6 +195,7 @@ The extension registers these public tools for parent agents.
 | `delete_workflow`                       | Delete a saved workflow                                                           |
 | `get_workflow_status`                   | Inspect a background workflow                                                     |
 | `get_workflow_result`                   | Wait for and return a workflow result                                             |
+| `request_workflow_approval`             | Request a plan edit or higher budget. Only the user can decide.                   |
 | `cancel_workflow`                       | Cancel a background workflow                                                      |
 | `subagent_with_context`                 | Delegate with the parent conversation                                             |
 | `subagent_isolated`                     | Delegate with a fresh context                                                     |

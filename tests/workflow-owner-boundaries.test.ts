@@ -125,7 +125,10 @@ describe("workflow registration requires session ownership", () => {
     vi.stubEnv("HOME", root);
     try {
       const tools = new Map<string, any>();
+      const commands = new Map<string, any>();
       const pi = {
+        registerCommand: (name: string, command: any) =>
+          commands.set(name, command),
         registerTool: (tool: any) => tools.set(tool.name, tool),
         registerMessageRenderer: vi.fn(),
         sendMessage: vi.fn(),
@@ -145,6 +148,135 @@ describe("workflow registration requires session ownership", () => {
         tools.get(name).execute("id", params, undefined, undefined, ctx);
       const script =
         'export const meta={name:"test",description:"test"};return {answer:42};';
+      const plan = {
+        name: "validate",
+        phases: [
+          {
+            title: "Check",
+            mode: "sequence",
+            tasks: [
+              { id: "a", prompt: "private prompt", isolation: "in-process" },
+            ],
+          },
+        ],
+      };
+      for (const params of [
+        { plan },
+        { plan, checkpointId: "p", script },
+        { plan, checkpointId: "p", args: {} },
+        { plan, checkpointId: "p", name: "other" },
+      ]) {
+        expect((await execute("workflow", params)).isError).toBe(true);
+      }
+      const refused = await execute("workflow", {
+        plan,
+        checkpointId: "p",
+        async: false,
+        budget: 0,
+      });
+      expect(refused.details.error).toMatch(/budget exhausted/);
+      const savedPlan = await execute("get_workflow_status", {
+        workflowId: "checkpoint:p",
+      });
+      expect(savedPlan.details.plan).toEqual({
+        revision: 1,
+        name: "validate",
+        tasks: [{ id: "a", phase: 1, status: "pending", attempts: 0 }],
+      });
+      expect(JSON.stringify(savedPlan)).not.toContain("private prompt");
+      scope.cwd = root;
+      scope.sessionManager = ctx.sessionManager;
+      const confirm = vi.fn(async () => true);
+      const command = (args: string) =>
+        commands
+          .get("workflow-plan")
+          .handler(args, { ...ctx, hasUI: true, ui: { ...ctx.ui, confirm } });
+      const status = async () =>
+        (await execute("get_workflow_status", { workflowId: "checkpoint:p" }))
+          .details.plan;
+      expect(tools.has("workflow-plan")).toBe(false);
+      const proposal = {
+        checkpointId: "p",
+        runEpoch: 1,
+        planRevision: 1,
+        proposal: { action: "budget", budget: 10 },
+      };
+      const ask = await execute("request_workflow_approval", proposal);
+      expect(ask.details.status).toBe("pending");
+      expect(confirm).not.toHaveBeenCalled();
+      const read = async () =>
+        (await execute("get_workflow_status", { workflowId: "checkpoint:p" }))
+          .details;
+      expect((await read()).budgetTotal).toBe(0);
+      const review = "p 1 1 review " + ask.details.requestId;
+      confirm.mockResolvedValueOnce(false);
+      await command(review);
+      await command(review);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect((await read()).approvals[0].status).toBe("denied");
+      const other = await execute("request_workflow_approval", {
+        ...proposal,
+        proposal: { action: "skip", taskId: "a" },
+      });
+      expect(other.details.status).toBe("pending");
+      expect(
+        (
+          await execute("request_workflow_approval", {
+            ...proposal,
+            proposal: { action: "approve", requestId: other.details.requestId },
+          })
+        ).isError,
+      ).toBe(true);
+      confirm.mockResolvedValueOnce(false);
+      await command("p 1 1 skip a");
+      expect((await status()).revision).toBe(1);
+      confirm.mockImplementationOnce(async () => {
+        scope.generation++;
+        return true;
+      });
+      await command("p 1 1 skip a");
+      expect((await status()).revision).toBe(1);
+      expect(
+        (await read()).approvals.find(
+          (entry: { requestId: string }) =>
+            entry.requestId === other.details.requestId,
+        ).status,
+      ).toBe("stale");
+      await command("p 1 1 review " + other.details.requestId);
+      expect((await status()).revision).toBe(1);
+      await command("p 1 1 block a");
+      expect((await status()).tasks[0].status).toBe("blocked");
+      await command("p 1 1 skip a");
+      expect((await status()).revision).toBe(2);
+      await command("p 1 2 unblock a");
+      await command("p 1 3 skip a");
+      expect((await status()).tasks[0].status).toBe("skipped");
+      const extra = {
+        title: "Next",
+        mode: "sequence",
+        tasks: [{ id: "b", prompt: "verify", isolation: "in-process" }],
+      };
+      await command("p 1 4 append " + JSON.stringify(extra));
+      expect((await status()).revision).toBe(5);
+      await command("p 1 5 skip b");
+      const raised = await execute("request_workflow_approval", {
+        ...proposal,
+        planRevision: 6,
+      });
+      const approve = "p 1 6 review " + raised.details.requestId;
+      await command(approve);
+      await command(approve);
+      expect((await read()).budgetTotal).toBe(10);
+      expect((await status()).revision).toBe(7);
+      const done = await execute("workflow", {
+        plan: { ...plan, phases: [...plan.phases, extra] },
+        checkpointId: "p",
+        resumeEpoch: 1,
+        planRevision: 7,
+        budget: 10,
+        async: false,
+      });
+      expect(done.details.status).toBe("done");
       const runId = "saved";
       const workflowId = "checkpoint:saved";
       const create = (id: string) =>

@@ -19,6 +19,127 @@ An in-process sub-agent orchestration context cannot invoke the `workflow` tool.
 This topology is unsupported until cross-registry cancellation is implemented; see
 GitHub issue [#62](https://github.com/lmn451/pi-subagentura/issues/62).
 
+## Declarative workflow plans (experimental)
+
+Pass `plan` and `checkpointId` to the `workflow` tool instead of `script`,
+`name` or `args`. Task prompts are data, not JavaScript.
+
+```json
+{
+  "checkpointId": "checks-42",
+  "plan": {
+    "name": "review",
+    "phases": [
+      {
+        "title": "Inspect",
+        "mode": "parallel",
+        "tasks": [
+          {
+            "id": "api",
+            "prompt": "Review the API changes.",
+            "isolation": "in-process"
+          },
+          {
+            "id": "tests",
+            "prompt": "Check the test coverage.",
+            "isolation": "in-process"
+          }
+        ]
+      },
+      {
+        "title": "Verify",
+        "mode": "sequence",
+        "tasks": [
+          {
+            "id": "verify",
+            "prompt": "Run the project checks.",
+            "isolation": "process"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Phases run in order. A sequence runs one task at a time. Parallel tasks use
+the existing process and in-process limits. Each task needs a unique ID across
+the entire plan. Optional fields are `label` and `model`. A plan permits at most
+1,000 tasks and 1 MiB of prompts. Results are an array of `{id, output}` in
+declaration order. Tasks do not automatically receive earlier results.
+
+On failure, no new tasks start. Active siblings can finish and save results.
+To retry, supply the same plan and checkpoint ID with the current `resumeEpoch`.
+Completed tasks do not run again. Changes other than the edits below require
+a new checkpoint ID.
+
+Use `get_workflow_status` with `workflowId: "checkpoint:checks-42"` to inspect
+`plan.tasks`. Each row gives the ID, phase number (starting at 1), status and
+attempt count. The status describes the latest attempt. Tasks that have not
+started are pending. The status does not include task prompts or outputs.
+
+### Edit an interrupted plan
+
+In the original parent session and directory, get the current `runEpoch` and
+`plan.revision` with `get_workflow_status`. Use the interactive command below.
+The first argument is the checkpoint ID without the `checkpoint:` prefix.
+Confirm each edit in Pi. The command does not start any tasks.
+
+```text
+/workflow-plan checks-42 1 1 block verify
+/workflow-plan checks-42 1 2 unblock verify
+/workflow-plan checks-42 1 3 skip verify
+/workflow-plan checks-42 1 4 append {"title":"Audit","mode":"sequence","tasks":[{"id":"audit","prompt":"Review test coverage.","isolation":"in-process"}]}
+```
+
+The revision starts at 1 and increases after each edit. A stale version cannot
+change the plan. Only tasks that have never started an attempt can change.
+A blocked task prevents the plan from resuming. Skipping is permanent. The
+result array omits skipped tasks, but status retains their IDs. An appended
+phase cannot reuse any ID, including a skipped one.
+
+To resume the example, set `resumeEpoch: 1` and `planRevision: 5` on the
+`workflow` call. Supply the original plan, including skipped tasks, followed
+by the appended phase. Keep the original budget and model. The journal stores
+a digest of each appended phase, not its prompt text. An edit invalidates any
+pending automatic handoff for the old revision.
+
+### Approve plan changes and budget increases
+
+A model can call `request_workflow_approval` for an interrupted plan. This
+example requests a **new total**, not 12,000 additional output tokens:
+
+```json
+{
+  "checkpointId": "checks-42",
+  "runEpoch": 1,
+  "planRevision": 5,
+  "proposal": { "action": "budget", "budget": 12000 }
+}
+```
+
+For a task, use `{"action":"block","taskId":"verify"}` or replace `block`
+with `unblock` or `skip`. Only the parent user can decide. In the original Pi
+session, run the command returned by the tool and check the change before
+confirming. Alternatively, request and confirm a budget increase directly:
+
+```text
+/workflow-plan checks-42 1 5 review <requestId>
+/workflow-plan checks-42 1 5 budget 12000
+```
+
+These commands are alternatives. Each decision consumes its request once.
+A refusal leaves the revision unchanged. Approval increases the revision
+and invalidates other pending requests for the old revision. Neither decision
+starts work. Read `budgetTotal`, `approvals` and `plan.revision` from status.
+Resume with the approved total and current revision. Saved usage still counts.
+
+Requests cannot transfer to a new run epoch, owner generation or host policy.
+After a reload, submit a new request if needed. Each run permits 64 requests;
+after the first 32, only the user command can create more. Appending phases
+requires the direct command with the full phase. Checkpoints created without
+a saved budget cannot increase it.
+
 ## Manual recovery for text workflows (experimental)
 
 Set `checkpointId` on the `workflow` tool call, for example `review-42`.

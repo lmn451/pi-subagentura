@@ -61,6 +61,7 @@ const ORCHESTRATOR_TOOL_NAMES = [
 ].sort();
 
 const WORKFLOW_TOOL_NAMES = [
+  "request_workflow_approval",
   "cancel_workflow",
   "delete_workflow",
   "get_workflow_result",

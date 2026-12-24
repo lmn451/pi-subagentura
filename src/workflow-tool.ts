@@ -1,3 +1,11 @@
+import { realpathSync } from "node:fs";
+import { Value } from "typebox/value";
+import {
+  WorkflowPlanSchema,
+  validateWorkflowPlan,
+  planMeta,
+  type WorkflowPlan,
+} from "./workflow-plan";
 import {
   bindWorkflowReload,
   reloadEnabled,
@@ -109,7 +117,12 @@ import {
   type TelemetrySpawnFailureStage,
 } from "./telemetry";
 import { createLaunchResolutionReporter } from "./telemetry-launch";
-import { inspectCheckpoint } from "./workflow-checkpoint";
+import {
+  inspectCheckpoint,
+  PlanChangeSchema,
+  approvalJournal,
+  ApprovalProposal,
+} from "./workflow-checkpoint";
 import { parseJsonValue } from "./json-input";
 
 const WORKFLOW_SESSION_SCOPE_MESSAGE =
@@ -142,6 +155,31 @@ const CheckpointOutput = Type.Object({
   workflowId: Type.String(),
   runEpoch: Type.Integer(),
   resumeOnReload: Type.Optional(Type.Boolean()),
+  budgetTotal: Type.Optional(Type.Number()),
+  approvals: Type.Optional(
+    Type.Array(
+      Type.Object({
+        requestId: Type.String(),
+        version: Type.Integer(),
+        action: Type.String(),
+        status: Type.String(),
+      }),
+    ),
+  ),
+  plan: Type.Optional(
+    Type.Object({
+      name: Type.String(),
+      revision: Type.Integer(),
+      tasks: Type.Array(
+        Type.Object({
+          id: Type.String(),
+          phase: Type.Integer(),
+          status: Type.String(),
+          attempts: Type.Integer(),
+        }),
+      ),
+    }),
+  ),
   processes: Type.Optional(
     Type.Array(
       Type.Object({
@@ -377,6 +415,7 @@ export function registerWorkflowTool(
       { sessionId, runId: workflowId.slice("checkpoint:".length) },
       ctx.cwd,
       action === "cancel" ? epoch : undefined,
+      current,
     );
     if (!data) {
       const details = { status: "not_found", workflowId };
@@ -859,6 +898,7 @@ export function registerWorkflowTool(
   }
 
   const workflowParameters = Type.Object({
+    plan: Type.Optional(WorkflowPlanSchema),
     script: Type.Optional(
       Type.String({
         description:
@@ -873,6 +913,14 @@ export function registerWorkflowTool(
     args: Type.Optional(
       Type.Unknown({
         description: "JSON value exposed to the script as `args`.",
+      }),
+    ),
+    planRevision: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description:
+          "Current revision from plan status. Required with resumeEpoch after a plan edit.",
       }),
     ),
     resumeEpoch: Type.Optional(
@@ -924,6 +972,7 @@ export function registerWorkflowTool(
     description: [
       "Only use this tool when the user explicitly requests a workflow or the active CLI mode explicitly selects it.",
       "Without either, do not choose it automatically based on task suitability.",
+      "For a declarative workflow, pass plan and checkpointId instead of script, name or args. Phases run in order. Use mode sequence or parallel and explicit task IDs and isolation. Results follow declaration order.",
       "Run an agent-authored JavaScript workflow that deterministically orchestrates ISOLATED",
       "sub-agents. Intermediate results live in script variables, not your context window — fan out",
       "dozens of sub-agents (review pipelines, research sweeps, migrations) without context pressure.",
@@ -1014,7 +1063,25 @@ export function registerWorkflowTool(
       }
 
       let completion: ResolvedCompletionPolicy;
+      let plan: WorkflowPlan | undefined;
       try {
+        if (params.plan !== undefined) {
+          if (
+            !params.checkpointId ||
+            params.script !== undefined ||
+            params.name !== undefined ||
+            params.args !== undefined
+          )
+            throw new Error(
+              "A plan requires checkpointId and cannot be combined with script, name or args.",
+            );
+          plan = validateWorkflowPlan(params.plan);
+        }
+        if (
+          params.planRevision !== undefined &&
+          (!plan || params.resumeEpoch === undefined)
+        )
+          throw new Error("planRevision requires plan and resumeEpoch.");
         if (params.resumeEpoch !== undefined && !params.checkpointId)
           throw new Error("resumeEpoch requires checkpointId.");
         if (params.budget !== undefined) assertWorkflowBudget(params.budget);
@@ -1044,8 +1111,9 @@ export function registerWorkflowTool(
           isError: true,
         };
       }
-      const script: string | null =
-        typeof params.script === "string" && params.script.trim()
+      const script: string | null = plan
+        ? "workflow-plan:v1"
+        : typeof params.script === "string" && params.script.trim()
           ? params.script
           : params.name
             ? loadWorkflowScript(params.name)
@@ -1074,6 +1142,7 @@ export function registerWorkflowTool(
           : {
               runId: params.checkpointId,
               expectedEpoch: params.resumeEpoch,
+              expectedRevision: params.planRevision,
               resumeOnReload:
                 sessionScope?.lineageMode !== "child" &&
                 params.async !== false &&
@@ -1097,6 +1166,7 @@ export function registerWorkflowTool(
         : undefined;
       const baseOpts = (workflowId: string) => ({
         checkpoint,
+        ...(plan ? { plan } : {}),
         args: params.args,
         cwd: ctx.cwd,
         budgetTotal: params.budget ?? DEFAULT_WORKFLOW_OUTPUT_BUDGET,
@@ -1115,7 +1185,7 @@ export function registerWorkflowTool(
       if (params.async !== false) {
         let meta: WorkflowMeta;
         try {
-          meta = parseWorkflow(script).meta;
+          meta = plan ? planMeta(plan) : parseWorkflow(script).meta;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           return {
@@ -1193,6 +1263,7 @@ export function registerWorkflowTool(
             script,
             params.args,
             params.budget,
+            plan,
           );
         return {
           content: [
@@ -1216,7 +1287,7 @@ export function registerWorkflowTool(
       // ── Synchronous (block-and-stream) path ──
       let job: WorkflowJobState | undefined;
       try {
-        const meta = parseWorkflow(script).meta;
+        const meta = plan ? planMeta(plan) : parseWorkflow(script).meta;
         const syncProgress = (p: WorkflowProgress) => {
           try {
             onUpdate?.({
@@ -1703,6 +1774,78 @@ export function registerWorkflowTool(
     },
   });
 
+  // The model can request a change, never consume or decide an approval.
+  registerToolWithDefaultGuidance(pi, {
+    name: "request_workflow_approval",
+    label: "Request Workflow Approval",
+    description:
+      "Propose a task change or higher total output token budget for an interrupted plan. Use checkpointId, runEpoch and planRevision from status. Only the parent user can decide. This does not resume the plan.",
+    parameters: Type.Object(
+      {
+        checkpointId: Type.String(),
+        runEpoch: Type.Integer({ minimum: 1 }),
+        planRevision: Type.Integer({ minimum: 1 }),
+        proposal: ApprovalProposal,
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_id, params, _signal, _update, ctx) {
+      try {
+        const current = owner();
+        if (
+          !current ||
+          !sessionScope ||
+          sessionScope.lineageMode === "child" ||
+          getOrchestrationContext() ||
+          !Value.Check(ApprovalProposal, params.proposal)
+        )
+          throw new Error("Invalid approval request or parent session.");
+        const sessionId = ctx.sessionManager.getSessionId();
+        const cwd = realpathSync(ctx.cwd);
+        const authorized = () =>
+          isSessionOwnerLive(current) &&
+          !sessionScope.workflowAdmissionClosed &&
+          sessionId === sessionScope.sessionManager?.getSessionId?.() &&
+          sessionId === ctx.sessionManager.getSessionId() &&
+          sessionScope.cwd !== undefined &&
+          realpathSync(sessionScope.cwd) === cwd &&
+          realpathSync(ctx.cwd) === cwd;
+        const request = approvalJournal(
+          { sessionId, runId: params.checkpointId },
+          cwd,
+          current,
+          authorized,
+        ).request(
+          params.runEpoch,
+          params.planRevision,
+          params.proposal,
+          "tool",
+        );
+        const command = `/workflow-plan ${params.checkpointId} ${request.runEpoch} ${request.baseRevision} review ${request.requestId}`;
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "Pending human approval. Review in Pi: " + command,
+            },
+          ],
+          details: {
+            status: "pending",
+            requestId: request.requestId,
+            version: request.version,
+          },
+        };
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : "Approval request failed.";
+        return {
+          content: [{ type: "text" as const, text: message }],
+          details: { status: "error", error: message },
+          isError: true,
+        };
+      }
+    },
+  });
   // ── cancel_workflow ──
   registerToolWithDefaultGuidance(pi, {
     name: "cancel_workflow",
@@ -2099,6 +2242,103 @@ export function registerWorkflowTool(
       }
     }
 
+    registerCommandWithTelemetry(pi, "workflow-plan", {
+      description:
+        "Edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+      handler: async (raw: string, ctx: ExtensionCommandContext) => {
+        const current = owner();
+        if (
+          !current ||
+          !isSessionOwnerLive(current) ||
+          !sessionScope ||
+          sessionScope.lineageMode === "child" ||
+          !ctx.hasUI ||
+          getOrchestrationContext()
+        )
+          return;
+        try {
+          const match =
+            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+([1-9]\d*)\s+(block|unblock|skip|append|budget|review)\s+([\s\S]+)$/.exec(
+              raw.trim(),
+            );
+          if (!match)
+            throw new Error(
+              "Use /workflow-plan <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+            );
+          const [, runId, epochText, revisionText, action, target] = match;
+          const epoch = Number(epochText),
+            revision = Number(revisionText);
+          const sessionId = ctx.sessionManager.getSessionId();
+          const cwd = realpathSync(ctx.cwd);
+          const authorized = () =>
+            isSessionOwnerLive(current) &&
+            !sessionScope.workflowAdmissionClosed &&
+            sessionId === ctx.sessionManager.getSessionId() &&
+            sessionId === sessionScope.sessionManager?.getSessionId?.() &&
+            cwd === realpathSync(ctx.cwd) &&
+            sessionScope.cwd !== undefined &&
+            cwd === realpathSync(sessionScope.cwd);
+          if (!authorized()) throw new Error("The plan owner changed.");
+          const location = { sessionId, runId };
+          const saved = inspectCheckpoint(location, cwd);
+          if (
+            saved?.status !== "interrupted" ||
+            saved.runEpoch !== epoch ||
+            saved.plan?.revision !== revision
+          )
+            throw new Error(
+              "Read current status before editing an interrupted plan.",
+            );
+          const journal = approvalJournal(location, cwd, current, authorized);
+          const change =
+            action === "append"
+              ? { action, phase: parseJsonValue(target) }
+              : action === "budget"
+                ? { action, budget: Number(target) }
+                : { action, taskId: target };
+          const request =
+            action === "review"
+              ? journal.review(epoch, revision, target)
+              : Value.Check(PlanChangeSchema, change) ||
+                  Value.Check(ApprovalProposal, change)
+                ? journal.request(epoch, revision, change)
+                : undefined;
+          if (!request) throw new Error("Invalid plan change.");
+          if (action === "review" && request.change.action === "append")
+            throw new Error(
+              "Submit the complete phase again to review an append.",
+            );
+          const display = action === "review" ? request.change : change;
+          const approved = await ctx.ui.confirm(
+            "Change workflow plan " + runId + "?",
+            "Epoch " +
+              epoch +
+              ", revision " +
+              revision +
+              ", request " +
+              request.requestId +
+              "\nCurrent output budget: " +
+              (saved.budgetTotal ?? "unknown") +
+              "\n" +
+              JSON.stringify(display),
+          );
+          if (!authorized()) return;
+          const updated = journal.decide(request, approved === true);
+          ctx.ui.notify(
+            approved
+              ? "Plan " + runId + " updated to revision " + updated + "."
+              : "Request denied. The plan did not change.",
+            "info",
+          );
+        } catch (error) {
+          if (isSessionOwnerLive(current))
+            ctx.ui.notify(
+              error instanceof Error ? error.message : "Plan edit failed.",
+              "error",
+            );
+        }
+      },
+    });
     registerCommandWithTelemetry(pi, "workflow", {
       description:
         "Create a reusable workflow from a task, save it, and run it immediately.",

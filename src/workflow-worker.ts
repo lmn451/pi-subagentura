@@ -1,3 +1,10 @@
+import { abortableWait } from "./abortable-wait";
+import {
+  validateWorkflowPlan,
+  planMeta,
+  schedulePlan,
+  type WorkflowPlan,
+} from "./workflow-plan";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { defaultSpawnTreeSessionRoot } from "./spawn-tree-context";
@@ -235,6 +242,17 @@ export function startWorkflowExecution(
   script: string,
   opts: RunWorkflowOptions,
 ): Promise<WorkflowRunResultWithUsage> {
+  const plan =
+    opts.plan === undefined ? undefined : validateWorkflowPlan(opts.plan);
+  if (
+    plan &&
+    (!opts.checkpoint ||
+      opts.args !== undefined ||
+      script !== "workflow-plan:v1")
+  )
+    throw new Error(
+      "A declarative plan requires a checkpoint and no script or args.",
+    );
   const budgetTotal = opts.budgetTotal ?? DEFAULT_WORKFLOW_OUTPUT_BUDGET;
   assertWorkflowBudget(budgetTotal);
   const abort = new AbortController();
@@ -292,8 +310,9 @@ export function startWorkflowExecution(
       opts.checkpoint,
       engine.cwd,
       script,
-      opts.args,
+      plan ?? opts.args,
       budgetTotal,
+      plan,
     );
   opts.signal?.addEventListener("abort", forwardAbort, { once: true });
   return executeClaimed();
@@ -313,6 +332,7 @@ export function startWorkflowExecution(
         engine,
         opts.args,
         0,
+        plan,
       );
       engine.checkpoint?.finish(result);
       return {
@@ -391,6 +411,7 @@ async function executeScript(
   engine: Engine,
   args: unknown,
   _depth: number,
+  plan?: WorkflowPlan,
 ): Promise<{ meta: WorkflowMeta; result: unknown }> {
   const emit = (p: WorkflowProgressUpdate) => {
     if (engine.closed) return;
@@ -406,6 +427,9 @@ async function executeScript(
       ),
     );
   };
+  // Close both lanes before releasing a failed task's permit. Tasks already
+  // running can still commit successful results for the next attempt.
+  let planFailure: Error | undefined;
   const runAgentCall = async (payload: {
     prompt: unknown;
     opts?: WorkflowAgentOpts;
@@ -438,6 +462,7 @@ async function executeScript(
     let tokensDelta = 0;
     let runnerFailure: { cause: unknown } | undefined;
     try {
+      if (planFailure) throw planFailure;
       let lastErr = "";
       const attempts = hasSchema ? SCHEMA_RETRIES : 1;
       for (let attempt = 0; attempt < attempts; attempt++) {
@@ -600,14 +625,34 @@ async function executeScript(
               : res.usage,
           );
           if (res.cancelled) {
+            if (plan)
+              planFailure ??= new Error(
+                "Workflow task cancelled: " + agentOpts.id,
+              );
             status = "cancelled";
             engine.counters.cancelledCount++;
             return { value: null, tokensDelta };
           }
           if (res.isError) {
+            if (plan)
+              planFailure ??= new Error(
+                "Workflow task failed: " +
+                  agentOpts.id +
+                  ": " +
+                  (res.errorMessage ?? "agent error"),
+              );
             status = "error";
             engine.counters.errorCount++;
             return { value: null, tokensDelta };
+          }
+          if (plan && agentOpts.id && engine.checkpoint) {
+            engine.signal.throwIfAborted();
+            engine.checkpoint.commit(
+              agentOpts.id,
+              res.output,
+              engine.usage,
+              !terminalUsage || !!dispatch?.recovery,
+            );
           }
           if (!hasSchema)
             return {
@@ -690,12 +735,73 @@ async function executeScript(
       });
       return { value: null, tokensDelta };
     } catch (error) {
+      if (plan) {
+        planFailure ??=
+          error instanceof Error ? error : new Error(String(error));
+        throw planFailure;
+      }
       throw new WorkerRpcFailure(error, tokensDelta, runnerFailure);
     } finally {
       sem.release();
     }
   };
 
+  if (plan && engine.checkpoint) {
+    const checkpoint = engine.checkpoint;
+    const timer = setTimeout(
+      () =>
+        engine.abort.abort(
+          new WorkflowWallTimeoutError(engine.workflowTimeoutMs),
+        ),
+      engine.workflowTimeoutMs,
+    );
+    try {
+      engine.signal.throwIfAborted();
+      const scheduled = schedulePlan(
+        {
+          ...plan,
+          phases: plan.phases
+            .map((phase) => ({
+              ...phase,
+              tasks: phase.tasks.filter(
+                (task) => !checkpoint.isSkipped(task.id),
+              ),
+            }))
+            .filter((phase) => phase.tasks.length),
+        },
+        (title) => {
+          engine.signal.throwIfAborted();
+          emit({ kind: "phase", phase: title });
+        },
+        async ({ prompt, ...task }, phase) => {
+          const opts = { ...task, label: task.label ?? task.id, phase };
+          try {
+            const saved = await checkpoint.begin(prompt, opts);
+            engine.signal.throwIfAborted();
+            if (saved) {
+              engine.counters.agentsSpawned++;
+              return saved.result.value;
+            }
+            const response = await runAgentCall({ prompt, opts });
+            if (typeof response.value !== "string")
+              throw planFailure ?? new Error("No text for task " + task.id);
+            return response.value;
+          } catch (error) {
+            planFailure ??=
+              error instanceof Error ? error : new Error(String(error));
+            throw planFailure;
+          }
+        },
+      );
+      const result = await abortableWait(scheduled, engine.signal);
+      if (result.aborted)
+        throw engine.signal.reason ?? new Error("Workflow aborted.");
+      return { meta: planMeta(plan), result: result.value };
+    } finally {
+      clearTimeout(timer);
+      engine.closed = true;
+    }
+  }
   return runWorkflowWorker(script, args, engine, emit, runAgentCall);
 }
 
