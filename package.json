@@ -137,6 +137,7 @@
     "src/workflow-core.ts",
     "src/workflow-plan.ts",
     "src/workflow-flow.ts",
+    "src/workflow-instances.ts",
     "src/workflow-checkpoint.ts",
     "src/workflow-lease.ts",
     "src/workflow-delivery.ts",
