@@ -45,7 +45,7 @@ let tokensSpent = 0;
 /** @type {WeakMap<object, number>} */
 const rpcErrorIds = new WeakMap();
 
-/** @param {Omit<Extract<WorkerRpcRequest, {method: 'agent'}>, 'id'> | Omit<Extract<WorkerRpcRequest, {method: 'loadWorkflow'}>, 'id'> | Omit<Extract<WorkerRpcRequest, {method: 'nestedReturn'}>, 'id'>} request @returns {Promise<unknown>} */
+/** @param {Omit<Extract<WorkerRpcRequest, {method: 'flow'}>, 'id'> | Omit<Extract<WorkerRpcRequest, {method: 'agent'}>, 'id'> | Omit<Extract<WorkerRpcRequest, {method: 'loadWorkflow'}>, 'id'> | Omit<Extract<WorkerRpcRequest, {method: 'nestedReturn'}>, 'id'>} request @returns {Promise<unknown>} */
 function rpc(request) {
   if (aborted) return Promise.reject(new Error("Workflow aborted."));
   return new Promise((resolve, reject) => {
@@ -362,6 +362,17 @@ async function executeBody(meta, body, args, depth, scope) {
   };
 
   const bridge = {
+    flow(/** @type {unknown} */ task) {
+      if (depth !== 0 || !workerConfig.durable)
+        throw new Error("Flow requires a checkpointed root workflow.");
+      const call = rpc({ method: "flow", payload: JSON.stringify(task) });
+      outstandingAgentCalls.add(call);
+      void call.then(
+        () => outstandingAgentCalls.delete(call),
+        () => outstandingAgentCalls.delete(call),
+      );
+      return call;
+    },
     agent,
     isAborted,
     maxItemsPerCall: workerConfig.maxItemsPerCall,
@@ -451,14 +462,14 @@ async function executeBody(meta, body, args, depth, scope) {
       const workerConfig = { maxItemsPerCall: bridge.maxItemsPerCall };
       globalThis.parallel = (${parallel.toString()});
       globalThis.pipeline = (${pipeline.toString()});
-      for (const key of ['agent', 'workflow']) {
+      for (const key of ['agent', 'workflow','flow']) {
         globalThis[key] = (...args) => {
           const call = (async () => {
             try { return clone(await bridge[key](...args)); }
             catch (error) { throw copyError(error); }
           })();
           // The host tracks unawaited agent failures when draining the run.
-          if (key === 'agent') void call.catch(() => {});
+          if (key !== 'workflow') void call.catch(() => {});
           return call;
         };
       }

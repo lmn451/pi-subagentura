@@ -1,3 +1,4 @@
+import { resolveAgentLaunch } from "./named-agent-launch";
 import { registerWorkflowEager } from "./workflow-eager";
 import { realpathSync } from "node:fs";
 import { Value } from "typebox/value";
@@ -471,6 +472,7 @@ export function registerWorkflowTool(
       onProgress,
       onCancellationSnapshot,
       processJournal,
+      flowProfile,
     }) => {
       const launchRequestedAt = Date.now();
       const tryProcess = isolation !== "in-process";
@@ -654,10 +656,20 @@ export function registerWorkflowTool(
       const spawnRequestedAt = Date.now();
       let prepared: StartSubagentJobResult;
       try {
+        const launch = flowProfile
+          ? resolveAgentLaunch(pi, ctx, { agent: flowProfile })
+          : undefined;
         prepared = await startSubagentJob({
           task: prompt,
           persona,
-          modelOverride: model,
+          modelOverride: launch?.resolvedModel ? undefined : model,
+          ...(launch
+            ? {
+                resolvedModel: launch.resolvedModel,
+                systemPrompt: launch.systemPrompt,
+                tools: launch.tools,
+              }
+            : {}),
           cwd: ctx.cwd,
           contextText: null,
           signal: abort.signal,
@@ -680,7 +692,7 @@ export function registerWorkflowTool(
           parentModelRegistry: ctx.modelRegistry,
           onCancellationSnapshot,
           cancellationSource: "workflow",
-          thinkingLevel,
+          thinkingLevel: launch?.thinkingLevel ?? thinkingLevel,
           // The child binds this depth into its own orchestration context, so a
           // sub-agent it spawns counts from here. Left unset, the child bound
           // depth 0 and its own children reported depth 1 — the same value as

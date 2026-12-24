@@ -11,7 +11,10 @@ type SpawnOptions = Pick<NamedAgent, "model" | "thinkingLevel"> & {
   persona?: string;
 };
 
-function resolveNamedModel(ctx: ExtensionToolContext, requested: string) {
+type LaunchContext = Pick<ExtensionToolContext, "cwd" | "modelRegistry"> & {
+  isProjectTrusted?: () => boolean;
+};
+function resolveNamedModel(ctx: LaunchContext, requested: string) {
   if (!requested.trim()) throw new Error("Named agent model cannot be empty.");
   const qualified = requested.includes("/");
   const matches = ctx.modelRegistry
@@ -36,7 +39,7 @@ function resolveNamedModel(ctx: ExtensionToolContext, requested: string) {
 
 export function resolveAgentLaunch(
   pi: ExtensionAPI,
-  ctx: ExtensionToolContext,
+  ctx: LaunchContext,
   params: SpawnOptions,
 ) {
   const profile =

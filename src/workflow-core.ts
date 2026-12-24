@@ -324,6 +324,7 @@ export class WorkflowAgentRejection extends Error {
 
 /** Injectable spawn function — wraps in-process or process-backed agents. */
 export type WorkflowAgentRunner = (req: {
+  flowProfile?: string;
   processJournal?: import("./workflow-checkpoint").ProcessLaunchJournal;
   prompt: string;
   persona?: string;

@@ -1,3 +1,7 @@
+import { WorkflowAgentRejection } from "../src/workflow-core";
+import { runWorkflow } from "../src/workflow-worker";
+import type { WorkflowAgentRunner } from "../src/workflow-core";
+import { vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -87,6 +91,178 @@ it("stops instead of repeating an interrupted effect", async () => {
       usage: { attempts: 1 },
       flow: { owner: "returns", next: { role: "returns" } },
     });
+  } finally {
+    f.clean();
+  }
+});
+
+const script =
+  'export const meta={name:"refund",description:"flow"};\nreturn [await flow(args),budget.spent()];';
+const reply = (value: unknown) => ({
+  isError: false as const,
+  output: JSON.stringify(value),
+  usage: {
+    input: 1,
+    output: 2,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: 0,
+    turns: 1,
+  },
+});
+const work = (n: number) => ({
+  operation: "flow:" + n,
+  revision: "r" + n,
+  output: "balance " + n,
+});
+const review = (n: number, verdict = "approved") => ({
+  operation: "flow:" + n,
+  revision: "r" + (n - 1),
+  verdict,
+  feedback: "rounding",
+});
+it.each([false, true])(
+  "runs and replays with consultation=%s",
+  async (check) => {
+    const f = fixture();
+    try {
+      const runner = vi
+        .fn<WorkflowAgentRunner>()
+        .mockResolvedValueOnce(reply(work(1)))
+        .mockResolvedValueOnce(reply(review(2, "changes")))
+        .mockResolvedValueOnce(reply(work(3)))
+        .mockResolvedValueOnce(reply(review(4)));
+      const args = check ? { ...task, consultation } : task;
+      const count = check ? 4 : 1;
+      for (let i = 0; i < 2; i++)
+        expect(
+          await runWorkflow(script, {
+            checkpoint: f.options,
+            runAgent: runner,
+            args,
+          }),
+        ).toMatchObject({
+          result: [
+            {
+              id: task.id,
+              owner: "returns",
+              state: "done",
+              output: check ? "balance 3" : "balance 1",
+            },
+            count * 2,
+          ],
+          usage: { attempts: count, output: count * 2 },
+        });
+      expect(runner.mock.calls.map(([r]) => r.flowProfile)).toEqual(
+        check
+          ? ["merchant", "accountant", "merchant", "accountant"]
+          : ["merchant"],
+      );
+      if (check) expect(runner.mock.calls[2][0].prompt).toContain("rounding");
+      const summary = inspectCheckpoint(f.options, process.cwd())?.flow;
+      expect(summary?.history).toHaveLength(count);
+      expect(JSON.stringify(summary)).not.toContain("rounding");
+    } finally {
+      f.clean();
+    }
+  },
+);
+it.each([
+  [{ ...review(2), revision: "obsolete" }, "invalid_response"],
+  [review(2, "transfer"), "invalid_response"],
+  [review(2, "changes"), "correction_limit"],
+] as const)(
+  "blocks invalid or exhausted reviews: %j",
+  async (value, reason) => {
+    const f = fixture();
+    try {
+      const runAgent = vi
+        .fn<WorkflowAgentRunner>()
+        .mockResolvedValueOnce(reply(work(1)))
+        .mockResolvedValueOnce(reply(value));
+      const args = {
+        ...task,
+        consultation: { ...consultation, maxCorrections: 0 },
+      };
+      expect(
+        await runWorkflow(script, { checkpoint: f.options, args, runAgent }),
+      ).toMatchObject({
+        result: [{ state: "blocked", output: null, reason }, 4],
+      });
+      expect(runAgent).toHaveBeenCalledTimes(2);
+    } finally {
+      f.clean();
+    }
+  },
+);
+it("refuses non-durable routing and unsupported bindings before dispatch", async () => {
+  const f = fixture();
+  try {
+    const runAgent = vi.fn();
+    await expect(runWorkflow(script, { args: task, runAgent })).rejects.toThrow(
+      /checkpoint/,
+    );
+    await expect(
+      runWorkflow(script, {
+        args: { ...task, instance: "unknown" },
+        checkpoint: f.options,
+        runAgent,
+      }),
+    ).rejects.toThrow(/Invalid Flow/);
+    expect(runAgent).not.toHaveBeenCalled();
+  } finally {
+    f.clean();
+  }
+});
+
+it("preserves certified rejections without interpreting the message as an approval", async () => {
+  const f = fixture();
+  try {
+    const runAgent = vi
+      .fn<WorkflowAgentRunner>()
+      .mockRejectedValue(new WorkflowAgentRejection(JSON.stringify(work(1))));
+    for (let i = 0; i < 2; i++)
+      expect(
+        await runWorkflow(script, {
+          args: task,
+          checkpoint: f.options,
+          runAgent,
+        }),
+      ).toMatchObject({
+        result: [
+          { reason: "agent_failure", output: null, state: "blocked" },
+          0,
+        ],
+      });
+    expect(runAgent).toHaveBeenCalledOnce();
+  } finally {
+    f.clean();
+  }
+});
+it("does not reopen a cancelled task on a late reply", async () => {
+  const f = fixture();
+  try {
+    const controller = new AbortController();
+    const runAgent = vi.fn<WorkflowAgentRunner>(async () => {
+      controller.abort();
+      return reply(work(1));
+    });
+    await expect(
+      runWorkflow(script, {
+        args: { ...task, consultation },
+        checkpoint: f.options,
+        signal: controller.signal,
+        runAgent,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      runWorkflow(script, {
+        args: { ...task, consultation },
+        checkpoint: f.options,
+        runAgent,
+      }),
+    ).rejects.toThrow();
+    expect(runAgent).toHaveBeenCalledOnce();
   } finally {
     f.clean();
   }

@@ -442,7 +442,7 @@ async function executeScript(
   let planFailure: Error | undefined;
   const runAgentCall = async (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts?: WorkflowAgentOpts & { flowProfile?: string };
   }): Promise<AgentResponse> => {
     if (typeof payload.prompt !== "string" || payload.prompt.trim() === "") {
       throw new Error("agent(prompt): prompt must be a non-empty string.");
@@ -554,6 +554,9 @@ async function executeScript(
               : engine.runAgent({
                   ...(dispatch?.launch
                     ? { processJournal: dispatch.launch }
+                    : {}),
+                  ...(agentOpts.flowProfile
+                    ? { flowProfile: agentOpts.flowProfile }
                     : {}),
                   prompt: finalPrompt,
                   persona: agentOpts.persona,
@@ -909,7 +912,7 @@ function runWorkflowWorker(
   emit: (p: WorkflowProgressUpdate) => void,
   runAgentCall: (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts?: WorkflowAgentOpts & { flowProfile?: string };
   }) => Promise<AgentResponse>,
 ): Promise<{ meta: WorkflowMeta; result: unknown }> {
   return new Promise((resolve, reject) => {
@@ -1038,9 +1041,63 @@ async function handleWorkerRpc(
   engine: Engine,
   runAgentCall: (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts?: WorkflowAgentOpts & { flowProfile?: string };
   }) => Promise<AgentResponse>,
 ): Promise<void> {
+  if (msg.method === "flow") {
+    const journal = engine.checkpoint;
+    if (!journal) throw new Error("Flow requires a checkpoint.");
+    const run = journal.startFlow(parseJsonValue(msg.payload));
+    // Rebuild the script-visible sequence by consuming each original start in
+    // order. The journal supplies committed responses without a model call.
+    for (let step = run.next(); step; step = run.next()) {
+      engine.signal.throwIfAborted();
+      const prompt = run.prompt();
+      const opts = {
+        id: step.operation,
+        flowProfile: step.profile,
+        label: step.role,
+        isolation: "in-process" as const,
+      };
+      const saved = await journal.begin(prompt, opts);
+      if (saved) {
+        engine.counters.agentsSpawned++;
+        if (saved.result.agentOutcome) engine.counters.errorCount++;
+        run.accept(
+          step.operation,
+          saved.result.agentOutcome ? null : saved.result.value,
+        );
+        continue;
+      }
+      const response = await runAgentCall({ prompt, opts });
+      engine.signal.throwIfAborted();
+      if (engine.closed || !response.checkpointUsage)
+        throw new Error("Flow stopped before recording result.");
+      const outcome =
+        response.rejection !== undefined ? "rejected" : response.agentOutcome;
+      const text = response.rejection ?? (outcome ? "null" : response.value);
+      if (typeof text !== "string")
+        throw new Error("Expected Flow text response.");
+      journal.commit(
+        step.operation,
+        text,
+        response.checkpointUsage,
+        response.partial,
+        undefined,
+        outcome,
+      );
+      run.accept(step.operation, outcome ? null : text);
+    }
+    const output = journal.usage().output;
+    postWorkerResponse(worker, {
+      id: msg.id,
+      ok: true,
+      value: run.result(),
+      tokensDelta: output - engine.reportedOutput,
+    });
+    engine.reportedOutput = output;
+    return;
+  }
   if (msg.method === "agent") {
     const checkpoint = engine.checkpoint;
     if (checkpoint && msg.payload.scope) {
