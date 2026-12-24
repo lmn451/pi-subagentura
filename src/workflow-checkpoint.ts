@@ -286,6 +286,7 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("claim"),
+      claimId: Type.Optional(Type.String({ pattern: "^[a-f0-9-]{36}$" })),
       member: Type.Optional(groupMemberSchema),
       definition: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       runEpoch: Type.Optional(attemptNumber),
@@ -427,6 +428,23 @@ function processStart(pid: number): string | undefined {
     return undefined;
   }
   return undefined;
+}
+// If storage fails during final release, only this process knows its runners
+// drained. Remember that exact claim across reloads, never a PID or run alone.
+// Eviction is conservative: the normal live PID guard applies again.
+const hostClaims = globalThis as typeof globalThis & {
+  __piSubagenturaClosedClaims?: Map<string, string>;
+};
+const closedClaims = (hostClaims.__piSubagenturaClosedClaims ??= new Map<
+  string,
+  string
+>());
+function rememberClosed(dir: string, claimId: string) {
+  if (closedClaims.size >= 1024) {
+    const first = closedClaims.keys().next();
+    if (!first.done) closedClaims.delete(first.value);
+  }
+  closedClaims.set(dir, claimId);
 }
 function live(owner: Extract<Entry, { kind: "claim" }>) {
   const { pid } = owner;
@@ -1256,8 +1274,19 @@ function readJournal(
   // Do not run an external process probe on the context path. An ambiguous
   // live PID only suppresses a reminder; normal recovery verifies identity.
   const running =
-    !!owner && live(reminder ? { kind: "claim", pid: owner.pid } : owner);
+    !!owner &&
+    !(
+      owner.pid === process.pid &&
+      owner.claimId &&
+      closedClaims.get(dir) === owner.claimId
+    ) &&
+    live(reminder ? { kind: "claim", pid: owner.pid } : owner);
+  let uncertain = false;
   function append(record: Entry, authorized?: () => boolean) {
+    if (uncertain && record.kind !== "release")
+      throw new Error(
+        "Checkpoint publication uncertain. Reopen before writing.",
+      );
     const hash = digest([previous, record]);
     const data = JSON.stringify([record, hash]);
     const size = Buffer.byteLength(data);
@@ -1300,9 +1329,22 @@ function readJournal(
       previous = hash;
       bytes += size;
     } finally {
-      unlinkSync(temp);
+      try {
+        unlinkSync(temp);
+      } catch {
+        /* Scratch is not authority. Never hide the write error or skip directory sync. */
+      }
     }
-    syncDirectory(dir);
+    try {
+      syncDirectory(dir);
+    } catch (error) {
+      // The immutable slot may already be visible to the next reader. Never
+      // append a second outcome from this stale in-memory projection.
+      uncertain = true;
+      if (record.kind === "claim" && record.claimId)
+        rememberClosed(dir, record.claimId);
+      throw error;
+    }
   }
   for (const op of operations) {
     if (!running && op.active && !op.child) settle(op, false);
@@ -1580,6 +1622,7 @@ function readJournal(
     if (planBudget !== undefined && supplied?.budget !== planBudget)
       throw new Error("Use the approved workflow budget.");
     validateClaim(expectedEpoch);
+    const claimId = randomUUID();
     // Linking the next immutable slot selects one winner. Every subsequent
     // record is bound to that claim by the hash chain, including release.
     if (!terminal) {
@@ -1604,6 +1647,7 @@ function readJournal(
       runEpoch++;
       append({
         kind: "claim",
+        claimId,
         ...(member ? { member } : {}),
         ...(runEpoch === 1 && plan
           ? { plan, planBudget: supplied?.budget ?? undefined }
@@ -1614,6 +1658,7 @@ function readJournal(
         ...(allowReload ? { resumeOnReload: true as const } : {}),
         runEpoch,
       });
+      closedClaims.delete(dir);
       collectOldTemps(dir, temps);
     }
     function noticeFields() {
@@ -1954,8 +1999,14 @@ function readJournal(
         for (const reject of blocked)
           reject(new Error("Workflow checkpoint closed."));
         blocked.clear();
-        if (!terminal || terminal.kind === "cancelled")
-          append({ kind: "release" });
+        if (!terminal || terminal.kind === "cancelled") {
+          try {
+            append({ kind: "release" });
+          } catch (error) {
+            rememberClosed(dir, claimId);
+            throw error;
+          }
+        }
       },
     };
   }

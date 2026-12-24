@@ -79,7 +79,7 @@ safety outside the sample. Do not change the default based on these results.
 | Process recovery                 | Tests cover launch intent, assignment, submitted state, proof and terminal adoption with fake children. | Not a real child crash matrix. Ambiguous evidence stops recovery.                                       |
 | JavaScript                       | Text calls with explicit IDs and isolation are supported.                                               | Nested workflows, schema retries and replay of all error or cancellation outcomes are not supported.    |
 | Result and delivery              | Background checkpoints recover unacknowledged individual and grouped notices.                           | Older checkpoints and members without durable records cannot reconstruct a group.                       |
-| Storage safety                   | Tests exercise checksums, symlinks, quota and temporary files.                                          | No complete ENOSPC or torn-write fault matrix.                                                          |
+| Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                         | No real device power loss or exhaustive filesystem fault matrix.                                        |
 | Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                  |
 
 ### Group delivery after a writer exits

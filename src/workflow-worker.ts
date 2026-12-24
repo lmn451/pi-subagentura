@@ -372,7 +372,7 @@ export function startWorkflowExecution(
           void Promise.allSettled(active)
             .then(() => checkpoint.close())
             .catch(() => {
-              // Fail closed: the unreleased claim blocks retries in this process.
+              // The closed writer records its claim ID for a later local retry.
             });
       }
     }

@@ -299,6 +299,13 @@ process can recover a run if the old PID is gone or its start identity has
 changed. If the PID is live and either identity is missing, recovery stops.
 This includes old checkpoints that only saved a PID.
 
+If a disk write fails, restore free space and check the saved status before
+retrying. A failed directory sync can leave a visible record. The writer
+stops appending results and the next attempt reads the journal again. The
+same parent process can recover a claim that it closed after all runners
+settled, even if the release write failed. Another process must still wait
+for the original PID to exit. Uncommitted calls can repeat external actions.
+
 Concurrent calls can finish in any order. Replay releases saved responses in
 that same order, including the winner of a `Promise.race`. The script must
 issue the same requests in the same order. A missing expected dispatch can
