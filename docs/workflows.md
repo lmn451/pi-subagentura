@@ -294,6 +294,19 @@ recovery even if a runner has not stopped yet. Shutdown or loss of a session
 alone does not cancel the saved run. Older checkpoints need a
 manual replay with their original inputs before inspection.
 
+### One writer process per session
+
+One process at a time can write checkpoints for a Pi session in a given real
+working directory. Concurrent jobs in that process share the lease. Another
+process can read status and results but cannot start, resume, cancel, change
+a plan or recover notices in that namespace until the last writer closes.
+A failed claim does not start a model call. Retry after the owner exits.
+
+The lease uses Node's built-in SQLite support for a local file lock only.
+The lock file contains no workflow data. Do not remove or replace the file.
+The operating system releases the lock on process exit. Use local storage
+with working file locks. Older extensions do not respect the new lease.
+
 Keep each checkpoint on one host in one PID namespace. Each claim increments
 `runEpoch`. Only one writer can claim the next record. On Linux and macOS,
 the writer saves a hash of its process start identity when available. A new

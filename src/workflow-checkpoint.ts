@@ -1,3 +1,4 @@
+import { acquireWorkflowLease, withWorkflowLease } from "./workflow-lease";
 import {
   validateWorkflowPlan,
   WorkflowPhaseSchema,
@@ -469,6 +470,41 @@ export function openCheckpoint(
   budget: number | null,
   plan?: WorkflowPlan,
 ) {
+  const lease = acquireWorkflowLease(options, cwd);
+  try {
+    const handle = openWriter(
+      options,
+      cwd,
+      script,
+      args,
+      budget,
+      plan,
+      lease.assertCurrent,
+    );
+    return {
+      ...handle,
+      close() {
+        try {
+          handle.close();
+        } finally {
+          lease.release();
+        }
+      },
+    };
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
+}
+function openWriter(
+  options: CheckpointOptions,
+  cwd: string,
+  script: string,
+  args: unknown,
+  budget: number | null,
+  plan: WorkflowPlan | undefined,
+  assertLease: () => void,
+) {
   const { model } = options;
   if (!model) throw new Error("Checkpoint requires a model.");
   const definition = digest([
@@ -485,6 +521,8 @@ export function openCheckpoint(
     definition,
     options.expectedEpoch === undefined,
     plan ? { plan, script, budget, model } : undefined,
+    false,
+    assertLease,
   );
   if (!journal) throw new Error("Checkpoint epoch is stale.");
   const index = plan
@@ -511,7 +549,19 @@ export function inspectCheckpoint(
   cancelEpoch?: number,
   viewer?: ApprovalOwner,
 ) {
-  return readJournal(location, cwd)?.inspect(cancelEpoch, viewer);
+  if (cancelEpoch === undefined)
+    return readJournal(location, cwd)?.inspect(undefined, viewer);
+  return withWorkflowLease(location, cwd, (assertLease) =>
+    readJournal(
+      location,
+      cwd,
+      undefined,
+      false,
+      undefined,
+      false,
+      assertLease,
+    )?.inspect(cancelEpoch, viewer),
+  );
 }
 // Each call reopens the journal. A failed validation or publication discards
 // the temporary projection; only the atomic decision record changes the plan.
@@ -521,9 +571,17 @@ export function approvalJournal(
   owner: ApprovalOwner,
   authorized: () => boolean,
 ) {
-  const open = () => {
+  const open = (assertLease?: () => void) => {
     if (!authorized()) throw new Error("The plan owner changed.");
-    const journal = readJournal(location, cwd);
+    const journal = readJournal(
+      location,
+      cwd,
+      undefined,
+      false,
+      undefined,
+      false,
+      assertLease,
+    );
     if (!journal) throw new Error("Plan not found.");
     return journal;
   };
@@ -534,18 +592,22 @@ export function approvalJournal(
       change: PlanChange | Proposal,
       source: "tool" | "command" = "command",
     ) =>
-      open().requestApproval(
-        epoch,
-        revision,
-        change,
-        owner,
-        authorized,
-        source,
+      withWorkflowLease(location, cwd, (assertLease) =>
+        open(assertLease).requestApproval(
+          epoch,
+          revision,
+          change,
+          owner,
+          authorized,
+          source,
+        ),
       ),
     review: (epoch: number, revision: number, requestId: string) =>
       open().reviewApproval(epoch, revision, requestId, owner),
     decide: (request: RequestRecord, approved: boolean) =>
-      open().decideApproval(request, approved, owner, authorized),
+      withWorkflowLease(location, cwd, (assertLease) =>
+        open(assertLease).decideApproval(request, approved, owner, authorized),
+      ),
   };
 }
 // Session history supplies hints, never authority. Keep this path separate
@@ -744,6 +806,14 @@ function prepareNotice(
   syncDirectory(dir);
   return notice;
 }
+export function hasWorkflowNoticeIndex(cwd: string, sessionId: string) {
+  return !!noticeDirectory(
+    join(homedir(), ".pi-subagentura"),
+    realpathSync(cwd),
+    sessionId,
+    false,
+  );
+}
 export async function* workflowNotices(
   cwd: string,
   sessionId: string,
@@ -814,6 +884,7 @@ function readJournal(
     model: string;
   },
   reminder = false,
+  assertLease?: () => void,
 ) {
   const { runId, sessionId } = options;
   if (!Value.Check(id, runId) || !sessionId)
@@ -1283,6 +1354,8 @@ function readJournal(
     live(reminder ? { kind: "claim", pid: owner.pid } : owner);
   let uncertain = false;
   function append(record: Entry, authorized?: () => boolean) {
+    if (!assertLease) throw new Error("A workflow writer lease is required.");
+    assertLease();
     if (uncertain && record.kind !== "release")
       throw new Error(
         "Checkpoint publication uncertain. Reopen before writing.",
@@ -1317,6 +1390,7 @@ function readJournal(
           !authorized?.()
         )
           throw new Error("The plan owner changed.");
+        assertLease();
         linkSync(temp, join(dir, filename()));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST")
@@ -1666,6 +1740,7 @@ function readJournal(
     }
     function noticeFields() {
       if (!options.noticeJobId) return {};
+      assertLease?.();
       return {
         notice: prepareNotice(
           root,
