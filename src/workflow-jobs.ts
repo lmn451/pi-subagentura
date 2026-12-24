@@ -6,7 +6,7 @@ import {
   type SessionOwnerToken,
 } from "./session-scope";
 import type { CancellationSnapshotReceipt } from "./cancellation-snapshots";
-import { runWorkflow } from "./workflow-worker";
+import { runWorkflow, startWorkflowExecution } from "./workflow-worker";
 import {
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
   type RunWorkflowOptions,
@@ -577,53 +577,66 @@ export function startWorkflowJob(
     parentSessionOwner,
     telemetry,
   };
-  emitWorkflowStartedTelemetry(state);
   const liveUsageByAgent = new Map<number, WorkflowUsage>();
-  state.promise = runWorkflow(script, {
-    ...opts,
-    runAgent: (request) =>
-      runTrackedWorkflowAgent(state, opts.runAgent, request),
-    signal: abort.signal,
-    onProgress: (p) => {
-      state.snapshot.agentsSpawned = p.agentsSpawned;
-      state.snapshot.errorCount = p.errorCount;
-      state.snapshot.tokensSpent = p.tokensSpent;
-      state.snapshot.budgetTotal = p.budgetTotal ?? state.snapshot.budgetTotal;
-      state.snapshot.usage = p.usage ? { ...p.usage } : state.snapshot.usage;
-      state.snapshot.runningCount = p.runningCount;
-      switch (p.kind) {
-        case "phase":
-          if (p.phase) {
-            state.snapshot.currentPhase = p.phase;
-            state.snapshot.phases.push(p.phase);
-            state.snapshot.lastMessage = `◆ phase: ${p.phase}`;
-          }
-          break;
-        case "log":
-          if (p.message) state.snapshot.lastMessage = p.message;
-          break;
-        case "agent_start":
-        case "agent_done":
-          state.snapshot.lastMessage = `→ ${p.kind === "agent_start" ? "started" : "done"}${formatWorkflowAgentTag(p)}`;
-          recordWorkflowAgentProgress(state.snapshot, p);
-          break;
-        default:
-          assertNever(p);
-      }
-      if (typeof p.agentId === "number") {
-        if (p.liveUsage) {
-          liveUsageByAgent.set(p.agentId, { ...p.liveUsage });
-          recordWorkflowAgentLiveUsage(state.snapshot, p.agentId, p.liveUsage);
+  const start = opts.checkpoint ? startWorkflowExecution : runWorkflow;
+  let execution: ReturnType<typeof runWorkflow>;
+  try {
+    execution = start(script, {
+      ...opts,
+      runAgent: (request) =>
+        runTrackedWorkflowAgent(state, opts.runAgent, request),
+      signal: abort.signal,
+      onProgress: (p) => {
+        state.snapshot.agentsSpawned = p.agentsSpawned;
+        state.snapshot.errorCount = p.errorCount;
+        state.snapshot.tokensSpent = p.tokensSpent;
+        state.snapshot.budgetTotal =
+          p.budgetTotal ?? state.snapshot.budgetTotal;
+        state.snapshot.usage = p.usage ? { ...p.usage } : state.snapshot.usage;
+        state.snapshot.runningCount = p.runningCount;
+        switch (p.kind) {
+          case "phase":
+            if (p.phase) {
+              state.snapshot.currentPhase = p.phase;
+              state.snapshot.phases.push(p.phase);
+              state.snapshot.lastMessage = `◆ phase: ${p.phase}`;
+            }
+            break;
+          case "log":
+            if (p.message) state.snapshot.lastMessage = p.message;
+            break;
+          case "agent_start":
+          case "agent_done":
+            state.snapshot.lastMessage = `→ ${p.kind === "agent_start" ? "started" : "done"}${formatWorkflowAgentTag(p)}`;
+            recordWorkflowAgentProgress(state.snapshot, p);
+            break;
+          default:
+            assertNever(p);
         }
-        if (p.kind === "agent_done") liveUsageByAgent.delete(p.agentId);
-      }
-      state.snapshot.liveUsage = aggregateWorkflowLiveUsage(liveUsageByAgent);
-      opts.onProgress?.(p);
-    },
-    onCancellationSnapshot: (receipt) => {
-      (state.cancellationSnapshots ??= []).push(receipt);
-    },
-  })
+        if (typeof p.agentId === "number") {
+          if (p.liveUsage) {
+            liveUsageByAgent.set(p.agentId, { ...p.liveUsage });
+            recordWorkflowAgentLiveUsage(
+              state.snapshot,
+              p.agentId,
+              p.liveUsage,
+            );
+          }
+          if (p.kind === "agent_done") liveUsageByAgent.delete(p.agentId);
+        }
+        state.snapshot.liveUsage = aggregateWorkflowLiveUsage(liveUsageByAgent);
+        opts.onProgress?.(p);
+      },
+      onCancellationSnapshot: (receipt) => {
+        (state.cancellationSnapshots ??= []).push(receipt);
+      },
+    });
+  } catch (error) {
+    externalSignal?.removeEventListener("abort", forwardAbort);
+    throw error;
+  }
+  emitWorkflowStartedTelemetry(state);
+  state.promise = execution
     .then((r) => {
       if (state.status === "running") state.status = "done";
       state.result = r;

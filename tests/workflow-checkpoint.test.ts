@@ -1,9 +1,17 @@
+import { execFileSync } from "node:child_process";
+import {
+  appendCompletionEvent,
+  appendEvent,
+  artifactPath,
+} from "../src/artifact";
 import { createHash } from "node:crypto";
 import {
   readFileSync,
   mkdtempSync,
   readdirSync,
   rmSync,
+  symlinkSync,
+  mkdirSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +19,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DEFAULT_WORKFLOW_OUTPUT_BUDGET } from "../src/workflow-core";
 import { runWorkflow } from "../src/workflow-worker";
-import { openCheckpoint } from "../src/workflow-checkpoint";
+import { inspectCheckpoint, openCheckpoint } from "../src/workflow-checkpoint";
 
 const checkpoint = {
   runId: "review",
@@ -457,4 +465,432 @@ it("settles pending replay when the checkpoint closes", async () => {
   const next = acquire();
   expect(next.runEpoch).toBe(3);
   next.close();
+});
+
+const inspect = (epoch?: number) =>
+  inspectCheckpoint(checkpoint, process.cwd(), epoch);
+it("reads a terminal result without claiming a run or consuming the result", async () => {
+  expect(inspect()).toBeUndefined();
+  await runWorkflow(script, { checkpoint, runAgent: async () => answer("ok") });
+  const saved = inspect();
+  expect(saved).toMatchObject({
+    status: "done",
+    runEpoch: 1,
+    result: '["ok","ok",6]',
+    usage: { attempts: 2 },
+  });
+  expect(inspect()).toEqual(saved);
+  expect(inspect(1)).toEqual(saved);
+  expect(
+    inspectCheckpoint({ ...checkpoint, sessionId: "other" }, process.cwd()),
+  ).toBeUndefined();
+});
+it("cancels only an interrupted run at the observed epoch", () => {
+  const first = acquire();
+  expect(inspect()?.status).toBe("running");
+  expect(() => inspect(1)).toThrow("live");
+  first.close();
+  expect(inspect()?.status).toBe("interrupted");
+  const next = acquire();
+  next.close();
+  expect(() => inspect(1)).toThrow("stale");
+  expect(inspect(2)?.status).toBe("cancelled");
+  expect(inspect()).toEqual(inspect(2));
+  expect(acquire).toThrow("cancelled");
+});
+it("refuses damaged history on status and cancellation", () => {
+  acquire().close();
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  writeFileSync(join(base, readdirSync(base)[0], "00000001.json"), "[]");
+  expect(() => inspect()).toThrow();
+  expect(() => inspect(1)).toThrow();
+});
+
+it("checks the original hash after upgrading a legacy checkpoint", () => {
+  acquire();
+  replaceClaim((claim) => {
+    delete claim.definition;
+    claim.pid = 2147483647;
+  });
+  expect(inspect).toThrow("Legacy");
+  acquire().close();
+  expect(inspect()?.runEpoch).toBe(2);
+});
+
+it("persists explicit cancellation while a live runner drains", async () => {
+  const controller = new AbortController();
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const runAgent = vi.fn(async () => {
+    controller.abort({ source: "cancel_subagent", reason: "explicit_cancel" });
+    await barrier;
+    return answer("late");
+  });
+  try {
+    await expect(
+      runWorkflow(script, { checkpoint, runAgent, signal: controller.signal }),
+    ).rejects.toThrow();
+    expect(inspect()?.status).toBe("cancelled");
+  } finally {
+    release();
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(inspect()).toMatchObject({
+    status: "cancelled",
+    usage: { output: 3, completeness: "lower_bound" },
+  });
+  await expect(runWorkflow(script, { checkpoint, runAgent })).rejects.toThrow(
+    "cancelled",
+  );
+  expect(runAgent).toHaveBeenCalledTimes(1);
+});
+it("leaves session shutdown resumable", async () => {
+  const controller = new AbortController();
+  const runAgent = vi.fn(async () => {
+    controller.abort({
+      source: "session_shutdown",
+      reason: "session_shutdown",
+    });
+    return answer("late");
+  });
+  await expect(
+    runWorkflow(script, { checkpoint, runAgent, signal: controller.signal }),
+  ).rejects.toThrow();
+  expect(inspect()?.status).toBe("interrupted");
+});
+
+it("resumes only the interrupted epoch selected by the caller", async () => {
+  const runAgent = vi.fn(async () => answer("ok"));
+  const resume = (expectedEpoch: number) =>
+    runWorkflow(script, {
+      checkpoint: { ...checkpoint, expectedEpoch },
+      runAgent,
+    });
+  await expect(resume(1)).rejects.toThrow("stale");
+  expect(inspect()).toBeUndefined();
+  const open = () =>
+    openCheckpoint(
+      checkpoint,
+      process.cwd(),
+      script,
+      undefined,
+      DEFAULT_WORKFLOW_OUTPUT_BUDGET,
+    );
+  open().close();
+  open().close();
+  await expect(resume(1)).rejects.toThrow("stale");
+  expect(runAgent).not.toHaveBeenCalled();
+  expect((await resume(2)).result).toEqual(["ok", "ok", 6]);
+  await expect(resume(3)).rejects.toThrow("terminal");
+  expect(inspect()?.runEpoch).toBe(3);
+  expect(runAgent).toHaveBeenCalledTimes(2);
+});
+
+it("does not cancel an unclaimed run on an already aborted signal", async () => {
+  const controller = new AbortController();
+  controller.abort({ source: "cancel_subagent", reason: "explicit_cancel" });
+  await expect(
+    runWorkflow(script, {
+      checkpoint,
+      signal: controller.signal,
+      runAgent: vi.fn(),
+    }),
+  ).rejects.toThrow("aborted");
+  expect(inspect()).toBeUndefined();
+});
+it("reports a removed working directory as unavailable on inspection", () => {
+  expect(
+    inspectCheckpoint(checkpoint, join(checkpoint.root, "removed")),
+  ).toBeUndefined();
+});
+
+it("does not follow a checkpoint directory symlink on read or claim", () => {
+  const target = join(checkpoint.root, "target");
+  mkdirSync(target);
+  symlinkSync(
+    target,
+    join(checkpoint.root, "workflow-checkpoints"),
+    "junction",
+  );
+  expect(inspect).toThrow(/Unsafe/);
+  expect(acquire).toThrow(/Unsafe/);
+  expect(readdirSync(target)).toEqual([]);
+});
+it("reports a lost publication race without replacing the winning record", () => {
+  const current = acquire();
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  const next = join(base, readdirSync(base)[0], "00000001.json");
+  writeFileSync(next, "winner");
+  expect(() => current.cancel()).toThrow("changed during update");
+  expect(readFileSync(next, "utf8")).toBe("winner");
+});
+
+const childBody =
+  header + 'return await agent("review",{id:"child",isolation:"process"});';
+const childOpts = { id: "child", isolation: "process" as const };
+function interruptedChild() {
+  const open = () =>
+    openCheckpoint(
+      checkpoint,
+      process.cwd(),
+      childBody,
+      undefined,
+      DEFAULT_WORKFLOW_OUTPUT_BUDGET,
+    );
+  return open();
+}
+it.each(["intent", "assigned"])(
+  "does not relaunch a process with uncertain %s",
+  async (stage) => {
+    const journal = interruptedChild();
+    await journal.begin("review", childOpts);
+    const launch = journal.dispatch("child", true).launch!;
+    launch.intent({
+      childId: "0123456789abcdef",
+      artifactDir: "pending",
+      sessionFile: "pending",
+    });
+    if (stage === "assigned") launch.assigned({ paneId: "%1", mux: "tmux" });
+    expect(() => launch.fallback()).toThrow("Refusing fallback");
+    journal.close();
+    expect(inspect()?.processes).toEqual([{ id: "child", stage, attempt: 1 }]);
+    const runAgent = vi.fn();
+    await expect(
+      runWorkflow(childBody, { checkpoint, runAgent }),
+    ).rejects.toThrow("unresolved");
+    expect(runAgent).not.toHaveBeenCalled();
+  },
+);
+it("records a safe fallback before pane intent and replays it", async () => {
+  const runAgent = vi.fn(
+    async ({
+      processJournal,
+    }: Parameters<import("../src/workflow-core").WorkflowAgentRunner>[0]) => {
+      processJournal!.fallback();
+      return answer("fallback");
+    },
+  );
+  for (let i = 0; i < 2; i++)
+    expect(
+      (await runWorkflow(childBody, { checkpoint, runAgent })).result,
+    ).toBe("fallback");
+  expect(inspect()?.processes?.[0].stage).toBe("fallback");
+  expect(runAgent).toHaveBeenCalledTimes(1);
+});
+
+async function submitted() {
+  vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", checkpoint.root);
+  const root = join(checkpoint.root, "subagentura", "repo-abcdef");
+  const childId = "0123456789abcdef";
+  const art = artifactPath(join(root, "artifacts"), childId);
+  mkdirSync(art.dir, { recursive: true });
+  const journal = interruptedChild();
+  await journal.begin("review", childOpts);
+  const launch = journal.dispatch("child", true).launch!;
+  const sessionFile = join(
+    root,
+    "2026-01-01T00-00-00-000Z-" + childId + ".jsonl",
+  );
+  const nonce = launch.intent({ childId, artifactDir: art.dir, sessionFile });
+  launch.assigned({ mux: "tmux", paneId: "%1" });
+  launch.submit();
+  journal.close();
+  const marker = join(art.dir, ".workflow-started");
+  const start = execFileSync(
+    "/bin/ps",
+    ["-p", String(process.pid), "-o", "lstart="],
+    { env: { LC_ALL: "C", TZ: "UTC0" }, encoding: "utf8" },
+  ).trim();
+  writeFileSync(marker, nonce + " " + process.pid + " " + start + "\n");
+  appendEvent(art, {
+    version: 2,
+    eventId: "start",
+    turnId: "turn",
+    ts: 1,
+    type: "turn_started",
+    status: "running",
+  });
+  const complete = () =>
+    appendCompletionEvent(art, {
+      turnId: "turn",
+      outcome: "done",
+      source: "agent_settled",
+      capturedOutput: "original answer",
+    });
+  return { art, marker, sessionFile, complete };
+}
+afterEach(() => vi.unstubAllEnvs());
+it.each(["terminal", "live"])(
+  "adopts a %s process without launching another agent",
+  async (mode) => {
+    const child = await submitted();
+    if (mode === "terminal") child.complete();
+    else setTimeout(child.complete, 180);
+    const runAgent = vi.fn();
+    const run = () => runWorkflow(childBody, { checkpoint, runAgent });
+    expect(await run()).toMatchObject({
+      result: "original answer",
+      usage: { attempts: 1 },
+    });
+    expect((await run()).result).toBe("original answer");
+    expect(runAgent).not.toHaveBeenCalled();
+  },
+);
+it("rejects a mismatched start proof without relaunch", async () => {
+  const child = await submitted();
+  child.complete();
+  writeFileSync(child.marker, "stale 1");
+  const runAgent = vi.fn();
+  await expect(
+    runWorkflow(childBody, { checkpoint, runAgent }),
+  ).rejects.toThrow(/identity/);
+  expect(runAgent).not.toHaveBeenCalled();
+});
+it("rejects evidence for another turn", async () => {
+  const child = await submitted();
+  child.complete();
+  appendEvent(child.art, {
+    version: 2,
+    eventId: "other",
+    turnId: "other",
+    ts: 3,
+    type: "turn_started",
+    status: "running",
+  });
+  await expect(
+    runWorkflow(childBody, { checkpoint, runAgent: vi.fn() }),
+  ).rejects.toThrow(/turn/);
+});
+
+it("bounds waiting on a reused PID and retains partial usage without another launch", async () => {
+  const child = await submitted();
+  const [nonce, pid] = readFileSync(child.marker, "utf8").split(" ");
+  writeFileSync(child.marker, nonce + " " + pid + " different-start\n");
+  writeFileSync(
+    child.sessionFile,
+    JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        usage: {
+          input: 1,
+          output: 7,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cost: { total: 0 },
+        },
+      },
+    }) + "\n",
+  );
+  const runAgent = vi.fn();
+  await expect(
+    runWorkflow(childBody, { checkpoint, runAgent }),
+  ).rejects.toThrow(/unconfirmed/);
+  expect(inspect()?.usage).toMatchObject({
+    output: 7,
+    attempts: 1,
+    completeness: "lower_bound",
+  });
+  writeFileSync(child.sessionFile, "");
+  child.complete();
+  expect(
+    (await runWorkflow(childBody, { checkpoint, runAgent })).usage,
+  ).toMatchObject({ output: 7, attempts: 1 });
+  expect(runAgent).not.toHaveBeenCalled();
+}, 10000);
+
+it("refuses a different initial turn after a second interruption", async () => {
+  const child = await submitted();
+  const controller = new AbortController();
+  const runAgent = vi.fn();
+  const pending = runWorkflow(childBody, {
+    checkpoint,
+    runAgent,
+    signal: controller.signal,
+  });
+  try {
+    await vi.waitFor(
+      () => expect(inspect()?.processes?.[0].stage).toBe("started"),
+      { timeout: 3000 },
+    );
+  } finally {
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+  }
+  writeFileSync(child.art.statusFile, "");
+  appendEvent(child.art, {
+    version: 2,
+    eventId: "second",
+    turnId: "different",
+    ts: 3,
+    type: "turn_started",
+    status: "running",
+  });
+  await expect(
+    runWorkflow(childBody, { checkpoint, runAgent }),
+  ).rejects.toThrow("turn changed");
+  expect(runAgent).not.toHaveBeenCalled();
+});
+
+it("merges partial child counters without charging a repeated observation twice", async () => {
+  const child = await submitted();
+  const original = interruptedChild();
+  await original.begin("review", childOpts);
+  const attempt = original.dispatch("child", true);
+  const partial = {
+    input: 8,
+    output: 1,
+    cacheRead: 4,
+    cacheWrite: 0,
+    turns: 1,
+    costUsd: 0.1,
+    costSource: "provider" as const,
+    totalTokens: 13,
+  };
+  attempt.observe(partial);
+  attempt.observe(partial);
+  attempt.observe({ ...partial, costSource: "unavailable" });
+  original.close();
+  expect(inspect()?.usage).toMatchObject({ input: 8, output: 1, attempts: 1 });
+  writeFileSync(
+    child.sessionFile,
+    JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        usage: {
+          input: 1,
+          output: 15,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cost: { total: 0 },
+        },
+      },
+    }) + "\n",
+  );
+  child.complete();
+  const runAgent = vi.fn();
+  const run = await runWorkflow(childBody, { checkpoint, runAgent });
+  expect(run.usage).toMatchObject({
+    input: 8,
+    output: 15,
+    cacheRead: 4,
+    totalTokens: 27,
+    costUsd: 0.1,
+    costSource: "provider",
+    attempts: 1,
+    completeness: "lower_bound",
+  });
+  expect(inspect()?.usage).toEqual(run.usage);
+  expect(runAgent).not.toHaveBeenCalled();
+});
+it("requires a start event before a process completion", async () => {
+  const child = await submitted();
+  writeFileSync(child.art.statusFile, "");
+  child.complete();
+  await expect(
+    runWorkflow(childBody, { checkpoint, runAgent: vi.fn() }),
+  ).rejects.toThrow("Mismatched process turn");
 });

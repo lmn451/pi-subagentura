@@ -673,6 +673,7 @@ export async function launchInteractiveSubagent(params: {
   sessionScope?: SessionScope;
   /** Explicit lineage authority; ambient lineage environment is never consulted. */
   spawnTreeContext?: ParsedSpawnTreeContext;
+  processJournal?: import("./workflow-checkpoint").ProcessLaunchJournal;
   /** Workflow owner for grouping and cancellation. */
   workflowId?: string;
   /** Workflow-managed completions are consumed by the workflow runner. */
@@ -1041,6 +1042,12 @@ export async function launchInteractiveSubagent(params: {
   let windowName: string | undefined;
   let muxSession: string | undefined;
   let muxServer: string | undefined;
+  // Persist the unique child binding before the mux can allocate anything.
+  const workflowNonce = params.processJournal?.intent({
+    childId: id,
+    artifactDir: paths.artifactDir,
+    sessionFile: paths.sessionFile,
+  });
   let waitedForAllocation = false;
   try {
     const allocation = mux.createPane({
@@ -1209,6 +1216,13 @@ export async function launchInteractiveSubagent(params: {
   };
   let command: string;
   try {
+    params.processJournal?.assigned({
+      mux: mux.name,
+      paneId,
+      session: muxSession,
+      server: muxServer,
+      terminalId: muxTerminalId,
+    });
     command = buildPiInteractiveCommand({
       sessionFile: paths.sessionFile,
       name: params.name,
@@ -1255,6 +1269,16 @@ export async function launchInteractiveSubagent(params: {
   const needsShellPath =
     mux.name === "herdr-core" || mux.name === "cmux" || mux.name === "kitty";
   try {
+    if (workflowNonce) {
+      // No overwrite: a second execution of the wrapper must not start Pi.
+      if (!/^[a-f0-9-]{36}$/.test(workflowNonce))
+        throw new Error("Invalid workflow launch identity.");
+      command = [
+        'wrapper_start=$(LC_ALL=C TZ=UTC0 /bin/ps -p "$$" -o lstart= 2>/dev/null || true)',
+        `(umask 077; set -C; printf '%s %s %s\\n' '${workflowNonce}' "$$" "$wrapper_start" > "$ARTIFACT_DIR/.workflow-started")`,
+        command,
+      ].join("\n");
+    }
     writeLaunchScript(paths.launchScriptFile, command, paths.artifactDir, {
       PI_SUBAGENTURA_MUX: mux.name,
       PI_SUBAGENTURA_EXPECTED_MODEL: params.modelProvider
@@ -1282,6 +1306,7 @@ export async function launchInteractiveSubagent(params: {
     // These app terminals do not source the parent's shell startup files.
     const bash = needsShellPath ? "/bin/bash" : "bash";
     const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
+    params.processJournal?.submit();
     if (mux.sendLaunchCommand) {
       const pending = trackPendingInteractiveLaunch(id);
       releasePendingLaunch = pending.release;

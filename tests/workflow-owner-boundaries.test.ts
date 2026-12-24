@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openCheckpoint } from "../src/workflow-checkpoint";
+import { DEFAULT_WORKFLOW_OUTPUT_BUDGET } from "../src/workflow-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerWorkflowTool } from "../src/workflow-tool";
 import {
@@ -114,4 +119,138 @@ describe("workflow registration requires session ownership", () => {
       expect(workflowJobRegistry.size).toBe(0);
     },
   );
+
+  it("routes checkpoint queries, cancellation and guarded recovery without a live job", async () => {
+    const root = mkdtempSync(join(tmpdir(), "checkpoint-tool-"));
+    vi.stubEnv("HOME", root);
+    try {
+      const tools = new Map<string, any>();
+      const pi = {
+        registerTool: (tool: any) => tools.set(tool.name, tool),
+        registerMessageRenderer: vi.fn(),
+        sendMessage: vi.fn(),
+        on: vi.fn(),
+      } as any;
+      const scope = createSessionScope(pi);
+      scope.lifecycle = "started";
+      registerSessionScope(scope);
+      registerWorkflowTool(pi, scope);
+      const ctx = {
+        cwd: root,
+        sessionManager: { getSessionId: () => "mine" },
+        model: { provider: "test", id: "one" },
+        ui: { notify: vi.fn() },
+      };
+      const execute = (name: string, params: object) =>
+        tools.get(name).execute("id", params, undefined, undefined, ctx);
+      const script =
+        'export const meta={name:"test",description:"test"};return {answer:42};';
+      const runId = "saved";
+      const workflowId = "checkpoint:saved";
+      const create = (id: string) =>
+        openCheckpoint(
+          {
+            runId: id,
+            sessionId: "mine",
+            model: JSON.stringify(["test", "one"]),
+          },
+          root,
+          script,
+          undefined,
+          DEFAULT_WORKFLOW_OUTPUT_BUDGET,
+        ).close();
+      create(runId);
+      create("cancel");
+      expect(
+        (await execute("get_workflow_status", { workflowId })).details,
+      ).toMatchObject({ status: "interrupted", runEpoch: 1 });
+      expect(
+        (
+          await execute("cancel_workflow", {
+            workflowId: "checkpoint:cancel",
+            runEpoch: 1,
+          })
+        ).details.status,
+      ).toBe("cancelled");
+      const run = await execute("workflow", {
+        script,
+        async: false,
+        checkpointId: runId,
+        resumeEpoch: 1,
+      });
+      expect(run.details).toMatchObject({
+        status: "done",
+        durableId: workflowId,
+      });
+      const stale = await execute("workflow", {
+        script,
+        checkpointId: runId,
+        resumeEpoch: 1,
+      });
+      expect(stale.isError).toBe(true);
+      expect(stale.details.error).toMatch(/stale/);
+      const size = workflowJobRegistry.size;
+      const busy = openCheckpoint(
+        {
+          runId: "busy",
+          sessionId: "mine",
+          model: JSON.stringify(["test", "one"]),
+        },
+        root,
+        script,
+        undefined,
+        DEFAULT_WORKFLOW_OUTPUT_BUDGET,
+      );
+      try {
+        const conflict = await execute("workflow", {
+          script,
+          checkpointId: "busy",
+        });
+        expect(conflict.isError).toBe(true);
+        expect(conflict.details.error).toMatch(/already in use/);
+        expect(workflowJobRegistry.size).toBe(size);
+      } finally {
+        busy.close();
+      }
+      const failed = await execute("workflow", {
+        script: script.replace(
+          "return {answer:42};",
+          'throw new Error("stop");',
+        ),
+        async: false,
+        checkpointId: "failed",
+      });
+      expect(failed.details.durableId).toBe("checkpoint:failed");
+      create("background");
+      const asyncRun = await execute("workflow", {
+        script,
+        checkpointId: "background",
+        resumeEpoch: 1,
+      });
+      expect(asyncRun.details).toMatchObject({
+        status: "started",
+        durableId: "checkpoint:background",
+      });
+      await workflowJobRegistry.get(asyncRun.details.workflowId)!.promise;
+      expect(
+        (
+          await execute("get_workflow_status", {
+            workflowId: asyncRun.details.durableId,
+          })
+        ).details,
+      ).toMatchObject({ status: "done", runEpoch: 2 });
+      workflowJobRegistry.clear();
+      expect(
+        (await execute("get_workflow_result", { workflowId }))
+          .structuredContent,
+      ).toMatchObject({ status: "done", runEpoch: 2, result: '{"answer":42}' });
+      ctx.sessionManager.getSessionId = () => "other";
+      expect(
+        (await execute("get_workflow_status", { workflowId })).details.status,
+      ).toBe("not_found");
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

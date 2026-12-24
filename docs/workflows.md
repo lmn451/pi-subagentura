@@ -56,6 +56,27 @@ these tokens. Replayed responses show the budget as it was at each response.
 A changed definition or request stops replay. A different session or directory
 starts independent work. No job restarts automatically.
 
+After a restart, use the returned `durableId` (for example, `checkpoint:review-42`)
+as `workflowId` in
+`get_workflow_status` or `get_workflow_result`. These calls read the saved
+state immediately. They do not start the script, wait for a live job or consume
+a completion notice. The result is text or serialized JSON.
+
+For a manual retry, set `resumeEpoch` on the `workflow` call to the `runEpoch`
+from status. Supply the same checkpoint ID and original inputs. This check
+prevents a delayed retry from starting a new run or taking over a newer
+attempt. It rejects active, missing and terminal checkpoints. Omitting
+`resumeEpoch` keeps the original create-or-replay behavior. Background jobs
+return `started` only after the writer has claimed the checkpoint or verified
+a completed run for replay.
+
+A failed or abandoned run is `interrupted`. To cancel it, pass that ID and the current
+`runEpoch` from status to `cancel_workflow`. Cancellation is permanent. To
+stop a live job, use its original workflow ID. Explicit cancellation prevents
+recovery even if a runner has not stopped yet. Shutdown or loss of a session
+alone does not cancel the saved run. Older checkpoints need a
+manual replay with their original inputs before inspection.
+
 Keep each checkpoint on one host in one PID namespace. Each claim increments
 `runEpoch`. Only one writer can claim the next record. On Linux and macOS,
 the writer saves a hash of its process start identity when available. A new
@@ -69,7 +90,25 @@ issue the same requests in the same order. A missing expected dispatch can
 stop replay after five seconds. Matching calls with the same ID share one
 result and one charge. Use different IDs for independent tasks.
 
-Do not use nested workflows, schemas or process agents with checkpoints. An agent error stops the run. Without a checkpoint ID, the normal
+### Recovery of process agents
+
+For a child in a separate process, specify `isolation: "process"` and a stable
+`id`. The parent records launch intent before pane creation. It saves the pane
+identity and records submission before it sends the command. The launch script
+writes a unique start marker. Status includes the latest process stage for
+each operation. A fallback to in-process execution is possible only before
+launch intent. The journal records this as `fallback`.
+
+After a parent crash, use the same session, directory and local session root.
+Resume checks the start marker and waits for the original child or reads its
+verified output. It does not send another command or control a saved pane.
+If ownership or submission is uncertain, recovery stops. Check the original
+child before starting a new run. Missing or ambiguous evidence never permits
+a second launch. A cancelled recovery stops waiting but does not kill a child
+through a saved pane ID. Recovered usage is a lower bound.
+
+Do not use nested workflows or schemas with checkpoints. An agent error stops
+the run. Without a checkpoint ID, the normal
 workflow rules apply. Checkpoints store unencrypted output in private files
 under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
 run). Use local storage. There is no automatic deletion.

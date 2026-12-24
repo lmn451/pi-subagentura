@@ -103,6 +103,7 @@ import {
   type TelemetrySpawnFailureStage,
 } from "./telemetry";
 import { createLaunchResolutionReporter } from "./telemetry-launch";
+import { inspectCheckpoint } from "./workflow-checkpoint";
 import { parseJsonValue } from "./json-input";
 
 const WORKFLOW_SESSION_SCOPE_MESSAGE =
@@ -125,7 +126,29 @@ const WorkflowUsageOutputSchema = Type.Object({
     ]),
   ),
 });
+const CheckpointOutput = Type.Object({
+  status: Type.Union([
+    Type.Literal("running"),
+    Type.Literal("interrupted"),
+    Type.Literal("done"),
+    Type.Literal("cancelled"),
+  ]),
+  workflowId: Type.String(),
+  runEpoch: Type.Integer(),
+  processes: Type.Optional(
+    Type.Array(
+      Type.Object({
+        id: Type.String(),
+        attempt: Type.Integer(),
+        stage: Type.String(),
+      }),
+    ),
+  ),
+  usage: WorkflowUsageOutputSchema,
+  result: Type.Optional(Type.String()),
+});
 const WorkflowStatusOutputSchema = Type.Union([
+  CheckpointOutput,
   Type.Object({
     status: Type.Union([
       Type.Literal("running"),
@@ -152,26 +175,29 @@ const WorkflowStatusOutputSchema = Type.Union([
     workflowId: Type.String(),
   }),
 ]);
-const WorkflowResultOutputSchema = Type.Object({
-  status: Type.Union([
-    Type.Literal("not_found"),
-    Type.Literal("wait_cancelled"),
-    Type.Literal("running"),
-    Type.Literal("done"),
-    Type.Literal("error"),
-    Type.Literal("cancelled"),
-  ]),
-  workflowId: Type.String(),
-  name: Type.Optional(Type.String()),
-  presentationStatus: Type.Optional(Type.String()),
-  result: Type.Optional(Type.String()),
-  agentsSpawned: Type.Optional(Type.Number()),
-  errorCount: Type.Optional(Type.Number()),
-  cancelledCount: Type.Optional(Type.Number()),
-  usage: Type.Optional(WorkflowUsageOutputSchema),
-  budgetTotal: Type.Optional(Type.Number()),
-  error: Type.Optional(Type.String()),
-});
+const WorkflowResultOutputSchema = Type.Union([
+  CheckpointOutput,
+  Type.Object({
+    status: Type.Union([
+      Type.Literal("not_found"),
+      Type.Literal("wait_cancelled"),
+      Type.Literal("running"),
+      Type.Literal("done"),
+      Type.Literal("error"),
+      Type.Literal("cancelled"),
+    ]),
+    workflowId: Type.String(),
+    name: Type.Optional(Type.String()),
+    presentationStatus: Type.Optional(Type.String()),
+    result: Type.Optional(Type.String()),
+    agentsSpawned: Type.Optional(Type.Number()),
+    errorCount: Type.Optional(Type.Number()),
+    cancelledCount: Type.Optional(Type.Number()),
+    usage: Type.Optional(WorkflowUsageOutputSchema),
+    budgetTotal: Type.Optional(Type.Number()),
+    error: Type.Optional(Type.String()),
+  }),
+]);
 const WorkflowListOutputSchema = Type.Object({
   status: Type.Literal("ok"),
   workflows: Type.Array(
@@ -322,6 +348,55 @@ export function registerWorkflowTool(
   debugLog("info", "workflow_registered", {});
   const owner = (): SessionOwnerToken | undefined =>
     sessionScope ? sessionOwner(sessionScope) : undefined;
+  function durableQuery(
+    workflowId: string,
+    ctx: ExtensionContext,
+    action: "status" | "result" | "cancel",
+    epoch?: number,
+  ): AgentToolResult<unknown> | undefined {
+    if (!workflowId.startsWith("checkpoint:")) return;
+    const current = owner();
+    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    if (
+      !sessionId ||
+      !current ||
+      !isSessionOwnerLive(current) ||
+      getOrchestrationContext()
+    )
+      throw new Error("Checkpoint requires the current parent session.");
+    if (action === "cancel" && (!Number.isSafeInteger(epoch) || !epoch))
+      throw new Error("Read checkpoint status and supply runEpoch to cancel.");
+    const data = inspectCheckpoint(
+      { sessionId, runId: workflowId.slice("checkpoint:".length) },
+      ctx.cwd,
+      action === "cancel" ? epoch : undefined,
+    );
+    if (!data) {
+      const details = { status: "not_found", workflowId };
+      return {
+        content: [
+          {
+            type: "text",
+            text: "Checkpoint not found in this session and directory.",
+          },
+        ],
+        details,
+        structuredContent: details,
+        isError: true,
+      };
+    }
+    const { result, ...summary } = data;
+    const details = {
+      workflowId,
+      ...summary,
+      ...(action === "result" && result !== undefined ? { result } : {}),
+    };
+    return {
+      content: [{ type: "text", text: JSON.stringify(details) }],
+      details,
+      structuredContent: details,
+    };
+  }
   // Build the real spawn function from the tool ctx. Switches backend on `isolation`.
   function makeRunAgent(
     ctx: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry">,
@@ -347,6 +422,7 @@ export function registerWorkflowTool(
       thinkingLevel,
       onProgress,
       onCancellationSnapshot,
+      processJournal,
     }) => {
       const launchRequestedAt = Date.now();
       const tryProcess = isolation !== "in-process";
@@ -421,6 +497,7 @@ export function registerWorkflowTool(
         let state: InteractiveSubagentState | undefined;
         try {
           state = await launchInteractiveSubagent({
+            processJournal,
             signal,
             name: (label || "wf-agent").slice(0, 40),
             task: prompt,
@@ -464,6 +541,7 @@ export function registerWorkflowTool(
             throw err;
           }
           const msg = err instanceof Error ? err.message : String(err);
+          processJournal?.fallback();
           debugLog("warn", "isolation_process_fallback", { reason: msg });
           onProgress?.({
             kind: "log",
@@ -853,11 +931,19 @@ export function registerWorkflowTool(
           description: "JSON value exposed to the script as `args`.",
         }),
       ),
+      resumeEpoch: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          maximum: Number.MAX_SAFE_INTEGER,
+          description:
+            "Resume only an interrupted checkpoint at this runEpoch. Requires checkpointId and the original inputs.",
+        }),
+      ),
       checkpointId: Type.Optional(
         Type.String({
           pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
           description:
-            'Opt in to manual replay. Reuse this ID with the same script and args in this Pi session to recover. Sequential and concurrent text calls need a stable id and isolation: "in-process". Interrupted calls can repeat.',
+            'Opt in to manual replay. Reuse this ID with the same script and args in this Pi session to recover. Text calls need a stable id and explicit isolation: "in-process" or "process". In-process retries can repeat effects. Unconfirmed process launches are never resent.',
         }),
       ),
       budget: Type.Optional(
@@ -915,6 +1001,8 @@ export function registerWorkflowTool(
 
       let completion: ResolvedCompletionPolicy;
       try {
+        if (params.resumeEpoch !== undefined && !params.checkpointId)
+          throw new Error("resumeEpoch requires checkpointId.");
         if (params.budget !== undefined) assertWorkflowBudget(params.budget);
         completion =
           params.async === false
@@ -971,6 +1059,7 @@ export function registerWorkflowTool(
           ? undefined
           : {
               runId: params.checkpointId,
+              expectedEpoch: params.resumeEpoch,
               sessionId: ctx.sessionManager?.getSessionId?.() ?? "",
               model: ctx.model
                 ? JSON.stringify([ctx.model.provider, ctx.model.id])
@@ -984,6 +1073,9 @@ export function registerWorkflowTool(
           isError: true,
         };
       }
+      const durableId = checkpoint
+        ? `checkpoint:${checkpoint.runId}`
+        : undefined;
       const baseOpts = (workflowId: string) => ({
         checkpoint,
         args: params.args,
@@ -1080,10 +1172,16 @@ export function registerWorkflowTool(
               type: "text",
               text:
                 `Workflow "${meta.name}" started in background as ${job.id}. ` +
-                `Completion coordination will notify the user and resume the parent with a compact result reference; use get_workflow_status / get_workflow_result only for explicit inspection. ${WORKFLOW_SESSION_SCOPE_MESSAGE}`,
+                `Completion coordination will notify the user and resume the parent with a compact result reference; use get_workflow_status / get_workflow_result only for explicit inspection. ${WORKFLOW_SESSION_SCOPE_MESSAGE}` +
+                (durableId ? ` After restart, query ${durableId}.` : ""),
             },
           ],
-          details: { status: "started", workflowId: job.id, name: meta.name },
+          details: {
+            status: "started",
+            workflowId: job.id,
+            name: meta.name,
+            ...(durableId ? { durableId } : {}),
+          },
         };
       }
 
@@ -1180,6 +1278,7 @@ export function registerWorkflowTool(
             usage: run.usage,
             budgetTotal: job.snapshot.budgetTotal,
             phases: run.phases,
+            ...(durableId ? { durableId } : {}),
           },
         };
       } catch (err) {
@@ -1218,6 +1317,7 @@ export function registerWorkflowTool(
             cancelledCount,
             budgetTotal,
             ...usageDetails,
+            ...(durableId ? { durableId } : {}),
           },
           isError: true,
         };
@@ -1233,11 +1333,20 @@ export function registerWorkflowTool(
       "Poll a background workflow's live progress (agents, errors, canonical usage, output budget, and current phase). Usage icons: ↑ input, ↓ output, R/W cache, $ cost.",
     parameters: Type.Object({
       workflowId: Type.String({
-        description: "Workflow ID returned by an async `workflow` spawn.",
+        description:
+          "Live workflow ID or checkpoint:<checkpointId> for durable status.",
       }),
     }),
     outputSchema: WorkflowStatusOutputSchema,
-    async execute(_id, params): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _id,
+      params,
+      _signal,
+      _update,
+      ctx,
+    ): Promise<AgentToolResult<unknown>> {
+      const durable = durableQuery(params.workflowId, ctx, "status");
+      if (durable) return durable;
       const st = getWorkflowJobForOwner(params.workflowId, owner());
       if (!st) {
         return {
@@ -1330,11 +1439,20 @@ export function registerWorkflowTool(
       "Block until a background workflow finishes and return its final result. Successful terminal collection consumes the matching pending coordinated delivery so it is not sent again automatically.",
     parameters: Type.Object({
       workflowId: Type.String({
-        description: "Workflow ID returned by an async `workflow` spawn.",
+        description:
+          "Live workflow ID or checkpoint:<checkpointId> for durable result.",
       }),
     }),
     outputSchema: WorkflowResultOutputSchema,
-    async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _id,
+      params,
+      signal,
+      _update,
+      ctx,
+    ): Promise<AgentToolResult<unknown>> {
+      const durable = durableQuery(params.workflowId, ctx, "result");
+      if (durable) return durable;
       const workflowOwner = owner();
       const st = getWorkflowJobForOwner(params.workflowId, workflowOwner);
       if (!st) {
@@ -1551,11 +1669,32 @@ export function registerWorkflowTool(
     description:
       "Abort a running background workflow (stops scheduling new agents; in-flight agents are signalled).",
     parameters: Type.Object({
+      runEpoch: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          description:
+            "Required for interrupted checkpoints. Read from get_workflow_status.",
+        }),
+      ),
       workflowId: Type.String({
-        description: "Workflow ID returned by an async `workflow` spawn.",
+        description:
+          "Live workflow ID or checkpoint:<checkpointId> for durable cancel.",
       }),
     }),
-    async execute(_id, params): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _id,
+      params,
+      _signal,
+      _update,
+      ctx,
+    ): Promise<AgentToolResult<unknown>> {
+      const durable = durableQuery(
+        params.workflowId,
+        ctx,
+        "cancel",
+        params.runEpoch,
+      );
+      if (durable) return durable;
       const st = getWorkflowJobForOwner(params.workflowId, owner());
       if (!st) {
         return {

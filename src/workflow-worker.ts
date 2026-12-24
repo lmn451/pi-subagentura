@@ -1,8 +1,13 @@
-import { openCheckpoint } from "./workflow-checkpoint";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { defaultSpawnTreeSessionRoot } from "./spawn-tree-context";
+import { lstatSync, readFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { openCheckpoint, type ProcessEvidence } from "./workflow-checkpoint";
 import { Worker } from "node:worker_threads";
 import { open, type FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
-import { join } from "node:path";
+import { join, dirname, basename } from "node:path";
 import {
   assertNever,
   eventLogEndOffset,
@@ -221,14 +226,35 @@ export async function runWorkflow(
   script: string,
   opts: RunWorkflowOptions,
 ): Promise<WorkflowRunResultWithUsage> {
+  return startWorkflowExecution(script, opts);
+}
+
+// The job registry must not acknowledge a checkpoint launch before the
+// writer has atomically claimed its epoch. Direct callers use the async API.
+export function startWorkflowExecution(
+  script: string,
+  opts: RunWorkflowOptions,
+): Promise<WorkflowRunResultWithUsage> {
   const budgetTotal = opts.budgetTotal ?? DEFAULT_WORKFLOW_OUTPUT_BUDGET;
   assertWorkflowBudget(budgetTotal);
   const abort = new AbortController();
-  const forwardAbort = () => abort.abort(opts.signal?.reason);
+  let cancelError: unknown;
+  const forwardAbort = () => {
+    const reason = opts.signal?.reason;
+    if (
+      reason?.source === "cancel_subagent" &&
+      reason.reason === "explicit_cancel"
+    ) {
+      try {
+        engine.checkpoint?.cancel();
+      } catch (error) {
+        cancelError = error;
+      }
+    }
+    abort.abort(reason);
+  };
   if (opts.signal?.aborted) {
     abort.abort(opts.signal.reason);
-  } else {
-    opts.signal?.addEventListener("abort", forwardAbort, { once: true });
   }
   const engine: Engine = {
     runAgent: opts.runAgent,
@@ -259,68 +285,79 @@ export async function runWorkflow(
     workflowTimeoutMs: opts.workflowTimeoutMs ?? WORKFLOW_WALL_TIMEOUT_MS,
     phases: [],
   };
-  try {
-    if (opts.checkpoint)
-      engine.checkpoint = openCheckpoint(
-        opts.checkpoint,
-        engine.cwd,
-        script,
-        opts.args,
-        budgetTotal,
-      );
-    if (engine.checkpoint) {
-      const prior = engine.checkpoint.usage();
-      engine.usage = addWorkflowUsage(
-        zeroWorkflowUsage(),
-        usageAsProjectUsage(prior),
-      );
-      engine.counters.tokensSpent = prior.output;
-      engine.nextAgentAttemptId = prior.attempts ?? 0;
-    }
-    const { meta, result } = await executeScript(script, engine, opts.args, 0);
-    engine.checkpoint?.finish();
-    return {
-      meta,
-      result,
-      agentsSpawned: engine.counters.agentsSpawned,
-      errorCount: engine.counters.errorCount,
-      ...(engine.counters.cancelledCount > 0
-        ? { cancelledCount: engine.counters.cancelledCount }
-        : {}),
-      ...(engine.failure ? { failure: engine.failure } : {}),
-      tokensSpent: engine.counters.tokensSpent,
-      usage: engine.checkpoint?.usage() ?? { ...engine.usage },
-      phases: [...engine.phases],
-    };
-  } catch (error) {
-    const cause = workflowFailureCause(error, opts.signal);
-    if (!abort.signal.aborted) abort.abort(error);
-    await drainActiveAgentRuns(engine);
-    if (error instanceof WorkflowExecutionError && error.usage) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new WorkflowExecutionError(
-      message,
-      engine.checkpoint?.usage() ?? usageIfPresent(engine.usage),
-      cause,
+  if (opts.checkpoint && abort.signal.aborted)
+    throw new Error("Workflow aborted.");
+  if (opts.checkpoint)
+    engine.checkpoint = openCheckpoint(
+      opts.checkpoint,
+      engine.cwd,
+      script,
+      opts.args,
+      budgetTotal,
     );
-  } finally {
-    opts.signal?.removeEventListener("abort", forwardAbort);
-    const checkpoint = engine.checkpoint;
-    if (checkpoint) {
-      // Cancellation is bounded, but an in-process runner can ignore abort.
-      // Retain the writer claim until it is safe to retry its effects.
-      const active = [...engine.activeAgentRuns].map((run) => run.promise);
-      if (!active.length) checkpoint.close();
-      else
-        void Promise.allSettled(active)
-          .then(() => checkpoint.close())
-          .catch(() => {
-            // Fail closed: the unreleased claim blocks retries in this process.
-          });
+  opts.signal?.addEventListener("abort", forwardAbort, { once: true });
+  return executeClaimed();
+  async function executeClaimed() {
+    try {
+      if (engine.checkpoint) {
+        const prior = engine.checkpoint.usage(false);
+        engine.usage = addWorkflowUsage(
+          zeroWorkflowUsage(),
+          usageAsProjectUsage(prior),
+        );
+        engine.counters.tokensSpent = prior.output;
+        engine.nextAgentAttemptId = prior.attempts ?? 0;
+      }
+      const { meta, result } = await executeScript(
+        script,
+        engine,
+        opts.args,
+        0,
+      );
+      engine.checkpoint?.finish(result);
+      return {
+        meta,
+        result,
+        agentsSpawned: engine.counters.agentsSpawned,
+        errorCount: engine.counters.errorCount,
+        ...(engine.counters.cancelledCount > 0
+          ? { cancelledCount: engine.counters.cancelledCount }
+          : {}),
+        ...(engine.failure ? { failure: engine.failure } : {}),
+        tokensSpent: engine.counters.tokensSpent,
+        usage: engine.checkpoint?.usage() ?? { ...engine.usage },
+        phases: [...engine.phases],
+      };
+    } catch (error) {
+      const cause = workflowFailureCause(error, opts.signal);
+      if (!abort.signal.aborted) abort.abort(error);
+      await drainActiveAgentRuns(engine);
+      if (cancelError) throw cancelError;
+      if (error instanceof WorkflowExecutionError && error.usage) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new WorkflowExecutionError(
+        message,
+        engine.checkpoint?.usage() ?? usageIfPresent(engine.usage),
+        cause,
+      );
+    } finally {
+      opts.signal?.removeEventListener("abort", forwardAbort);
+      const checkpoint = engine.checkpoint;
+      if (checkpoint) {
+        // Cancellation is bounded, but an in-process runner can ignore abort.
+        // Retain the writer claim until it is safe to retry its effects.
+        const active = [...engine.activeAgentRuns].map((run) => run.promise);
+        if (!active.length) checkpoint.close();
+        else
+          void Promise.allSettled(active)
+            .then(() => checkpoint.close())
+            .catch(() => {
+              // Fail closed: the unreleased claim blocks retries in this process.
+            });
+      }
     }
   }
 }
-
 class WorkerRpcFailure extends Error {
   readonly tokensDelta: number;
   readonly runnerFailure: { cause: unknown } | undefined;
@@ -417,7 +454,8 @@ async function executeScript(
         if (
           engine.checkpoint &&
           engine.budgetTotal != null &&
-          engine.counters.tokensSpent >= engine.budgetTotal
+          !(agentOpts.id && engine.checkpoint.recovering(agentOpts.id)) &&
+          engine.checkpoint.usage().output >= engine.budgetTotal
         )
           throw new Error("Workflow token budget exhausted.");
         engine.counters.agentsSpawned++;
@@ -451,41 +489,52 @@ async function executeScript(
             usageAccounted: false,
           };
           const dispatch = agentOpts.id
-            ? engine.checkpoint?.dispatch(agentOpts.id)
+            ? engine.checkpoint?.dispatch(agentOpts.id, isProcess)
             : undefined;
           const agentRun = Promise.resolve().then(() =>
-            engine.runAgent({
-              prompt: finalPrompt,
-              persona: agentOpts.persona,
-              model: agentOpts.model,
-              signal: engine.signal,
-              isolation,
-              label: agentOpts.label,
-              ...(hasSchema && !isProcess ? { schema: agentOpts.schema } : {}),
-              onCancellationSnapshot: engine.onCancellationSnapshot,
-              thinkingLevel: agentOpts.thinkingLevel,
-              onProgress: (ev) => {
-                if (ev.liveUsage) {
-                  activeRun.liveUsage = { ...ev.liveUsage };
-                  dispatch?.observe(activeRun.liveUsage);
-                }
-                if (ev.kind === "phase") {
-                  if (ev.phase) {
+            dispatch?.recovery
+              ? awaitRecordedChild(
+                  dispatch.recovery,
+                  engine.signal,
+                  dispatch.started,
+                )
+              : engine.runAgent({
+                  ...(dispatch?.launch
+                    ? { processJournal: dispatch.launch }
+                    : {}),
+                  prompt: finalPrompt,
+                  persona: agentOpts.persona,
+                  model: agentOpts.model,
+                  signal: engine.signal,
+                  isolation,
+                  label: agentOpts.label,
+                  ...(hasSchema && !isProcess
+                    ? { schema: agentOpts.schema }
+                    : {}),
+                  onCancellationSnapshot: engine.onCancellationSnapshot,
+                  thinkingLevel: agentOpts.thinkingLevel,
+                  onProgress: (ev) => {
+                    if (ev.liveUsage) {
+                      activeRun.liveUsage = { ...ev.liveUsage };
+                      dispatch?.observe(activeRun.liveUsage);
+                    }
+                    if (ev.kind === "phase") {
+                      if (ev.phase) {
+                        emit({
+                          ...ev,
+                          phase: resolvedPhase ?? ev.phase,
+                          agentId,
+                        });
+                      }
+                      return;
+                    }
                     emit({
                       ...ev,
                       phase: resolvedPhase ?? ev.phase,
                       agentId,
                     });
-                  }
-                  return;
-                }
-                emit({
-                  ...ev,
-                  phase: resolvedPhase ?? ev.phase,
-                  agentId,
-                });
-              },
-            }),
+                  },
+                }),
           );
           activeRun.promise = agentRun;
           engine.activeAgentRuns.add(activeRun);
@@ -531,7 +580,9 @@ async function executeScript(
           const terminalUsage = workflowUsageFromUsage(res.usage);
           agentUsage =
             terminalUsage ?? (dispatch ? activeRun.liveUsage : undefined);
-          if (agentUsage) dispatch?.observe(agentUsage);
+          agentUsage ??= dispatch?.priorUsage;
+          if (agentUsage)
+            agentUsage = dispatch?.observe(agentUsage) ?? agentUsage;
           if (
             res.cancelled ||
             res.isError ||
@@ -562,7 +613,7 @@ async function executeScript(
             return {
               value: res.output,
               tokensDelta,
-              partial: !terminalUsage,
+              partial: !terminalUsage || !!dispatch?.recovery,
               checkpointUsage: engine.checkpoint
                 ? { ...engine.usage }
                 : undefined,
@@ -1057,6 +1108,139 @@ export async function parseUsageFromSessionFile(
         /* The file may already be closed after an interrupted read. */
       }
     }
+  }
+}
+
+// Recovery is read-only. Pane IDs can be recycled: never send, focus or kill
+// using a saved pane reference. The launch wrapper binds the child to a nonce.
+async function awaitRecordedChild(
+  child: ProcessEvidence,
+  signal: AbortSignal,
+  started: (turn: string) => void,
+): Promise<SubagentResult> {
+  const root = join(defaultSpawnTreeSessionRoot(), "subagentura");
+  const parent = dirname(child.sessionFile);
+  const dir = child.artifactDir;
+  const marker = join(dir, ".workflow-started");
+  const mismatch = () =>
+    new Error(
+      "Workflow process identity unavailable or mismatched. Refusing relaunch.",
+    );
+  if (
+    !child.submitted ||
+    !child.pane ||
+    dirname(parent) !== root ||
+    dir !== join(parent, "artifacts", child.childId) ||
+    !basename(child.sessionFile).endsWith("-" + child.childId + ".jsonl")
+  )
+    throw mismatch();
+  const art = {
+    id: child.childId,
+    dir,
+    statusFile: join(dir, "events.ndjson"),
+    outputFile: join(dir, "output.md"),
+  };
+  let offset = 0,
+    turn: string | undefined,
+    misses = 0,
+    wrapperPid: number | undefined,
+    wrapperStart: string | undefined;
+  for (;;) {
+    signal.throwIfAborted();
+    for (const folder of [root, parent, dirname(dir), dir])
+      if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory())
+        throw mismatch();
+    for (const path of [art.statusFile, child.sessionFile]) {
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat && !stat.isFile()) throw mismatch();
+    }
+    const proof = lstatSync(marker, { throwIfNoEntry: false });
+    let alive = false;
+    if (proof) {
+      if (!proof.isFile() || proof.size > 128) throw mismatch();
+      const [nonce, pid, ...fields] = readFileSync(marker, "utf8")
+        .trim()
+        .split(" ");
+      if (
+        nonce !== child.nonce ||
+        (wrapperStart !== undefined && fields.join(" ") !== wrapperStart) ||
+        !/^\d+$/.test(pid) ||
+        Number(pid) < 1 ||
+        Number(pid) > 2147483647 ||
+        (wrapperPid && wrapperPid !== Number(pid))
+      )
+        throw mismatch();
+      wrapperPid = Number(pid);
+      wrapperStart = fields.join(" ");
+      let completion:
+        | Extract<SubagentEvent, { type: "completion" }>
+        | undefined;
+      if (eventLogEndOffset(art) < offset) throw mismatch();
+      for (;;) {
+        const batch = readEventBatch(art, offset);
+        for (const { event } of batch.records) {
+          if (event.type === "turn_started") {
+            if (turn !== undefined)
+              throw new Error("Ambiguous process turn history.");
+            turn = event.turnId;
+            started(turn);
+          } else if (event.type === "completion") {
+            if (!turn || event.turnId !== turn || completion)
+              throw new Error("Mismatched process turn.");
+            completion = event;
+          }
+        }
+        if (batch.endOffset <= offset) break;
+        offset = batch.endOffset;
+        if (offset >= eventLogEndOffset(art)) break;
+      }
+      if (completion) {
+        const usage = await parseUsageFromSessionFile(child.sessionFile);
+        const output = completion.output
+          ? readOutputForTurnId(art, completion.turnId)
+          : null;
+        if (
+          completion.outcome !== "done" ||
+          completion.outputError ||
+          output === null
+        )
+          throw Object.assign(
+            new Error("Recorded process has no verified successful output."),
+            { usage },
+          );
+        return { output, usage, isError: false };
+      }
+      try {
+        if (wrapperStart?.trim()) {
+          const probe = await promisify(execFile)(
+            "/bin/ps",
+            ["-p", String(wrapperPid), "-o", "lstart="],
+            {
+              env: { TZ: "UTC0", LC_ALL: "C" },
+              timeout: 1000,
+              maxBuffer: 1024,
+              signal,
+            },
+          );
+          alive = probe.stdout.trim() === wrapperStart.trim();
+        }
+      } catch {
+        /* bounded grace for late events */
+      }
+    }
+    if (alive) misses = 0;
+    else if (++misses >= INTERACTIVE_DEAD_GRACE_TICKS) {
+      const usage = wrapperPid
+        ? await parseUsageFromSessionFile(child.sessionFile)
+        : undefined;
+      throw Object.assign(
+        new Error(
+          "Process identity or completion unconfirmed. Refusing relaunch.",
+        ),
+        { usage },
+      );
+    }
+    await sleep(INTERACTIVE_POLL_MS, undefined, { signal });
   }
 }
 

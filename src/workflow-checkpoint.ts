@@ -55,11 +55,94 @@ const attemptNumber = Type.Integer({
   minimum: 1,
   maximum: Number.MAX_SAFE_INTEGER,
 });
+const childIntent = Type.Object(
+  {
+    childId: Type.String({ pattern: "^[a-f0-9]{16}$" }),
+    artifactDir: Type.String({ maxLength: 4096 }),
+    sessionFile: Type.String({ maxLength: 4096 }),
+    nonce: Type.String({ pattern: "^[a-f0-9-]{36}$" }),
+    epoch: attemptNumber,
+  },
+  exact,
+);
+const assignment = Type.Object(
+  {
+    mux: Type.String({ maxLength: 32 }),
+    paneId: Type.String({ minLength: 1, maxLength: 512 }),
+    session: Type.Optional(Type.String({ maxLength: 1024 })),
+    server: Type.Optional(Type.String({ maxLength: 4096 })),
+    terminalId: Type.Optional(Type.String({ maxLength: 512 })),
+  },
+  exact,
+);
+export type ProcessEvidence = Static<typeof childIntent> & {
+  pane?: Static<typeof assignment>;
+  submitted?: boolean;
+  turn?: string;
+};
+export interface ProcessLaunchJournal {
+  intent(
+    paths: Pick<ProcessEvidence, "childId" | "artifactDir" | "sessionFile">,
+  ): string;
+  assigned(pane: Static<typeof assignment>): void;
+  submit(): void;
+  fallback(): void;
+}
 const entry = Type.Union([
+  Type.Object(
+    {
+      kind: Type.Literal("child_started"),
+      id,
+      attempt: attemptNumber,
+      epoch: attemptNumber,
+      nonce: Type.String(),
+      turn: Type.String({ minLength: 1, maxLength: 512 }),
+    },
+    exact,
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal("intent"),
+      id,
+      attempt: attemptNumber,
+      child: childIntent,
+    },
+    exact,
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal("assigned"),
+      id,
+      attempt: attemptNumber,
+      pane: assignment,
+    },
+    exact,
+  ),
+  Type.Object(
+    { kind: Type.Literal("submitted"), id, attempt: attemptNumber },
+    exact,
+  ),
+  Type.Object(
+    { kind: Type.Literal("fallback"), id, attempt: attemptNumber },
+    exact,
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal("done"),
+      runEpoch: attemptNumber,
+      result: Type.String(),
+    },
+    exact,
+  ),
+  Type.Object(
+    { kind: Type.Literal("cancelled"), runEpoch: attemptNumber },
+    exact,
+  ),
   Type.Object({ kind: Type.Literal("join"), id }, exact),
   Type.Object(
     {
       kind: Type.Literal("claim"),
+      definition: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       runEpoch: Type.Optional(attemptNumber),
       processStart: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       pid: Type.Integer({ minimum: 1, maximum: 2147483647 }),
@@ -107,6 +190,8 @@ type Operation = Extract<Entry, { kind: "start" }> & {
   result?: Result;
   attempt?: number;
   active?: boolean;
+  child?: ProcessEvidence;
+  fallback?: boolean;
   observed?: WorkflowUsage;
   joined?: Array<(value: string) => void>;
   waiters?: Array<(reply: Reply | undefined) => void>;
@@ -116,6 +201,7 @@ export interface CheckpointOptions {
   sessionId: string;
   model: string;
   root?: string;
+  expectedEpoch?: number;
 }
 const maxRecord = 4 * 1024 * 1024;
 const maxHistory = 64 * 1024 * 1024;
@@ -206,17 +292,8 @@ export function openCheckpoint(
   args: unknown,
   budget: number | null,
 ) {
-  const { runId, sessionId, model } = options;
-  if (!Value.Check(id, runId) || !sessionId || !model)
-    throw new Error(
-      "Checkpoint requires a valid run ID, Pi session and model.",
-    );
-  const root = options.root ?? join(homedir(), ".pi-subagentura");
-  const base = join(root, "workflow-checkpoints");
-  const dir = join(base, digest([realpathSync(cwd), sessionId, runId]));
-  for (const path of [root, base, dir]) ensureDirectory(path);
-  syncDirectory(root);
-  syncDirectory(base);
+  const { model } = options;
+  if (!model) throw new Error("Checkpoint requires a model.");
   const definition = digest([
     1,
     script,
@@ -225,7 +302,60 @@ export function openCheckpoint(
     budget,
     model,
   ]);
+  const journal = readJournal(
+    options,
+    cwd,
+    definition,
+    options.expectedEpoch === undefined,
+  );
+  if (!journal) throw new Error("Checkpoint epoch is stale.");
+  return journal.claim(options.expectedEpoch);
+}
+
+type Location = Pick<CheckpointOptions, "sessionId" | "runId" | "root">;
+export function inspectCheckpoint(
+  location: Location,
+  cwd: string,
+  cancelEpoch?: number,
+) {
+  return readJournal(location, cwd)?.inspect(cancelEpoch);
+}
+function readJournal(
+  options: Location,
+  cwd: string,
+  definition?: string,
+  create = false,
+) {
+  const { runId, sessionId } = options;
+  if (!Value.Check(id, runId) || !sessionId)
+    throw new Error("Invalid checkpoint identity.");
+  const root = options.root ?? join(homedir(), ".pi-subagentura");
+  const base = join(root, "workflow-checkpoints");
+  let realCwd: string;
+  try {
+    realCwd = realpathSync(cwd);
+  } catch (error) {
+    if (!definition && (error as NodeJS.ErrnoException).code === "ENOENT")
+      return undefined;
+    throw error;
+  }
+  const dir = join(base, digest([realCwd, sessionId, runId]));
+  for (const path of [root, base, dir]) {
+    if (create) ensureDirectory(path);
+    else {
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) return undefined;
+      if (!stat.isDirectory()) throw new Error("Unsafe checkpoint directory.");
+    }
+  }
+  if (create) {
+    syncDirectory(root);
+    syncDirectory(base);
+  }
+  let terminal: Extract<Entry, { kind: "done" | "cancelled" }> | undefined;
   let previous = definition;
+  let seed = definition;
+  let legacy: { record: Entry; hash: string } | undefined;
   let bytes = 0;
   let index = 0;
   let owner: Extract<Entry, { kind: "claim" }> | undefined;
@@ -288,15 +418,48 @@ export function openCheckpoint(
     }
     if (!Array.isArray(decoded) || decoded.length !== 2) throw invalid();
     const record: unknown = decoded[0];
+    if (!Value.Check(entry, record)) throw invalid();
+    // After explicit cancellation the runner may still report usage while draining.
     if (
-      !Value.Check(entry, record) ||
-      decoded[1] !== digest([previous, record])
+      terminal &&
+      record.kind !== "release" &&
+      !(
+        terminal.kind === "cancelled" &&
+        owner &&
+        (record.kind === "observe" || record.kind === "failed")
+      )
     )
       throw invalid();
+    if (record.kind === "claim" && record.definition) {
+      if (seed && record.definition !== seed) throw invalid();
+      seed = record.definition;
+      if (legacy) {
+        if (digest([seed, legacy.record]) !== legacy.hash) throw invalid();
+        legacy = undefined;
+      }
+    }
+    if (!index && !previous) previous = seed;
+    if (typeof decoded[1] !== "string" || !/^[a-f0-9]{64}$/.test(decoded[1]))
+      throw invalid();
+    if (!previous) {
+      if (index || record.kind !== "claim") throw invalid();
+      legacy = { record, hash: decoded[1] };
+    } else if (decoded[1] !== digest([previous, record])) throw invalid();
     previous = decoded[1];
     index++;
     const last = operations.at(-1);
     switch (record.kind) {
+      case "done":
+      case "cancelled":
+        if (
+          !runEpoch ||
+          record.runEpoch !== runEpoch ||
+          (record.kind === "done" &&
+            (!owner || operations.some((op) => !op.result)))
+        )
+          throw invalid();
+        terminal = record;
+        break;
       case "claim":
         runEpoch++;
         if (record.runEpoch !== undefined) {
@@ -327,13 +490,63 @@ export function openCheckpoint(
           !owner ||
           !op ||
           op.result ||
+          op.child ||
           record.attempt !== (op.attempt ?? 0) + 1
         )
           throw invalid();
-        if (op.active) settle(op, false);
+        if (op.active && !op.child) settle(op, false);
+        op.fallback = false;
         op.attempt = record.attempt;
         op.active = true;
         attempts++;
+        break;
+      }
+      case "child_started": {
+        const op = seen.get(record.id);
+        if (
+          !owner ||
+          !op?.active ||
+          !op.child?.submitted ||
+          op.attempt !== record.attempt ||
+          op.child.epoch !== record.epoch ||
+          op.child.nonce !== record.nonce ||
+          op.child.turn
+        )
+          throw invalid();
+        op.child.turn = record.turn;
+        break;
+      }
+      case "intent":
+      case "assigned":
+      case "submitted":
+      case "fallback": {
+        const op = seen.get(record.id);
+        if (
+          !owner ||
+          !op?.active ||
+          op.attempt !== record.attempt ||
+          op.fallback
+        )
+          throw invalid();
+        if (record.kind === "intent") {
+          if (op.child || record.child.epoch !== runEpoch) throw invalid();
+          op.child = { ...record.child };
+        } else if (record.kind === "fallback") {
+          if (op.child) throw invalid();
+          op.fallback = true;
+        } else if (record.kind === "assigned") {
+          if (!op.child || op.child.pane || op.child.epoch !== runEpoch)
+            throw invalid();
+          op.child.pane = record.pane;
+        } else {
+          if (
+            !op.child?.pane ||
+            op.child.submitted ||
+            op.child.epoch !== runEpoch
+          )
+            throw invalid();
+          op.child.submitted = true;
+        }
         break;
       }
       case "observe":
@@ -368,8 +581,9 @@ export function openCheckpoint(
         return assertNever(record);
     }
   }
-  if (owner && live(owner))
-    throw new Error("Workflow checkpoint already in use.");
+  if (legacy)
+    throw new Error("Legacy checkpoint needs manual replay before inspection.");
+  const running = !!owner && live(owner);
   function append(record: Entry) {
     const hash = digest([previous, record]);
     const data = JSON.stringify([record, hash]);
@@ -389,7 +603,15 @@ export function openCheckpoint(
       } finally {
         closeSync(fd);
       }
-      linkSync(temp, join(dir, filename()));
+      try {
+        linkSync(temp, join(dir, filename()));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST")
+          throw new Error(
+            "Workflow checkpoint changed during update. Read status before retrying.",
+          );
+        throw error;
+      }
       index++;
       previous = hash;
       bytes += size;
@@ -399,207 +621,401 @@ export function openCheckpoint(
     syncDirectory(dir);
   }
   for (const op of operations) {
-    if (op.active) settle(op, false);
+    if (op.active && !op.child) settle(op, false);
     if (!op.tracked) incomplete = true;
   }
-  // Linking the next immutable slot selects one winner. Every subsequent
-  // record is bound to that claim by the hash chain, including release.
-  runEpoch++;
-  append({
-    kind: "claim",
-    pid: process.pid,
-    processStart: processStart(process.pid),
-    runEpoch,
-  });
-  const historyLength = calls.length;
-  let cursor = 0;
-  let responseCursor = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let closed = false;
-  const waiting = new Set<Operation>();
-  const blocked = new Set<(error: Error) => void>();
-  function deliver(operation: Operation) {
-    if (!operation.result || !operation.waiters) throw invalid();
-    const result = operation.result;
-    operation.waiters.forEach((resolve, index) =>
-      resolve({ result, duplicate: index !== 0 }),
-    );
-    operation.waiters = [];
+  function usage(includeActive = true): WorkflowUsage {
+    let total = settled;
+    let partial = incomplete;
+    for (const op of operations)
+      if (op.active && includeActive) {
+        total = addObservation(total, op.observed);
+        partial = true;
+      }
+    return {
+      ...total,
+      attempts,
+      completeness: partial ? "lower_bound" : "exact",
+    };
   }
-  function advance() {
-    if (closed) return;
-    while (
-      responseCursor < responses.length &&
-      responses[responseCursor].after <= cursor
-    ) {
-      deliver(responses[responseCursor++].operation);
+  function inspect(cancelEpoch?: number) {
+    if (!runEpoch) return undefined;
+    if (cancelEpoch !== undefined) {
+      if (cancelEpoch !== runEpoch)
+        throw new Error("Checkpoint epoch is stale.");
+      if (!terminal) {
+        if (running)
+          throw new Error("Cancel the live job with its workflow ID.");
+        terminal = { kind: "cancelled", runEpoch };
+        append(terminal);
+      }
     }
-    if (cursor < historyLength) return;
-    // Do not let unfinished attempts overtake any recorded response.
-    for (const op of waiting) op.waiters![0](undefined);
-    waiting.clear();
-    blocked.clear();
-  }
-  return {
-    runEpoch,
-    usage(): WorkflowUsage {
-      let total = settled;
-      let partial = incomplete;
-      for (const op of operations)
-        if (op.active) {
-          total = addObservation(total, op.observed);
-          partial = true;
-        }
-      return {
-        ...total,
-        attempts,
-        completeness: partial ? "lower_bound" : "exact",
-      };
-    },
-    dispatch(operationId: string) {
-      const op = seen.get(operationId);
-      if (closed || !op || op.active || op.result) throw invalid();
-      const attempt = (op.attempt ?? 0) + 1;
-      append({ kind: "dispatch", id: operationId, attempt });
-      op.active = true;
-      op.attempt = attempt;
-      attempts++;
-      return {
-        observe(next: WorkflowUsage) {
-          if (closed || !op.active || op.attempt !== attempt) return;
-          if (op.observed && digest(op.observed) === digest(next)) return;
-          append({ kind: "observe", id: operationId, attempt, usage: next });
-          op.observed = { ...next };
-        },
-        fail() {
-          if (closed || !op.active || op.attempt !== attempt) return;
-          append({ kind: "failed", id: operationId, attempt });
-          settle(op, false);
-        },
-      };
-    },
-    begin(
-      prompt: string,
-      opts: WorkflowAgentOpts,
-      join?: (value: string) => void,
-    ): Promise<Reply | undefined> | null {
-      if (closed) throw new Error("Workflow checkpoint closed.");
-      if (
-        !Value.Check(id, opts.id) ||
-        opts.isolation !== "in-process" ||
-        opts.schema != null
-      )
-        throw new Error(
-          "Checkpoint requires an explicit agent id, in-process isolation and text output.",
-        );
-      const request = digest([
-        prompt,
-        opts.phase,
-        opts.label,
-        opts.model,
-        opts.persona,
-        opts.thinkingLevel,
-        opts.agentType,
-        opts.isolation,
-      ]);
-      let operation = seen.get(opts.id);
-      if (operation && operation.request !== request) {
-        if (operation.waiters && !operation.result)
-          throw new Error("duplicate_operation_id: request changed");
-        throw invalid();
-      }
-      if (operation?.waiters) {
-        if (operation.result && !operation.waiters.length)
-          return Promise.resolve({ result: operation.result, duplicate: true });
-        if (operation.tracked) {
-          if (cursor < historyLength) {
-            if (calls[cursor] !== operation) throw invalid();
-          } else {
-            append({ kind: "join", id: operation.id });
-            calls.push(operation);
+    return {
+      status: terminal?.kind ?? (running ? "running" : "interrupted"),
+      runEpoch,
+      usage: usage(),
+      ...(operations.some((op) => op.fallback || op.child)
+        ? {
+            processes: operations
+              .filter((op) => op.child || op.fallback)
+              .map((op) => ({
+                id: op.id,
+                attempt: op.attempt!,
+                stage: op.fallback
+                  ? "fallback"
+                  : op.result
+                    ? "done"
+                    : op.child?.turn
+                      ? "started"
+                      : op.child?.submitted
+                        ? "submitted"
+                        : op.child?.pane
+                          ? "assigned"
+                          : "intent",
+              })),
           }
-          cursor++;
-          queueMicrotask(advance);
-        }
-        if (join) {
-          (operation.joined ??= []).push(join);
-          return null;
-        }
-        const joined = operation;
-        return new Promise((resolve) => joined.waiters!.push(resolve));
-      }
-      if (cursor < historyLength) {
-        if (!operation || operation !== calls[cursor]) throw invalid();
-      } else {
-        if (operation) throw invalid();
-        operation = { kind: "start", id: opts.id, request, tracked: true };
-        append(operation);
-        seen.set(opts.id, operation);
-        operations.push(operation);
-        calls.push(operation);
-      }
-      cursor++;
-      const op = operation;
-      op.waiters = [];
-      if (!op.result) waiting.add(op);
-      clearTimeout(timer);
-      return new Promise((resolve, reject) => {
-        op.waiters!.push(resolve);
-        if (cursor < historyLength) {
-          blocked.add(reject);
-          timer = setTimeout(() => {
-            for (const fail of blocked) fail(invalid());
-          }, 5000);
-        }
-        // Register the caller's await before releasing multiple responses.
-        queueMicrotask(advance);
+        : {}),
+      ...(terminal?.kind === "done" ? { result: terminal.result } : {}),
+    };
+  }
+  return { inspect, claim };
+  function validateClaim(expectedEpoch?: number) {
+    if (expectedEpoch !== undefined) {
+      if (!runEpoch || runEpoch !== expectedEpoch)
+        throw new Error("Checkpoint epoch is stale.");
+      if (terminal) throw new Error("Cannot resume a terminal checkpoint.");
+    }
+    if (running) throw new Error("Workflow checkpoint already in use.");
+    if (terminal?.kind === "cancelled")
+      throw new Error("Workflow checkpoint cancelled.");
+  }
+  function claim(expectedEpoch?: number) {
+    validateClaim(expectedEpoch);
+    // Linking the next immutable slot selects one winner. Every subsequent
+    // record is bound to that claim by the hash chain, including release.
+    if (!terminal) {
+      runEpoch++;
+      append({
+        kind: "claim",
+        definition,
+        pid: process.pid,
+        processStart: processStart(process.pid),
+        runEpoch,
       });
-    },
-    commit(
-      operationId: string,
-      value: string,
-      usage: WorkflowUsage,
-      partial = false,
-    ) {
-      const op = seen.get(operationId);
-      if (closed || !op?.waiters || op.result || !op.active || !op.attempt)
-        throw invalid();
-      const result = {
-        kind: "result" as const,
-        id: operationId,
-        attempt: op.attempt,
-        partial,
-        value,
-        usage: { ...usage },
-      };
-      append(result);
-      settle(op, !partial);
-      op.result = result;
-      deliver(op);
-    },
-    flushJoined(operationId: string) {
+    }
+    const historyLength = calls.length;
+    let cursor = 0;
+    let responseCursor = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    const waiting = new Set<Operation>();
+    const blocked = new Set<(error: Error) => void>();
+    function deliver(operation: Operation) {
+      if (!operation.result || !operation.waiters) throw invalid();
+      const result = operation.result;
+      operation.waiters.forEach((resolve, index) =>
+        resolve({ result, duplicate: index !== 0 }),
+      );
+      operation.waiters = [];
+    }
+    function advance() {
       if (closed) return;
-      // Send joined replies in the same turn as the primary reply, live and cold.
-      const op = seen.get(operationId);
-      if (!op?.result) throw invalid();
-      for (const send of op.joined ?? []) send(op.result.value);
-      op.joined = undefined;
-    },
-    finish() {
-      if (closed) throw new Error("Workflow checkpoint closed.");
-      if (cursor !== calls.length || operations.some((op) => !op.result))
-        throw invalid();
-    },
-    // The worker coordinator calls close only after all provider promises
-    // settle. A saved dispatch without a result can then be retried.
-    close() {
-      if (closed) return;
-      closed = true;
-      clearTimeout(timer);
-      for (const reject of blocked)
-        reject(new Error("Workflow checkpoint closed."));
+      while (
+        responseCursor < responses.length &&
+        responses[responseCursor].after <= cursor
+      ) {
+        deliver(responses[responseCursor++].operation);
+      }
+      if (cursor < historyLength) return;
+      // Do not let unfinished attempts overtake any recorded response.
+      for (const op of waiting) op.waiters![0](undefined);
+      waiting.clear();
       blocked.clear();
-      append({ kind: "release" });
-    },
-  };
+    }
+    return {
+      runEpoch,
+      usage,
+      cancel() {
+        if (closed || terminal) return;
+        append({ kind: "cancelled", runEpoch });
+        terminal = { kind: "cancelled", runEpoch };
+      },
+      recovering(operationId: string) {
+        return !!seen.get(operationId)?.child;
+      },
+      dispatch(operationId: string, processMode = false) {
+        const op = seen.get(operationId);
+        if (closed || terminal || !op || op.result) throw invalid();
+        const recovery = op.child;
+        if (recovery && (!processMode || !op.active || !recovery.submitted))
+          throw new Error(
+            "Process launch is unresolved. Refusing to launch another child.",
+          );
+        if (!recovery && op.active) throw invalid();
+        const attempt = recovery ? op.attempt! : (op.attempt ?? 0) + 1;
+        if (!recovery) {
+          append({ kind: "dispatch", id: operationId, attempt });
+          op.active = true;
+          op.attempt = attempt;
+          op.fallback = false;
+          attempts++;
+        }
+        function guard() {
+          if (
+            closed ||
+            terminal ||
+            !op?.active ||
+            op.attempt !== attempt ||
+            op.fallback ||
+            recovery
+          )
+            throw invalid();
+        }
+        const launch: ProcessLaunchJournal = {
+          intent(paths) {
+            guard();
+            if (op.child) throw invalid();
+            const child = { ...paths, nonce: randomUUID(), epoch: runEpoch };
+            append({ kind: "intent", id: operationId, attempt, child });
+            op.child = child;
+            return child.nonce;
+          },
+          assigned(pane) {
+            guard();
+            if (!op.child || op.child.pane) throw invalid();
+            append({ kind: "assigned", id: operationId, attempt, pane });
+            op.child.pane = pane;
+          },
+          submit() {
+            guard();
+            if (!op.child?.pane || op.child.submitted) throw invalid();
+            append({ kind: "submitted", id: operationId, attempt });
+            op.child.submitted = true;
+          },
+          fallback() {
+            guard();
+            if (op.child)
+              throw new Error(
+                "Process launch is unresolved. Refusing fallback.",
+              );
+            append({ kind: "fallback", id: operationId, attempt });
+            op.fallback = true;
+          },
+        };
+        return {
+          recovery,
+          priorUsage: recovery ? op.observed : undefined,
+          started(turn: string) {
+            if (
+              closed ||
+              terminal ||
+              !op.active ||
+              op.attempt !== attempt ||
+              !recovery?.submitted
+            )
+              throw invalid();
+            if (recovery.turn) {
+              if (recovery.turn !== turn)
+                throw new Error("Recorded child turn changed.");
+              return;
+            }
+            append({
+              kind: "child_started",
+              id: operationId,
+              attempt,
+              epoch: recovery.epoch,
+              nonce: recovery.nonce,
+              turn,
+            });
+            recovery.turn = turn;
+          },
+          launch: processMode && !recovery ? launch : undefined,
+          observe(next: WorkflowUsage) {
+            if (closed || !op.active || op.attempt !== attempt) return;
+            // Re-reading a rotated or incomplete session must not erase a
+            // known counter or charge the entire attempt a second time.
+            if (op.observed && recovery) {
+              const prior = op.observed;
+              next = { ...next };
+              for (const key of [
+                "input",
+                "output",
+                "cacheRead",
+                "cacheWrite",
+                "turns",
+              ] as const)
+                next[key] = Math.max(prior[key], next[key]);
+              next.totalTokens =
+                next.input + next.output + next.cacheRead + next.cacheWrite;
+              if (
+                prior.costUsd > next.costUsd ||
+                (prior.costUsd === next.costUsd &&
+                  prior.costSource &&
+                  (!next.costSource ||
+                    next.costSource === "unavailable" ||
+                    prior.costSource === "provider"))
+              ) {
+                next.costUsd = prior.costUsd;
+                next.costSource = prior.costSource;
+              }
+            }
+            if (op.observed && digest(op.observed) === digest(next))
+              return op.observed;
+            append({ kind: "observe", id: operationId, attempt, usage: next });
+            op.observed = { ...next };
+            return op.observed;
+          },
+          fail() {
+            if (op.child) return;
+            if (closed || !op.active || op.attempt !== attempt) return;
+            append({ kind: "failed", id: operationId, attempt });
+            settle(op, false);
+          },
+        };
+      },
+      begin(
+        prompt: string,
+        opts: WorkflowAgentOpts,
+        join?: (value: string) => void,
+      ): Promise<Reply | undefined> | null {
+        if (closed) throw new Error("Workflow checkpoint closed.");
+        if (terminal?.kind === "cancelled")
+          throw new Error("Workflow checkpoint cancelled.");
+        if (
+          !Value.Check(id, opts.id) ||
+          (opts.isolation !== "in-process" && opts.isolation !== "process") ||
+          opts.schema != null
+        )
+          throw new Error(
+            "Checkpoint requires an explicit agent id, explicit isolation and text output.",
+          );
+        const request = digest([
+          prompt,
+          opts.phase,
+          opts.label,
+          opts.model,
+          opts.persona,
+          opts.thinkingLevel,
+          opts.agentType,
+          opts.isolation,
+        ]);
+        let operation = seen.get(opts.id);
+        if (operation && operation.request !== request) {
+          if (operation.waiters && !operation.result)
+            throw new Error("duplicate_operation_id: request changed");
+          throw invalid();
+        }
+        if (operation?.waiters) {
+          if (operation.result && !operation.waiters.length)
+            return Promise.resolve({
+              result: operation.result,
+              duplicate: true,
+            });
+          if (operation.tracked) {
+            if (cursor < historyLength) {
+              if (calls[cursor] !== operation) throw invalid();
+            } else {
+              if (terminal) throw invalid();
+              append({ kind: "join", id: operation.id });
+              calls.push(operation);
+            }
+            cursor++;
+            queueMicrotask(advance);
+          }
+          if (join) {
+            (operation.joined ??= []).push(join);
+            return null;
+          }
+          const joined = operation;
+          return new Promise((resolve) => joined.waiters!.push(resolve));
+        }
+        if (cursor < historyLength) {
+          if (!operation || operation !== calls[cursor]) throw invalid();
+        } else {
+          if (operation || terminal) throw invalid();
+          operation = { kind: "start", id: opts.id, request, tracked: true };
+          append(operation);
+          seen.set(opts.id, operation);
+          operations.push(operation);
+          calls.push(operation);
+        }
+        cursor++;
+        const op = operation;
+        op.waiters = [];
+        if (!op.result) waiting.add(op);
+        clearTimeout(timer);
+        return new Promise((resolve, reject) => {
+          op.waiters!.push(resolve);
+          if (cursor < historyLength) {
+            blocked.add(reject);
+            timer = setTimeout(() => {
+              for (const fail of blocked) fail(invalid());
+            }, 5000);
+          }
+          // Register the caller's await before releasing multiple responses.
+          queueMicrotask(advance);
+        });
+      },
+      commit(
+        operationId: string,
+        value: string,
+        usage: WorkflowUsage,
+        partial = false,
+      ) {
+        const op = seen.get(operationId);
+        if (
+          closed ||
+          terminal ||
+          !op?.waiters ||
+          op.result ||
+          !op.active ||
+          !op.attempt
+        )
+          throw invalid();
+        const result = {
+          kind: "result" as const,
+          id: operationId,
+          attempt: op.attempt,
+          partial,
+          value,
+          usage: { ...usage },
+        };
+        append(result);
+        settle(op, !partial);
+        op.result = result;
+        deliver(op);
+      },
+      flushJoined(operationId: string) {
+        if (closed) return;
+        // Send joined replies in the same turn as the primary reply, live and cold.
+        const op = seen.get(operationId);
+        if (!op?.result) throw invalid();
+        for (const send of op.joined ?? []) send(op.result.value);
+        op.joined = undefined;
+      },
+      finish(result: unknown) {
+        if (closed) throw new Error("Workflow checkpoint closed.");
+        if (cursor !== calls.length || operations.some((op) => !op.result))
+          throw invalid();
+        const text =
+          typeof result === "string" ? result : (JSON.stringify(result) ?? "");
+        if (terminal) {
+          if (terminal.kind !== "done" || terminal.result !== text)
+            throw invalid();
+        } else append({ kind: "done", runEpoch, result: text });
+      },
+      // The worker coordinator calls close only after all provider promises
+      // settle. A saved dispatch without a result can then be retried.
+      close() {
+        if (closed) return;
+        closed = true;
+        clearTimeout(timer);
+        for (const reject of blocked)
+          reject(new Error("Workflow checkpoint closed."));
+        blocked.clear();
+        if (!terminal || terminal.kind === "cancelled")
+          append({ kind: "release" });
+      },
+    };
+  }
 }

@@ -307,6 +307,7 @@ export type WorkflowAgentProgress =
 
 /** Injectable spawn function — wraps in-process or process-backed agents. */
 export type WorkflowAgentRunner = (req: {
+  processJournal?: import("./workflow-checkpoint").ProcessLaunchJournal;
   prompt: string;
   persona?: string;
   model?: string;
