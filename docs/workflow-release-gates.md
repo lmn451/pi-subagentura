@@ -3,6 +3,21 @@
 **Do not enable automatic routing by default.** The local regression suite is
 not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for the routing sample and stage 65 for release checks. No provider or production traffic was used.
 
+## Stage 66: isolate tmux startup configuration
+
+A private socket isolates the server but does not disable startup commands.
+A temporary HOME with a test-only option reproduced the leak: the server
+reported the inherited value before the fix. The integration suite now puts a
+private launcher beside fake Pi. It calls the real tmux binary with
+`-f /dev/null`, including launches through the backend and crash helpers.
+The regression test checks that the inherited option is absent. This changes
+no production command, timeout or retry setting. The test proves that startup
+configuration was shared, not that any particular hook caused the earlier
+timeouts. With the launcher, all three concurrent runs passed: 23/23 tmux
+and 52/52 terminal tests on each SDK (1.2.0 and 1.11.0). After extending
+the regression checks to both the backend and the writer subprocess, the
+full tmux suite passed again (23/23).
+
 ## Stage 65: final local acceptance evidence
 
 Runtime commit: `ee888de2`. The following test-only commit `58e75b5b` adds

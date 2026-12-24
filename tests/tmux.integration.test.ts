@@ -112,6 +112,18 @@ done
   chmodSync(piPath, 0o700);
   writeFileSync(join(root, ".zshenv"), `export PATH=${binDir}:$PATH\n`);
 
+  // A private -L socket does not isolate startup hooks. Cover the parent,
+  // helper processes and backend invocations, not just the test's tmux().
+  const binary = execFileSync("/bin/sh", ["-c", "command -v tmux"], {
+    encoding: "utf8",
+  }).trim();
+  if (!binary.startsWith("/"))
+    throw new Error("Expected an absolute tmux executable");
+  writeFileSync(
+    join(binDir, "tmux"),
+    `#!/bin/sh\nexec ${shellEscape(binary)} -f /dev/null "$@"\n`,
+    { mode: 0o700 },
+  );
   process.env.PATH = `${binDir}:${process.env.PATH ?? ""}`;
   process.env.ZDOTDIR = root;
 }
@@ -180,6 +192,27 @@ afterEach(() => {
     maxRetries: 5,
     retryDelay: 100,
   });
+});
+
+test("detached servers ignore inherited startup commands", () => {
+  const home = join(tempRoot, "config-home");
+  mkdirSync(home);
+  writeFileSync(
+    join(home, ".tmux.conf"),
+    "set-option -g @fixture-leak inherited\n",
+  );
+  vi.stubEnv("HOME", home);
+  try {
+    new TmuxMultiplexer().createPane({
+      name: "isolated",
+      cwd: home,
+      background: true,
+      id: "isolated",
+    });
+    expect(tmux(["show-options", "-gqv", "@fixture-leak"]).trim()).toBe("");
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test("launches an interactive subagent in an isolated tmux session", async () => {
@@ -751,6 +784,11 @@ test.each([
     const fixture = fileURLToPath(
       new URL("./helpers/workflow-tmux-crash.mjs", import.meta.url),
     );
+    if (point === "after-pane")
+      writeFileSync(
+        join(cwd, ".tmux.conf"),
+        "set-option -g @fixture-leak inherited\n",
+      );
     const writer = spawnSync(process.execPath, [fixture, crashPoint, script], {
       cwd,
       env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
@@ -801,6 +839,8 @@ test.each([
         "dead child pane did not close",
       );
     }
+    if (point === "after-pane")
+      expect(tmux(["show-options", "-gqv", "@fixture-leak"]).trim()).toBe("");
     const original = panes();
     expect(original).toHaveLength(
       point === "before-pane" || point === "child-crash" ? 0 : 1,
