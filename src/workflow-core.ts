@@ -227,7 +227,12 @@ export function formatWorkflowUsageFields(
   return fields;
 }
 function checkpointUsageLabel(usage: WorkflowUsage) {
-  return `${usage.attempts} attempts, usage: ${usage.completeness === "lower_bound" ? "lower bound" : "exact"}`;
+  const label =
+    usage.completeness === "lower_bound"
+      ? "usage: lower bound"
+      : "usage: exact";
+  if (usage.attempts === undefined) return label;
+  return `${usage.attempts} ${usage.attempts === 1 ? "attempt" : "attempts"}, ${label}`;
 }
 
 export function formatWorkflowUsage(

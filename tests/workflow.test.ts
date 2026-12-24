@@ -4144,6 +4144,33 @@ describe("workflow usage accounting", () => {
 });
 
 describe("canonical workflow usage formatting", () => {
+  it.each([false, true])(
+    "does not invent missing checkpoint attempts (expanded: %s)",
+    (expanded) => {
+      const usage: WorkflowUsage = {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        turns: 0,
+        completeness: "lower_bound",
+      };
+      const label = formatWorkflowUsage(usage, { expanded });
+      expect(label).toContain("usage: lower bound");
+      expect(label).not.toContain("attempt");
+      expect(
+        formatWorkflowUsage({ ...usage, attempts: 0 }, { expanded }),
+      ).toContain("0 attempts, usage: lower bound");
+      expect(
+        formatWorkflowUsage(
+          { ...usage, attempts: 1, completeness: "exact" },
+          { expanded },
+        ),
+      ).toContain("1 attempt, usage: exact");
+    },
+  );
   it("uses icon-first compact accounting without a duplicate total", () => {
     const usage: WorkflowUsage = {
       input: 11,
