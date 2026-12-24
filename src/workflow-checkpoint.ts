@@ -2011,6 +2011,9 @@ function readJournal(
         });
         recordRetry(op, feedback, partial);
       },
+      get dispatchCount() {
+        return attempts;
+      },
       recovering(operationId: string) {
         return !!seen.get(operationId)?.child;
       },

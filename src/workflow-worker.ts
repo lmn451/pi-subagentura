@@ -482,7 +482,14 @@ async function executeScript(
       const attempts = hasSchema ? SCHEMA_RETRIES : 1;
       for (let attempt = retry?.count ?? 0; attempt < attempts; attempt++) {
         if (engine.signal?.aborted) throw new Error("Workflow aborted.");
-        if (engine.counters.agentsSpawned >= MAX_TOTAL_AGENTS) {
+        // Count interrupted dispatches too. Attaching to an existing child does not launch an agent.
+        const recovering =
+          agentOpts.id && engine.checkpoint?.recovering(agentOpts.id);
+        if (
+          !recovering &&
+          (engine.checkpoint?.dispatchCount ?? engine.counters.agentsSpawned) >=
+            MAX_TOTAL_AGENTS
+        ) {
           throw new WorkflowFailureError(
             `Workflow exceeded the ${MAX_TOTAL_AGENTS}-agent lifetime cap.`,
             {
@@ -494,7 +501,7 @@ async function executeScript(
         if (
           engine.checkpoint &&
           engine.budgetTotal != null &&
-          !(agentOpts.id && engine.checkpoint.recovering(agentOpts.id)) &&
+          !recovering &&
           engine.checkpoint.usage().output >= engine.budgetTotal
         )
           throw new Error("Workflow token budget exhausted.");
