@@ -1,3 +1,4 @@
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import { FlowInstances, MissingInstance } from "../src/workflow-instances";
 const a = { id: "a", create: true },
@@ -40,4 +41,43 @@ it("rejects mismatched bindings and invalidates queued turns on failure", async 
   const queued = pool.turn(again, "role", undefined, async () => 1);
   await expect(failed).rejects.toThrow("failed");
   await expect(queued).rejects.toThrow(MissingInstance);
+});
+
+it("continues only the selected SDK conversation within its parent", async () => {
+  const pool = new FlowInstances(() => SessionManager.inMemory());
+  for (const id of ["returns", "payments"])
+    await pool.turn({ id, create: true }, "profile", undefined, async (s) => {
+      s.appendMessage({ role: "user", content: id, timestamp: 1 });
+    });
+  for (const id of ["payments", "returns"])
+    expect(
+      await pool.turn(
+        { id, create: false },
+        "profile",
+        undefined,
+        async (s) => s.buildSessionContext().messages,
+      ),
+    ).toEqual([{ role: "user", content: id, timestamp: 1 }]);
+  const other = new FlowInstances(() => SessionManager.inMemory());
+  await expect(
+    other.turn(
+      { id: "returns", create: false },
+      "profile",
+      undefined,
+      async () => 1,
+    ),
+  ).rejects.toThrow(MissingInstance);
+});
+it("retires a session even when work resolves after cancellation", async () => {
+  const pool = new FlowInstances(() => ({}));
+  const abort = new AbortController();
+  await expect(
+    pool.turn(a, "profile", abort.signal, async () => {
+      abort.abort();
+      return "late";
+    }),
+  ).rejects.toThrow();
+  await expect(
+    pool.turn(again, "profile", undefined, async () => 1),
+  ).rejects.toThrow(MissingInstance);
 });
