@@ -151,6 +151,14 @@ English and 4 Russian requests; always missed 1 Russian request. There were
 no false starts. Keep routing off by default. The host starts the plan only
 on the supported input path; model-policy receipts are not host enforcement.
 
+### Stage 59: dispatch limit during a live claim
+
+The lease wrapper copied a getter and froze the attempt count at claim time.
+The worker now reads the live count before every dispatch. The cap suite
+uses a two-attempt limit and checks sequential calls, parallel calls and
+schema retries across two claims. A separate case recovers a submitted child
+at the cap without a third dispatch.
+
 ### Stage 57: Zellij launch recovery
 
 Run `npm run test:zellij -- -t 'workflow parent exit'`. Each case uses a

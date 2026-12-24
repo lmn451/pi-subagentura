@@ -2034,7 +2034,8 @@ function readJournal(
         });
         recordRetry(op, feedback, partial);
       },
-      get dispatchCount() {
+      // openCheckpoint spreads this handle. A getter would freeze the initial count.
+      dispatchCount() {
         return attempts;
       },
       recovering(operationId: string) {

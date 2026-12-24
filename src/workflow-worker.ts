@@ -493,8 +493,8 @@ async function executeScript(
           agentOpts.id && engine.checkpoint?.recovering(agentOpts.id);
         if (
           !recovering &&
-          (engine.checkpoint?.dispatchCount ?? engine.counters.agentsSpawned) >=
-            MAX_TOTAL_AGENTS
+          (engine.checkpoint?.dispatchCount() ??
+            engine.counters.agentsSpawned) >= MAX_TOTAL_AGENTS
         ) {
           throw new WorkflowFailureError(
             `Workflow exceeded the ${MAX_TOTAL_AGENTS}-agent lifetime cap.`,
