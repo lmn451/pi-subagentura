@@ -1007,7 +1007,15 @@ function readJournal(
       return undefined;
     throw error;
   }
-  const dir = join(base, digest([realCwd, sessionId, runId]));
+  const identity = digest([realCwd, sessionId, runId]);
+  const dir = join(base, identity);
+  // Keep the existing slot names: an older reader must reject a new run,
+  // not mistake it for an empty directory and dispatch again.
+  const creation = JSON.stringify({
+    kind: "run_created",
+    version: 2,
+    identity,
+  });
   for (const path of [root, base, dir]) {
     if (create) ensureDirectory(path);
     else {
@@ -1213,6 +1221,11 @@ function readJournal(
       });
   }
   const { files, temps } = journalFiles(dir, reminder);
+  // Each immutable segment is published as one unit. Only the first has
+  // two lines, so creation and the initial claim cannot be separated by a crash.
+  let segmented = files.length === 0;
+  const chainRoot = (initial: string) => digest([initial, creation]);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const filename = () => String(index).padStart(8, "0") + ".json";
   for (const name of files) {
     if (name !== filename()) throw invalid();
@@ -1230,7 +1243,15 @@ function readJournal(
         bytes > (reminder ? 256 * 1024 : maxHistory)
       )
         throw invalid();
-      decoded = JSON.parse(readFileSync(fd, "utf8"));
+      const data = decoder.decode(readFileSync(fd));
+      if (!index) segmented = data.startsWith("{");
+      if (segmented) {
+        const prefix = index === 0 ? creation + "\n" : "";
+        if (!data.startsWith(prefix) || !data.endsWith("\n")) throw invalid();
+        const line = data.slice(prefix.length, -1);
+        decoded = JSON.parse(line);
+        if (JSON.stringify(decoded) !== line) throw invalid();
+      } else decoded = JSON.parse(data);
     } finally {
       closeSync(fd);
     }
@@ -1276,7 +1297,16 @@ function readJournal(
         legacy = undefined;
       }
     }
-    if (!index && !previous) previous = seed;
+    if (!index && segmented) {
+      if (
+        record.kind !== "claim" ||
+        !record.definition ||
+        record.runEpoch !== 1 ||
+        !seed
+      )
+        throw invalid();
+      previous = chainRoot(seed);
+    } else if (!index && !previous) previous = seed;
     if (typeof decoded[1] !== "string" || !/^[a-f0-9]{64}$/.test(decoded[1]))
       throw invalid();
     if (!previous) {
@@ -1524,8 +1554,17 @@ function readJournal(
       throw new Error(
         "Checkpoint publication uncertain. Reopen before writing.",
       );
-    const hash = digest([previous, record]);
-    const data = JSON.stringify([record, hash]);
+    const first = segmented && index === 0;
+    if (
+      first &&
+      (!previous || record.kind !== "claim" || record.runEpoch !== 1)
+    )
+      throw invalid();
+    const hash = digest([first ? chainRoot(previous!) : previous, record]);
+    const data =
+      (first ? creation + "\n" : "") +
+      JSON.stringify([record, hash]) +
+      (segmented ? "\n" : "");
     const size = Buffer.byteLength(data);
     // A lower host limit cannot prevent cancellation or release of a prior claim.
     const closing = record.kind === "release" || record.kind === "cancelled";

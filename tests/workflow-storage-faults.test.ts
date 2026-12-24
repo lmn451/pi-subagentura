@@ -319,3 +319,41 @@ it.each([true, false])(
     expect(prefix()).toEqual(after);
   },
 );
+
+it("blocks the first dispatch until the creation directory sync succeeds", async () => {
+  const script =
+    'export const meta={name:"test",description:"sync"};\nreturn await agent("test",{id:"a",isolation:"in-process"});';
+  const runAgent = vi.fn(async () => ({
+    isError: false as const,
+    output: "saved",
+    usage: {
+      input: 1,
+      output: 3,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cost: 0,
+      turns: 1,
+    },
+  }));
+  const run = () => runWorkflow(script, { checkpoint, runAgent });
+  let armed = false;
+  vi.mocked(linkSync).mockImplementationOnce((from, to) => {
+    real.linkSync(from, to);
+    armed = true;
+  });
+  vi.mocked(fsyncSync).mockImplementation((fd) => {
+    if (armed && fstatSync(fd).isDirectory()) {
+      armed = false;
+      throw failure("EIO");
+    }
+    real.fsyncSync(fd);
+  });
+  await expect(run()).rejects.toThrow("EIO");
+  expect(runAgent).not.toHaveBeenCalled();
+  const published = prefix();
+  expect(published).toHaveLength(1);
+  expect(published[0]).toContain('"kind":"run_created"');
+  expect((await run()).result).toBe("saved");
+  expect(prefix()[0]).toEqual(published[0]);
+  expect(runAgent).toHaveBeenCalledOnce();
+});

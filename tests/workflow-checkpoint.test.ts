@@ -7,6 +7,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import {
   readFileSync,
+  realpathSync,
   mkdtempSync,
   existsSync,
   utimesSync,
@@ -401,7 +402,8 @@ function acquire() {
 function replaceClaim(change: (claim: Record<string, unknown>) => void) {
   const base = join(checkpoint.root, "workflow-checkpoints");
   const path = join(base, readdirSync(base)[0], "00000000.json");
-  const [claim] = JSON.parse(readFileSync(path, "utf8"));
+  // Rewrite just the initial claim as a pre-v2 fixture, with its original hash seed.
+  const [claim] = JSON.parse(readFileSync(path, "utf8").split("\n")[1]);
   change(claim);
   const hash = (value: unknown) =>
     createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -1158,4 +1160,140 @@ it("keeps only the bounded public rejection message on replay", async () => {
       usage: { attempts: 1, completeness: "lower_bound" },
     });
   expect(runAgent).toHaveBeenCalledOnce();
+});
+
+it("publishes a single run_created and the first claim before any model work", async () => {
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  const lines = () => {
+    const dir = join(base, readdirSync(base)[0]);
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".json"))
+      .sort()
+      .flatMap((f) => {
+        const data = readFileSync(join(dir, f), "utf8");
+        expect(data.endsWith("\n")).toBe(true);
+        return data
+          .slice(0, -1)
+          .split("\n")
+          .map((line) => JSON.parse(line));
+      });
+  };
+  const runner = vi.fn(async () => {
+    const records = lines();
+    expect(records[0]).toMatchObject({
+      kind: "run_created",
+      version: 2,
+      identity: readdirSync(base)[0],
+    });
+    expect(records.slice(1, 4).map(([event]) => event.kind)).toEqual([
+      "claim",
+      "start",
+      "dispatch",
+    ]);
+    return answer("saved");
+  });
+  const run = () =>
+    runWorkflow(header + "return await " + first + ";", {
+      checkpoint,
+      runAgent: runner,
+    });
+  expect((await run()).result).toBe("saved");
+  expect((await run()).result).toBe("saved");
+  expect(lines().filter((r) => r.kind === "run_created")).toHaveLength(1);
+  expect(runner).toHaveBeenCalledOnce();
+});
+it.each(["version", "identity", "missing header", "truncated", "extra line"])(
+  "fails closed for damaged run creation: %s",
+  (damage) => {
+    acquire().close();
+    const base = join(checkpoint.root, "workflow-checkpoints");
+    const file = join(base, readdirSync(base)[0], "00000000.json");
+    const raw = readFileSync(file, "utf8");
+    const [line, claim] = raw.split("\n");
+    const header = JSON.parse(line);
+    const data =
+      damage === "missing header"
+        ? claim + "\n"
+        : damage === "truncated"
+          ? raw.slice(0, -1)
+          : damage === "extra line"
+            ? raw + "{}\n"
+            : JSON.stringify({ ...header, [damage]: "changed" }) +
+              "\n" +
+              claim +
+              "\n";
+    writeFileSync(file, data);
+    expect(inspect).toThrow();
+    expect(acquire).toThrow();
+    expect(readFileSync(file, "utf8")).toBe(data);
+  },
+);
+
+it("binds a copied run to its original session before any replay", () => {
+  acquire().close();
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  const source = join(base, readdirSync(base)[0]);
+  const other = { ...checkpoint, sessionId: "different" };
+  const target = join(
+    base,
+    createHash("sha256")
+      .update(
+        JSON.stringify([
+          realpathSync(process.cwd()),
+          other.sessionId,
+          other.runId,
+        ]),
+      )
+      .digest("hex"),
+  );
+  mkdirSync(target);
+  for (const file of readdirSync(source))
+    writeFileSync(join(target, file), readFileSync(join(source, file)));
+  expect(() => inspectCheckpoint(other, process.cwd())).toThrow(
+    "replay_diverged",
+  );
+  expect(inspect()?.status).toBe("interrupted");
+});
+it("rejects a truncated final segment even when its JSON and digest are intact", () => {
+  acquire().close();
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  const file = join(base, readdirSync(base)[0], "00000001.json");
+  const data = readFileSync(file, "utf8");
+  expect(data.endsWith("\n")).toBe(true);
+  writeFileSync(file, data.slice(0, -1));
+  expect(inspect).toThrow("replay_diverged");
+  expect(acquire).toThrow("replay_diverged");
+  expect(readFileSync(file, "utf8")).toBe(data.slice(0, -1));
+});
+
+it("replays a pre-v2 committed run without rewriting the legacy slots", async () => {
+  const runAgent = vi.fn(async () => answer("cached"));
+  const run = () =>
+    runWorkflow(header + "return await " + first + ";", {
+      checkpoint,
+      runAgent,
+    });
+  await run();
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  const dir = join(base, readdirSync(base)[0]);
+  // Reconstruct the original one-line format and chain rooted in the definition.
+  let previous: string | undefined;
+  const slots = readdirSync(dir)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .map((name) => join(dir, name));
+  const original = slots.map((file) => {
+    const [record] = JSON.parse(
+      readFileSync(file, "utf8").trimEnd().split("\n").at(-1)!,
+    );
+    previous = createHash("sha256")
+      .update(JSON.stringify([previous ?? record.definition, record]))
+      .digest("hex");
+    const data = JSON.stringify([record, previous]);
+    writeFileSync(file, data);
+    return data;
+  });
+  expect((await run()).result).toBe("cached");
+  expect(runAgent).toHaveBeenCalledOnce();
+  expect(slots.map((file) => readFileSync(file, "utf8"))).toEqual(original);
 });

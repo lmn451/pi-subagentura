@@ -415,6 +415,15 @@ under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
 run). Use local storage. Committed records and results are never deleted by
 the extension.
 
+### Checkpoint format
+
+New runs use numbered, immutable NDJSON segments. The first two lines are
+`run_created` and the initial claim. Read segments in number order, not by
+timestamp. The `.json` names are unchanged so older readers reject the new
+format instead of treating the directory as empty. Older checkpoints keep
+their original format. Do not edit, merge or remove segments. If a published
+segment is damaged, recovery stops rather than repeating work.
+
 ### Host storage settings
 
 - `PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES` sets the per-run write limit in

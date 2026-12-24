@@ -151,6 +151,21 @@ English and 4 Russian requests; always missed 1 Russian request. There were
 no false starts. Keep routing off by default. The host starts the plan only
 on the supported input path; model-policy receipts are not host enforcement.
 
+### Stage 60: creation and physical record order
+
+New runs use version 2 segmented NDJSON. The first immutable slot contains
+`run_created` and the claim in that order. The first hash binds the exact
+header to the definition and the directory identity. The parent syncs the
+slot and directory before dispatch. Later slots each hold one complete line.
+Concatenate slots by ascending number. Reject gaps, unexpected lines,
+malformed UTF-8, missing line endings and digest mismatches. No second log
+or migration is required. Earlier runs retain the old format.
+
+The storage fault suite interrupts scratch writes before publication. A torn
+scratch file is not authoritative. A damaged published slot is corruption,
+not permission to truncate or discard a possibly committed model result.
+This is a segmented stream, not an in-place append to one file.
+
 ### Stage 59: dispatch limit during a live claim
 
 The lease wrapper copied a getter and froze the attempt count at claim time.
@@ -221,17 +236,17 @@ of production accuracy or a reason to enable routing by default.
 
 ## Acceptance evidence
 
-| Gate                             | Local evidence                                                                              | What is missing                                                                                         |
-| -------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Write before dispatch            | Claim, start and dispatch records precede the runner.                                       | No separate run_created event. The store is numbered JSON files, not the requested physical NDJSON log. |
-| Replay and accounting            | Tests cover stable IDs, joined calls, failed attempts, retries and lower-bound usage.       | Idempotence does not cover external work before commit.                                                 |
-| Ownership                        | Tests exercise stale generations, epochs, approvals and revisions.                          | Local writers share a session lease. Older clients do not enforce it.                                   |
-| Sequential and parallel recovery | Tests cover interruptions, response order, races, phase barriers and partial retry.         | No exhaustive crash injection at each publication boundary.                                             |
-| Process recovery                 | Real tmux and Zellij parent exits cover assignment, command submission and terminal replay. | Fake Pi child. Ambiguous evidence stops recovery. No automatic stale pane cleanup.                      |
-| JavaScript                       | Tests cover root script changes, deletion and replay of saved child scripts.                | One child level only. Only explicitly certified thrown rejections replay.                               |
-| Result and delivery              | Background checkpoints recover unacknowledged individual and grouped notices.               | Older checkpoints and members without durable records cannot reconstruct a group.                       |
-| Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                             | No real device power loss or exhaustive filesystem fault matrix.                                        |
-| Legacy scripts                   | Default suite includes existing script and named workflow tests.                            | Recheck the CI matrix at release time.                                                                  |
+| Gate                             | Local evidence                                                                              | What is missing                                                                    |
+| -------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Write before dispatch            | New runs atomically publish run_created and claim before start and dispatch.                | Legacy runs retain the earlier single-record JSON format.                          |
+| Replay and accounting            | Tests cover stable IDs, joined calls, failed attempts, retries and lower-bound usage.       | Idempotence does not cover external work before commit.                            |
+| Ownership                        | Tests exercise stale generations, epochs, approvals and revisions.                          | Local writers share a session lease. Older clients do not enforce it.              |
+| Sequential and parallel recovery | Tests cover interruptions, response order, races, phase barriers and partial retry.         | No exhaustive crash injection at each publication boundary.                        |
+| Process recovery                 | Real tmux and Zellij parent exits cover assignment, command submission and terminal replay. | Fake Pi child. Ambiguous evidence stops recovery. No automatic stale pane cleanup. |
+| JavaScript                       | Tests cover root script changes, deletion and replay of saved child scripts.                | One child level only. Only explicitly certified thrown rejections replay.          |
+| Result and delivery              | Background checkpoints recover unacknowledged individual and grouped notices.               | Older checkpoints and members without durable records cannot reconstruct a group.  |
+| Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                             | No real device power loss or exhaustive filesystem fault matrix.                   |
+| Legacy scripts                   | Default suite includes existing script and named workflow tests.                            | Recheck the CI matrix at release time.                                             |
 
 ### Root and child snapshot recovery
 
