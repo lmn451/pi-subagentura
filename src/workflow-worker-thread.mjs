@@ -3,6 +3,7 @@ import { createContext, runInContext } from "node:vm";
 import {
   isParentWorkerMessage,
   isWorkerParentMessage,
+  nestedRequestIdentity,
   isWorkflowAgentIsolation,
 } from "./workflow-rpc.mjs";
 import {
@@ -306,11 +307,7 @@ async function executeBody(meta, body, args, depth, scope) {
     if (typeof nameOrRef !== "string")
       throw new Error("Checkpoint workflow requires a saved name.");
     const snapshot = nestedJson(childArgs);
-    const request = JSON.stringify([
-      nameOrRef,
-      snapshot === undefined,
-      snapshot,
-    ]);
+    const request = nestedRequestIdentity(nameOrRef, snapshot);
     const prior = nested.get(id);
     if (prior) {
       if (prior.request !== request)

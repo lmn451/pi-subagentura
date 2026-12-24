@@ -172,3 +172,56 @@ it("keeps agent slots aligned around a child that issues no calls", async () => 
   expect(runAgent).toHaveBeenCalledTimes(1);
   expect(loadWorkflow).toHaveBeenCalledTimes(1);
 });
+
+it("joins equivalent nested objects without changing the first child input order", async () => {
+  const body =
+    header +
+    'const f=(args)=>workflow("saved",args,{id:"one"});return await Promise.all([f({z:[{b:2,a:1}],a:0}),f({a:0,z:[{a:1,b:2}]})]);';
+  const runAgent = vi.fn(async ({ prompt }: { prompt: string }) =>
+    answer(prompt),
+  );
+  const loadWorkflow = vi.fn(
+    () =>
+      header +
+      'return await agent(JSON.stringify(args),{id:"work",isolation:"in-process"});',
+  );
+  const original = '{"z":[{"b":2,"a":1}],"a":0}';
+  for (let i = 0; i < 2; i++)
+    expect(
+      (await runWorkflow(body, { checkpoint, runAgent, loadWorkflow })).result,
+    ).toEqual([original, original]);
+  expect(runAgent).toHaveBeenCalledOnce();
+  expect(loadWorkflow).toHaveBeenCalledOnce();
+});
+it("does not collapse reordered nested arrays", async () => {
+  const body =
+    header +
+    'await workflow("saved",[1,2],{id:"one"});return await workflow("saved",[2,1],{id:"one"});';
+  await expect(
+    runWorkflow(body, {
+      checkpoint,
+      runAgent: vi.fn(),
+      loadWorkflow: () => header + "return args;",
+    }),
+  ).rejects.toThrow(/duplicate_operation_id/);
+});
+
+it("accepts the original input digest only for the matching historical boundary", () => {
+  const open = () =>
+    openCheckpoint(checkpoint, process.cwd(), root, undefined, 100);
+  const first = open();
+  first.boundary("enter:left", "original");
+  first.close();
+  const next = open();
+  try {
+    expect(() => next.boundary("enter:right", "sorted", "original")).toThrow(
+      "replay_diverged",
+    );
+    expect(() => next.boundary("enter:left", "sorted", "different")).toThrow(
+      "replay_diverged",
+    );
+    next.boundary("enter:left", "sorted", "original");
+  } finally {
+    next.close();
+  }
+});

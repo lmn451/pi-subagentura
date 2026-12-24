@@ -79,6 +79,7 @@ import {
 import { workflowStringify } from "./workflow-script";
 import {
   isWorkerParentMessage,
+  nestedRequestIdentity,
   type WorkerRpcRequest,
   type WorkerRpcResponse,
   type ParentWorkerMessage,
@@ -1155,6 +1156,10 @@ async function handleWorkerRpc(
       );
       engine.checkpoint.boundary(
         "enter:" + msg.invocation,
+        createHash("sha256")
+          .update(nestedRequestIdentity(path, msg.childArgs))
+          .digest("hex"),
+        // Earlier journals hashed the original object insertion order.
         nestedDigest([path, msg.childArgs === undefined, msg.childArgs]),
       );
       script = engine.checkpoint.definition(path, () =>

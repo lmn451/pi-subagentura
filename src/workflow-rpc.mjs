@@ -2,6 +2,19 @@
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+// Only the identity uses sorted keys. The child sees the original JSON order.
+/** @param {string} name @param {unknown} args */
+export function nestedRequestIdentity(name, args) {
+  return JSON.stringify([name, args === undefined, args], (_key, value) =>
+    record(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value,
+  );
+}
 /** @param {unknown} value */
 function id(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;

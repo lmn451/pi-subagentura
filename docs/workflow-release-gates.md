@@ -115,6 +115,13 @@ remote host, daemon, or arbitrary side-effect deduplication is assumed.
     The local Zellij version is not the CI pin. Do not infer release readiness
     from a passing default suite.
 
+### Stage 52: nested identity follow-up
+
+The worker and parent now compare nested JSON requests with sorted object
+keys, without changing the child input. Arrays stay ordered. Initial replay
+of an older unsorted journal still requires the original key order because
+that journal contains only the old digest. Result comparisons remain exact.
+
 ### Cross-cutting checks
 
 - `workflow-checkpoint.ts` reads at most three validated checkpoint hints from
@@ -136,6 +143,7 @@ remote host, daemon, or arbitrary side-effect deduplication is assumed.
 Isolated source archives at `513da5f6` used Pi 1.2.0 (minimum) and 1.11.0
 (registry latest at audit time). Both passed offline extension loading, type
 checks and the default suite (3,761 passed, 16 skipped per SDK, two workers).
+The isolated terminal E2E suite passed 52/52 with Pi 1.2.0.
 
 Node 26.2.0, macOS. On the development SDK, packed-package smoke passed
 12/12, isolated tmux 3.8a passed 13/13 and isolated Zellij 0.46.2 passed

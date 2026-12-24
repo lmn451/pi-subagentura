@@ -369,7 +369,9 @@ require the original script. For declarative plans, supply the plan itself.
 
 Call `await workflow("review", {file: "api.ts"}, {id: "review-api"})` to run
 a saved child. Give each invocation a stable ID. Repeated calls with the same
-ID and inputs share one invocation. Use a different ID for independent work.
+ID and inputs share one invocation. Object key order does not affect identity,
+even inside arrays. Array order matters. The child sees the first caller’s key
+order. Use a different ID for independent work.
 Child agents still require IDs and explicit isolation. Their IDs are local to
 the invocation. Only one level of nesting is supported.
 

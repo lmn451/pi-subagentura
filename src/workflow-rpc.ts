@@ -66,4 +66,5 @@ export type WorkerParentMessage =
 export {
   isParentWorkerMessage,
   isWorkerParentMessage,
+  nestedRequestIdentity,
 } from "./workflow-rpc.mjs";

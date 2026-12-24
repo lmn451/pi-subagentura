@@ -1971,11 +1971,14 @@ function readJournal(
         definitions.set(path, script);
         return script;
       },
-      boundary(key: string, request: string) {
+      boundary(key: string, request: string, legacyRequest?: string) {
         if (closed || plan || terminal?.kind === "cancelled") throw invalid();
         if (cursor < historyLength) {
           const expected = boundaries.get(cursor);
-          if (expected?.key !== key || expected.request !== request)
+          if (
+            expected?.key !== key ||
+            (expected.request !== request && expected.request !== legacyRequest)
+          )
             throw invalid();
         } else {
           if (terminal) throw invalid();
