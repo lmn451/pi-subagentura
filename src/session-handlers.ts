@@ -1,3 +1,4 @@
+import { resumeWorkflows } from "./workflow-reload";
 /** Session lifecycle handlers and interactive poller setup.
 
  * Extracted from src/subagent.ts so the extension entrypoint can stay focused
@@ -376,6 +377,7 @@ function cleanupScopeGeneration(
     event?.reason === "new" || event?.reason === "fork"
       ? "fresh_session"
       : "session_shutdown",
+    event?.reason,
   );
 
   const destroysStandalonePanes =
@@ -822,6 +824,7 @@ export function registerSessionHandlers(
     }
     ensureInteractivePoller(globalState);
     scope.workflowAdmissionClosed = false;
+    if (allowRootLineage) resumeWorkflows(scope, ctx, event.reason);
     if (ctx.mode === "tui" && ctx.hasUI) startupMux = observeStartupMux();
   });
 

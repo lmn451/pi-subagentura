@@ -1,3 +1,5 @@
+import { registerWorkflowTool } from "../src/workflow-tool";
+import { inspectCheckpoint } from "../src/workflow-checkpoint";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -250,6 +252,54 @@ describe("session handler lifecycle callbacks", () => {
     }
     delete process.env[LINEAGE_BOOTSTRAP_ENV];
     rmSync(root, { recursive: true, force: true });
+  });
+
+  it("hands off a workflow across shutdown and a replacement registration on reload", async () => {
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("PI_SUBAGENTURA_WORKFLOW_RESUME", "reload");
+    try {
+      function install() {
+        const host = registerHandlers();
+        const tools = new Map<string, any>();
+        host.pi.registerTool = (tool: any) => tools.set(tool.name, tool);
+        host.pi.registerMessageRenderer = vi.fn();
+        registerWorkflowTool(host.pi, host.sessionScope);
+        return { ...host, tools };
+      }
+      const old = install();
+      const ctx = {
+        ...startSession(old, root, "reload-session"),
+        model: { provider: "test", id: "model" },
+      };
+      const started = await old.tools.get("workflow").execute(
+        "test",
+        {
+          checkpointId: "reload-test",
+          script:
+            'export const meta={name:"test",description:"reload"};return 123;',
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(started.details.status).toBe("started");
+      old.handlers.get("session_shutdown")![0]({ reason: "reload" }, ctx);
+      const next = install();
+      next.handlers.get("session_start")![0]({ reason: "reload" }, ctx);
+      await vi.waitFor(
+        () =>
+          expect(
+            inspectCheckpoint(
+              { sessionId: "reload-session", runId: "reload-test" },
+              root,
+            ),
+          ).toMatchObject({ runEpoch: 2, status: "done", result: "123" }),
+        { timeout: 4000 },
+      );
+      next.handlers.get("session_shutdown")![0]({ reason: "quit" }, ctx);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("creates root lineage context from session_start without ambient lineage", () => {

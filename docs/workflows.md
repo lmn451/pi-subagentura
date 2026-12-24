@@ -54,7 +54,26 @@ these tokens. Replayed responses show the budget as it was at each response.
   earlier versions also cause this label. Cost estimates remain estimates.
 
 A changed definition or request stops replay. A different session or directory
-starts independent work. No job restarts automatically.
+starts independent work. Automatic recovery is off by default.
+
+### Optional recovery on reload
+
+Set `PI_SUBAGENTURA_WORKFLOW_RESUME=reload` before starting Pi to allow
+same-process recovery on reload or resume. Use this only for trusted scripts
+whose interrupted calls can safely repeat. The host records this permission
+on each eligible claim. A workflow cannot enable it through a tool parameter.
+
+Only running background checkpoints with individual completion notices and
+no recorded process launches are eligible. The new owner must use the same
+Pi session, real working directory and model. The handoff expires after 30
+seconds. Recovery checks the saved epoch and waits for the old job to settle.
+An automatic handoff has one opportunity to run. If permission changes, the
+model differs or the old writer is still active, use manual recovery later.
+A later reload does not retry a rejected handoff.
+
+The script and arguments come from the previous owner's memory, never from
+a file. After a quit or crash, use manual recovery. A new or forked session
+cannot resume the previous session's work.
 
 After a restart, use the returned `durableId` (for example, `checkpoint:review-42`)
 as `workflowId` in

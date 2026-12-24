@@ -135,6 +135,7 @@
     "src/workflow.ts",
     "src/workflow-core.ts",
     "src/workflow-checkpoint.ts",
+    "src/workflow-reload.ts",
     "src/workflow-script.ts",
     "src/workflow-script.mjs",
     "src/workflow-script.d.mts",

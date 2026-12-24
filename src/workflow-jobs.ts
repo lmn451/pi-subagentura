@@ -1,3 +1,4 @@
+import { transferWorkflowReload } from "./workflow-reload";
 import { randomBytes } from "node:crypto";
 import { debugLog } from "./helpers";
 import {
@@ -362,9 +363,11 @@ export function workflowJobsForOwner(
 export function cleanupWorkflowJobsForOwner(
   owner: SessionOwnerToken | undefined,
   terminalReason: TelemetryTerminalReason = "session_shutdown",
+  lifecycleReason?: string,
 ): void {
   for (const [id, job] of workflowJobRegistry) {
     if (!workflowJobBelongsToOwner(job, owner)) continue;
+    transferWorkflowReload(job, lifecycleReason);
     job.suppressCompletionNotification = true;
     if (job.status === "running" || job.status === "cancelled") {
       cancelWorkflowJob(job, terminalReason);

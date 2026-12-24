@@ -144,6 +144,7 @@ const entry = Type.Union([
       kind: Type.Literal("claim"),
       definition: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       runEpoch: Type.Optional(attemptNumber),
+      resumeOnReload: Type.Optional(Type.Literal(true)),
       processStart: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       pid: Type.Integer({ minimum: 1, maximum: 2147483647 }),
     },
@@ -202,6 +203,8 @@ export interface CheckpointOptions {
   model: string;
   root?: string;
   expectedEpoch?: number;
+  /** Host policy, never supplied by workflow scripts. */
+  resumeOnReload?: boolean;
 }
 const maxRecord = 4 * 1024 * 1024;
 const maxHistory = 64 * 1024 * 1024;
@@ -309,7 +312,7 @@ export function openCheckpoint(
     options.expectedEpoch === undefined,
   );
   if (!journal) throw new Error("Checkpoint epoch is stale.");
-  return journal.claim(options.expectedEpoch);
+  return journal.claim(options.expectedEpoch, options.resumeOnReload);
 }
 
 type Location = Pick<CheckpointOptions, "sessionId" | "runId" | "root">;
@@ -361,6 +364,7 @@ function readJournal(
   let owner: Extract<Entry, { kind: "claim" }> | undefined;
   let runEpoch = 0;
   let versioned = false;
+  let resumeOnReload = false;
   // Keep provider totals separate from the workflow's replay-time budget cursor.
   let settled = zeroWorkflowUsage();
   let attempts = 0;
@@ -466,6 +470,7 @@ function readJournal(
           if (record.runEpoch !== runEpoch) throw invalid();
           versioned = true;
         } else if (versioned || record.processStart) throw invalid();
+        resumeOnReload = record.resumeOnReload === true;
         owner = record;
         break;
       case "release":
@@ -654,6 +659,7 @@ function readJournal(
       status: terminal?.kind ?? (running ? "running" : "interrupted"),
       runEpoch,
       usage: usage(),
+      ...(resumeOnReload ? { resumeOnReload: true } : {}),
       ...(operations.some((op) => op.fallback || op.child)
         ? {
             processes: operations
@@ -689,7 +695,7 @@ function readJournal(
     if (terminal?.kind === "cancelled")
       throw new Error("Workflow checkpoint cancelled.");
   }
-  function claim(expectedEpoch?: number) {
+  function claim(expectedEpoch?: number, allowReload = false) {
     validateClaim(expectedEpoch);
     // Linking the next immutable slot selects one winner. Every subsequent
     // record is bound to that claim by the hash chain, including release.
@@ -700,6 +706,7 @@ function readJournal(
         definition,
         pid: process.pid,
         processStart: processStart(process.pid),
+        ...(allowReload ? { resumeOnReload: true as const } : {}),
         runEpoch,
       });
     }

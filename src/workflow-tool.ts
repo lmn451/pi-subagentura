@@ -1,3 +1,8 @@
+import {
+  bindWorkflowReload,
+  reloadEnabled,
+  trackWorkflowReload,
+} from "./workflow-reload";
 import { Type } from "typebox";
 import { abortableWait } from "./abortable-wait";
 import {
@@ -62,6 +67,7 @@ import {
 import type {
   AgentToolResult,
   ExtensionAPI,
+  ToolDefinition,
   ExtensionCommandContext,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -135,6 +141,7 @@ const CheckpointOutput = Type.Object({
   ]),
   workflowId: Type.String(),
   runEpoch: Type.Integer(),
+  resumeOnReload: Type.Optional(Type.Boolean()),
   processes: Type.Optional(
     Type.Array(
       Type.Object({
@@ -851,7 +858,67 @@ export function registerWorkflowTool(
     );
   }
 
-  registerToolWithDefaultGuidance(pi, {
+  const workflowParameters = Type.Object({
+    script: Type.Optional(
+      Type.String({
+        description:
+          "The workflow script (export const meta + top-level body). Omit if using `name`.",
+      }),
+    ),
+    name: Type.Optional(
+      Type.String({
+        description: "Name of a saved workflow to run (instead of `script`).",
+      }),
+    ),
+    args: Type.Optional(
+      Type.Unknown({
+        description: "JSON value exposed to the script as `args`.",
+      }),
+    ),
+    resumeEpoch: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description:
+          "Resume only an interrupted checkpoint at this runEpoch. Requires checkpointId and the original inputs.",
+      }),
+    ),
+    checkpointId: Type.Optional(
+      Type.String({
+        pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
+        description:
+          'Opt in to manual replay. Reuse this ID with the same script and args in this Pi session to recover. Text calls need a stable id and explicit isolation: "in-process" or "process". In-process retries can repeat effects. Unconfirmed process launches are never resent.',
+      }),
+    ),
+    budget: Type.Optional(
+      Type.Number({
+        minimum: 0,
+        description:
+          "Optional soft completed-output-token target; in-flight calls may overshoot it, especially in parallel.",
+      }),
+    ),
+    async: Type.Optional(
+      Type.Boolean({
+        description:
+          "Run in the background and return a workflowId immediately.",
+      }),
+    ),
+    completionPolicy: Type.Optional(
+      Type.Union([Type.Literal("each"), Type.Literal("group")], {
+        description:
+          'Completion coordination policy for this background workflow. Defaults to "each"; "group" waits with other workflows/jobs sharing completionGroupId until parent settlement seals the group and every member is terminal.',
+      }),
+    ),
+    completionGroupId: Type.Optional(
+      Type.String({
+        maxLength: 128,
+        pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        description:
+          'Required with completionPolicy="group". Safe 1–128 character identifier shared by related background work; at most 32 members per group and 512 groups per parent session.',
+      }),
+    ),
+  });
+  const workflowTool = {
     name: "workflow",
     label: "Workflow",
     description: [
@@ -914,68 +981,15 @@ export function registerWorkflowTool(
       "Use only the documented plain JSON Schema subset for schema outputs; in-process agents use native structured output while process agents use validated textual JSON fallback.",
       "Filter or handle null results, then use a final synthesis agent when the workflow needs one coherent answer.",
     ],
-    parameters: Type.Object({
-      script: Type.Optional(
-        Type.String({
-          description:
-            "The workflow script (export const meta + top-level body). Omit if using `name`.",
-        }),
-      ),
-      name: Type.Optional(
-        Type.String({
-          description: "Name of a saved workflow to run (instead of `script`).",
-        }),
-      ),
-      args: Type.Optional(
-        Type.Unknown({
-          description: "JSON value exposed to the script as `args`.",
-        }),
-      ),
-      resumeEpoch: Type.Optional(
-        Type.Integer({
-          minimum: 1,
-          maximum: Number.MAX_SAFE_INTEGER,
-          description:
-            "Resume only an interrupted checkpoint at this runEpoch. Requires checkpointId and the original inputs.",
-        }),
-      ),
-      checkpointId: Type.Optional(
-        Type.String({
-          pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
-          description:
-            'Opt in to manual replay. Reuse this ID with the same script and args in this Pi session to recover. Text calls need a stable id and explicit isolation: "in-process" or "process". In-process retries can repeat effects. Unconfirmed process launches are never resent.',
-        }),
-      ),
-      budget: Type.Optional(
-        Type.Number({
-          minimum: 0,
-          description:
-            "Optional soft completed-output-token target; in-flight calls may overshoot it, especially in parallel.",
-        }),
-      ),
-      async: Type.Optional(
-        Type.Boolean({
-          description:
-            "Run in the background and return a workflowId immediately.",
-        }),
-      ),
-      completionPolicy: Type.Optional(
-        Type.Union([Type.Literal("each"), Type.Literal("group")], {
-          description:
-            'Completion coordination policy for this background workflow. Defaults to "each"; "group" waits with other workflows/jobs sharing completionGroupId until parent settlement seals the group and every member is terminal.',
-        }),
-      ),
-      completionGroupId: Type.Optional(
-        Type.String({
-          maxLength: 128,
-          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
-          description:
-            'Required with completionPolicy="group". Safe 1–128 character identifier shared by related background work; at most 32 members per group and 512 groups per parent session.',
-        }),
-      ),
-    }),
+    parameters: workflowParameters,
 
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(
+      _toolCallId,
+      params,
+      signal,
+      onUpdate,
+      ctx: ExtensionContext,
+    ): Promise<AgentToolResult<unknown>> {
       const orchestrationContext = getOrchestrationContext();
       if (orchestrationContext) {
         const error =
@@ -1060,6 +1074,11 @@ export function registerWorkflowTool(
           : {
               runId: params.checkpointId,
               expectedEpoch: params.resumeEpoch,
+              resumeOnReload:
+                sessionScope?.lineageMode !== "child" &&
+                params.async !== false &&
+                completion.policy === "each" &&
+                reloadEnabled(),
               sessionId: ctx.sessionManager?.getSessionId?.() ?? "",
               model: ctx.model
                 ? JSON.stringify([ctx.model.provider, ctx.model.id])
@@ -1166,6 +1185,15 @@ export function registerWorkflowTool(
             isError: true,
           };
         }
+        if (checkpoint?.resumeOnReload)
+          trackWorkflowReload(
+            job,
+            checkpoint,
+            ctx.cwd,
+            script,
+            params.args,
+            params.budget,
+          );
         return {
           content: [
             {
@@ -1323,7 +1351,20 @@ export function registerWorkflowTool(
         };
       }
     },
-  });
+  } satisfies ToolDefinition<typeof workflowParameters>;
+
+  registerToolWithDefaultGuidance(pi, workflowTool);
+  if (sessionScope)
+    bindWorkflowReload(sessionScope, async (inputs, ctx) => {
+      const result = await workflowTool.execute(
+        "workflow-reload",
+        inputs,
+        undefined,
+        undefined,
+        ctx,
+      );
+      return !result.isError;
+    });
 
   // ── get_workflow_status ──
   registerToolWithDefaultGuidance(pi, {
