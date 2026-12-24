@@ -64,7 +64,7 @@ async function spawnPane(mux: ZellijMultiplexer, name: string) {
   // retry creation: one test must exercise one real dispatch.
   const id = `it${process.pid}x${spawnCounter++}`;
   sessions.push(`pi-subagent-${id}`);
-  const pane = mux.createPane({ name, cwd, background: true, id });
+  const pane = await mux.createPane({ name, cwd, background: true, id });
   if (pane.session && !sessions.includes(pane.session))
     sessions.push(pane.session);
   await waitFor(
@@ -227,6 +227,27 @@ describe.skipIf(!hasZellij)("zellij backend against the real binary", () => {
     expect(captured).toContain(marker);
   });
 
+  it("delivers an asynchronous launch command exactly once", async () => {
+    const pane = await spawnPane(mux, "Async launch");
+    const marker = "ASYNC_" + process.pid;
+    await mux.sendLaunchCommand(
+      pane.paneId,
+      `echo ${marker}`,
+      undefined,
+      () => {},
+      pane.session,
+    );
+    await waitFor(async () => {
+      const result = await mux.capturePane(pane, {
+        maxBytes: 65536,
+        maxLines: 500,
+      });
+      return (
+        result.output.split(/\r?\n/).filter((line) => line.trim() === marker)
+          .length === 1
+      );
+    }, "no output from the asynchronous launch");
+  });
   it("capturePane honors maxLines and maxBytes bounds", async () => {
     const pane = await spawnPane(mux, "Bounded child");
     const marker = `ZELLIJ_BOUND_MARKER_${process.pid}`;

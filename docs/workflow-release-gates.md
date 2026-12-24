@@ -96,4 +96,10 @@ multiplexer and terminal suites. These separate checks used isolated sessions.
   pane when a startup plugin floats. A padded client header is accepted.
   The suite does not retry pane creation or raise the test timeout. This is
   local evidence for 0.46.2, not a run on CI's pinned Linux 0.44.3.
+- Stage 31: Zellij 0.46.2 passed 15/15, including asynchronous launch command
+  delivery. The adapter uses asynchronous CLI calls for pane allocation, writes
+  the command once and checks cancellation before Enter. Allocations for the
+  same session are serialized on the adapter. An isolated unit test checks
+  overlap across two sessions. Explicit pane cleanup and manual key operations
+  still use synchronous calls.
 - Minimum Pi 1.2.0, latest Pi and the pinned terminal lane are still required.

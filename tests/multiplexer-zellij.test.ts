@@ -154,7 +154,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: true,
@@ -199,7 +199,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: false,
@@ -238,7 +238,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    mux.createPane({
+    await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: false,
@@ -277,7 +277,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: true,
@@ -303,14 +303,14 @@ describe("multiplexer-zellij", () => {
     const { ZellijMultiplexer } = await importFresh<
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
-    expect(() =>
+    await expect(
       new ZellijMultiplexer().createPane({
         name: "Demo",
         cwd: "/tmp",
         background: true,
         id: "abc",
       }),
-    ).toThrow(/baseline/);
+    ).rejects.toThrow(/baseline/);
     expect(
       calls.some((c) => c.includes("new-pane") || c.includes("new-tab")),
     ).toBe(false);
@@ -329,14 +329,14 @@ describe("multiplexer-zellij", () => {
     const { ZellijMultiplexer } = await importFresh<
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
-    expect(() =>
+    await expect(
       new ZellijMultiplexer().createPane({
         name: "Demo",
         cwd: "/tmp",
         background: true,
         id: "abc",
       }),
-    ).toThrow("ambiguous");
+    ).rejects.toThrow("ambiguous");
     expect(launches).toBe(1);
   });
   it("accepts padded list-clients headers but not malformed columns", async () => {
@@ -377,7 +377,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: false, // asked for split, but relaxed path must override
@@ -1173,7 +1173,7 @@ describe("multiplexer-zellij", () => {
     const { ZellijMultiplexer } = await importFresh<
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
-    const created = new ZellijMultiplexer().createPane({
+    const created = await new ZellijMultiplexer().createPane({
       name: "Collide child",
       cwd: "/tmp",
       background: true,
@@ -1261,13 +1261,13 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    expect(() =>
+    await expect(
       mux.createPane({
         name: "Demo",
         cwd: "/tmp",
         background: true,
       }),
-    ).toThrow(/Failed to determine pane ID/);
+    ).rejects.toThrow(/Failed to determine pane ID/);
   });
 
   /* ------------------------------------------------------------------ */
@@ -1299,7 +1299,7 @@ describe("multiplexer-zellij", () => {
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
     const mux = new ZellijMultiplexer();
-    const result = mux.createPane({
+    const result = await mux.createPane({
       name: "Demo",
       cwd: "/tmp",
       background: true,
@@ -1322,34 +1322,31 @@ describe("multiplexer-zellij", () => {
 it("createPane relaxed path throws improved diagnostic on attach failure", async () => {
   delete process.env.ZELLIJ;
   delete process.env.ZELLIJ_SESSION_NAME;
-  vi.resetModules();
-  vi.doMock("node:child_process", () => ({
-    execFileSync: (_file: string, args: string[]) => {
-      if (isCommandProbe(args)) return ""; // commandExists succeeds
-      if (args[0] === "attach" && args.includes("--create-background")) {
-        const err = new Error("Command failed") as Error & {
-          stderr?: Buffer;
-          status?: number;
-        };
-        err.stderr = Buffer.from("no server running");
-        err.status = 1;
-        throw err;
-      }
-      return "";
-    },
-  }));
+  installMockExec((_file, args) => {
+    if (args.includes("list-panes")) return PANES_BEFORE;
+    if (args[0] === "attach" && args.includes("--create-background")) {
+      const err = new Error("Command failed") as Error & {
+        stderr?: Buffer;
+        status?: number;
+      };
+      err.stderr = Buffer.from("no server running");
+      err.status = 1;
+      throw err;
+    }
+    return "";
+  });
   const { ZellijMultiplexer } = await importFresh<
     typeof import("../src/multiplexer-zellij")
   >("../src/multiplexer-zellij");
   const mux = new ZellijMultiplexer();
-  expect(() =>
+  await expect(
     mux.createPane({
       name: "Test",
       cwd: "/tmp",
       background: true,
       id: "abc12345",
     }),
-  ).toThrow(
+  ).rejects.toThrow(
     /\[zellij\] attach --create-background failed.*exit code 1.*stderr: no server running/,
   );
 });
@@ -1371,45 +1368,42 @@ describe("Zellij pane identity regression", () => {
     const { ZellijMultiplexer } = await importFresh<
       typeof import("../src/multiplexer-zellij")
     >("../src/multiplexer-zellij");
-    expect(() =>
+    await expect(
       new ZellijMultiplexer().createPane({
         name: "Demo",
         cwd: "/tmp",
         background: true,
       }),
-    ).toThrow(/Failed to determine pane ID/);
+    ).rejects.toThrow(/Failed to determine pane ID/);
   });
 });
 
 it("createPane background throws improved diagnostic on new-tab failure", async () => {
   process.env.ZELLIJ = "0";
-  vi.resetModules();
-  vi.doMock("node:child_process", () => ({
-    execFileSync: (_file: string, args: string[]) => {
-      if (isCommandProbe(args)) return ""; // commandExists succeeds
-      if (args.includes("new-tab")) {
-        const err = new Error("Command failed") as Error & {
-          stderr?: Buffer;
-          status?: number;
-        };
-        err.stderr = Buffer.from("cannot create tab: session is read-only");
-        err.status = 1;
-        throw err;
-      }
-      return ""; // list-panes, current-tab-info all return empty
-    },
-  }));
+  installMockExec((_file, args) => {
+    if (args.includes("list-panes")) return PANES_BEFORE;
+    if (args.includes("new-tab")) {
+      const err = new Error("Command failed") as Error & {
+        stderr?: Buffer;
+        status?: number;
+      };
+      err.stderr = Buffer.from("cannot create tab: session is read-only");
+      err.status = 1;
+      throw err;
+    }
+    return "";
+  });
   const { ZellijMultiplexer } = await importFresh<
     typeof import("../src/multiplexer-zellij")
   >("../src/multiplexer-zellij");
   const mux = new ZellijMultiplexer();
-  expect(() =>
+  await expect(
     mux.createPane({
       name: "Test",
       cwd: "/tmp",
       background: true,
     }),
-  ).toThrow(
+  ).rejects.toThrow(
     /\[zellij\] new-tab failed.*exit code 1.*stderr: cannot create tab/,
   );
 });
@@ -1464,4 +1458,105 @@ it("sendEnter throws improved diagnostic on write 13 failure", async () => {
   expect(() => mux.sendEnter("99")).toThrow(
     /\[zellij\] write 13 failed.*exit code 1.*stderr: pane not found: 99/,
   );
+});
+
+describe("nonblocking Zellij launch", () => {
+  afterEach(() => {
+    vi.doUnmock("node:child_process");
+    vi.unstubAllEnvs();
+  });
+  it("yields to the parent, serializes same-session diffs and keeps independent sessions concurrent", async () => {
+    vi.resetModules();
+    const sync = vi.fn(() => {
+      throw new Error("sync process forbidden");
+    });
+    const calls: string[] = [];
+    const panes = new Map<string, number>();
+    vi.doMock("node:child_process", () => ({
+      execFileSync: sync,
+      execFile: (
+        _file: string,
+        args: string[],
+        _: unknown,
+        done: (error: null, value: string) => void,
+      ) => {
+        const session = args[1];
+        const cmd = args[3];
+        calls.push(session + ":" + cmd);
+        setImmediate(() => {
+          const count = panes.get(session) ?? 1;
+          if (cmd === "new-pane") panes.set(session, count + 1);
+          done(
+            null,
+            cmd === "list-panes"
+              ? JSON.stringify(
+                  Array.from({ length: count }, (_, id) => ({ id })),
+                )
+              : "",
+          );
+        });
+      },
+    }));
+    const { ZellijMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-zellij")
+    >("../src/multiplexer-zellij");
+    const mux = new ZellijMultiplexer();
+    const create = (session: string) =>
+      mux.createPane({
+        name: "test",
+        background: false,
+        cwd: "/tmp",
+        context: { mux: "zellij", kind: "attached", session, paneId: "0" },
+      });
+    const jobs = [create("one"), create("one"), create("two")];
+    expect(calls).toEqual(["one:list-panes", "two:list-panes"]);
+    const result = await Promise.all(jobs);
+    expect(result.map((p) => p.paneId)).toEqual(["1", "2", "1"]);
+    expect(sync).not.toHaveBeenCalled();
+  });
+  it("checks for cancellation between writing the command and pressing Enter", async () => {
+    const calls: string[][] = [];
+    installMockExec((_, args) => {
+      calls.push(args);
+      return "";
+    });
+    const { ZellijMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-zellij")
+    >("../src/multiplexer-zellij");
+    const mux = new ZellijMultiplexer();
+    await expect(
+      mux.sendLaunchCommand("7", "text", undefined, () => {}),
+    ).rejects.toThrow("explicit session");
+    await expect(
+      mux.sendLaunchCommand("plugin_7", "text", undefined, () => {}, "scoped"),
+    ).rejects.toThrow("Invalid Zellij launch pane");
+    expect(calls).toHaveLength(0);
+    const check = vi
+      .fn()
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {
+        throw new Error("cancelled");
+      });
+    await expect(
+      mux.sendLaunchCommand(
+        "terminal_7",
+        "-literal",
+        undefined,
+        check,
+        "scoped",
+      ),
+    ).rejects.toThrow("cancelled");
+    expect(calls).toEqual([
+      [
+        "--session",
+        "scoped",
+        "action",
+        "write-chars",
+        "--pane-id",
+        "7",
+        "--",
+        "-literal",
+      ],
+    ]);
+  });
 });
