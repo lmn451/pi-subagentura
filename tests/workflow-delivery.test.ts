@@ -1,5 +1,6 @@
 import {
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
   symlinkSync,
@@ -494,4 +495,47 @@ it("holds the barrier during reentrant flush and handles a late sibling receipt"
   expect(host.manifests()[0].details.completionIds).toEqual([
     entries[0].data.completionId,
   ]);
+});
+
+it("does not publish a partial group after a journal read failure and can retry", async () => {
+  const first = member(1);
+  first.finish("first");
+  first.close();
+  const base = join(cwd, ".pi-subagentura", "workflow-checkpoints");
+  const [initial] = readdirSync(base);
+  const second = member(2);
+  second.finish("second");
+  second.close();
+  const path = join(
+    base,
+    readdirSync(base).find((name) => name !== initial)!,
+    "00000001.json",
+  );
+  const saved = readFileSync(path);
+  entries.push({
+    type: "custom",
+    customType: "subagentura-completion",
+    data: {
+      schemaVersion: 1,
+      source: "workflow",
+      sourceId: "wf_0000000001",
+      completionId: "workflow:wf_0000000001",
+      label: "first",
+      policy: "group",
+      groupId: "batch",
+      ownerSessionId: "parent",
+      status: "done",
+      references: [{ label: "checkpoint", value: "checkpoint:member-1" }],
+    },
+  });
+  writeFileSync(path, "invalid");
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  await expect(host.recover()).rejects.toThrow("incomplete");
+  expect(host.manifests()).toHaveLength(0);
+  expect(prepareCompletionManifest(host.owner)).toBeUndefined();
+  writeFileSync(path, saved);
+  await host.recover();
+  expect(host.manifests()).toHaveLength(1);
+  expect(host.manifests()[0].details.completionIds).toHaveLength(2);
 });

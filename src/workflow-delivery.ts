@@ -28,6 +28,7 @@ export async function recoverWorkflowNotices(owner: SessionOwnerToken) {
   const scan = beginWorkflowNoticeScan(owner);
   if (!scan) return;
   const grouped: Array<() => void> = [];
+  let complete = false;
   try {
     for await (const notice of workflowNotices(cwd, sessionId, valid)) {
       if (!valid()) return;
@@ -78,7 +79,8 @@ export async function recoverWorkflowNotices(owner: SessionOwnerToken) {
       if (!valid()) return;
       publish();
     }
+    complete = valid();
   } finally {
-    scan.finish();
+    scan.finish(complete);
   }
 }

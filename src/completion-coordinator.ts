@@ -163,6 +163,7 @@ interface CompletionCoordinatorState {
   reservedGroups: Set<string>;
   groupsSealed: boolean;
   workflowScans?: number;
+  incompleteWorkflowGroups?: Set<string>;
   overflow: CompletionOverflowState;
   manifestRetryAttempt: number;
   manifestRetryExhausted: boolean;
@@ -1385,6 +1386,9 @@ function readyRecords(state: CompletionCoordinatorState): CompletionRecord[] {
       !state.consumed.has(record.completionId) &&
       !state.dispatchAttempted.has(record.completionId) &&
       !(state.workflowScans && record.policy === "group") &&
+      !(
+        record.groupId && state.incompleteWorkflowGroups?.has(record.groupId)
+      ) &&
       (record.status === "error" || groupIsReady(state, record)),
   );
 }
@@ -1814,12 +1818,21 @@ export function beginWorkflowNoticeScan(owner: SessionOwnerToken) {
   const state = getState(owner);
   if (!state) return;
   state.workflowScans = (state.workflowScans ?? 0) + 1;
+  const restoring = new Set<string>();
+  for (const record of state.records.values())
+    if (
+      record.source === "workflow" &&
+      record.groupId &&
+      record.references.some((ref) => ref.label === "checkpoint")
+    )
+      restoring.add(record.groupId);
   let finished = false;
   return {
     register(groupId: string, sourceId: string, received = false) {
       if (finished || getState(owner) !== state) return;
       const key = completionMemberKey("workflow", sourceId);
       const normalized = normalizeGroupId(groupId);
+      restoring.add(normalized);
       let group = state.groups.get(normalized);
       if (!group) {
         if (
@@ -1840,9 +1853,14 @@ export function beginWorkflowNoticeScan(owner: SessionOwnerToken) {
       group.members.add(key);
       if (received) group.terminalMembers.add(key);
     },
-    finish() {
+    finish(complete: boolean) {
       if (finished) return;
       finished = true;
+      if (complete) state.incompleteWorkflowGroups = undefined;
+      else {
+        const blocked = (state.incompleteWorkflowGroups ??= new Set());
+        for (const groupId of restoring) blocked.add(groupId);
+      }
       state.workflowScans = (state.workflowScans ?? 1) - 1;
       if (!state.workflowScans && getState(owner) === state)
         scheduleFlush(state);

@@ -740,11 +740,18 @@ export async function* workflowNotices(
   );
   if (!dir) return;
   const directory = opendirSync(dir, { bufferSize: 8 });
+  let incomplete = false;
   try {
     for (;;) {
       if (!valid()) return;
       const file = await directory.read();
-      if (!file) return;
+      if (!file) {
+        if (incomplete)
+          throw new Error(
+            "Workflow notice scan incomplete: unreadable checkpoint.",
+          );
+        return;
+      }
       if (!file.isFile()) continue;
       const match = /^(wf_[a-f0-9]{10})\.(.+)$/.exec(file.name);
       if (!match || !Value.Check(id, match[2])) continue;
@@ -752,8 +759,13 @@ export async function* workflowNotices(
       if (!valid()) return;
       let notice;
       try {
-        notice = readJournal({ runId, sessionId }, realCwd)?.notice();
+        const journal = readJournal({ runId, sessionId }, realCwd);
+        if (!journal) incomplete = true;
+        notice = journal?.notice();
       } catch {
+        // Other independent notices can still be delivered. Group membership
+        // is uncertain until we can read every indexed checkpoint.
+        incomplete = true;
         continue;
       }
       if (!notice || notice.jobId !== jobId) continue;
