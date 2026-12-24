@@ -24,7 +24,13 @@ function modeFor(pi: ExtensionAPI): WorkflowEagerMode {
 // Prefer a missed route over executing an ambiguous instruction. Never split
 // user text into independent commands: preserve dependencies and constraints.
 const action =
-  /^(?:(?:please|пожалуйста)[, ]+)?(?:add|implement|build|create|fix|write|refactor|update|review|audit|test|run|migrate|remove|change|deploy|check|rename|verify|investigate|analyze|добавь|реализуй|создай|сделай|исправь|напиши|проверь|обнови|удали|запусти|измени|проведи|разработай|переименуй|протестируй|перенеси|отрефактори)(?=\s)/iu;
+  /^(?:(?:please|пожалуйста)[, ]+)?(?:add|implement|build|create|fix|write|refactor|update|review|audit|test|run|migrate|remove|change|deploy|check|sort|document|rename|verify|investigate|analyze|добавь|реализуй|создай|сделай|исправь|напиши|проверь|обнови|удали|запусти|измени|проведи|разработай|отсортируй|опиши|переименуй|протестируй|перенеси|отрефактори)(?=\s)/iu;
+// Conditional permission is not an instruction to start. Prefer the parent
+// when a condition is unclear, even for an otherwise eligible compound task.
+const conditional =
+  /\b(?:once|until|unless|after|when|if) (?:I|we|you|my|your|our)\b|\b(?:approval|confirmation|permission|go-ahead|sign-off)\b|(?:когда|пока|если) (?:я|мы|вы|ты) |(?:не (?:запускай|выполняй|приступай|начинай)|только после|сначала согласуй|после согласования)/iu;
+const planning =
+  /^(?:create|write|make|build) (?:[\p{L}-]+ ){0,4}(?:plan|proposal|outline|checklist)\b|^(?:составь|напиши|создай|сделай) (?:[а-яё-]+ ){0,4}(?:план|список шагов|предложение)(?:\s|[.,!]|$)/iu;
 const exclude =
   /\?|\b(?:plan only|only plan|just plan|without (?:editing|changes|implementation)|wait|ask me|pending approval|after (?:I|we|you) (?:approve|confirm)|after (?:my |your |our )?approval|only after|once approved|until I|confirm first|before you start|plan first|do not|don't|no changes|no code|workflow status)\b|только план|без изменений|не меняй|не делай|спроси меня|дождись|подожди|после (?:моего |вашего |нашего )?(?:согласия|разрешения|подтверждения|одобрения)|сначала план|статус (?:процесса|workflow)/iu;
 export function shouldRouteWorkflow(text: string, mode: WorkflowEagerMode) {
@@ -36,10 +42,9 @@ export function shouldRouteWorkflow(text: string, mode: WorkflowEagerMode) {
   if (
     !action.test(input) ||
     exclude.test(input) ||
+    conditional.test(input) ||
+    planning.test(input) ||
     /^(?:run|restart|check|update|review) (?:the )?(?:(?:existing|current|active|previous) )?workflow\b|^(?:запусти|проверь|обнови) (?:(?:текущий|существующий|активный|предыдущий) )?(?:workflow\b|воркфлоу)/iu.test(
-      input,
-    ) ||
-    /^(?:create|write|make|build) (?:a |an )?(?:(?:project|implementation|test|migration|release|deployment|detailed|step-by-step) )?(?:plan|proposal)\b|^(?:составь|напиши|создай|сделай) (?:подробный )?план/iu.test(
       input,
     )
   )

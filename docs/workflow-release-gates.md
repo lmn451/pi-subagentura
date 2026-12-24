@@ -2,7 +2,7 @@
 
 **Do not enable automatic routing by default.** The local regression suite is
 not a release decision. This snapshot compares the matcher at 5f437a1e with
-the stage 28 candidate. No provider or production traffic was used.
+the stage 28 candidate, then records a fresh evaluation for stage 29. No provider or production traffic was used.
 
 ## Routing measurements
 
@@ -13,8 +13,8 @@ npm test -- tests/workflow-routing-gate.test.ts --disableConsoleIntercept
 PI_WORKFLOW_STRICT_GATE=1 npm test -- tests/workflow-routing-gate.test.ts --disableConsoleIntercept
 ```
 
-The first command checks the regression corpus and prevents an increase in
-known diagnostic error counts. The second requires zero errors on both sets.
+The first command requires zero false starts. It permits only the specific
+known misses in the fresh holdout. The second requires zero errors on all sets.
 This is a local conservative criterion. Issue #82 does not specify a numerical
 threshold. Neither command changes the default. Both test only the text
 matcher. Lifecycle, launch and model-policy receipts have separate tests in
@@ -45,6 +45,28 @@ synthetic origin do not support a production accuracy claim.
 In particular, a request to wait for confirmation can be mistaken for an
 immediate instruction. Treat false starts as higher risk than missed work.
 Keep the examples, and use fresh examples for the next independent evaluation.
+
+### Stage 29: separate evaluation after the routing changes
+
+Stage 29 expanded permission and planning exclusions and recognized additional
+verbs. The previous 16 diagnostic prompts are now regression tests. All 80
+regression prompts pass in each mode. They no longer measure generalization.
+
+A separate AI evaluator wrote 46 new prompts without access to the matcher.
+The new matcher was frozen before reading the prompts. Each language has
+11 exclusions, 6 focused requests and 6 broad requests. The two languages
+include translations, so the examples are not statistically independent.
+
+| Mode      | True positive | True negative |  FP |  FN | Recall on eligible prompts |
+| --------- | ------------: | ------------: | --: | --: | -------------------------- |
+| off       |             0 |            46 |   0 |   0 | not applicable             |
+| preferred |             5 |            34 |   0 |   7 | 5/12 (42%)                 |
+| always    |            23 |            22 |   0 |   1 | 23/24 (96%)                |
+
+The strict check fails for English preferred, Russian preferred and Russian
+always. Examples with a second deliverable but no second imperative are
+particularly easy to miss. Zero false starts in this sample does not establish
+safety outside the sample. Do not change the default based on these results.
 
 ## Acceptance evidence
 
