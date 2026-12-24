@@ -1266,6 +1266,7 @@ export function registerWorkflowTool(
             params.budget,
             plan,
           );
+        if (plan && checkpoint) eager?.observe(checkpoint.runId, plan, ctx);
         return {
           content: [
             {
@@ -1426,7 +1427,7 @@ export function registerWorkflowTool(
   } satisfies ToolDefinition<typeof workflowParameters>;
 
   registerToolWithDefaultGuidance(pi, workflowTool);
-  const startPlan = sessionScope
+  const eager = sessionScope
     ? registerWorkflowEager(
         pi,
         sessionScope,
@@ -2274,8 +2275,8 @@ export function registerWorkflowTool(
           return;
         try {
           const create = /^create(?:\s+([\s\S]*))?$/.exec(raw.trim());
-          if (create && startPlan) {
-            await startPlan(create[1] ?? "", ctx);
+          if (create && eager) {
+            await eager.start(create[1] ?? "", ctx);
             return;
           }
           const match =

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import type {
   ExtensionAPI,
@@ -80,7 +80,7 @@ export function registerWorkflowEager(
     workflowJobsForOwner(sessionOwner(scope)).some(
       (job) => job.status === "running",
     );
-  function assertCurrent(ctx: ExtensionContext) {
+  function assertCurrent(ctx: ExtensionContext, policyOnly = false) {
     const sid = ctx.sessionManager?.getSessionId?.();
     if (
       !isSessionOwnerLive(sessionOwner(scope)) ||
@@ -94,8 +94,9 @@ export function registerWorkflowEager(
     )
       throw new Error("Not the active parent session and directory.");
     if (
-      typeof pi.getActiveTools !== "function" ||
-      !pi.getActiveTools().includes("workflow")
+      !policyOnly &&
+      (typeof pi.getActiveTools !== "function" ||
+        !pi.getActiveTools().includes("workflow"))
     )
       throw new Error("The workflow tool is disabled.");
   }
@@ -164,8 +165,98 @@ export function registerWorkflowEager(
         );
     }
   }
-  if (typeof pi.on !== "function") return start;
+  // On hosts without active-tool inspection, never call the tool directly.
+  // Observe only this registration's accepted launch for the exact proposal.
+  let pending:
+    | {
+        sessionId: string;
+        cwd: string;
+        owner: ReturnType<typeof sessionOwner>;
+        checkpointId: string;
+        planHash: string;
+        promptHash: string;
+        requested: boolean;
+        observed: boolean;
+      }
+    | undefined;
+  const fingerprint = (value: string) =>
+    createHash("sha256").update(value).digest("hex");
+  function sameTurn(ctx: ExtensionContext) {
+    try {
+      return (
+        !!pending &&
+        !!ctx?.cwd &&
+        !!scope.cwd &&
+        pending.cwd === realpathSync(ctx.cwd) &&
+        pending.cwd === realpathSync(scope.cwd) &&
+        !isChild() &&
+        scope.lineageMode !== "child" &&
+        isSessionOwnerLive(pending.owner) &&
+        pending.owner.generation === scope.generation &&
+        pending.sessionId === ctx?.sessionManager?.getSessionId?.() &&
+        scope.sessionManager?.getSessionId?.() === pending.sessionId &&
+        !scope.workflowAdmissionClosed
+      );
+    } catch {
+      return false;
+    }
+  }
+  function observe(
+    checkpointId: string,
+    plan: WorkflowPlan,
+    ctx: ExtensionContext,
+  ) {
+    if (
+      pending?.requested &&
+      pending.checkpointId === checkpointId &&
+      sameTurn(ctx) &&
+      pending.planHash === fingerprint(JSON.stringify(plan))
+    )
+      pending.observed = true;
+  }
+  if (typeof pi.on !== "function") return { start, observe };
+  pi.on("before_agent_start", (event, ctx) => {
+    if (!pending || pending.requested) return;
+    if (
+      !sameTurn(ctx) ||
+      !("prompt" in event) ||
+      fingerprint(event.prompt) !== pending.promptHash ||
+      active()
+    ) {
+      pending = undefined;
+      return;
+    }
+    pending.requested = true;
+    const { checkpointId } = pending;
+    const plan = planForTask("<original user request>");
+    return {
+      systemPrompt:
+        event.systemPrompt +
+        "\n\nFor this turn only, call workflow once with these JSON arguments. Replace the prompt placeholder with the full original user request, trimmed. Do not perform the work separately. If unavailable, report the reason.\n" +
+        JSON.stringify({ checkpointId, plan, async: true }),
+    };
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    if (!pending) return;
+    const receipt = pending;
+    const report = sameTurn(ctx);
+    pending = undefined;
+    if (!report) return;
+    if (receipt.observed)
+      notify(
+        ctx,
+        "routing_observed: checkpoint:" + receipt.checkpointId,
+        "info",
+      );
+    else
+      notify(
+        ctx,
+        "routing_unconfirmed: no matching durable workflow launch observed. Check status before using /workflow-plan create <task>.",
+        "error",
+      );
+  });
   pi.on("input", async (event, ctx) => {
+    if (pending && (!pending.requested || !sameTurn(ctx))) pending = undefined;
     if (
       event.source !== "interactive" ||
       event.images?.length ||
@@ -184,6 +275,20 @@ export function registerWorkflowEager(
         ctx.isIdle?.() === false
       )
         return;
+      if (typeof pi.getActiveTools !== "function") {
+        assertCurrent(ctx, true);
+        pending = {
+          owner: sessionOwner(scope),
+          cwd: realpathSync(ctx.cwd),
+          sessionId: ctx.sessionManager.getSessionId(),
+          checkpointId: "request-" + randomUUID(),
+          promptHash: fingerprint(event.text),
+          planHash: fingerprint(JSON.stringify(planForTask(event.text))),
+          requested: false,
+          observed: false,
+        };
+        return;
+      }
       await start(event.text, ctx);
     } catch (error) {
       notify(
@@ -195,5 +300,5 @@ export function registerWorkflowEager(
     }
     return { action: "handled" };
   });
-  return start;
+  return { start, observe };
 }

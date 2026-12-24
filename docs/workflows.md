@@ -36,6 +36,14 @@ attachments, child sessions, busy parents and active workflows stay on the
 normal path. Only interactive text is eligible. Failed launches show the
 reason and the manual command. They do not run the task on a second path.
 
+If the host cannot list active tools, automatic routing uses model guidance
+instead of direct execution. The extension reports `routing_observed` only
+when it sees the matching plan and checkpoint accepted in that turn. This
+confirms launch, not completion. Otherwise it reports `routing_unconfirmed`.
+Check status before a manual retry. The extension does not force execution or
+use the legacy script generator in this mode. Direct `/workflow-plan create`
+requires a host that can verify tool access.
+
 ## Declarative workflow plans (experimental)
 
 Pass `plan` and `checkpointId` to the `workflow` tool instead of `script`,

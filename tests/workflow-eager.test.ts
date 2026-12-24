@@ -67,6 +67,7 @@ function host(mode: string) {
     events.get("input")({ source: "interactive", text, ...opts }, ctx);
   return {
     scope,
+    events,
     pi,
     ctx,
     input,
@@ -199,4 +200,90 @@ it("reports an invalid mode without running the normal model or a workflow", asy
     "error",
   );
   expect(spawn).not.toHaveBeenCalled();
+});
+
+it("reports unconfirmed routing without forcing a model-policy launch", async () => {
+  const h = host("preferred");
+  h.pi.getActiveTools = undefined;
+  expect(await h.input(broad)).toBeUndefined();
+  const policy = h.events.get("before_agent_start")(
+    { prompt: broad, systemPrompt: "base" },
+    h.ctx,
+  );
+  expect(policy.systemPrompt).toContain("base");
+  expect(policy.systemPrompt).toContain("call workflow once");
+  h.events.get("agent_settled")({}, h.ctx);
+  h.events.get("agent_settled")({}, h.ctx);
+  expect(h.ctx.ui.notify).toHaveBeenCalledTimes(1);
+  expect(h.ctx.ui.notify).toHaveBeenCalledWith(
+    expect.stringContaining("routing_unconfirmed"),
+    "error",
+  );
+  expect(spawn).not.toHaveBeenCalled();
+});
+it.each([true, false])(
+  "attributes only a matching model-policy plan: %s",
+  async (matches) => {
+    const h = host("always");
+    h.pi.getActiveTools = undefined;
+    await h.input(broad);
+    const { systemPrompt } = h.events.get("before_agent_start")(
+      { prompt: broad, systemPrompt: "base" },
+      h.ctx,
+    );
+    const input = JSON.parse(systemPrompt.split("\n").at(-1));
+    expect(systemPrompt).not.toContain(broad);
+    input.plan.phases[0].tasks[0].prompt = matches ? broad : "changed";
+    const tool = h.pi.registerTool.mock.calls
+      .map(([t]: any[]) => t)
+      .find((t: any) => t.name === "workflow");
+    expect(
+      (await tool.execute("id", input, undefined, undefined, h.ctx)).details
+        .status,
+    ).toBe("started");
+    h.events.get("agent_settled")({}, h.ctx);
+    expect(h.ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining(
+        matches ? "routing_observed" : "routing_unconfirmed",
+      ),
+      matches ? "info" : "error",
+    );
+  },
+);
+it("drops policy receipts on owner change", async () => {
+  const h = host("preferred");
+  h.pi.getActiveTools = undefined;
+  await h.input(broad);
+  h.scope.generation++;
+  expect(
+    h.events.get("before_agent_start")(
+      { prompt: broad, systemPrompt: "base" },
+      h.ctx,
+    ),
+  ).toBeUndefined();
+  h.events.get("agent_settled")({}, h.ctx);
+  expect(h.ctx.ui.notify).not.toHaveBeenCalled();
+});
+
+it("does not apply a stale policy to a later prompt with identical text", async () => {
+  const h = host("always");
+  h.pi.getActiveTools = undefined;
+  await h.input(broad);
+  const before = h.events.get("before_agent_start");
+  expect(before({ prompt: "Hello" }, h.ctx)).toBeUndefined();
+  expect(before({ prompt: broad }, h.ctx)).toBeUndefined();
+  h.events.get("agent_settled")({}, h.ctx);
+  expect(h.ctx.ui.notify).not.toHaveBeenCalled();
+});
+it("does not turn off or preferred focused inputs into handled submissions", async () => {
+  for (const mode of ["off", "preferred"]) {
+    const h = host(mode);
+    expect(await h.input("Fix one typo")).toBeUndefined();
+    expect(h.pi.sendMessage).not.toHaveBeenCalled();
+  }
+});
+it("returns no status when the first checkpoint directory does not exist", () => {
+  expect(
+    inspectCheckpoint({ sessionId: "parent", runId: "missing" }, cwd),
+  ).toBeUndefined();
 });
