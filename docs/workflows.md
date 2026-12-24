@@ -21,6 +21,8 @@ GitHub issue [#62](https://github.com/lmn451/pi-subagentura/issues/62).
 
 ## Opt-in workflow routing
 
+See the [release checks and routing measurements](workflow-release-gates.md).
+
 Use `/workflow-plan create <task>` to start a durable background plan in the
 current Pi session. This does not use the older `/workflow` script generator.
 The launch notice gives a live job ID and a checkpoint ID. Use the latter to

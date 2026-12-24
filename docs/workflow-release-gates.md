@@ -1,0 +1,73 @@
+# Workflow recovery: release checks for #82
+
+**Do not enable automatic routing by default.** The local regression suite is
+not a release decision. This snapshot compares the matcher at 5f437a1e with
+the stage 28 candidate. No provider or production traffic was used.
+
+## Routing measurements
+
+Run from the repository root:
+
+```sh
+npm test -- tests/workflow-routing-gate.test.ts --disableConsoleIntercept
+PI_WORKFLOW_STRICT_GATE=1 npm test -- tests/workflow-routing-gate.test.ts --disableConsoleIntercept
+```
+
+The first command checks the regression corpus and prevents an increase in
+known diagnostic error counts. The second requires zero errors on both sets.
+This is a local conservative criterion. Issue #82 does not specify a numerical
+threshold. Neither command changes the default. Both test only the text
+matcher. Lifecycle, launch and model-policy receipts have separate tests in
+`tests/workflow-eager.test.ts`.
+
+The regression set contains 32 English and 32 Russian inputs, labelled before
+running the baseline. Each language has 16 exclusions, 8 focused requests and
+8 broad requests. A false positive (FP) routes an excluded request. A false
+negative (FN) misses eligible work. Focused work is eligible only in always.
+
+| Mode      | Baseline FP / FN | After fixes FP / FN | Correct after fixes |
+| --------- | ---------------- | ------------------- | ------------------- |
+| off       | 0 / 0            | 0 / 0               | 64 / 64             |
+| preferred | 0 / 2            | 0 / 0               | 64 / 64             |
+| always    | 5 / 2            | 0 / 0               | 64 / 64             |
+
+The fixes cover additional action verbs, plan requests, waiting conditions and
+workflow management. These 64 examples were used to tune the matcher. The
+**separate diagnostic set** below was added after tuning. Its small size and
+synthetic origin do not support a production accuracy claim.
+
+| Mode      | True positive | True negative |  FP |  FN | Strict result |
+| --------- | ------------: | ------------: | --: | --: | ------------- |
+| off       |             0 |            16 |   0 |   0 | pass          |
+| preferred |             2 |            12 |   0 |   2 | fail          |
+| always    |             6 |             3 |   5 |   2 | fail          |
+
+In particular, a request to wait for confirmation can be mistaken for an
+immediate instruction. Treat false starts as higher risk than missed work.
+Keep the examples, and use fresh examples for the next independent evaluation.
+
+## Acceptance evidence
+
+| Gate                             | Local evidence                                                                                          | What is missing                                                                                         |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Write before dispatch            | Claim, start and dispatch records precede the runner.                                                   | No separate run_created event. The store is numbered JSON files, not the requested physical NDJSON log. |
+| Replay and accounting            | Tests cover stable IDs, joined calls, failed attempts, retries and lower-bound usage.                   | Idempotence does not cover external work before commit.                                                 |
+| Ownership                        | Tests exercise stale generations, epochs, approvals and revisions.                                      | The writer claim is per run, not a session-wide namespace lease.                                        |
+| Sequential and parallel recovery | Tests cover interruptions, response order, races, phase barriers and partial retry.                     | No exhaustive crash injection at each publication boundary.                                             |
+| Process recovery                 | Tests cover launch intent, assignment, submitted state, proof and terminal adoption with fake children. | Not a real child crash matrix. Ambiguous evidence stops recovery.                                       |
+| JavaScript                       | Text calls with explicit IDs and isolation are supported.                                               | Nested workflows, schema retries and replay of all error or cancellation outcomes are not supported.    |
+| Result and delivery              | Results survive registry loss.                                                                          | No proof of automatic reconciliation between a terminal record and notification delivery.               |
+| Storage safety                   | Tests exercise checksums, symlinks, quota and temporary files.                                          | No complete ENOSPC or torn-write fault matrix.                                                          |
+| Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Run the minimum and latest SDK lanes before release.                                                    |
+
+## Local integration snapshot
+
+Node 26.2.0, Pi SDK 1.5.0. The default test command excludes the real
+multiplexer and terminal suites. These separate checks used isolated sessions.
+
+- Packed tarball import checks: 12 passed. Real tmux 3.8a: 13 passed.
+- Terminal E2E: 52 passed with the local SDK, not the pinned minimum SDK.
+- Zellij 0.46.2: 3 passed, 11 failed in a full run with timeouts. An isolated
+  create-pane check passed. This is not a pass for the full suite. CI uses
+  Zellij 0.44.3. The cause of the difference has not been established.
+- Minimum Pi 1.2.0, latest Pi and the pinned terminal lane are still required.
