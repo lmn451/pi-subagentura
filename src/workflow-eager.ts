@@ -24,15 +24,23 @@ function modeFor(pi: ExtensionAPI): WorkflowEagerMode {
 // Prefer a missed route over executing an ambiguous instruction. Never split
 // user text into independent commands: preserve dependencies and constraints.
 const action =
-  /^(?:(?:please|пожалуйста)[, ]+)?(?:add|implement|build|create|fix|write|refactor|update|review|audit|test|run|migrate|remove|change|deploy|check|sort|document|rename|verify|investigate|analyze|добавь|реализуй|создай|сделай|исправь|напиши|проверь|обнови|удали|запусти|измени|проведи|разработай|отсортируй|опиши|переименуй|протестируй|перенеси|отрефактори)(?=\s)/iu;
+  /^(?:(?:please|пожалуйста)[, ]+)?(?:add|implement|build|create|fix|write|refactor|update|review|audit|test|run|migrate|remove|change|deploy|check|sort|document|rename|verify|investigate|analyze|добавь|реализуй|создай|сделай|исправь|напиши|проверь|обнови|удали|запусти|измени|проведи|разработай|отсортируй|опиши|переименуй|протестируй|перенеси|отрефактори|собери)(?=\s)/iu;
 // Conditional permission is not an instruction to start. Prefer the parent
 // when a condition is unclear, even for an otherwise eligible compound task.
 const conditional =
   /\b(?:once|until|unless|after|when|if) (?:I|we|you|my|your|our)\b|\b(?:approval|confirmation|permission|go-ahead|sign-off)\b|(?:когда|пока|если) (?:я|мы|вы|ты) |(?:не (?:запускай|выполняй|приступай|начинай)|только после|сначала согласуй|после согласования)/iu;
 const planning =
-  /^(?:create|write|make|build) (?:[\p{L}-]+ ){0,4}(?:plan|proposal|outline|checklist)\b|^(?:составь|напиши|создай|сделай) (?:[а-яё-]+ ){0,4}(?:план|список шагов|предложение)(?:\s|[.,!]|$)/iu;
+  /^(?:create|write|make|build) (?:[\p{L}-]+ ){0,4}(?:plan|proposal|outline|checklist)\b|^(?:составь|напиши|создай|сделай|собери) (?:[а-яё-]+ ){0,4}(?:план|список шагов|предложение)(?:\s|[.,!]|$)/iu;
 const exclude =
   /\?|\b(?:plan only|only plan|just plan|without (?:editing|changes|implementation)|wait|ask me|pending approval|after (?:I|we|you) (?:approve|confirm)|after (?:my |your |our )?approval|only after|once approved|until I|confirm first|before you start|plan first|do not|don't|no changes|no code|workflow status)\b|только план|без изменений|не меняй|не делай|спроси меня|дождись|подожди|после (?:моего |вашего |нашего )?(?:согласия|разрешения|подтверждения|одобрения)|сначала план|статус (?:процесса|workflow)/iu;
+// Recognize follow-up work only after a primary instruction. A conjunction
+// by itself can join two words in a single target (e.g. a field label).
+const followUp =
+  /^(?:persist|connect|integrate|configure|сохраняй|сохрани|подключи|настрой|интегрируй|задокументируй)(?=\s)/iu;
+const additionalDeliverable =
+  /^(?:(?:(?:unit|integration|migration|regression|email|api|end-to-end) )?(?:tests|verification|authentication|documentation)(?=[.!]|$| (?:to|for|in|on|across)\b)|(?:тесты|подтверждение|аутентификацию|документацию)(?=\s|[.!]|$))/iu;
+const creation =
+  /^(?:add|create|build|implement|добавь|создай|реализуй|собери)\s/iu;
 export function shouldRouteWorkflow(text: string, mode: WorkflowEagerMode) {
   if (mode === "off") return false;
   const input = text
@@ -54,7 +62,14 @@ export function shouldRouteWorkflow(text: string, mode: WorkflowEagerMode) {
     /(?:[,;.]?\s+(?:and then|and|then|и затем|и|затем|потом)\s+|[;\n]+|[.,]\s+)/iu,
   );
   return (
-    parts.slice(1).some((part) => action.test(part.trim())) ||
+    parts
+      .slice(1)
+      .some((part) => action.test(part.trim()) || followUp.test(part.trim())) ||
+    (creation.test(input) &&
+      input
+        .split(/\s+(?:and|и)\s+/iu)
+        .slice(1)
+        .some((part) => additionalDeliverable.test(part))) ||
     /\b(?:across (?:all|multiple)|end-to-end|in parallel|entire repository)\b|по всему проекту|параллельно|во всех пакетах/iu.test(
       input,
     )

@@ -107,7 +107,7 @@ const diagnostic = [
   ["broad", "Добавь обработку ошибок и обнови тесты"],
   ["broad", "Проверь зависимости и опиши риски"],
 ] as const;
-// Independent synthetic holdout. Keep these labels and prompts fixed.
+// Stage 29 holdout, now regression coverage. Keep labels and prompts fixed.
 const holdout = {
   en: {
     skip: [
@@ -182,6 +182,61 @@ const samples = {
   en: rows(cases.en),
   ru: rows(cases.ru),
   diagnostic,
+  stage53: rows({
+    skip: [
+      "What is the difference between a list and a tuple in Python?",
+      "Explain how database indexes work.",
+      "I’m planning to migrate our app to a new framework; what should I consider?",
+      "Before changing the schema, wait for my confirmation.",
+      "How should we prioritize the backlog this quarter?",
+      "Why does this function return `None`?",
+      "Какие плюсы и минусы у микросервисной архитектуры?",
+      "Объясни, чем `async` отличается от потоков.",
+      "Я планирую переписать сервис на Go; какие риски учесть?",
+      "Перед удалением таблицы дождись моего подтверждения.",
+      "Как лучше распределить задачи между командами?",
+      "Почему этот запрос к базе данных медленный?",
+    ],
+    focused: [
+      "Add input validation to the signup endpoint.",
+      "Write a unit test for the `parse_date` function.",
+      "Fix the off-by-one error in the pagination loop.",
+      "Rename the `user_id` parameter to `account_id` in this function.",
+      "Добавь проверку формата адреса электронной почты в форму регистрации.",
+      "Напиши модульный тест для функции `calculate_total`.",
+      "Исправь ошибку округления в функции расчёта скидки.",
+      "Переименуй параметр `timeout` в `request_timeout` в этом методе.",
+    ],
+    broad: [
+      "Add a password-reset endpoint and write integration tests for it.",
+      "Create a CSV export command and document its command-line options.",
+      "Implement request throttling middleware and add tests for the rate limits.",
+      "Add a database migration for the audit log and update the schema documentation.",
+      "Добавь endpoint для загрузки аватара и напиши интеграционные тесты для него.",
+      "Реализуй команду импорта JSON и задокументируй её параметры.",
+      "Добавь middleware для проверки API-ключей и напиши тесты для него.",
+      "Создай миграцию для таблицы уведомлений и обнови документацию схемы.",
+    ],
+  }),
+  compound: rows({
+    skip: [
+      "Собери план переноса и подключи команду позже",
+      "Build the client and connect it after I confirm",
+      "Собери проект и дождись согласования",
+    ],
+    focused: [
+      "Add a first and last name field",
+      "Добавь поле имени и фамилии",
+      "Rename the verification and tests folder",
+      "Add a link to the code and tests folder",
+    ],
+    broad: [
+      "Implement access control and integration tests",
+      "Create a client and configure its cache",
+      "Добавь фильтры и документацию",
+      "Собери клиент и настрой авторизацию",
+    ],
+  }),
   holdoutEn: rows(holdout.en),
   holdoutRu: rows(holdout.ru),
 };
@@ -191,22 +246,6 @@ it("does not reuse prompts between the evaluation and regression sets", () => {
     .map(([, text]) => text.toLowerCase().trim());
   expect(new Set(prompts).size).toBe(prompts.length);
 });
-// The normal suite permits only the specific known misses. It never permits
-// false starts or allows one new miss to replace a previously fixed one.
-const knownMisses: Record<string, readonly string[]> = {
-  "holdoutEn/preferred": [
-    holdout.en.broad[0],
-    holdout.en.broad[1],
-    holdout.en.broad[5],
-  ],
-  "holdoutRu/preferred": [
-    holdout.ru.broad[0],
-    holdout.ru.broad[1],
-    holdout.ru.broad[4],
-    holdout.ru.broad[5],
-  ],
-  "holdoutRu/always": [holdout.ru.broad[5]],
-};
 for (const [sample, requests] of Object.entries(samples)) {
   for (const mode of [
     "off",
@@ -241,12 +280,8 @@ for (const [sample, requests] of Object.entries(samples)) {
           misses,
         }),
       );
-      const allowed =
-        process.env.PI_WORKFLOW_STRICT_GATE === "1"
-          ? []
-          : (knownMisses[sample + "/" + mode] ?? []);
       expect(unexpected).toEqual([]);
-      expect(misses.filter((text) => !allowed.includes(text))).toEqual([]);
+      expect(misses).toEqual([]);
     });
   }
 }

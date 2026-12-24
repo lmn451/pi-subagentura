@@ -1,8 +1,7 @@
 # Workflow recovery: release checks for #82
 
 **Do not enable automatic routing by default.** The local regression suite is
-not a release decision. This snapshot compares the matcher at 5f437a1e with
-the stage 28 candidate, then records a fresh evaluation for stage 29. No provider or production traffic was used.
+not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for current results. No provider or production traffic was used.
 
 ## Routing measurements
 
@@ -13,8 +12,8 @@ npm test -- tests/workflow-routing-gate.test.ts --disableConsoleIntercept
 PI_WORKFLOW_STRICT_GATE=1 npm test -- tests/workflow-routing-gate.test.ts --disableConsoleIntercept
 ```
 
-The first command requires zero false starts. It permits only the specific
-known misses in the fresh holdout. The second requires zero errors on all sets.
+Both commands now require zero errors on all regression sets. The environment
+variable no longer changes the result.
 This is a local conservative criterion. Issue #82 does not specify a numerical
 threshold. Neither command changes the default. Both test only the text
 matcher. Lifecycle, launch and model-policy receipts have separate tests in
@@ -151,6 +150,20 @@ Node 26.2.0, macOS. On the development SDK, packed-package smoke passed
 English and 4 Russian requests; always missed 1 Russian request. There were
 no false starts. Keep routing off by default. The host starts the plan only
 on the supported input path; model-policy receipts are not host enforcement.
+
+### Stage 53: compound requests
+
+The stage 29 holdout is now regression coverage. The matcher recognizes
+additional follow-up verbs and a limited set of second deliverables. A
+conjunction alone does not authorize a launch. The default is still off.
+
+A separate evaluator supplied 28 new synthetic prompts without seeing the
+matcher. Before tuning on them, preferred recognized 7/8 broad requests and
+always recognized 16/16 eligible requests. Neither mode started excluded work.
+Preferred missed a Russian request for an import command and documentation.
+After adding that follow-up verb, all 165 prompts pass in all three modes.
+The tests allow no known misses. This is regression evidence, not an estimate
+of production accuracy or a reason to enable routing by default.
 
 ## Acceptance evidence
 
