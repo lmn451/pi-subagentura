@@ -104,6 +104,7 @@ interface AgentResponse {
   value: unknown;
   tokensDelta: number;
   checkpointUsage?: WorkflowUsage;
+  schemaOutcome?: "valid" | "exhausted";
   partial?: boolean;
 }
 
@@ -466,9 +467,20 @@ async function executeScript(
     let runnerFailure: { cause: unknown } | undefined;
     try {
       if (planFailure) throw planFailure;
-      let lastErr = "";
+      const retry =
+        hasSchema && agentOpts.id
+          ? engine.checkpoint?.retryState(agentOpts.id)
+          : undefined;
+      let lastErr = retry?.feedback ?? "";
+      if (retry?.count) {
+        engine.counters.agentsSpawned += retry.count;
+        engine.failure ??= {
+          errorCategory: "schema",
+          errorStage: "schema_validation",
+        };
+      }
       const attempts = hasSchema ? SCHEMA_RETRIES : 1;
-      for (let attempt = 0; attempt < attempts; attempt++) {
+      for (let attempt = retry?.count ?? 0; attempt < attempts; attempt++) {
         if (engine.signal?.aborted) throw new Error("Workflow aborted.");
         if (engine.counters.agentsSpawned >= MAX_TOTAL_AGENTS) {
           throw new WorkflowFailureError(
@@ -666,57 +678,47 @@ async function executeScript(
                 ? { ...engine.usage }
                 : undefined,
             };
-          if (!isProcess && res.workflowStructuredOutput != null) {
-            const schemaCapture = res.workflowStructuredOutput;
-            if (!schemaCapture?.called) {
-              status = "error";
-              engine.failure ??= {
-                errorCategory: "schema",
-                errorStage: "schema_validation",
-              };
-              lastErr = "No structured_output call found.";
-              continue;
-            }
-            const verrs = validateSchema(schemaCapture.value, agentOpts.schema);
-            if (verrs.length === 0)
-              return { value: schemaCapture.value, tokensDelta };
-            status = "error";
-            engine.failure ??= {
-              errorCategory: "schema",
-              errorStage: "schema_validation",
+          const validation = validateAgentOutput(
+            res,
+            agentOpts.schema,
+            isProcess,
+          );
+          const partial = !terminalUsage || !!dispatch?.recovery;
+          if (validation.ok)
+            return {
+              value: validation.value,
+              tokensDelta,
+              partial,
+              schemaOutcome: "valid",
+              checkpointUsage: engine.checkpoint
+                ? { ...engine.usage }
+                : undefined,
             };
-            lastErr = verrs.slice(0, 5).join("; ");
-            continue;
-          }
-          const decoded = parseWorkflowOutput(res.output);
-          if (decoded !== null) {
-            try {
-              const parsed = decoded.value;
-              const verrs = validateSchema(parsed, agentOpts.schema);
-              if (verrs.length === 0) return { value: parsed, tokensDelta };
-              status = "error";
-              engine.failure ??= {
-                errorCategory: "schema",
-                errorStage: "schema_validation",
+          status = "error";
+          engine.failure ??= {
+            errorCategory: "schema",
+            errorStage: "schema_validation",
+          };
+          lastErr = validation.error;
+          if (engine.checkpoint && agentOpts.id) {
+            engine.signal.throwIfAborted();
+            lastErr = lastErr.slice(0, 4096);
+            if (attempt + 1 < attempts)
+              engine.checkpoint.schemaRetry(agentOpts.id, lastErr, partial);
+            else {
+              engine.counters.errorCount++;
+              emit({
+                kind: "log",
+                message: `agent(schema) failed after ${attempts} attempts: ${lastErr}`,
+              });
+              return {
+                value: null,
+                tokensDelta,
+                partial,
+                schemaOutcome: "exhausted",
+                checkpointUsage: { ...engine.usage },
               };
-              lastErr = verrs.slice(0, 5).join("; ");
-            } catch (e) {
-              status = "error";
-              engine.failure ??= {
-                errorCategory: "schema",
-                errorStage: "schema_validation",
-              };
-              lastErr = `JSON parse error: ${
-                e instanceof Error ? e.message : String(e)
-              }`;
             }
-          } else {
-            status = "error";
-            engine.failure ??= {
-              errorCategory: "schema",
-              errorStage: "schema_validation",
-            };
-            lastErr = "no JSON object/array found in output";
           }
         } finally {
           engine.counters.runningCount--;
@@ -806,6 +808,32 @@ async function executeScript(
     }
   }
   return runWorkflowWorker(script, args, engine, emit, runAgentCall);
+}
+
+function validateAgentOutput(
+  res: SubagentResult,
+  schema: unknown,
+  isProcess: boolean,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  try {
+    const capture = !isProcess ? res.workflowStructuredOutput : undefined;
+    if (capture != null && !capture.called)
+      return { ok: false, error: "No structured_output call found." };
+    const decoded = capture ?? parseWorkflowOutput(res.output);
+    if (decoded === null)
+      return { ok: false, error: "no JSON object/array found in output" };
+    const errors = validateSchema(decoded.value, schema);
+    return errors.length
+      ? { ok: false, error: errors.slice(0, 5).join("; ") }
+      : { ok: true, value: decoded.value };
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        "JSON parse error: " +
+        (error instanceof Error ? error.message : String(error)),
+    };
+  }
 }
 
 function loadWorkflowRef(nameOrRef: unknown, engine: Engine): string | null {
@@ -970,6 +998,15 @@ async function handleWorkerRpc(
         id: "~" + nestedDigest([msg.payload.scope, local]),
       };
     }
+    const schema = msg.payload.opts?.schema;
+    if (checkpoint && schema != null) {
+      const errors = validateSchemaDefinition(schema);
+      if (errors.length)
+        throw new WorkflowFailureError(
+          "Invalid workflow schema: " + errors.join("; "),
+          { errorCategory: "schema", errorStage: "schema_validation" },
+        );
+    }
     const pending = checkpoint?.begin(
       msg.payload.prompt,
       msg.payload.opts ?? {},
@@ -977,7 +1014,7 @@ async function handleWorkerRpc(
         postWorkerResponse(worker, {
           id: msg.id,
           ok: true,
-          value,
+          value: schema != null ? parseJsonValue(value) : value,
           tokensDelta: 0,
         }),
       !!msg.payload.scope,
@@ -988,9 +1025,27 @@ async function handleWorkerRpc(
     let response: AgentResponse;
     if (saved) {
       const { value, usage } = saved.result;
-      if (!saved.duplicate) engine.counters.agentsSpawned++;
+      const decoded = saved.result.schemaOutcome
+        ? parseJsonValue(value)
+        : value;
+      if (
+        saved.result.schemaOutcome === "valid" &&
+        validateSchema(decoded, schema).length
+      )
+        throw new Error("replay_diverged: invalid saved schema result.");
+      if (!saved.duplicate) {
+        const retries = checkpoint!.retryState(saved.result.id!).count;
+        engine.counters.agentsSpawned += 1 + retries;
+        if (retries || saved.result.schemaOutcome === "exhausted")
+          engine.failure ??= {
+            errorCategory: "schema",
+            errorStage: "schema_validation",
+          };
+        if (saved.result.schemaOutcome === "exhausted")
+          engine.counters.errorCount++;
+      }
       response = {
-        value,
+        value: decoded,
         tokensDelta: 0,
         ...(!saved.duplicate ? { checkpointUsage: usage } : {}),
       };
@@ -999,18 +1054,33 @@ async function handleWorkerRpc(
       if (checkpoint) {
         if (engine.closed || engine.signal.aborted) return;
         if (
-          typeof response.value !== "string" ||
+          (!response.schemaOutcome && typeof response.value !== "string") ||
           !response.checkpointUsage ||
           !msg.payload.opts?.id
         )
           throw new Error(
             "Checkpoint agent did not return a successful text result.",
           );
+        const stored = response.schemaOutcome
+          ? JSON.stringify(response.value)
+          : response.value;
+        if (typeof stored !== "string")
+          throw new Error("Checkpoint requires a JSON-compatible value.");
+        if (response.schemaOutcome) {
+          const decoded = parseJsonValue(stored);
+          if (
+            response.schemaOutcome === "valid" &&
+            validateSchema(decoded, schema).length
+          )
+            throw new Error("Invalid serialized schema result.");
+          response.value = decoded;
+        }
         checkpoint.commit(
           msg.payload.opts.id,
-          response.value,
+          stored,
           response.checkpointUsage,
           response.partial,
+          response.schemaOutcome,
         );
       }
     }

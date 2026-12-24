@@ -28,6 +28,7 @@ import { Value } from "typebox/value";
 import { assertNever } from "./assert-never";
 import {
   MAX_TOTAL_AGENTS,
+  SCHEMA_RETRIES,
   addWorkflowUsage,
   zeroWorkflowUsage,
   type WorkflowAgentOpts,
@@ -340,6 +341,7 @@ const entry = Type.Union([
     {
       kind: Type.Literal("start"),
       tracked: Type.Optional(Type.Literal(true)),
+      structured: Type.Optional(Type.Literal(true)),
       id: operationId,
       request: Type.String({ pattern: "^[a-f0-9]{64}$" }),
     },
@@ -364,7 +366,20 @@ const entry = Type.Union([
   ),
   Type.Object(
     {
+      kind: Type.Literal("schema_retry"),
+      id: operationId,
+      attempt: attemptNumber,
+      feedback: Type.String({ maxLength: 4096 }),
+      partial: Type.Boolean(),
+    },
+    exact,
+  ),
+  Type.Object(
+    {
       kind: Type.Literal("result"),
+      schemaOutcome: Type.Optional(
+        Type.Union([Type.Literal("valid"), Type.Literal("exhausted")]),
+      ),
       attempt: Type.Optional(attemptNumber),
       partial: Type.Optional(Type.Boolean()),
       id: Type.Optional(operationId),
@@ -381,6 +396,8 @@ type Result = Extract<Entry, { kind: "result" }>;
 type Reply = { result: Result; duplicate: boolean };
 type Operation = Extract<Entry, { kind: "start" }> & {
   result?: Result;
+  retries?: number;
+  feedback?: string;
   attempt?: number;
   active?: boolean;
   failed?: boolean;
@@ -409,6 +426,20 @@ const maxRecord = 4 * 1024 * 1024;
 const maxHistory = 64 * 1024 * 1024;
 function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+// Object member order is not part of schema identity. Array order is.
+function schemaIdentity(schema: unknown): string {
+  return JSON.stringify(schema, (_key, value) => {
+    if (typeof value === "number" && !Number.isFinite(value))
+      throw new Error("Invalid workflow schema: non-finite value.");
+    if (value && typeof value === "object" && !Array.isArray(value))
+      return Object.fromEntries(
+        Object.keys(value)
+          .sort()
+          .map((key) => [key, value[key]]),
+      );
+    return value;
+  });
 }
 function ensureDirectory(path: string) {
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -1031,6 +1062,12 @@ function readJournal(
   const definitions = new Map<string, string>();
   // Boundary records occupy dispatch slots but never count as model calls.
   const boundaries = new Map<number, { key: string; request: string }>();
+  function recordRetry(op: Operation, feedback: string, partial: boolean) {
+    settle(op, !partial);
+    op.child = undefined;
+    op.feedback = feedback;
+    op.retries = (op.retries ?? 0) + 1;
+  }
   const operations: Operation[] = [];
   function checkPlanStart(plan: PlanIndex | undefined, id: string) {
     if (!plan) return;
@@ -1404,10 +1441,30 @@ function readJournal(
         }
         break;
       }
+      case "schema_retry": {
+        const op = seen.get(record.id);
+        if (
+          !owner ||
+          !op?.structured ||
+          !op.active ||
+          record.attempt !== op.attempt ||
+          (op.retries ?? 0) >= SCHEMA_RETRIES - 1
+        )
+          throw invalid();
+        recordRetry(op, record.feedback, record.partial);
+        break;
+      }
       case "result": {
         // Sequential stage-1 records referred to the last start implicitly.
         const operation = record.id === undefined ? last : seen.get(record.id);
         if (!owner || !operation || operation.result) throw invalid();
+        if (
+          !!operation.structured !== !!record.schemaOutcome ||
+          (record.schemaOutcome === "exhausted" &&
+            (record.value !== "null" ||
+              operation.retries !== SCHEMA_RETRIES - 1))
+        )
+          throw invalid();
         if (record.attempt !== undefined) {
           if (!operation.active || operation.attempt !== record.attempt)
             throw invalid();
@@ -1930,6 +1987,30 @@ function readJournal(
         });
         terminal = { kind: "cancelled", runEpoch };
       },
+      retryState(operationId: string) {
+        const op = seen.get(operationId);
+        return { count: op?.retries ?? 0, feedback: op?.feedback ?? "" };
+      },
+      schemaRetry(operationId: string, feedback: string, partial: boolean) {
+        const op = seen.get(operationId);
+        if (
+          closed ||
+          terminal ||
+          !op?.structured ||
+          !op.active ||
+          !op.attempt ||
+          (op.retries ?? 0) >= SCHEMA_RETRIES - 1
+        )
+          throw invalid();
+        append({
+          kind: "schema_retry",
+          id: operationId,
+          attempt: op.attempt,
+          feedback,
+          partial,
+        });
+        recordRetry(op, feedback, partial);
+      },
       recovering(operationId: string) {
         return !!seen.get(operationId)?.child;
       },
@@ -2077,11 +2158,10 @@ function readJournal(
           !(nested
             ? Value.Check(operationId, opts.id)
             : Value.Check(id, opts.id)) ||
-          (opts.isolation !== "in-process" && opts.isolation !== "process") ||
-          opts.schema != null
+          (opts.isolation !== "in-process" && opts.isolation !== "process")
         )
           throw new Error(
-            "Checkpoint requires an explicit agent id, explicit isolation and text output.",
+            "Checkpoint requires an explicit agent id and explicit isolation.",
           );
         const request = digest([
           prompt,
@@ -2092,6 +2172,7 @@ function readJournal(
           opts.thinkingLevel,
           opts.agentType,
           opts.isolation,
+          ...(opts.schema != null ? [schemaIdentity(opts.schema)] : []),
         ]);
         if (boundaries.has(cursor) && !seen.get(opts.id)?.result)
           throw invalid();
@@ -2131,7 +2212,13 @@ function readJournal(
         } else {
           if (operation || terminal) throw invalid();
           checkPlanStart(plan, opts.id);
-          operation = { kind: "start", id: opts.id, request, tracked: true };
+          operation = {
+            kind: "start",
+            id: opts.id,
+            request,
+            tracked: true,
+            ...(opts.schema != null ? { structured: true as const } : {}),
+          };
           append(operation);
           seen.set(opts.id, operation);
           operations.push(operation);
@@ -2159,12 +2246,14 @@ function readJournal(
         value: string,
         usage: WorkflowUsage,
         partial = false,
+        schemaOutcome?: Result["schemaOutcome"],
       ) {
         const op = seen.get(operationId);
         if (
           closed ||
           terminal ||
           !op?.waiters ||
+          !!op.structured !== !!schemaOutcome ||
           op.result ||
           !op.active ||
           !op.attempt
@@ -2172,6 +2261,7 @@ function readJournal(
           throw invalid();
         const result = {
           kind: "result" as const,
+          ...(schemaOutcome ? { schemaOutcome } : {}),
           id: operationId,
           attempt: op.attempt,
           partial,

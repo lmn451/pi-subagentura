@@ -378,8 +378,21 @@ replays use that copy, even if the saved file changes. Child arguments and resul
 checks invocation order and child results before returning to the caller.
 Script bodies run again, but completed agent calls reuse their recorded output.
 
-Do not use schemas with checkpoints. An agent error stops
-the run. Without a checkpoint ID, the normal
+### Structured results and retries
+
+In a checkpointed JavaScript workflow, use `schema` with a stable agent ID
+and explicit isolation. The parent validates the value before saving it. Replay
+returns the original JSON value, not a string. A different schema requires a
+new operation ID. Object key order does not change schema identity.
+
+A failed validation uses one of three validation attempts. The journal saves
+usage and up to 4,096 characters of feedback for the next attempt. If all
+three responses fail validation, the operation returns `null` and records one
+error. Replay does not restart the retry loop. A process failure before a
+result is saved can repeat an attempt. These rules apply to JavaScript calls,
+not declarative plan tasks.
+
+An agent execution error stops the checkpointed run. Without a checkpoint ID, the normal
 workflow rules apply. Checkpoints store unencrypted output in private files
 under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
 run). Use local storage. Committed records and results are never deleted by
