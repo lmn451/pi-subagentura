@@ -42,6 +42,10 @@ If the host cannot list active tools, automatic routing uses model guidance
 instead of direct execution. The extension reports `routing_observed` only
 when it sees the matching plan and checkpoint accepted in that turn. This
 confirms launch, not completion. Otherwise it reports `routing_unconfirmed`.
+While this request is pending, the proposed checkpoint ID accepts the original
+background plan once. It rejects a placeholder, different task text, a script
+or a synchronous launch before creating the job. This check applies only to
+that ID. It does not force the model to use the workflow tool.
 Check status before a manual retry. The extension does not force execution or
 use the legacy script generator in this mode. Direct `/workflow-plan create`
 requires a host that can verify tool access.

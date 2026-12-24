@@ -240,7 +240,11 @@ it.each([true, false])(
     expect(
       (await tool.execute("id", input, undefined, undefined, h.ctx)).details
         .status,
-    ).toBe("started");
+    ).toBe(matches ? "started" : "error");
+    if (!matches) {
+      expect(spawn).not.toHaveBeenCalled();
+      expect(workflowJobRegistry.size).toBe(0);
+    }
     h.events.get("agent_settled")({}, h.ctx);
     expect(h.ctx.ui.notify).toHaveBeenCalledWith(
       expect.stringContaining(
@@ -287,3 +291,43 @@ it("returns no status when the first checkpoint directory does not exist", () =>
     inspectCheckpoint({ sessionId: "parent", runId: "missing" }, cwd),
   ).toBeUndefined();
 });
+
+it.each(["placeholder", "sync", "script", "owner", "duplicate"])(
+  "protects the current policy checkpoint from %s calls",
+  async (kind) => {
+    const h = host("always");
+    h.pi.getActiveTools = undefined;
+    await h.input(broad);
+    const { systemPrompt } = h.events.get("before_agent_start")(
+      { prompt: broad, systemPrompt: "base" },
+      h.ctx,
+    );
+    const input = JSON.parse(systemPrompt.split("\n").at(-1));
+    const tool = h.pi.registerTool.mock.calls
+      .map(([t]: any[]) => t)
+      .find((t: any) => t.name === "workflow");
+    const execute = () =>
+      tool.execute("id", input, undefined, undefined, h.ctx);
+    if (kind !== "placeholder") input.plan.phases[0].tasks[0].prompt = broad;
+    if (kind === "sync") input.async = false;
+    if (kind === "script") {
+      delete input.plan;
+      input.script =
+        'export const meta={name:"other",description:"other"};return 1;';
+    }
+    if (kind === "owner") h.scope.generation++;
+    if (kind === "duplicate")
+      expect((await execute()).details.status).toBe("started");
+    const result = await execute();
+    expect(result.isError).toBe(true);
+    expect(result.details.error).toContain("routing_unconfirmed");
+    expect(workflowJobRegistry.size).toBe(kind === "duplicate" ? 1 : 0);
+    if (kind !== "duplicate")
+      expect(
+        inspectCheckpoint(
+          { sessionId: "parent", runId: input.checkpointId },
+          cwd,
+        ),
+      ).toBeUndefined();
+  },
+);

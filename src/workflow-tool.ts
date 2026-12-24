@@ -1078,6 +1078,12 @@ export function registerWorkflowTool(
             );
           plan = validateWorkflowPlan(params.plan);
         }
+        eager?.checkProposal(
+          params.checkpointId,
+          plan,
+          params.async !== false,
+          ctx,
+        );
         if (
           params.planRevision !== undefined &&
           (!plan || params.resumeEpoch === undefined)

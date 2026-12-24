@@ -209,6 +209,27 @@ export function registerWorkflowEager(
       return false;
     }
   }
+  // A receipt check after dispatch is too late to prevent the model from
+  // executing a template or changed request under this turn's reserved ID.
+  function checkProposal(
+    checkpointId: string | undefined,
+    plan: WorkflowPlan | undefined,
+    background: boolean,
+    ctx: ExtensionContext,
+  ) {
+    if (!pending || pending.checkpointId !== checkpointId) return;
+    if (
+      !pending.requested ||
+      !background ||
+      pending.observed ||
+      !sameTurn(ctx) ||
+      !plan ||
+      pending.planHash !== fingerprint(JSON.stringify(plan))
+    )
+      throw new Error(
+        "routing_unconfirmed: expected the original background plan once in the current session.",
+      );
+  }
   function observe(
     checkpointId: string,
     plan: WorkflowPlan,
@@ -222,7 +243,7 @@ export function registerWorkflowEager(
     )
       pending.observed = true;
   }
-  if (typeof pi.on !== "function") return { start, observe };
+  if (typeof pi.on !== "function") return { start, observe, checkProposal };
   pi.on("before_agent_start", (event, ctx) => {
     if (!pending || pending.requested) return;
     if (
@@ -308,5 +329,5 @@ export function registerWorkflowEager(
     }
     return { action: "handled" };
   });
-  return { start, observe };
+  return { start, observe, checkProposal };
 }
