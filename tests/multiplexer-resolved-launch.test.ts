@@ -499,7 +499,13 @@ it.each(["tmux", "zellij"] as const)(
         if (args[0] === "attach" && args[2] === "pi-subagent-abc") return "";
         if (args[0] === "--session" && args[1] === "pi-subagent-abc") {
           if (args.includes("list-panes"))
-            return JSON.stringify(++listing === 1 ? [] : [{ id: 2 }]);
+            return JSON.stringify(
+              ++listing === 1
+                ? []
+                : listing === 2
+                  ? [{ id: 0 }]
+                  : [{ id: 0 }, { id: 2 }],
+            );
           if (args.includes("new-tab")) return "";
         }
       }

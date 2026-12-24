@@ -89,7 +89,11 @@ multiplexer and terminal suites. These separate checks used isolated sessions.
 
 - Packed tarball import checks: 12 passed. Real tmux 3.8a: 13 passed.
 - Terminal E2E: 52 passed with the local SDK, not the pinned minimum SDK.
-- Zellij 0.46.2: 3 passed, 11 failed in a full run with timeouts. An isolated
-  create-pane check passed. This is not a pass for the full suite. CI uses
-  Zellij 0.44.3. The cause of the difference has not been established.
+- Stage 30: Zellij 0.46.2 passed all 14 real CLI tests. In the earlier run,
+  11 failed. A detached session could list no initial shell yet, or acknowledge
+  a new tab while the welcome plugin was floating without creating a tab.
+  The adapter now waits for a terminal baseline and uses a directionless
+  pane when a startup plugin floats. A padded client header is accepted.
+  The suite does not retry pane creation or raise the test timeout. This is
+  local evidence for 0.46.2, not a run on CI's pinned Linux 0.44.3.
 - Minimum Pi 1.2.0, latest Pi and the pinned terminal lane are still required.

@@ -60,22 +60,11 @@ function deleteSession(session: string): void {
  */
 async function spawnPane(mux: ZellijMultiplexer, name: string) {
   const cwd = mkdtempSync(join(tempRoot, "ws-"));
-  let created: ReturnType<ZellijMultiplexer["createPane"]> | undefined;
-  // A failed create can leave the background session behind (for example,
-  // when zellij accepts attach but is not ready for the first action). Use a
-  // fresh session per attempt and register it before calling createPane so a
-  // failed attempt is still cleaned up by afterEach.
-  await waitFor(() => {
-    const id = `it${process.pid}x${spawnCounter++}`;
-    sessions.push(`pi-subagent-${id}`);
-    try {
-      created = mux.createPane({ name, cwd, background: true, id });
-      return true;
-    } catch {
-      return false;
-    }
-  }, `timed out creating a zellij pane for ${name}`);
-  const pane = created!;
+  // Register the session before launch so cleanup also covers failure. Do not
+  // retry creation: one test must exercise one real dispatch.
+  const id = `it${process.pid}x${spawnCounter++}`;
+  sessions.push(`pi-subagent-${id}`);
+  const pane = mux.createPane({ name, cwd, background: true, id });
   if (pane.session && !sessions.includes(pane.session))
     sessions.push(pane.session);
   await waitFor(
@@ -178,7 +167,8 @@ describe.skipIf(!hasZellij)("zellij backend against the real binary", () => {
     const pane = await spawnPane(mux, "Create child");
 
     expect(pane.session).toMatch(/^pi-subagent-/);
-    expect(pane.windowName).toBe("create-child");
+    if (pane.windowName !== undefined)
+      expect(pane.windowName).toBe("create-child");
     // Normalized to the bare integer form `list-panes --json` reports.
     expect(pane.paneId).toMatch(/^\d+$/);
     expect(mux.getPaneLiveness(pane.paneId, pane.session)).toBe("alive");
@@ -361,7 +351,9 @@ describe.skipIf(!hasZellij)("zellij backend against the real binary", () => {
 
     expect(cmds.attachCommand).toBe(`zellij attach '${pane.session}'`);
     expect(cmds.focusCommand).toBe(
-      `zellij action go-to-tab-name '${pane.windowName}'`,
+      pane.windowName
+        ? `zellij action go-to-tab-name '${pane.windowName}'`
+        : `zellij action focus-pane-id '${pane.paneId}'`,
     );
     // Run the focus command's argv against the real session to prove the
     // subcommand and target still exist in this zellij version.
@@ -372,8 +364,8 @@ describe.skipIf(!hasZellij)("zellij backend against the real binary", () => {
           "--session",
           pane.session!,
           "action",
-          "go-to-tab-name",
-          pane.windowName!,
+          pane.windowName ? "go-to-tab-name" : "focus-pane-id",
+          pane.windowName ?? pane.paneId,
         ],
         { stdio: "ignore", timeout: 10000 },
       ),
