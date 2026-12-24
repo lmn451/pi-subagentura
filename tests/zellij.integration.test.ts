@@ -19,11 +19,30 @@
  * suite is self-cleaning (each spawn gets a pid-scoped background session that
  * `afterEach` deletes).
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { inspectCheckpoint } from "../src/workflow-checkpoint";
+import { runWorkflow } from "../src/workflow-worker";
+import { fileURLToPath } from "node:url";
+import {
+  mkdtempSync,
+  rmSync,
+  realpathSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { ZellijMultiplexer } from "../src/multiplexer-zellij";
 import { MUX_CAPABILITIES } from "../src/multiplexer";
 import {
@@ -144,6 +163,7 @@ describe.skipIf(!hasZellij)("zellij backend against the real binary", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     for (const session of sessions) deleteSession(session);
     sessions = [];
     if (savedEnv.ZELLIJ === undefined) delete process.env.ZELLIJ;
@@ -158,6 +178,92 @@ describe.skipIf(!hasZellij)("zellij backend against the real binary", () => {
       retryDelay: 100,
     });
   });
+
+  it.each([
+    ["after-pane", "intent"],
+    ["after-assignment", "assigned"],
+    ["before-send", "submitted"],
+    ["before-enter", "submitted"],
+    ["after-enter", "submitted"],
+  ] as const)(
+    "workflow parent exit %s does not repeat Zellij dispatch",
+    async (point, stage) => {
+      const cwd = realpathSync(tempRoot);
+      const bin = join(cwd, "bin");
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "pi"),
+        `#!/bin/sh
+set -eu
+echo started >> "$ARTIFACT_DIR/starts"
+echo '{"version":2,"type":"turn_started","turnId":"process","eventId":"start","ts":1,"status":"running"}' >> "$ARTIFACT_DIR/events.ndjson"
+echo verified > "$ARTIFACT_DIR/output.md"
+"$ARTIFACT_DIR/cli.mjs" done 0
+exec sleep 60
+`,
+        { mode: 0o700 },
+      );
+      vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", join(cwd, "sessions"));
+      const script =
+        'export const meta={name:"test",description:"crash"};\nreturn await agent("review",{id:"child",isolation:"process"});';
+      const fixture = fileURLToPath(
+        new URL("./helpers/workflow-tmux-crash.mjs", import.meta.url),
+      );
+      const writer = spawnSync(
+        process.execPath,
+        [fixture, point, script, "zellij"],
+        {
+          cwd,
+          env: {
+            ...process.env,
+            HOME: cwd,
+            USERPROFILE: cwd,
+            PATH: bin + ":" + process.env.PATH,
+            TMUX: undefined,
+            TMUX_PANE: undefined,
+          },
+          encoding: "utf8",
+          timeout: 30000,
+        },
+      );
+      const path = join(cwd, "artifact-path");
+      if (existsSync(path))
+        sessions.push("pi-subagent-" + basename(readFileSync(path, "utf8")));
+      expect(writer.status, writer.error?.message ?? writer.stderr).toBe(77);
+      const dir = readFileSync(path, "utf8");
+      const checkpoint = {
+        root: cwd,
+        sessionId: "session",
+        runId: "crash",
+        model: "fixture",
+      };
+      expect(inspectCheckpoint(checkpoint, cwd)).toMatchObject({
+        status: "interrupted",
+        processes: [{ id: "child", stage, attempt: 1 }],
+      });
+      const runAgent = vi.fn();
+      const resume = () => runWorkflow(script, { cwd, checkpoint, runAgent });
+      const starts = join(dir, "starts");
+      if (point === "after-enter") {
+        await waitFor(() => existsSync(starts), "child did not start", 8000);
+        for (let i = 0; i < 2; i++)
+          expect(await resume()).toMatchObject({
+            result: "verified\n",
+            usage: { attempts: 1, completeness: "lower_bound" },
+          });
+        expect(readFileSync(starts, "utf8")).toBe("started\n");
+      } else {
+        await expect(resume()).rejects.toThrow(
+          stage === "submitted" ? /unconfirmed/ : /unresolved/,
+        );
+        expect(existsSync(starts)).toBe(false);
+        expect(existsSync(join(dir, ".workflow-started"))).toBe(false);
+      }
+      expect(runAgent).not.toHaveBeenCalled();
+      expect(inspectCheckpoint(checkpoint, cwd)?.usage.attempts).toBe(1);
+    },
+    45000,
+  );
 
   it("isAvailable finds the installed binary", () => {
     expect(mux.isAvailable()).toBe(true);

@@ -1,14 +1,22 @@
 // Abrupt writer exit, not a thrown exception: normal launch cleanup must not run.
 import { createRequire } from "node:module";
-import { realpathSync, writeFileSync } from "node:fs";
+import {
+  realpathSync,
+  writeFileSync,
+  readFileSync,
+  readdirSync,
+} from "node:fs";
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 const cwd = process.cwd();
+const backend = process.argv[4] === "zellij" ? "zellij" : "tmux";
 if (
-  !basename(cwd).startsWith("pi-subagentura-tmux-") ||
+  !basename(cwd).startsWith("pi-subagentura-" + backend + "-") ||
   realpathSync(homedir()) !== realpathSync(cwd) ||
   process.env.TMUX ||
-  !process.env.PI_SUBAGENTURA_TMUX_SOCKET ||
+  (backend === "tmux"
+    ? !process.env.PI_SUBAGENTURA_TMUX_SOCKET
+    : process.env.ZELLIJ || process.env.ZELLIJ_SESSION_NAME) ||
   realpathSync(process.env.PATH.split(":")[0]) !== join(cwd, "bin")
 )
   throw new Error("Expected a detached test socket and isolated home");
@@ -36,6 +44,19 @@ TmuxMultiplexer.prototype.sendEnter = function (...args) {
   sendEnter.apply(this, args);
   stop("after-enter");
 };
+if (backend === "zellij") {
+  const { ZellijMultiplexer } = await loader.import(
+    "../../src/multiplexer-zellij.ts",
+  );
+  // Stop after the real CLI has accepted the text or the Enter key.
+  const launch = ZellijMultiplexer.prototype.launchCli;
+  ZellijMultiplexer.prototype.launchCli = async function (operation, ...args) {
+    const result = await launch.call(this, operation, ...args);
+    if (operation === "write-chars") stop("before-enter");
+    if (operation === "write 13") stop("after-enter");
+    return result;
+  };
+}
 await runWorkflow(process.argv[3], {
   cwd,
   checkpoint: {
@@ -50,7 +71,7 @@ await runWorkflow(process.argv[3], {
       task: prompt,
       cwd,
       background: true,
-      muxPreference: "tmux",
+      muxPreference: backend,
       sessionScope: createTestSessionScope(),
       completionOwner: "workflow",
       processJournal: {
@@ -66,6 +87,19 @@ await runWorkflow(process.argv[3], {
           stop("after-assignment");
         },
         submit() {
+          // Pin the test executable even if the mux started a login shell.
+          const dir = readFileSync(join(cwd, "artifact-path"), "utf8");
+          const launch = join(
+            dir,
+            readdirSync(dir).find((name) => name.endsWith("-launch.sh")),
+          );
+          const script = readFileSync(launch, "utf8");
+          if (!script.includes(" && pi --session "))
+            throw new Error("Unexpected launch script");
+          writeFileSync(
+            launch,
+            script.replace(" && pi --session ", " && ./bin/pi --session "),
+          );
           processJournal.submit();
           stop("before-send");
         },
