@@ -387,3 +387,35 @@ it("binds ordinary named agent identity for compatibility with #336", async () =
     f.clean();
   }
 });
+
+it("reassigns only on explicit preference and rejects late replies from the old instance", () => {
+  const old = "00000000-0000-4000-8000-000000000001",
+    fresh = "00000000-0000-4000-8000-000000000002";
+  for (const mode of ["require", "prefer"] as const) {
+    const run = new FlowRun(
+      validateFlowTask({
+        ...task,
+        owner: { ...task.owner, assignment: { mode, instanceId: old } },
+      }),
+      mode === "prefer" ? fresh : undefined,
+    );
+    const op = run.next()!.operation;
+    run.accept(op, null, "Flow instance missing before launch.");
+    if (mode === "require") {
+      expect(run.result().reason).toBe("instance_missing");
+      continue;
+    }
+    expect(run.instance).toEqual({ id: fresh, create: true });
+    for (let i = 0; i < 2; i++) expect(() => run.accept(op, "late")).toThrow();
+    const operation = run.next()!.operation;
+    run.accept(
+      operation,
+      JSON.stringify({ operation, output: "ok", revision: "r" }),
+    );
+    expect(run.result()).toMatchObject({
+      ownerGeneration: 2,
+      instanceId: fresh,
+      state: "done",
+    });
+  }
+});

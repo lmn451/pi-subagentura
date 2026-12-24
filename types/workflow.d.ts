@@ -114,7 +114,11 @@ export interface FlowTask {
   readonly version: string;
   readonly goal: string;
   readonly acceptance: string;
-  readonly owner: FlowRole;
+  readonly owner: FlowRole & {
+    readonly assignment?:
+      | { mode: "create" }
+      | { mode: "require" | "prefer"; instanceId: string };
+  };
   readonly consultation?: FlowRole & {
     readonly reason: string;
     readonly maxCorrections: number;
@@ -122,6 +126,7 @@ export interface FlowTask {
 }
 export interface FlowEvent {
   readonly operation: string;
+  readonly instanceId?: string;
   readonly role: string;
   readonly profile: string;
   readonly revision: string;
@@ -129,6 +134,7 @@ export interface FlowEvent {
   readonly kind: "work" | "consult";
   readonly outcome:
     | "pending"
+    | "missing"
     | "ready"
     | "approved"
     | "changes"
@@ -139,19 +145,21 @@ export interface FlowResult {
   readonly id: string;
   readonly version: string;
   readonly owner: string;
-  readonly ownerGeneration: 1;
+  readonly ownerGeneration: number;
+  readonly instanceId?: string;
   readonly state: "done" | "blocked";
   readonly reason:
     | "accepted"
     | "correction_limit"
     | "invalid_response"
+    | "instance_missing"
     | "agent_failure";
   readonly history: readonly FlowEvent[];
   readonly output: string | null;
   readonly feedback: string | null;
 }
 declare global {
-  /** One fresh-session task in a checkpointed root script. */
+  /** One task in a checkpointed root script. */
   function flow(task: FlowTask): Promise<FlowResult>;
   function agent(
     prompt: string,

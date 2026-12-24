@@ -6,13 +6,38 @@ const exact = { additionalProperties: false };
 const name = Type.String({ pattern: "^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,127}$" });
 const text = Type.String({ pattern: "\\S", maxLength: 8192 });
 const role = { role: name, profile: name };
+export const instanceId = Type.String({
+  pattern:
+    "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+});
+export const missingInstanceMessage = "Flow instance missing before launch.";
 export const FlowTaskSchema = Type.Object(
   {
     id: name,
     version: name,
     goal: text,
     acceptance: text,
-    owner: Type.Object(role, exact),
+    owner: Type.Object(
+      {
+        ...role,
+        assignment: Type.Optional(
+          Type.Union([
+            Type.Object({ mode: Type.Literal("create") }, exact),
+            Type.Object(
+              {
+                mode: Type.Union([
+                  Type.Literal("require"),
+                  Type.Literal("prefer"),
+                ]),
+                instanceId,
+              },
+              exact,
+            ),
+          ]),
+        ),
+      },
+      exact,
+    ),
     consultation: Type.Optional(
       Type.Object(
         {
@@ -37,7 +62,11 @@ export function validateFlowTask(value: unknown): FlowTask {
     version,
     goal,
     acceptance,
-    owner: { role: owner.role, profile: owner.profile },
+    owner: {
+      role: owner.role,
+      profile: owner.profile,
+      ...(owner.assignment ? { assignment: { ...owner.assignment } } : {}),
+    },
     ...(c
       ? {
           consultation: {
@@ -61,7 +90,36 @@ export class FlowRun {
   private revision = "";
   private checking = false;
   private corrections = 0;
-  constructor(readonly task: FlowTask) {}
+  generation = 1;
+  constructor(
+    readonly task: FlowTask,
+    readonly newId?: string,
+  ) {
+    const a = task.owner.assignment;
+    if (
+      (a?.mode === "create" || a?.mode === "prefer") !==
+        (newId !== undefined) ||
+      (newId &&
+        (!Value.Check(instanceId, newId) ||
+          (a?.mode === "prefer" && a.instanceId === newId)))
+    )
+      throw new Error("Invalid Flow instance binding.");
+  }
+  get currentId() {
+    const a = this.task.owner.assignment;
+    return a && a.mode !== "create" && this.generation === 1
+      ? a.instanceId
+      : this.newId;
+  }
+  get instance() {
+    const id = this.currentId;
+    if (!id || this.checking) return;
+    return {
+      id,
+      create:
+        id === this.newId && !this.history.some((e) => e.instanceId === id),
+    };
+  }
   next(): FlowEvent | undefined {
     if (this.reason) return;
     const { role, profile } = this.checking
@@ -74,6 +132,7 @@ export class FlowRun {
         createHash("sha256")
           .update(
             JSON.stringify([
+              ...(this.currentId ? [this.currentId, this.generation] : []),
               this.task.id,
               this.task.version,
               role,
@@ -85,6 +144,7 @@ export class FlowRun {
           )
           .digest("hex"),
       attempt,
+      ...(this.instance ? { instanceId: this.instance.id } : {}),
       role,
       profile,
       kind: this.checking ? "consult" : "work",
@@ -107,7 +167,7 @@ export class FlowRun {
       }),
     ].join("\n");
   }
-  accept(operation: string, raw: string | null) {
+  accept(operation: string, raw: string | null, rejection?: string) {
     const step = this.next();
     if (!step || step.operation !== operation)
       throw new Error("Invalid Flow transition.");
@@ -120,7 +180,20 @@ export class FlowRun {
     const valid = (v: unknown): v is string =>
       typeof v === "string" && !!v.trim() && v.length <= 16384;
     let outcome: FlowEvent["outcome"] = "invalid";
-    if (raw === null) {
+    if (
+      raw === null &&
+      rejection === missingInstanceMessage &&
+      this.instance &&
+      !this.instance.create
+    ) {
+      outcome = "missing";
+      if (
+        this.task.owner.assignment?.mode === "prefer" &&
+        this.generation === 1
+      )
+        this.generation++;
+      else this.reason = "instance_missing";
+    } else if (raw === null) {
       outcome = "failed";
       this.reason = "agent_failure";
     } else if (value?.operation === operation) {
@@ -162,7 +235,8 @@ export class FlowRun {
       id: this.task.id,
       version: this.task.version,
       owner: this.task.owner.role,
-      ownerGeneration: 1,
+      ownerGeneration: this.generation,
+      ...(this.currentId ? { instanceId: this.currentId } : {}),
       state: this.reason === "accepted" ? "done" : "blocked",
       reason: this.reason,
       history: this.history,

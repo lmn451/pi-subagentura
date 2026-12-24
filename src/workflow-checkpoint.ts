@@ -1,4 +1,9 @@
-import { FlowRun, FlowTaskSchema, validateFlowTask } from "./workflow-flow";
+import {
+  instanceId,
+  FlowRun,
+  FlowTaskSchema,
+  validateFlowTask,
+} from "./workflow-flow";
 import { acquireWorkflowLease, withWorkflowLease } from "./workflow-lease";
 import {
   validateWorkflowPlan,
@@ -220,7 +225,14 @@ const rootDefinition = Type.Object(
   exact,
 );
 const entry = Type.Union([
-  Type.Object({ kind: Type.Literal("flow_task"), task: FlowTaskSchema }, exact),
+  Type.Object(
+    {
+      kind: Type.Literal("flow_task"),
+      task: FlowTaskSchema,
+      newId: Type.Optional(instanceId),
+    },
+    exact,
+  ),
   Type.Object(
     {
       kind: Type.Literal("definition"),
@@ -1425,7 +1437,7 @@ function readJournal(
       case "flow_task":
         if (!owner || flow || savedPlan || calls.length || boundaries.size)
           throw invalid();
-        flow = new FlowRun(validateFlowTask(record.task));
+        flow = new FlowRun(validateFlowTask(record.task), record.newId);
         break;
       case "start":
         if (
@@ -1571,7 +1583,11 @@ function readJournal(
           attempts++;
           incomplete = true;
         }
-        flow?.accept(operation.id, record.agentOutcome ? null : record.value);
+        flow?.accept(
+          operation.id,
+          record.agentOutcome ? null : record.value,
+          record.agentOutcome === "rejected" ? record.value : undefined,
+        );
         operation.result = record;
         responses.push({ operation, after: calls.length + boundaries.size });
         break;
@@ -1739,7 +1755,8 @@ function readJournal(
               id: flow.task.id,
               version: flow.task.version,
               owner: flow.task.owner.role,
-              ownerGeneration: 1,
+              ownerGeneration: flow.generation,
+              ...(flow.currentId ? { instanceId: flow.currentId } : {}),
               history: flow.history.map((event) => ({ ...event })),
               state: cancelled
                 ? "cancelled"
@@ -2156,11 +2173,14 @@ function readJournal(
           if (digest(flow.task) !== digest(task)) throw invalid();
         } else {
           if (historyLength || terminal) throw invalid();
-          append({ kind: "flow_task", task });
-          flow = new FlowRun(task);
+          const mode = task.owner.assignment?.mode;
+          const newId =
+            mode === "create" || mode === "prefer" ? randomUUID() : undefined;
+          append({ kind: "flow_task", task, ...(newId ? { newId } : {}) });
+          flow = new FlowRun(task, newId);
         }
         flowClaimed = true;
-        return new FlowRun(task);
+        return new FlowRun(task, flow.newId);
       },
       cancel() {
         if (closed || terminal) return;
@@ -2492,7 +2512,11 @@ function readJournal(
         };
         append(result);
         settle(op, !partial);
-        flow?.accept(operationId, agentOutcome ? null : value);
+        flow?.accept(
+          operationId,
+          agentOutcome ? null : value,
+          agentOutcome === "rejected" ? value : undefined,
+        );
         op.result = result;
         deliver(op);
       },
