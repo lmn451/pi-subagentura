@@ -1,0 +1,199 @@
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import {
+  isSessionOwnerLive,
+  sessionOwner,
+  type SessionScope,
+} from "./session-scope";
+import { workflowJobsForOwner } from "./workflow-jobs";
+import { validateWorkflowPlan, type WorkflowPlan } from "./workflow-plan";
+
+export type WorkflowEagerMode = "off" | "preferred" | "always";
+function modeFor(pi: ExtensionAPI): WorkflowEagerMode {
+  const mode = pi.getFlag?.("workflow-eager");
+  if (mode === undefined || mode === false || mode === "off") return "off";
+  if (mode === "preferred" || mode === "always") return mode;
+  throw new Error(
+    "Invalid --workflow-eager. Expected off, preferred or always.",
+  );
+}
+// Prefer a missed route over executing an ambiguous instruction. Never split
+// user text into independent commands: preserve dependencies and constraints.
+const action =
+  /^(?:(?:please|пожалуйста)[, ]+)?(?:add|implement|build|create|fix|write|refactor|update|review|audit|test|run|migrate|remove|change|deploy|check|investigate|analyze|добавь|реализуй|создай|сделай|исправь|напиши|проверь|обнови|удали|запусти|измени|проведи|разработай|перенеси|отрефактори)(?=\s)/iu;
+const exclude =
+  /\?|\b(?:plan only|only plan|just plan|without (?:editing|changes|implementation)|wait|ask me|pending approval|after approval|only after|once approved|until I|confirm first|before you start|plan first|do not|don't|no changes|no code|workflow status)\b|только план|без изменений|не меняй|не делай|спроси меня|дождись|подожди|после подтверждения|сначала план|статус (?:процесса|workflow)/iu;
+export function shouldRouteWorkflow(text: string, mode: WorkflowEagerMode) {
+  if (mode === "off") return false;
+  const input = text
+    .trim()
+    .replace(/^(?:please|пожалуйста)[, ]+/iu, "")
+    .replace(/[ \t]+/g, " ");
+  if (
+    !action.test(input) ||
+    exclude.test(input) ||
+    /^(?:create|write|make|build) (?:a |an )?(?:(?:project|implementation|test|migration|detailed|step-by-step) )?(?:plan|proposal)\b|^(?:составь|напиши|создай|сделай) (?:подробный )?план/iu.test(
+      input,
+    )
+  )
+    return false;
+  if (mode === "always") return true;
+  const parts = input.split(
+    /(?:[,;.]?\s+(?:and then|and|then|и затем|и|затем|потом)\s+|[;\n]+|[.,]\s+)/iu,
+  );
+  return (
+    parts.slice(1).some((part) => action.test(part.trim())) ||
+    /\b(?:across (?:all|multiple)|end-to-end|in parallel|entire repository)\b|по всему проекту|параллельно|во всех пакетах/iu.test(
+      input,
+    )
+  );
+}
+export function planForTask(text: string): WorkflowPlan {
+  const prompt = text.trim();
+  if (!prompt) throw new Error("A workflow task is required.");
+  return validateWorkflowPlan({
+    name: "requested-work",
+    phases: [
+      {
+        title: "Execute request",
+        mode: "sequence",
+        tasks: [{ id: "request", prompt, isolation: "in-process" }],
+      },
+    ],
+  });
+}
+type Launch = (
+  input: { checkpointId: string; plan: WorkflowPlan; async: true },
+  ctx: ExtensionContext,
+) => Promise<{ details: unknown; isError?: boolean }>;
+export function registerWorkflowEager(
+  pi: ExtensionAPI,
+  scope: SessionScope,
+  launch: Launch,
+  isChild: () => boolean,
+) {
+  const active = () =>
+    workflowJobsForOwner(sessionOwner(scope)).some(
+      (job) => job.status === "running",
+    );
+  function assertCurrent(ctx: ExtensionContext) {
+    const sid = ctx.sessionManager?.getSessionId?.();
+    if (
+      !isSessionOwnerLive(sessionOwner(scope)) ||
+      scope.workflowAdmissionClosed ||
+      scope.lineageMode === "child" ||
+      isChild() ||
+      !sid ||
+      scope.sessionManager?.getSessionId?.() !== sid ||
+      !scope.cwd ||
+      realpathSync(ctx.cwd) !== realpathSync(scope.cwd)
+    )
+      throw new Error("Not the active parent session and directory.");
+    if (
+      typeof pi.getActiveTools !== "function" ||
+      !pi.getActiveTools().includes("workflow")
+    )
+      throw new Error("The workflow tool is disabled.");
+  }
+  const notify = (
+    ctx: ExtensionContext,
+    text: string,
+    level: "error" | "info",
+  ) => {
+    try {
+      ctx.ui.notify(text, level);
+    } catch {
+      /* A notification failure cannot undo dispatch. */
+    }
+  };
+  async function start(text: string, ctx: ExtensionContext) {
+    const owner = sessionOwner(scope);
+    const sessionId = scope.sessionManager?.getSessionId?.();
+    const current = () =>
+      isSessionOwnerLive(owner) &&
+      scope.generation === owner.generation &&
+      scope.sessionManager?.getSessionId?.() === sessionId;
+    try {
+      assertCurrent(ctx);
+      const checkpointId = "request-" + randomUUID();
+      const plan = planForTask(text);
+      const result = await launch({ checkpointId, plan, async: true }, ctx);
+      if (!current()) return;
+      const details = result.details as {
+        status?: string;
+        error?: string;
+        workflowId?: string;
+        durableId?: string;
+      };
+      if (
+        result.isError ||
+        details?.status !== "started" ||
+        !details.workflowId ||
+        details.durableId !== "checkpoint:" + checkpointId
+      )
+        throw new Error(details?.error ?? "routing_unconfirmed");
+      const content =
+        "Workflow started: " +
+        details.workflowId +
+        ". Recovery ID: " +
+        details.durableId;
+      try {
+        pi.sendMessage({
+          customType: "workflow-route",
+          display: true,
+          content,
+          details: {
+            durableId: details.durableId,
+            workflowId: details.workflowId,
+          },
+        });
+      } catch {
+        notify(ctx, content, "info");
+      }
+    } catch (error) {
+      if (current())
+        notify(
+          ctx,
+          (error instanceof Error ? error.message : String(error)) +
+            " Try /workflow-plan create <task>.",
+          "error",
+        );
+    }
+  }
+  if (typeof pi.on !== "function") return start;
+  pi.on("input", async (event, ctx) => {
+    if (
+      event.source !== "interactive" ||
+      event.images?.length ||
+      !ctx.hasUI ||
+      !event.text?.trim() ||
+      event.text.trimStart().startsWith("/") ||
+      scope.lineageMode === "child" ||
+      isChild()
+    )
+      return;
+    try {
+      const mode = modeFor(pi);
+      if (
+        !shouldRouteWorkflow(event.text, mode) ||
+        active() ||
+        ctx.isIdle?.() === false
+      )
+        return;
+      await start(event.text, ctx);
+    } catch (error) {
+      notify(
+        ctx,
+        (error instanceof Error ? error.message : String(error)) +
+          " Try /workflow-plan create <task>.",
+        "error",
+      );
+    }
+    return { action: "handled" };
+  });
+  return start;
+}

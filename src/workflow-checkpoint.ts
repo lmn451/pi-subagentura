@@ -526,15 +526,19 @@ export function recentCheckpointIds(branch: readonly unknown[]): string[] {
       type?: unknown;
       message?: {
         role?: unknown;
+        customType?: unknown;
         toolName?: unknown;
         details?: { durableId?: unknown; workflowId?: unknown };
       };
     } | null;
-    if (entry?.type !== "message" || entry.message?.role !== "toolResult")
-      continue;
+    if (entry?.type !== "message" || !entry.message) continue;
+    const routed =
+      entry.message.role === "custom" &&
+      entry.message.customType === "workflow-route";
+    if (!routed && entry.message.role !== "toolResult") continue;
     const { toolName, details } = entry.message;
     const value =
-      toolName === "workflow"
+      routed || toolName === "workflow"
         ? details?.durableId
         : toolName === "get_workflow_status" ||
             toolName === "get_workflow_result"

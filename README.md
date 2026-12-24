@@ -172,7 +172,7 @@ These commands are intended for people at the Pi prompt.
 
 | Command               | Purpose                                                           |
 | --------------------- | ----------------------------------------------------------------- |
-| `/workflow-plan`      | Confirm edits to future tasks in an interrupted workflow plan     |
+| `/workflow-plan`      | Start a durable plan with `create <task>` or confirm edits        |
 | `/workflow`           | Create, save, and run a reusable workflow from a task             |
 | `/workflows`          | Select and run a saved workflow                                   |
 | `/list-workflows`     | Alias for `/workflows`                                            |
@@ -275,6 +275,10 @@ reference points for the interaction model.
 ![Sub-agent demo](working.png)
 
 ## Bundled orchestration defaults
+
+Automatic workflow routing is off by default. Use `--workflow-eager preferred`
+for broad requests or `--workflow-eager always` for focused tasks too. See
+[workflow routing](docs/workflows.md#opt-in-workflow-routing) for eligibility.
 
 The package also ships parent-only orchestration guidance for common multi-agent workflows in `ORCHESTRATOR_SYSTEM_PROMPT.md`. Enable it with the extension's `--orchestrator` flag:
 

@@ -19,6 +19,23 @@ An in-process sub-agent orchestration context cannot invoke the `workflow` tool.
 This topology is unsupported until cross-registry cancellation is implemented; see
 GitHub issue [#62](https://github.com/lmn451/pi-subagentura/issues/62).
 
+## Opt-in workflow routing
+
+Use `/workflow-plan create <task>` to start a durable background plan in the
+current Pi session. This does not use the older `/workflow` script generator.
+The launch notice gives a live job ID and a checkpoint ID. Use the latter to
+check status after a restart. The plan contains one in-process task with the
+original request. It does not split dependent steps into separate prompts.
+
+For automatic routing, start Pi with `--workflow-eager preferred` or
+`--workflow-eager always`. The default is `off`. These experimental modes use
+a conservative English and Russian imperative matcher, not a language model.
+`preferred` requires multiple actions or an explicit broad scope. `always` also
+accepts a focused action. Questions, planning and wait instructions, commands,
+attachments, child sessions, busy parents and active workflows stay on the
+normal path. Only interactive text is eligible. Failed launches show the
+reason and the manual command. They do not run the task on a second path.
+
 ## Declarative workflow plans (experimental)
 
 Pass `plan` and `checkpointId` to the `workflow` tool instead of `script`,

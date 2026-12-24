@@ -1,3 +1,4 @@
+import { registerWorkflowEager } from "./workflow-eager";
 import { realpathSync } from "node:fs";
 import { Value } from "typebox/value";
 import {
@@ -1425,6 +1426,21 @@ export function registerWorkflowTool(
   } satisfies ToolDefinition<typeof workflowParameters>;
 
   registerToolWithDefaultGuidance(pi, workflowTool);
+  const startPlan = sessionScope
+    ? registerWorkflowEager(
+        pi,
+        sessionScope,
+        (input, ctx) =>
+          workflowTool.execute(
+            "workflow-eager",
+            input,
+            undefined,
+            undefined,
+            ctx,
+          ),
+        () => !!getOrchestrationContext(),
+      )
+    : undefined;
   if (sessionScope)
     bindWorkflowReload(sessionScope, async (inputs, ctx) => {
       const result = await workflowTool.execute(
@@ -2244,7 +2260,7 @@ export function registerWorkflowTool(
 
     registerCommandWithTelemetry(pi, "workflow-plan", {
       description:
-        "Edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+        "Start with create <task>, or edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
       handler: async (raw: string, ctx: ExtensionCommandContext) => {
         const current = owner();
         if (
@@ -2257,6 +2273,11 @@ export function registerWorkflowTool(
         )
           return;
         try {
+          const create = /^create(?:\s+([\s\S]*))?$/.exec(raw.trim());
+          if (create && startPlan) {
+            await startPlan(create[1] ?? "", ctx);
+            return;
+          }
           const match =
             /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+([1-9]\d*)\s+(block|unblock|skip|append|budget|review)\s+([\s\S]+)$/.exec(
               raw.trim(),
