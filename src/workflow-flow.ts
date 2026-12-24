@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import type { FlowTask, FlowEvent, FlowResult } from "../types/workflow";
+import type { FlowTask, FlowEvent, FlowResult } from "pi-subagentura/workflow";
 const exact = { additionalProperties: false };
 const name = Type.String({ pattern: "^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,127}$" });
 const text = Type.String({ pattern: "\\S", maxLength: 8192 });
