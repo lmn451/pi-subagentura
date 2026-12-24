@@ -1343,7 +1343,10 @@ function readJournal(
       uncertain = true;
       if (record.kind === "claim" && record.claimId)
         rememberClosed(dir, record.claimId);
-      throw error;
+      throw new Error(
+        `Checkpoint directory sync failed: ${error instanceof Error ? error.message : String(error)}. The record may already exist. Read status before retrying.`,
+        { cause: error },
+      );
     }
   }
   for (const op of operations) {

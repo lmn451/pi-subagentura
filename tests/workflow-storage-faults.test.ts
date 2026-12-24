@@ -255,7 +255,7 @@ it.each([
   },
   20000,
 );
-it("does not consume a human approval when its publication runs out of space", () => {
+function pendingDecision() {
   const plan = {
     name: "demo",
     phases: [
@@ -274,6 +274,10 @@ it("does not consume a human approval when its publication runs out of space", (
     () => true,
   );
   const request = approvals.request(1, 1, { action: "budget", budget: 200 });
+  return { request, approvals };
+}
+it("does not consume a human approval when its publication runs out of space", () => {
+  const { request, approvals } = pendingDecision();
   const before = prefix();
   vi.mocked(linkSync).mockImplementationOnce(() => {
     throw failure();
@@ -289,3 +293,29 @@ it("does not consume a human approval when its publication runs out of space", (
   expect(read()?.budgetTotal).toBe(200);
   expect(() => approvals.decide(request, true)).toThrow();
 });
+
+it.each([true, false])(
+  "reports an uncertain sync and reads the linked decision only once (approved=%s)",
+  (approved) => {
+    const { request, approvals } = pendingDecision();
+    const before = prefix();
+    vi.mocked(fsyncSync)
+      .mockImplementationOnce(real.fsyncSync)
+      .mockImplementationOnce((fd) => {
+        expect(fstatSync(fd).isDirectory()).toBe(true);
+        throw failure("EIO");
+      });
+    expect(() => approvals.decide(request, approved)).toThrow(
+      /EIO.*Read status/,
+    );
+    const after = prefix();
+    expect(after.slice(0, -1)).toEqual(before);
+    expect(read()).toMatchObject({
+      budgetTotal: approved ? 200 : 100,
+      plan: { revision: approved ? 2 : 1 },
+      approvals: [{ status: approved ? "approved" : "denied" }],
+    });
+    expect(() => approvals.decide(request, !approved)).toThrow();
+    expect(prefix()).toEqual(after);
+  },
+);

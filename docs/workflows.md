@@ -161,7 +161,9 @@ confirming. Alternatively, request and confirm a budget increase directly:
 
 These commands are alternatives. Each decision consumes its request once.
 A refusal leaves the revision unchanged. Approval increases the revision
-and invalidates other pending requests for the old revision. Neither decision
+and invalidates other pending requests for the old revision. If a directory
+sync fails, check the saved decision before you try again. A visible approval
+or refusal already consumes the request. Neither decision
 starts work. Read `budgetTotal`, `approvals` and `plan.revision` from status.
 Resume with the approved total and current revision. Saved usage still counts.
 
