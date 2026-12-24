@@ -105,7 +105,54 @@ export interface WorkflowBudget {
   remaining(): number;
 }
 
+export interface FlowRole {
+  readonly role: string;
+  readonly profile: string;
+}
+export interface FlowTask {
+  readonly id: string;
+  readonly version: string;
+  readonly goal: string;
+  readonly acceptance: string;
+  readonly owner: FlowRole;
+  readonly consultation?: FlowRole & {
+    readonly reason: string;
+    readonly maxCorrections: number;
+  };
+}
+export interface FlowEvent {
+  readonly operation: string;
+  readonly role: string;
+  readonly profile: string;
+  readonly revision: string;
+  readonly attempt: number;
+  readonly kind: "work" | "consult";
+  readonly outcome:
+    | "pending"
+    | "ready"
+    | "approved"
+    | "changes"
+    | "failed"
+    | "invalid";
+}
+export interface FlowResult {
+  readonly id: string;
+  readonly version: string;
+  readonly owner: string;
+  readonly ownerGeneration: 1;
+  readonly state: "done" | "blocked";
+  readonly reason:
+    | "accepted"
+    | "correction_limit"
+    | "invalid_response"
+    | "agent_failure";
+  readonly history: readonly FlowEvent[];
+  readonly output: string | null;
+  readonly feedback: string | null;
+}
 declare global {
+  /** One fresh-session task in a checkpointed root script. */
+  function flow(task: FlowTask): Promise<FlowResult>;
   function agent(
     prompt: string,
     options?: WorkflowAgentOptions & { readonly schema?: undefined },
