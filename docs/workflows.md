@@ -269,8 +269,8 @@ An automatic handoff has one opportunity to run. If permission changes, the
 model differs or the old writer is still active, use manual recovery later.
 A later reload does not retry a rejected handoff.
 
-The script and arguments come from the previous owner's memory, never from
-a file. After a quit or crash, use manual recovery. A new or forked session
+For automatic handoff, the root script and arguments come from the previous
+owner’s memory, not the saved file. After a quit or crash, use manual recovery. A new or forked session
 cannot resume the previous session's work.
 
 After a restart, use the returned `durableId` (for example, `checkpoint:review-42`)
@@ -344,6 +344,27 @@ child before starting a new run. Missing or ambiguous evidence never permits
 a second launch. A cancelled recovery stops waiting but does not kill a child
 through a saved pane ID. Recovered usage is a lower bound.
 
+### Resume a saved root script
+
+A new JavaScript checkpoint saves the root script once, in the first claim,
+before it starts work. If the original file changes or is deleted, check
+`get_workflow_status` for the current epoch. In the original Pi session and
+working directory, use the interactive command with the original JSON arguments:
+
+```text
+/workflow-plan resume review-42 1 {"file":"api.ts"}
+```
+
+Omit the JSON argument if the original call had no arguments. Use the original
+model. Confirm only if you trust the checkpoint directory. The command uses
+the stored script and original output budget. It starts a background job with
+individual completion notices. It does not edit or recreate the current file.
+A stale epoch, different inputs, active writer or terminal run prevents resume.
+
+The journal stores the script without encryption. It does not add a copy of
+`args` to the snapshot. Earlier checkpoints without a root snapshot still
+require the original script. For declarative plans, supply the plan itself.
+
 ### Saved child workflows
 
 Call `await workflow("review", {file: "api.ts"}, {id: "review-api"})` to run
@@ -353,8 +374,7 @@ Child agents still require IDs and explicit isolation. Their IDs are local to
 the invocation. Only one level of nesting is supported.
 
 The first load saves the child script in the private journal. Later calls and
-replays use that copy, even if the saved file changes. Keep the original root
-script for recovery. Child arguments and results must be JSON values. Replay
+replays use that copy, even if the saved file changes. Child arguments and results must be JSON values. Replay
 checks invocation order and child results before returning to the caller.
 Script bodies run again, but completed agent calls reuse their recorded output.
 

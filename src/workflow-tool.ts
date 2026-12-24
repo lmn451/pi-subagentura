@@ -120,6 +120,7 @@ import {
 import { createLaunchResolutionReporter } from "./telemetry-launch";
 import {
   inspectCheckpoint,
+  readRootSnapshot,
   PlanChangeSchema,
   approvalJournal,
   ApprovalProposal,
@@ -1155,6 +1156,7 @@ export function registerWorkflowTool(
           : {
               runId: params.checkpointId,
               expectedEpoch: params.resumeEpoch,
+              savedName: !params.script?.trim() ? params.name : undefined,
               expectedRevision: params.planRevision,
               resumeOnReload:
                 sessionScope?.lineageMode !== "child" &&
@@ -2280,7 +2282,7 @@ export function registerWorkflowTool(
 
     registerCommandWithTelemetry(pi, "workflow-plan", {
       description:
-        "Start with create <task>, or edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+        "Start with create <task>, resume <checkpointId> <epoch> [JSON args], or edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
       handler: async (raw: string, ctx: ExtensionCommandContext) => {
         const current = owner();
         if (
@@ -2296,6 +2298,82 @@ export function registerWorkflowTool(
           const create = /^create(?:\s+([\s\S]*))?$/.exec(raw.trim());
           if (create && eager) {
             await eager.start(create[1] ?? "", ctx);
+            return;
+          }
+          const resume =
+            /^resume\s+([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)(?:\s+([\s\S]+))?$/.exec(
+              raw.trim(),
+            );
+          if (resume) {
+            const [, runId, epochText, json] = resume;
+            const epoch = Number(epochText);
+            const sessionId = ctx.sessionManager.getSessionId();
+            const cwd = realpathSync(ctx.cwd);
+            const model = ctx.model
+              ? JSON.stringify([ctx.model.provider, ctx.model.id])
+              : "";
+            const authorized = () =>
+              isSessionOwnerLive(current) &&
+              !sessionScope.workflowAdmissionClosed &&
+              sessionScope.lineageMode !== "child" &&
+              !getOrchestrationContext() &&
+              !!model &&
+              !!ctx.model &&
+              JSON.stringify([ctx.model.provider, ctx.model.id]) === model &&
+              sessionId === ctx.sessionManager.getSessionId() &&
+              sessionId === sessionScope.sessionManager?.getSessionId?.() &&
+              cwd === realpathSync(ctx.cwd) &&
+              !!sessionScope.cwd &&
+              cwd === realpathSync(sessionScope.cwd) &&
+              pi.getActiveTools?.().includes("workflow");
+            if (!authorized())
+              throw new Error(
+                "An active parent session, model and workflow tool are required.",
+              );
+            const args = json === undefined ? undefined : parseJsonValue(json);
+            const snapshot = readRootSnapshot(
+              { runId, sessionId, model },
+              cwd,
+              epoch,
+              args,
+            );
+            const ok = await ctx.ui.confirm(
+              "Resume checkpoint " + runId + "?",
+              "Run the stored " +
+                (snapshot.name
+                  ? "workflow " + snapshot.name
+                  : "inline script") +
+                " from epoch " +
+                epoch +
+                " in " +
+                cwd +
+                "?\nBudget: " +
+                snapshot.budget +
+                " output tokens. Interrupted calls may repeat external actions. Only continue if you trust the local checkpoint.",
+            );
+            if (!ok || !authorized()) return;
+            const result = await workflowTool.execute(
+              "workflow-root-resume",
+              {
+                checkpointId: runId,
+                resumeEpoch: epoch,
+                script: snapshot.script,
+                args,
+                budget: snapshot.budget,
+                async: true,
+              },
+              undefined,
+              undefined,
+              ctx,
+            );
+            if (authorized())
+              ctx.ui.notify(
+                result.content
+                  .filter((item) => item.type === "text")
+                  .map((item) => item.text)
+                  .join("\n"),
+                result.isError ? "error" : "info",
+              );
             return;
           }
           const match =

@@ -208,6 +208,14 @@ const operationId = Type.Union([
   id,
   Type.String({ pattern: "^~[a-f0-9]{64}$" }),
 ]);
+const rootDefinition = Type.Object(
+  {
+    script: Type.String(),
+    budget: Type.Union([count, Type.Null()]),
+    name: Type.Optional(Type.String({ pattern: "^[a-z0-9][a-z0-9-]{0,63}$" })),
+  },
+  exact,
+);
 const entry = Type.Union([
   Type.Object(
     {
@@ -314,6 +322,7 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("claim"),
+      rootSnapshot: Type.Optional(rootDefinition),
       claimId: Type.Optional(Type.String({ pattern: "^[a-f0-9-]{36}$" })),
       member: Type.Optional(groupMemberSchema),
       definition: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
@@ -388,6 +397,7 @@ export interface CheckpointOptions {
   model: string;
   root?: string;
   expectedEpoch?: number;
+  savedName?: string;
   expectedRevision?: number;
   /** Host policy, never supplied by workflow scripts. */
   resumeOnReload?: boolean;
@@ -571,10 +581,30 @@ function openWriter(
     options.resumeOnReload,
     index,
     options.expectedRevision,
+    plan
+      ? undefined
+      : {
+          script,
+          budget,
+          ...(options.savedName ? { name: options.savedName } : {}),
+        },
   );
 }
 
 type Location = Pick<CheckpointOptions, "sessionId" | "runId" | "root">;
+/** Only the trusted parent command may request stored JavaScript. This does
+ * not replace the writer lease and second epoch check at admission. */
+export function readRootSnapshot(
+  options: CheckpointOptions,
+  cwd: string,
+  epoch: number,
+  args: unknown,
+) {
+  const journal = readJournal(options, cwd);
+  if (!journal)
+    throw new Error("Checkpoint not found in this session and directory.");
+  return journal.rootForResume(epoch, args, options.model);
+}
 export function inspectCheckpoint(
   location: Location,
   cwd: string,
@@ -970,6 +1000,7 @@ function readJournal(
   const blockedIds = new Set<string>();
   const skipped = new Set<string>();
   let versioned = false;
+  let rootSnapshot: Static<typeof rootDefinition> | undefined;
   let member: Static<typeof groupMemberSchema> | undefined;
   let resumeOnReload = false;
   // Keep provider totals separate from the workflow's replay-time budget cursor.
@@ -1227,6 +1258,10 @@ function readJournal(
         terminal = record;
         break;
       case "claim":
+        if (record.rootSnapshot) {
+          if (runEpoch || record.plan) throw invalid();
+          rootSnapshot = record.rootSnapshot;
+        }
         if (blockedIds.size) throw invalid();
         if (record.plan) {
           if (
@@ -1686,6 +1721,20 @@ function readJournal(
     return revision;
   }
   return {
+    rootForResume(epoch: number, args: unknown, model: string) {
+      validateClaim(epoch);
+      if (!rootSnapshot || rootSnapshot.budget === null)
+        throw new Error(
+          "No saved root script. Supply the original workflow inputs.",
+        );
+      const { script, budget, name } = rootSnapshot;
+      if (
+        !model ||
+        digest([1, script, args === undefined, args, budget, model]) !== seed
+      )
+        throw invalid();
+      return { script, budget, name };
+    },
     notice: () => {
       if (terminal?.notice)
         return {
@@ -1729,7 +1778,10 @@ function readJournal(
     allowReload = false,
     plan?: PlanIndex,
     expectedRevision?: number,
+    rootInput?: Static<typeof rootDefinition>,
   ) {
+    if (rootSnapshot && rootSnapshot.script !== rootInput?.script)
+      throw invalid();
     if (
       (expectedRevision !== undefined || revision > 1) &&
       (!plan ||
@@ -1777,6 +1829,7 @@ function readJournal(
       append({
         kind: "claim",
         claimId,
+        ...(runEpoch === 1 && rootInput ? { rootSnapshot: rootInput } : {}),
         ...(member ? { member } : {}),
         ...(runEpoch === 1 && plan
           ? { plan, planBudget: supplied?.budget ?? undefined }
