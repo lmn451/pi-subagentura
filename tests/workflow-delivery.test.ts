@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   mkdtempSync,
   readFileSync,
@@ -539,3 +541,40 @@ it("does not publish a partial group after a journal read failure and can retry"
   expect(host.manifests()).toHaveLength(1);
   expect(host.manifests()[0].details.completionIds).toHaveLength(2);
 });
+
+it("recovers one group after a separate writer exits without publishing or releasing claims", async () => {
+  const fixture = fileURLToPath(
+    new URL("./helpers/workflow-delivery-crash.mjs", import.meta.url),
+  );
+  const child = spawnSync(process.execPath, [fixture], {
+    cwd,
+    env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
+    encoding: "utf8",
+    timeout: 15000,
+  });
+  expect(child.status, child.error?.message ?? child.stderr).toBe(77);
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  await host.recover();
+  expect(host.manifests()).toHaveLength(1);
+  const message = host.manifests()[0];
+  expect(message.details.groups).toEqual(["batch"]);
+  expect(message.details.completionIds.sort()).toEqual([
+    "workflow:wf_0000000001",
+    "workflow:wf_0000000002",
+    "workflow:wf_0000000003",
+  ]);
+  expect(message.content).not.toContain("saved before exit");
+  const result = (n: number) =>
+    inspectCheckpoint({ sessionId: "parent", runId: "member-" + n }, cwd);
+  expect(result(1)).toMatchObject({
+    status: "done",
+    result: "saved before exit",
+  });
+  expect(result(2)?.status).toBe("cancelled");
+  expect(result(3)?.status).toBe("interrupted");
+  const next = parent();
+  await next.recover();
+  expect(next.manifests()).toEqual([]);
+  expect(workflowJobRegistry.size).toBe(0);
+}, 25000);

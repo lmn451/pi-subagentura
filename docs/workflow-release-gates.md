@@ -82,6 +82,18 @@ safety outside the sample. Do not change the default based on these results.
 | Storage safety                   | Tests exercise checksums, symlinks, quota and temporary files.                                          | No complete ENOSPC or torn-write fault matrix.                                                          |
 | Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                  |
 
+### Group delivery after a writer exits
+
+Run `npm test -- tests/workflow-delivery.test.ts`. A separate Node process
+uses a temporary home and writes three group members. It saves one result,
+cancels one member and leaves the third running. It exits with code 77 before
+it releases the claims or publishes any notice. The next owner must send one
+group manifest, keep the three statuses distinct and retain the saved result.
+A later owner must not send the group again after it finds the receipt.
+
+This test uses a real writer process and a simulated Pi transcript. It does
+not test power loss, a real provider, or a terminal multiplexer crash.
+
 ## Local integration snapshot
 
 Node 26.2.0, Pi SDK 1.5.0. The default test command excludes the real
