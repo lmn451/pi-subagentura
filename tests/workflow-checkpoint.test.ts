@@ -992,3 +992,76 @@ it("removes at most 32 expired scratch files per claim", () => {
   expect(count()).toBe(0);
   expect(inspect()?.runEpoch).toBe(3);
 });
+
+it.each(["error", "cancelled"] as const)(
+  "replays a returned %s once for joined and repeated callers",
+  async (outcome) => {
+    const runAgent = vi.fn(async () => ({
+      ...answer("private"),
+      ...(outcome === "cancelled"
+        ? { cancelled: true as const }
+        : {
+            model: undefined,
+            isError: true as const,
+            errorMessage: "private",
+          }),
+    }));
+    const body =
+      header +
+      "const f=()=>" +
+      first +
+      "; return [await Promise.all([f(),f()]),await f(),budget.spent()];";
+    for (let i = 0; i < 2; i++)
+      expect(await runWorkflow(body, { checkpoint, runAgent })).toMatchObject({
+        result: [[null, null], null, 3],
+        agentsSpawned: 1,
+        errorCount: outcome === "error" ? 1 : 0,
+        ...(outcome === "cancelled" ? { cancelledCount: 1 } : {}),
+        usage: { output: 3, attempts: 1 },
+      });
+    expect(runAgent).toHaveBeenCalledOnce();
+  },
+);
+it("does not retry a returned error as invalid structured output after restart", async () => {
+  const body =
+    header +
+    'const value=await agent("test",{id:"test",isolation:"in-process",schema:{type:"object"}});return [value,await ' +
+    first +
+    ",budget.spent()];";
+  const runAgent = vi
+    .fn()
+    .mockResolvedValueOnce({ ...answer(""), isError: true })
+    .mockRejectedValueOnce(new Error("interrupted"))
+    .mockResolvedValue(answer("ok"));
+  const run = () => runWorkflow(body, { checkpoint, runAgent });
+  await expect(run()).rejects.toThrow("interrupted");
+  for (let i = 0; i < 2; i++)
+    expect(await run()).toMatchObject({
+      result: [null, "ok", 6],
+      errorCount: 1,
+      usage: { attempts: 3 },
+    });
+  expect(runAgent).toHaveBeenCalledTimes(3);
+});
+it.each(["error", "cancelled"] as const)(
+  "adopts a verified %s completion without a relaunch",
+  async (outcome) => {
+    const { art } = await submitted();
+    appendCompletionEvent(art, {
+      turnId: "turn",
+      outcome,
+      source: "agent_settled",
+    });
+    const runAgent = vi.fn();
+    for (let i = 0; i < 2; i++)
+      expect(
+        await runWorkflow(childBody, { checkpoint, runAgent }),
+      ).toMatchObject({
+        result: null,
+        errorCount: outcome === "error" ? 1 : 0,
+        ...(outcome === "cancelled" ? { cancelledCount: 1 } : {}),
+        usage: { attempts: 1 },
+      });
+    expect(runAgent).not.toHaveBeenCalled();
+  },
+);

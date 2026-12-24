@@ -377,6 +377,9 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("result"),
+      agentOutcome: Type.Optional(
+        Type.Union([Type.Literal("error"), Type.Literal("cancelled")]),
+      ),
       schemaOutcome: Type.Optional(
         Type.Union([Type.Literal("valid"), Type.Literal("exhausted")]),
       ),
@@ -405,7 +408,7 @@ type Operation = Extract<Entry, { kind: "start" }> & {
   child?: ProcessEvidence;
   fallback?: boolean;
   observed?: WorkflowUsage;
-  joined?: Array<(value: string) => void>;
+  joined?: Array<(value: string | null) => void>;
   waiters?: Array<(reply: Reply | undefined) => void>;
 };
 export interface CheckpointOptions {
@@ -1459,7 +1462,12 @@ function readJournal(
         const operation = record.id === undefined ? last : seen.get(record.id);
         if (!owner || !operation || operation.result) throw invalid();
         if (
-          !!operation.structured !== !!record.schemaOutcome ||
+          (record.agentOutcome
+            ? savedPlan ||
+              !record.attempt ||
+              record.value !== "null" ||
+              record.schemaOutcome
+            : !!operation.structured !== !!record.schemaOutcome) ||
           (record.schemaOutcome === "exhausted" &&
             (record.value !== "null" ||
               operation.retries !== SCHEMA_RETRIES - 1))
@@ -2150,7 +2158,7 @@ function readJournal(
       begin(
         prompt: string,
         opts: WorkflowAgentOpts,
-        join?: (value: string) => void,
+        join?: (value: string | null) => void,
         nested = false,
       ): Promise<Reply | undefined> | null {
         if (closed) throw new Error("Workflow checkpoint closed.");
@@ -2250,13 +2258,16 @@ function readJournal(
         usage: WorkflowUsage,
         partial = false,
         schemaOutcome?: Result["schemaOutcome"],
+        agentOutcome?: Result["agentOutcome"],
       ) {
         const op = seen.get(operationId);
         if (
           closed ||
           terminal ||
           !op?.waiters ||
-          !!op.structured !== !!schemaOutcome ||
+          (agentOutcome
+            ? plan || value !== "null" || schemaOutcome
+            : !!op.structured !== !!schemaOutcome) ||
           op.result ||
           !op.active ||
           !op.attempt
@@ -2265,6 +2276,7 @@ function readJournal(
         const result = {
           kind: "result" as const,
           ...(schemaOutcome ? { schemaOutcome } : {}),
+          ...(agentOutcome ? { agentOutcome } : {}),
           id: operationId,
           attempt: op.attempt,
           partial,
@@ -2281,7 +2293,8 @@ function readJournal(
         // Send joined replies in the same turn as the primary reply, live and cold.
         const op = seen.get(operationId);
         if (!op?.result) throw invalid();
-        for (const send of op.joined ?? []) send(op.result.value);
+        for (const send of op.joined ?? [])
+          send(op.result.agentOutcome ? null : op.result.value);
         op.joined = undefined;
       },
       finish(result: unknown) {

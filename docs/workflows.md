@@ -392,7 +392,12 @@ error. Replay does not restart the retry loop. A process failure before a
 result is saved can repeat an attempt. These rules apply to JavaScript calls,
 not declarative plan tasks.
 
-An agent execution error stops the checkpointed run. Without a checkpoint ID, the normal
+If an agent returns an error or cancellation, the JavaScript call returns
+`null`. Replay restores the count and usage without calling the agent again.
+The checkpoint does not store the failed response or its error message.
+A thrown runner exception, missing process evidence or an unverified output
+still stops the run. Explicit workflow cancellation stops the whole workflow.
+Declarative plan failures still stop the plan. Without a checkpoint ID, the normal
 workflow rules apply. Checkpoints store unencrypted output in private files
 under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
 run). Use local storage. Committed records and results are never deleted by

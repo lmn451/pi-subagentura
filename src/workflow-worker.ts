@@ -100,7 +100,10 @@ import { parseJsonValue } from "./json-input";
 
 // ── Engine (shared across nested workflows) ──────────────────────────
 
+// A failed mux probe is not proof that the child finished.
+const terminalFailures = new WeakMap<SubagentResult, "error" | "cancelled">();
 interface AgentResponse {
+  agentOutcome?: "error" | "cancelled";
   value: unknown;
   tokensDelta: number;
   checkpointUsage?: WorkflowUsage;
@@ -630,11 +633,20 @@ async function executeScript(
           agentUsage ??= dispatch?.priorUsage;
           if (agentUsage)
             agentUsage = dispatch?.observe(agentUsage) ?? agentUsage;
+          const terminal = terminalFailures.get(res);
+          const failed = res.cancelled || res.isError;
+          const recordFailure =
+            failed &&
+            !plan &&
+            !engine.closed &&
+            !engine.signal.aborted &&
+            engine.checkpoint &&
+            agentOpts.id &&
+            (!engine.checkpoint.recovering(agentOpts.id) || terminal);
           if (
-            res.cancelled ||
-            res.isError ||
             engine.closed ||
-            engine.signal.aborted
+            engine.signal.aborted ||
+            (failed && !recordFailure)
           )
             dispatch?.fail();
           const outTokens = agentUsage?.output ?? 0;
@@ -646,6 +658,18 @@ async function executeScript(
               ? usageAsProjectUsage(agentUsage)
               : res.usage,
           );
+          if (recordFailure && engine.checkpoint) {
+            status = terminal ?? (res.cancelled ? "cancelled" : "error");
+            if (status === "cancelled") engine.counters.cancelledCount++;
+            else engine.counters.errorCount++;
+            return {
+              value: null,
+              tokensDelta,
+              agentOutcome: status,
+              checkpointUsage: { ...engine.usage },
+              partial: !terminalUsage || !!dispatch?.recovery,
+            };
+          }
           if (res.cancelled) {
             if (plan)
               planFailure ??= new Error(
@@ -1021,7 +1045,8 @@ async function handleWorkerRpc(
         postWorkerResponse(worker, {
           id: msg.id,
           ok: true,
-          value: schema != null ? parseJsonValue(value) : value,
+          value:
+            schema != null && value !== null ? parseJsonValue(value) : value,
           tokensDelta: 0,
         }),
       !!msg.payload.scope,
@@ -1032,9 +1057,11 @@ async function handleWorkerRpc(
     let response: AgentResponse;
     if (saved) {
       const { value, usage } = saved.result;
-      const decoded = saved.result.schemaOutcome
-        ? parseJsonValue(value)
-        : value;
+      const decoded = saved.result.agentOutcome
+        ? null
+        : saved.result.schemaOutcome
+          ? parseJsonValue(value)
+          : value;
       if (
         saved.result.schemaOutcome === "valid" &&
         validateSchema(decoded, schema).length
@@ -1048,7 +1075,12 @@ async function handleWorkerRpc(
             errorCategory: "schema",
             errorStage: "schema_validation",
           };
-        if (saved.result.schemaOutcome === "exhausted")
+        if (saved.result.agentOutcome === "cancelled")
+          engine.counters.cancelledCount++;
+        if (
+          saved.result.agentOutcome === "error" ||
+          saved.result.schemaOutcome === "exhausted"
+        )
           engine.counters.errorCount++;
       }
       response = {
@@ -1061,16 +1093,19 @@ async function handleWorkerRpc(
       if (checkpoint) {
         if (engine.closed || engine.signal.aborted) return;
         if (
-          (!response.schemaOutcome && typeof response.value !== "string") ||
+          (!response.agentOutcome &&
+            !response.schemaOutcome &&
+            typeof response.value !== "string") ||
           !response.checkpointUsage ||
           !msg.payload.opts?.id
         )
           throw new Error(
             "Checkpoint agent did not return a successful text result.",
           );
-        const stored = response.schemaOutcome
-          ? JSON.stringify(response.value)
-          : response.value;
+        const stored =
+          response.agentOutcome || response.schemaOutcome
+            ? JSON.stringify(response.value)
+            : response.value;
         if (typeof stored !== "string")
           throw new Error("Checkpoint requires a JSON-compatible value.");
         if (response.schemaOutcome) {
@@ -1088,6 +1123,7 @@ async function handleWorkerRpc(
           response.checkpointUsage,
           response.partial,
           response.schemaOutcome,
+          response.agentOutcome,
         );
       }
     }
@@ -1429,14 +1465,23 @@ async function awaitRecordedChild(
       }
       if (completion) {
         const usage = await parseUsageFromSessionFile(child.sessionFile);
+        if (
+          completion.outcome === "error" ||
+          completion.outcome === "cancelled"
+        ) {
+          const result: SubagentResult = {
+            output: "",
+            usage,
+            isError: true,
+            errorMessage: completion.outcome,
+          };
+          terminalFailures.set(result, completion.outcome);
+          return result;
+        }
         const output = completion.output
           ? readOutputForTurnId(art, completion.turnId)
           : null;
-        if (
-          completion.outcome !== "done" ||
-          completion.outputError ||
-          output === null
-        )
+        if (completion.outputError || output === null)
           throw Object.assign(
             new Error("Recorded process has no verified successful output."),
             { usage },
@@ -1658,8 +1703,8 @@ export async function awaitInteractiveResult(
             };
           }
           case "error":
-          case "cancelled":
-            return {
+          case "cancelled": {
+            const result: SubagentResult = {
               isError: true,
               output:
                 readOutputForTurnId(art, terminal.turnId) ?? "(no output)",
@@ -1669,6 +1714,9 @@ export async function awaitInteractiveResult(
                 terminal.message ??
                 `interactive sub-agent ${terminal.outcome}`,
             };
+            terminalFailures.set(result, terminal.outcome);
+            return result;
+          }
           default:
             return assertNever(terminal.outcome);
         }
