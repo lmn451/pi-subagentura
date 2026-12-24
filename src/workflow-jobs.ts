@@ -627,6 +627,11 @@ export function startWorkflowJob(
     .then((r) => {
       if (state.status === "running") state.status = "done";
       state.result = r;
+      if (r.usage.completeness) {
+        state.snapshot.usage = { ...r.usage };
+        state.snapshot.tokensSpent = r.tokensSpent;
+        state.snapshot.agentsSpawned = r.agentsSpawned;
+      }
       state.snapshot.cancelledCount = r.cancelledCount ?? 0;
       if (r.failure) state.telemetryFailure = r.failure;
       state.snapshot.liveUsage = undefined;

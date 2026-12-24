@@ -53,6 +53,9 @@ export type WorkflowCostSource =
   | "mixed";
 
 export type WorkflowUsage = {
+  /** Counts provider dispatches, not replayed responses. */
+  attempts?: number;
+  completeness?: "exact" | "lower_bound";
   input: number;
   output: number;
   cacheRead: number;
@@ -92,7 +95,7 @@ export function hasWorkflowUsage(usage: WorkflowUsage | undefined): boolean {
 export function presentWorkflowUsage(
   usage: WorkflowUsage | undefined,
 ): WorkflowUsage | undefined {
-  return hasWorkflowUsage(usage) ? usage : undefined;
+  return usage?.completeness || hasWorkflowUsage(usage) ? usage : undefined;
 }
 
 function usageCostSource(
@@ -203,7 +206,7 @@ export function formatWorkflowUsageFields(
     options.outputBudget == null
       ? ""
       : `/${formatWorkflowCost(options.outputBudget)}`;
-  return options.ascii
+  const fields = options.ascii
     ? [
         `input tokens: ${usage.input}`,
         `output tokens: ${usage.output}${budget}`,
@@ -220,6 +223,11 @@ export function formatWorkflowUsageFields(
         `$ cost: ${cost} (${source})`,
         `turns: ${usage.turns}`,
       ];
+  if (usage.completeness) fields.push(checkpointUsageLabel(usage));
+  return fields;
+}
+function checkpointUsageLabel(usage: WorkflowUsage) {
+  return `${usage.attempts} attempts, usage: ${usage.completeness === "lower_bound" ? "lower bound" : "exact"}`;
 }
 
 export function formatWorkflowUsage(
@@ -249,6 +257,7 @@ export function formatWorkflowUsage(
         `W${usage.cacheWrite}`,
         `${cost}`,
       ];
+  if (usage.completeness) icons.push(checkpointUsageLabel(usage));
   return icons.join(" ");
 }
 

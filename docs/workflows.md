@@ -40,7 +40,19 @@ After interruption, call the tool again with the same checkpoint ID, script,
 JSON arguments, budget and parent model in the same Pi session and working
 directory. The new job starts the script from the beginning. It reuses saved
 text and token counts in order. Interrupted or failed calls can run again,
-including their side effects. Usage excludes work lost before a save.
+including their side effects.
+
+Each dispatch gets an attempt number for that operation. A retry gets the
+next number. Replay and duplicate calls do not start new attempts. The run
+reports the dispatch count in `usage.attempts`. It counts the last saved usage
+of each attempt once, including failed attempts. The output budget includes
+these tokens. Replayed responses show the budget as it was at each response.
+
+- `usage.completeness: "exact"` means all attempts have final usage reports.
+- `"lower_bound"` means the total is a minimum. An interruption can hide
+  provider work. Failed attempts, missing final reports and checkpoints from
+  earlier versions also cause this label. Cost estimates remain estimates.
+
 A changed definition or request stops replay. A different session or directory
 starts independent work. No job restarts automatically.
 

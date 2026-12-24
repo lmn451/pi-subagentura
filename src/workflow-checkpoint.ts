@@ -19,7 +19,12 @@ import { join } from "node:path";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { assertNever } from "./assert-never";
-import type { WorkflowAgentOpts, WorkflowUsage } from "./workflow-core";
+import {
+  addWorkflowUsage,
+  zeroWorkflowUsage,
+  type WorkflowAgentOpts,
+  type WorkflowUsage,
+} from "./workflow-core";
 
 const idPattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$";
 const id = Type.String({ pattern: idPattern });
@@ -45,7 +50,12 @@ const usage = Type.Object(
   },
   exact,
 );
+const attemptNumber = Type.Integer({
+  minimum: 1,
+  maximum: Number.MAX_SAFE_INTEGER,
+});
 const entry = Type.Union([
+  Type.Object({ kind: Type.Literal("join"), id }, exact),
   Type.Object(
     {
       kind: Type.Literal("claim"),
@@ -57,14 +67,29 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("start"),
+      tracked: Type.Optional(Type.Literal(true)),
       id,
       request: Type.String({ pattern: "^[a-f0-9]{64}$" }),
     },
     exact,
   ),
   Type.Object(
+    { kind: Type.Literal("dispatch"), id, attempt: attemptNumber },
+    exact,
+  ),
+  Type.Object(
+    { kind: Type.Literal("observe"), id, attempt: attemptNumber, usage },
+    exact,
+  ),
+  Type.Object(
+    { kind: Type.Literal("failed"), id, attempt: attemptNumber },
+    exact,
+  ),
+  Type.Object(
     {
       kind: Type.Literal("result"),
+      attempt: Type.Optional(attemptNumber),
+      partial: Type.Optional(Type.Boolean()),
       id: Type.Optional(id),
       value: Type.String(),
       usage,
@@ -77,6 +102,10 @@ type Result = Extract<Entry, { kind: "result" }>;
 type Reply = { result: Result; duplicate: boolean };
 type Operation = Extract<Entry, { kind: "start" }> & {
   result?: Result;
+  attempt?: number;
+  active?: boolean;
+  observed?: WorkflowUsage;
+  joined?: Array<(value: string) => void>;
   waiters?: Array<(reply: Reply | undefined) => void>;
 };
 export interface CheckpointOptions {
@@ -148,7 +177,33 @@ export function openCheckpoint(
   let bytes = 0;
   let index = 0;
   let owner: number | undefined;
+  // Keep provider totals separate from the workflow's replay-time budget cursor.
+  let settled = zeroWorkflowUsage();
+  let attempts = 0;
+  let incomplete = false;
+  function addObservation(
+    total: WorkflowUsage,
+    next: WorkflowUsage | undefined,
+  ) {
+    if (!next) return total;
+    return addWorkflowUsage(total, {
+      input: next.input,
+      output: next.output,
+      cacheRead: next.cacheRead,
+      cacheWrite: next.cacheWrite,
+      turns: next.turns,
+      cost: next.costUsd,
+      costSource: next.costSource,
+    });
+  }
+  function settle(op: Operation, success: boolean) {
+    if (!success || !op.observed) incomplete = true;
+    settled = addObservation(settled, op.observed);
+    op.active = false;
+    op.observed = undefined;
+  }
   const operations: Operation[] = [];
+  const calls: Operation[] = [];
   const seen = new Map<string, Operation>();
   // The physical position of a result gives both its response ordinal and
   // the number of dispatches that must precede its delivery on cold replay.
@@ -198,14 +253,56 @@ export function openCheckpoint(
       case "start":
         if (!owner || seen.has(record.id)) throw invalid();
         operations.push(record);
+        calls.push(record);
         seen.set(record.id, record);
         break;
+      case "join": {
+        const op = seen.get(record.id);
+        if (!owner || !op || op.result) throw invalid();
+        calls.push(op);
+        break;
+      }
+      case "dispatch": {
+        const op = seen.get(record.id);
+        if (
+          !owner ||
+          !op ||
+          op.result ||
+          record.attempt !== (op.attempt ?? 0) + 1
+        )
+          throw invalid();
+        if (op.active) settle(op, false);
+        op.attempt = record.attempt;
+        op.active = true;
+        attempts++;
+        break;
+      }
+      case "observe":
+      case "failed": {
+        const op = seen.get(record.id);
+        if (!owner || !op?.active || op.attempt !== record.attempt)
+          throw invalid();
+        if (record.kind === "observe") op.observed = record.usage;
+        else settle(op, false);
+        break;
+      }
       case "result": {
         // Sequential stage-1 records referred to the last start implicitly.
         const operation = record.id === undefined ? last : seen.get(record.id);
         if (!owner || !operation || operation.result) throw invalid();
+        if (record.attempt !== undefined) {
+          if (!operation.active || operation.attempt !== record.attempt)
+            throw invalid();
+          settle(operation, !record.partial);
+        } else {
+          if (operation.tracked || operation.attempt) throw invalid();
+          // Older records contain only the cumulative total, not retry history.
+          settled = { ...record.usage };
+          attempts++;
+          incomplete = true;
+        }
         operation.result = record;
-        responses.push({ operation, after: operations.length });
+        responses.push({ operation, after: calls.length });
         break;
       }
       default:
@@ -242,8 +339,12 @@ export function openCheckpoint(
     }
     syncDirectory(dir);
   }
+  for (const op of operations) {
+    if (op.active) settle(op, false);
+    if (!op.tracked) incomplete = true;
+  }
   append({ kind: "claim", pid: process.pid });
-  const historyLength = operations.length;
+  const historyLength = calls.length;
   let cursor = 0;
   let responseCursor = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -273,7 +374,47 @@ export function openCheckpoint(
     blocked.clear();
   }
   return {
-    begin(prompt: string, opts: WorkflowAgentOpts): Promise<Reply | undefined> {
+    usage(): WorkflowUsage {
+      let total = settled;
+      let partial = incomplete;
+      for (const op of operations)
+        if (op.active) {
+          total = addObservation(total, op.observed);
+          partial = true;
+        }
+      return {
+        ...total,
+        attempts,
+        completeness: partial ? "lower_bound" : "exact",
+      };
+    },
+    dispatch(operationId: string) {
+      const op = seen.get(operationId);
+      if (closed || !op || op.active || op.result) throw invalid();
+      const attempt = (op.attempt ?? 0) + 1;
+      append({ kind: "dispatch", id: operationId, attempt });
+      op.active = true;
+      op.attempt = attempt;
+      attempts++;
+      return {
+        observe(next: WorkflowUsage) {
+          if (closed || !op.active || op.attempt !== attempt) return;
+          if (op.observed && digest(op.observed) === digest(next)) return;
+          append({ kind: "observe", id: operationId, attempt, usage: next });
+          op.observed = { ...next };
+        },
+        fail() {
+          if (closed || !op.active || op.attempt !== attempt) return;
+          append({ kind: "failed", id: operationId, attempt });
+          settle(op, false);
+        },
+      };
+    },
+    begin(
+      prompt: string,
+      opts: WorkflowAgentOpts,
+      join?: (value: string) => void,
+    ): Promise<Reply | undefined> | null {
       if (
         !Value.Check(id, opts.id) ||
         opts.isolation !== "in-process" ||
@@ -301,17 +442,32 @@ export function openCheckpoint(
       if (operation?.waiters) {
         if (operation.result && !operation.waiters.length)
           return Promise.resolve({ result: operation.result, duplicate: true });
+        if (operation.tracked) {
+          if (cursor < historyLength) {
+            if (calls[cursor] !== operation) throw invalid();
+          } else {
+            append({ kind: "join", id: operation.id });
+            calls.push(operation);
+          }
+          cursor++;
+          queueMicrotask(advance);
+        }
+        if (join) {
+          (operation.joined ??= []).push(join);
+          return null;
+        }
         const joined = operation;
         return new Promise((resolve) => joined.waiters!.push(resolve));
       }
       if (cursor < historyLength) {
-        if (!operation || operation !== operations[cursor]) throw invalid();
+        if (!operation || operation !== calls[cursor]) throw invalid();
       } else {
         if (operation) throw invalid();
-        operation = { kind: "start", id: opts.id, request };
+        operation = { kind: "start", id: opts.id, request, tracked: true };
         append(operation);
         seen.set(opts.id, operation);
         operations.push(operation);
+        calls.push(operation);
       }
       cursor++;
       const op = operation;
@@ -330,21 +486,37 @@ export function openCheckpoint(
         queueMicrotask(advance);
       });
     },
-    commit(operationId: string, value: string, usage: WorkflowUsage) {
+    commit(
+      operationId: string,
+      value: string,
+      usage: WorkflowUsage,
+      partial = false,
+    ) {
       const op = seen.get(operationId);
-      if (closed || !op?.waiters || op.result) throw invalid();
+      if (closed || !op?.waiters || op.result || !op.active || !op.attempt)
+        throw invalid();
       const result = {
         kind: "result" as const,
         id: operationId,
+        attempt: op.attempt,
+        partial,
         value,
         usage: { ...usage },
       };
       append(result);
+      settle(op, !partial);
       op.result = result;
       deliver(op);
     },
+    flushJoined(operationId: string) {
+      // Send joined replies in the same turn as the primary reply, live and cold.
+      const op = seen.get(operationId);
+      if (!op?.result) throw invalid();
+      for (const send of op.joined ?? []) send(op.result.value);
+      op.joined = undefined;
+    },
     finish() {
-      if (cursor !== operations.length || operations.some((op) => !op.result))
+      if (cursor !== calls.length || operations.some((op) => !op.result))
         throw invalid();
     },
     close() {

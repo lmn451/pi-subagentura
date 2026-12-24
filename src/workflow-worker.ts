@@ -89,6 +89,7 @@ interface AgentResponse {
   value: unknown;
   tokensDelta: number;
   checkpointUsage?: WorkflowUsage;
+  partial?: boolean;
 }
 
 interface ActiveAgentRun {
@@ -99,6 +100,7 @@ interface ActiveAgentRun {
 
 interface Engine {
   checkpoint?: ReturnType<typeof openCheckpoint>;
+  reportedOutput: number;
   runAgent: WorkflowAgentRunner;
   abort: AbortController;
   signal: AbortSignal;
@@ -250,6 +252,7 @@ export async function runWorkflow(
       runningCount: 0,
     },
     nextAgentAttemptId: 0,
+    reportedOutput: 0,
 
     usage: zeroWorkflowUsage(),
     activeAgentRuns: new Set(),
@@ -265,6 +268,15 @@ export async function runWorkflow(
         opts.args,
         budgetTotal,
       );
+    if (engine.checkpoint) {
+      const prior = engine.checkpoint.usage();
+      engine.usage = addWorkflowUsage(
+        zeroWorkflowUsage(),
+        usageAsProjectUsage(prior),
+      );
+      engine.counters.tokensSpent = prior.output;
+      engine.nextAgentAttemptId = prior.attempts ?? 0;
+    }
     const { meta, result } = await executeScript(script, engine, opts.args, 0);
     engine.checkpoint?.finish();
     return {
@@ -277,7 +289,7 @@ export async function runWorkflow(
         : {}),
       ...(engine.failure ? { failure: engine.failure } : {}),
       tokensSpent: engine.counters.tokensSpent,
-      usage: { ...engine.usage },
+      usage: engine.checkpoint?.usage() ?? { ...engine.usage },
       phases: [...engine.phases],
     };
   } catch (error) {
@@ -288,7 +300,7 @@ export async function runWorkflow(
     const message = error instanceof Error ? error.message : String(error);
     throw new WorkflowExecutionError(
       message,
-      usageIfPresent(engine.usage),
+      engine.checkpoint?.usage() ?? usageIfPresent(engine.usage),
       cause,
     );
   } finally {
@@ -402,6 +414,12 @@ async function executeScript(
             },
           );
         }
+        if (
+          engine.checkpoint &&
+          engine.budgetTotal != null &&
+          engine.counters.tokensSpent >= engine.budgetTotal
+        )
+          throw new Error("Workflow token budget exhausted.");
         engine.counters.agentsSpawned++;
         let status: "done" | "error" | "cancelled" = "done";
         let agentUsage: WorkflowUsage | undefined;
@@ -432,6 +450,9 @@ async function executeScript(
             promise: undefined as unknown as Promise<SubagentResult>,
             usageAccounted: false,
           };
+          const dispatch = agentOpts.id
+            ? engine.checkpoint?.dispatch(agentOpts.id)
+            : undefined;
           const agentRun = Promise.resolve().then(() =>
             engine.runAgent({
               prompt: finalPrompt,
@@ -444,7 +465,10 @@ async function executeScript(
               onCancellationSnapshot: engine.onCancellationSnapshot,
               thinkingLevel: agentOpts.thinkingLevel,
               onProgress: (ev) => {
-                if (ev.liveUsage) activeRun.liveUsage = { ...ev.liveUsage };
+                if (ev.liveUsage) {
+                  activeRun.liveUsage = { ...ev.liveUsage };
+                  dispatch?.observe(activeRun.liveUsage);
+                }
                 if (ev.kind === "phase") {
                   if (ev.phase) {
                     emit({
@@ -486,6 +510,8 @@ async function executeScript(
                 terminalAgentUsage ?? workflowUsageFromUsage(partialUsage);
               tokensDelta += agentUsage?.output ?? 0;
               accountAgentUsage(engine, activeRun, partialUsage);
+              if (agentUsage) dispatch?.observe(agentUsage);
+              dispatch?.fail();
               const failure = workflowFailureClassification(error);
               if (failure && engine.failure === undefined)
                 engine.failure = failure;
@@ -502,10 +528,26 @@ async function executeScript(
           } finally {
             engine.activeAgentRuns.delete(activeRun);
           }
-          agentUsage = workflowUsageFromUsage(res.usage);
+          const terminalUsage = workflowUsageFromUsage(res.usage);
+          agentUsage =
+            terminalUsage ?? (dispatch ? activeRun.liveUsage : undefined);
+          if (agentUsage) dispatch?.observe(agentUsage);
+          if (
+            res.cancelled ||
+            res.isError ||
+            engine.closed ||
+            engine.signal.aborted
+          )
+            dispatch?.fail();
           const outTokens = agentUsage?.output ?? 0;
           tokensDelta += outTokens;
-          accountAgentUsage(engine, activeRun, res.usage);
+          accountAgentUsage(
+            engine,
+            activeRun,
+            dispatch && agentUsage
+              ? usageAsProjectUsage(agentUsage)
+              : res.usage,
+          );
           if (res.cancelled) {
             status = "cancelled";
             engine.counters.cancelledCount++;
@@ -520,6 +562,7 @@ async function executeScript(
             return {
               value: res.output,
               tokensDelta,
+              partial: !terminalUsage,
               checkpointUsage: engine.checkpoint
                 ? { ...engine.usage }
                 : undefined,
@@ -754,23 +797,29 @@ async function handleWorkerRpc(
 ): Promise<void> {
   if (msg.method === "agent") {
     const checkpoint = engine.checkpoint;
-    const saved = checkpoint
-      ? await checkpoint.begin(msg.payload.prompt, msg.payload.opts ?? {})
-      : undefined;
+    const pending = checkpoint?.begin(
+      msg.payload.prompt,
+      msg.payload.opts ?? {},
+      (value) =>
+        postWorkerResponse(worker, {
+          id: msg.id,
+          ok: true,
+          value,
+          tokensDelta: 0,
+        }),
+    );
+    if (pending === null) return;
+    const saved = pending ? await pending : undefined;
     if (checkpoint && (engine.closed || engine.signal.aborted)) return;
     let response: AgentResponse;
     if (saved) {
       const { value, usage } = saved.result;
-      const tokensDelta = saved.duplicate
-        ? 0
-        : usage.output - engine.usage.output;
-      if (!saved.duplicate) {
-        engine.usage = { ...usage };
-        engine.counters.tokensSpent = usage.output;
-        engine.counters.agentsSpawned++;
-        engine.nextAgentAttemptId++;
-      }
-      response = { value, tokensDelta };
+      if (!saved.duplicate) engine.counters.agentsSpawned++;
+      response = {
+        value,
+        tokensDelta: 0,
+        ...(!saved.duplicate ? { checkpointUsage: usage } : {}),
+      };
     } else {
       response = await runAgentCall(msg.payload);
       if (checkpoint) {
@@ -787,8 +836,14 @@ async function handleWorkerRpc(
           msg.payload.opts.id,
           response.value,
           response.checkpointUsage,
+          response.partial,
         );
       }
+    }
+    if (response.checkpointUsage) {
+      response.tokensDelta =
+        response.checkpointUsage.output - engine.reportedOutput;
+      engine.reportedOutput = response.checkpointUsage.output;
     }
     postWorkerResponse(worker, {
       id: msg.id,
@@ -796,6 +851,8 @@ async function handleWorkerRpc(
       value: response.value,
       tokensDelta: response.tokensDelta,
     });
+    if (checkpoint && msg.payload.opts?.id)
+      checkpoint.flushJoined(msg.payload.opts.id);
     return;
   }
   if (msg.method === "loadWorkflow") {

@@ -213,7 +213,7 @@ it("holds the claim until an abort-resistant runner settles", async () => {
         runAgent: async () => answer("ok"),
       })
     ).result,
-  ).toEqual(["ok", "ok", 6]);
+  ).toEqual(["ok", "ok", 9]);
 });
 
 it("bounds replay when the next historical dispatch never arrives", async () => {
@@ -269,4 +269,105 @@ it("preserves a dispatch made by the winning branch before a later completion", 
   expect((await run()).result).toEqual(["b", "after-b", "a"]);
   expect((await run()).result).toEqual(["b", "after-b", "a"]);
   expect(runAgent).toHaveBeenCalledTimes(3);
+});
+
+it.each(["a,a,b", "a,b,a"])(
+  "keeps joined callback order for %s",
+  async (ids) => {
+    const body =
+      header +
+      `const order=[];
+ await Promise.all('${ids}'.split(',').map((id,index)=>agent(id,{id,isolation:'in-process'}).then(()=>order.push(index))));
+ return await agent(order.join(','),{id:'summary',isolation:'in-process'});`;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runAgent = vi.fn(async ({ prompt }: { prompt: string }) => {
+      if (prompt === "b") setImmediate(release);
+      await gate;
+      return answer(prompt);
+    });
+    const run = () =>
+      runWorkflow(body, { checkpoint, runAgent, concurrency: 2 });
+    const original = await run();
+    expect((await run()).result).toEqual(original.result);
+    expect(runAgent).toHaveBeenCalledTimes(3);
+  },
+);
+
+it("counts each failed attempt once and preserves the minimum through replay", async () => {
+  const runAgent = vi
+    .fn()
+    .mockRejectedValueOnce(
+      Object.assign(new Error("interrupted"), { usage: answer("").usage }),
+    )
+    .mockResolvedValue(answer("ok"));
+  const run = () => runWorkflow(script, { checkpoint, runAgent });
+  await expect(run()).rejects.toMatchObject({
+    usage: { output: 3, completeness: "lower_bound", attempts: 1 },
+  });
+  for (let i = 0; i < 2; i++)
+    expect(await run()).toMatchObject({
+      result: ["ok", "ok", 9],
+      tokensSpent: 9,
+      usage: { output: 9, turns: 3, attempts: 3, completeness: "lower_bound" },
+    });
+  expect(runAgent).toHaveBeenCalledTimes(3);
+});
+
+it("reports exact totals for completed calls and no new attempts on replay", async () => {
+  const runAgent = vi.fn(async () => answer("ok"));
+  for (let i = 0; i < 2; i++)
+    expect(
+      (await runWorkflow(script, { checkpoint, runAgent })).usage,
+    ).toMatchObject({ attempts: 2, completeness: "exact", output: 6 });
+  expect(runAgent).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the last live observation once across an interrupted dispatch", async () => {
+  const open = () =>
+    openCheckpoint(
+      checkpoint,
+      process.cwd(),
+      script,
+      undefined,
+      DEFAULT_WORKFLOW_OUTPUT_BUDGET,
+    );
+  const original = open();
+  const opts = { id: "one", isolation: "in-process" as const };
+  await original.begin("review", opts);
+  const active = original.dispatch("one");
+  const usage = {
+    input: 1,
+    output: 1,
+    totalTokens: 2,
+    cacheRead: 0,
+    cacheWrite: 0,
+    costUsd: 0,
+    turns: 1,
+  };
+  active.observe(usage);
+  active.observe({ ...usage, output: 2, totalTokens: 3 });
+  original.close();
+  const runAgent = vi.fn(async () => answer("ok"));
+  for (let i = 0; i < 2; i++)
+    expect(await runWorkflow(script, { checkpoint, runAgent })).toMatchObject({
+      usage: { output: 8, turns: 3, attempts: 3, completeness: "lower_bound" },
+      tokensSpent: 8,
+    });
+  expect(runAgent).toHaveBeenCalledTimes(2);
+});
+
+it("does not dispatch a retry when the failed attempt used the budget", async () => {
+  const runAgent = vi
+    .fn()
+    .mockRejectedValue(
+      Object.assign(new Error("interrupted"), { usage: answer("").usage }),
+    );
+  const run = () =>
+    runWorkflow(script, { checkpoint, runAgent, budgetTotal: 3 });
+  await expect(run()).rejects.toThrow("interrupted");
+  await expect(run()).rejects.toThrow("budget exhausted");
+  expect(runAgent).toHaveBeenCalledTimes(1);
 });
