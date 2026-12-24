@@ -1,16 +1,21 @@
-import { afterEach, beforeEach, expect, test } from "vitest";
-import { execFileSync } from "node:child_process";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { inspectCheckpoint } from "../src/workflow-checkpoint";
+import { runWorkflow } from "../src/workflow-worker";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { artifactPath, readOutputForTurnId } from "../src/artifact";
+import { basename, dirname, join } from "node:path";
 import {
   cancelInteractiveSubagent,
   captureInteractiveSubagent,
@@ -80,6 +85,11 @@ function installFakePiBin(root: string): void {
 set -euo pipefail
 
 echo "fake pi started: $*" >> "$ARTIFACT_DIR/fake-pi.log"
+if [[ -f "$ARTIFACT_DIR/.workflow-started" ]]; then
+  # The fixture CLI uses the process turn when there is no Pi session.
+  echo '{"version":2,"type":"turn_started","turnId":"process","eventId":"start","ts":1,"status":"running"}' >> "$ARTIFACT_DIR/events.ndjson"
+  while [[ -f wait-for-adoption && ! -f adopted ]]; do sleep 0.1; done
+fi
 echo "fake initial result" > "$ARTIFACT_DIR/output.md"
 echo "terminal initial result"
 "$ARTIFACT_DIR/cli.mjs" done 0
@@ -700,3 +710,111 @@ test("detached windows respect base-index and duplicate names remain addressable
     ).toBe(pane.paneId);
   }
 });
+
+test.each([
+  ["before-pane", "intent"],
+  ["after-pane", "intent"],
+  ["after-assignment", "assigned"],
+  ["before-send", "submitted"],
+  ["before-enter", "submitted"],
+  ["after-enter", "submitted"],
+  ["live", "submitted"],
+] as const)(
+  "workflow parent exit %s never duplicates a tmux launch",
+  async (point, stage) => {
+    const cwd = realpathSync(tempRoot);
+    const checkpoint = {
+      root: cwd,
+      sessionId: "session",
+      runId: "crash",
+      model: "fixture",
+    };
+    const script =
+      'export const meta={name:"test",description:"crash"};\nreturn await agent("review",{id:"child",isolation:"process"});';
+    const live = point === "live";
+    if (live) writeFileSync(join(cwd, "wait-for-adoption"), "");
+    const fixture = fileURLToPath(
+      new URL("./helpers/workflow-tmux-crash.mjs", import.meta.url),
+    );
+    const writer = spawnSync(
+      process.execPath,
+      [fixture, live ? "after-enter" : point, script],
+      {
+        cwd,
+        env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
+        encoding: "utf8",
+        timeout: 15000,
+      },
+    );
+    expect(writer.status, writer.error?.message ?? writer.stderr).toBe(77);
+    const dir = readFileSync(join(cwd, "artifact-path"), "utf8");
+    const inspect = () => inspectCheckpoint(checkpoint, cwd);
+    expect(inspect()).toMatchObject({
+      status: "interrupted",
+      runEpoch: 1,
+      processes: [{ id: "child", stage, attempt: 1 }],
+      usage: { attempts: 1 },
+    });
+    const panes = () =>
+      spawnSync(
+        "tmux",
+        ["-L", socket, "list-panes", "-a", "-F", "#{pane_id}"],
+        { encoding: "utf8" },
+      )
+        .stdout.trim()
+        .split("\n")
+        .filter(Boolean);
+    const original = panes();
+    expect(original).toHaveLength(point === "before-pane" ? 0 : 1);
+    const runAgent = vi.fn();
+    const resume = () => runWorkflow(script, { cwd, checkpoint, runAgent });
+    if (point === "after-enter" || live) {
+      const artifact = artifactPath(dirname(dir), basename(dir));
+      if (!live)
+        await waitFor(
+          () =>
+            readOutputForTurnId(artifact, "process") ===
+            "fake initial result\n",
+          "missing verified output snapshot",
+        );
+      const adoption = resume();
+      if (live) {
+        try {
+          await Promise.race([
+            waitFor(
+              () => inspect()?.processes?.[0].stage === "started",
+              "missing durable turn",
+            ),
+            adoption.then(() => {
+              throw new Error("completed before release");
+            }),
+          ]);
+          expect(readOutputForTurnId(artifact, "process")).toBeNull();
+        } finally {
+          writeFileSync(join(cwd, "adopted"), "");
+        }
+      }
+      const expected = {
+        result: "fake initial result\n",
+        usage: { attempts: 1, completeness: "lower_bound" },
+      };
+      expect(await adoption).toMatchObject(expected);
+      expect(await resume()).toMatchObject(expected);
+      expect(
+        readFileSync(join(dir, "fake-pi.log"), "utf8").match(
+          /fake pi started:/g,
+        ),
+      ).toHaveLength(1);
+    } else {
+      await expect(resume()).rejects.toThrow(
+        stage === "submitted" ? /unconfirmed/ : /unresolved/,
+      );
+      expect(existsSync(join(dir, ".workflow-started"))).toBe(false);
+      expect(existsSync(join(dir, "fake-pi.log"))).toBe(false);
+    }
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(panes()).toEqual(original);
+    expect(inspect()?.usage.attempts).toBe(1);
+  },
+  30000,
+);

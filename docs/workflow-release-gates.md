@@ -151,6 +151,25 @@ English and 4 Russian requests; always missed 1 Russian request. There were
 no false starts. Keep routing off by default. The host starts the plan only
 on the supported input path; model-policy receipts are not host enforcement.
 
+### Stage 55: parent exit during real tmux launch
+
+Run `npm run test:tmux -- -t 'workflow parent exit'`. An isolated writer
+exits without unwinding the production launch stack. Each case uses a new
+detached tmux socket, a private directory and a fake Pi executable.
+
+- Before creation, after creation but before recording the pane, and after
+  assignment: recovery refuses a second launch. No child starts.
+- After recording submission but before sending text, and after sending text
+  but before Enter: the journal cannot prove execution. Recovery stops after
+  bounded checks. It does not send Enter or retry the model call.
+- After Enter: recovery adopts either a completed turn or a live child held
+  until the new owner records its turn. Replay returns the same output. Both
+  cases retain one attempt and report lower-bound usage.
+
+These tests check pane identity, fixture starts and runner calls. They do not
+prove stale pane cleanup, child-process death handling, provider billing or
+behavior on other multiplexers. The test harness removes its own server.
+
 ### Stage 54: terminal rejections
 
 A runner can explicitly certify a terminal rejection with
@@ -175,17 +194,17 @@ of production accuracy or a reason to enable routing by default.
 
 ## Acceptance evidence
 
-| Gate                             | Local evidence                                                                                          | What is missing                                                                                         |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Write before dispatch            | Claim, start and dispatch records precede the runner.                                                   | No separate run_created event. The store is numbered JSON files, not the requested physical NDJSON log. |
-| Replay and accounting            | Tests cover stable IDs, joined calls, failed attempts, retries and lower-bound usage.                   | Idempotence does not cover external work before commit.                                                 |
-| Ownership                        | Tests exercise stale generations, epochs, approvals and revisions.                                      | Local writers share a session lease. Older clients do not enforce it.                                   |
-| Sequential and parallel recovery | Tests cover interruptions, response order, races, phase barriers and partial retry.                     | No exhaustive crash injection at each publication boundary.                                             |
-| Process recovery                 | Tests cover launch intent, assignment, submitted state, proof and terminal adoption with fake children. | Not a real child crash matrix. Ambiguous evidence stops recovery.                                       |
-| JavaScript                       | Tests cover root script changes, deletion and replay of saved child scripts.                            | One child level only. Only explicitly certified thrown rejections replay.                               |
-| Result and delivery              | Background checkpoints recover unacknowledged individual and grouped notices.                           | Older checkpoints and members without durable records cannot reconstruct a group.                       |
-| Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                         | No real device power loss or exhaustive filesystem fault matrix.                                        |
-| Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                  |
+| Gate                             | Local evidence                                                                                    | What is missing                                                                                         |
+| -------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Write before dispatch            | Claim, start and dispatch records precede the runner.                                             | No separate run_created event. The store is numbered JSON files, not the requested physical NDJSON log. |
+| Replay and accounting            | Tests cover stable IDs, joined calls, failed attempts, retries and lower-bound usage.             | Idempotence does not cover external work before commit.                                                 |
+| Ownership                        | Tests exercise stale generations, epochs, approvals and revisions.                                | Local writers share a session lease. Older clients do not enforce it.                                   |
+| Sequential and parallel recovery | Tests cover interruptions, response order, races, phase barriers and partial retry.               | No exhaustive crash injection at each publication boundary.                                             |
+| Process recovery                 | Real tmux parent exits cover creation, assignment, submission, live adoption and terminal replay. | Fake Pi child. Ambiguous evidence stops recovery. No automatic stale pane cleanup.                      |
+| JavaScript                       | Tests cover root script changes, deletion and replay of saved child scripts.                      | One child level only. Only explicitly certified thrown rejections replay.                               |
+| Result and delivery              | Background checkpoints recover unacknowledged individual and grouped notices.                     | Older checkpoints and members without durable records cannot reconstruct a group.                       |
+| Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                   | No real device power loss or exhaustive filesystem fault matrix.                                        |
+| Legacy scripts                   | Default suite includes existing script and named workflow tests.                                  | Recheck the CI matrix at release time.                                                                  |
 
 ### Root and child snapshot recovery
 
