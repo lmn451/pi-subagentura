@@ -89,7 +89,7 @@ it("stops instead of repeating an interrupted effect", async () => {
     }
     expect(inspectCheckpoint(f.options, process.cwd())).toMatchObject({
       usage: { attempts: 1 },
-      flow: { owner: "returns", next: { role: "returns" } },
+      flow: { state: "uncertain", owner: "returns", next: { role: "returns" } },
     });
   } finally {
     f.clean();
@@ -267,3 +267,59 @@ it("does not reopen a cancelled task on a late reply", async () => {
     f.clean();
   }
 });
+
+it.each([1, 2])(
+  "resumes after %i committed steps without repeating work",
+  async (completed) => {
+    const f = fixture();
+    try {
+      const args = { ...task, consultation };
+      const job = openCheckpoint(f.options, process.cwd(), script, args, 100);
+      const run = job.startFlow(args);
+      for (const value of [work(1), review(2)].slice(0, completed)) {
+        const step = run.next()!;
+        const prompt = run.prompt();
+        await job.begin(prompt, {
+          ...opts,
+          id: step.operation,
+          label: step.role,
+          flowProfile: step.profile,
+        });
+        const usage = {
+          input: 1,
+          output: 2,
+          totalTokens: 3,
+          cacheRead: 0,
+          cacheWrite: 0,
+          costUsd: 0,
+          turns: 1,
+        };
+        job.dispatch(step.operation).observe(usage);
+        const { attempts, completeness, ...totals } = job.usage();
+        job.commit(step.operation, JSON.stringify(value), totals);
+        run.accept(step.operation, JSON.stringify(value));
+      }
+      job.close();
+      const before = inspectCheckpoint(f.options, process.cwd())?.flow;
+      expect(before?.history).toHaveLength(completed);
+      expect(before?.next?.role).toBe(completed === 1 ? "payments" : undefined);
+      const runAgent = vi
+        .fn<WorkflowAgentRunner>()
+        .mockResolvedValue(reply(review(2)));
+      expect(
+        await runWorkflow(script, {
+          args,
+          runAgent,
+          checkpoint: f.options,
+          budgetTotal: 100,
+        }),
+      ).toMatchObject({
+        result: [{ state: "done", owner: "returns" }, 4],
+        usage: { attempts: 2 },
+      });
+      expect(runAgent).toHaveBeenCalledTimes(2 - completed);
+    } finally {
+      f.clean();
+    }
+  },
+);

@@ -173,6 +173,56 @@ after the first 32, only the user command can create more. Appending phases
 requires the direct command with the full phase. Checkpoints created without
 a saved budget cannot increase it.
 
+## Flow: fresh roles and consultations (experimental)
+
+In a trusted project workflow, return one `flow()` call at the root. Give the
+`workflow` tool a new `checkpointId` per task, for example `refund-17`. Use
+that ID in the arguments too. Define the named agents `returns` and
+`payments` first. Both run as fresh in-process agents with their profile's
+model, instructions and tool restrictions. No existing session is reused.
+
+```js
+export const meta = { name: "refund", description: "Check a partial refund" };
+const task = {
+  id: args.id,
+  version: "refund-v1",
+  goal: args.goal,
+  acceptance: "Displayed refund, payment record and remaining balance agree.",
+  owner: { role: "returns", profile: "returns" },
+};
+// The project chooses the route, not a model response.
+if (args.change !== "copy")
+  task.consultation = {
+    role: "payments",
+    profile: "payments",
+    reason: "Check the shared discount and rounding on the sample order.",
+    maxCorrections: 2,
+  };
+return await flow(task);
+```
+
+Use `args: {id:'refund-17', change:'copy', goal:'Fix the refund label'}` for
+one owner, or supply a calculation task with a sample order for independent
+review. The owner returns JSON with `operation`, a new `revision` identifier
+and `output`. The reviewer echoes its operation and the proposal revision,
+then returns `verdict` (`approved` or `changes`) and `feedback`. A correction
+returns to the original role with the proposal and feedback. The reviewer
+never takes ownership. Revision labels correlate replies; they do not verify
+filesystem contents. Use trusted read-only tools for independent reviewers.
+
+Call `get_workflow_status` with `workflowId: "checkpoint:refund-17"`. The
+`flow` summary lists the owner, version, pending assignment and step outcomes
+without prompts or transcripts. Use `get_workflow_result` for the final output.
+A finished workflow can report a **blocked** task. Invalid or stale replies,
+agent failures and exhausted corrections do not approve an output.
+
+Resume with the original script, arguments, session, directory and budget.
+Recorded checks are reused. An interrupted dispatch without a result is
+**uncertain**: inspect the work before starting a new task. Flow does not
+retry it automatically. Do not mix Flow and other agent or nested workflow
+calls in one run. Pinned instances, transfers, human waits, parallel checks
+and aggregate timing reports are not supported yet.
+
 ## Manual recovery for text workflows (experimental)
 
 Set `checkpointId` on the `workflow` tool call, for example `review-42`.

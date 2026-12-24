@@ -1725,6 +1725,10 @@ function readJournal(
         append(terminal);
       }
     }
+    const pendingStep = flow?.next();
+    const cancelled = terminal?.kind === "cancelled";
+    const uncertain =
+      !running && pendingStep && !!seen.get(pendingStep.operation)?.attempt;
     return {
       status: terminal?.kind ?? (running ? "running" : "interrupted"),
       runEpoch,
@@ -1737,8 +1741,23 @@ function readJournal(
               owner: flow.task.owner.role,
               ownerGeneration: 1,
               history: flow.history.map((event) => ({ ...event })),
-              next: flow.next() ? { ...flow.next()! } : null,
-              reason: flow.next() ? null : flow.result().reason,
+              state: cancelled
+                ? "cancelled"
+                : uncertain
+                  ? "uncertain"
+                  : pendingStep
+                    ? running
+                      ? "running"
+                      : "interrupted"
+                    : flow.result().state,
+              next: pendingStep && !cancelled ? { ...pendingStep } : null,
+              reason: cancelled
+                ? "cancelled"
+                : uncertain
+                  ? "unconfirmed_dispatch"
+                  : pendingStep
+                    ? null
+                    : flow.result().reason,
             },
           }
         : {}),
