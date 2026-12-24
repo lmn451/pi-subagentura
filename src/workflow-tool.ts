@@ -836,7 +836,10 @@ export function registerWorkflowTool(
     return completionDisplayLabel(job.name, "workflow");
   }
 
-  function notifyWorkflowCompletion(job: WorkflowJobState): void {
+  function notifyWorkflowCompletion(
+    job: WorkflowJobState,
+    durableId?: string,
+  ): void {
     const errorCount = job.result?.errorCount ?? job.snapshot.errorCount;
     const cancelledCount =
       job.result?.cancelledCount ?? job.snapshot.cancelledCount ?? 0;
@@ -872,6 +875,9 @@ export function registerWorkflowTool(
         policy: job.completionPolicy,
         ...(job.completionGroupId ? { groupId: job.completionGroupId } : {}),
         references: [
+          ...(durableId && job.status !== "error"
+            ? [{ label: "checkpoint", value: durableId }]
+            : []),
           ...(job.status === "cancelled"
             ? [{ label: "status", value: "cancelled; no result retained" }]
             : errorCount > 0 || cancelledCount > 0
@@ -1172,7 +1178,10 @@ export function registerWorkflowTool(
         ? `checkpoint:${checkpoint.runId}`
         : undefined;
       const baseOpts = (workflowId: string) => ({
-        checkpoint,
+        checkpoint:
+          checkpoint && params.async !== false && completion.policy === "each"
+            ? { ...checkpoint, noticeJobId: workflowId }
+            : checkpoint,
         ...(plan ? { plan } : {}),
         args: params.args,
         cwd: ctx.cwd,
@@ -1224,7 +1233,11 @@ export function registerWorkflowTool(
             script,
             baseOpts,
             jobStartedAt,
-            notifyWorkflowCompletion,
+            (job) =>
+              notifyWorkflowCompletion(
+                job,
+                completion.policy === "each" ? durableId : undefined,
+              ),
             workflowOwner,
             "async",
             {

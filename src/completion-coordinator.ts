@@ -2084,6 +2084,35 @@ export function flushCompletionManifests(owner?: SessionOwnerToken): void {
   }
   reconcileState(state);
 }
+// An accepted tool call or a persisted notice is not a delivery receipt.
+// Retire a discovery hint only for a manifest or explicit result collection.
+export function workflowDeliveryReceipts(
+  owner: SessionOwnerToken,
+): (id: string) => boolean {
+  const receipts = new Set<string>();
+  let offset = 0;
+  return (id) => {
+    const entries =
+      resolveLiveSessionScope(owner)?.sessionManager?.getEntries?.() ?? [];
+    if (entries.length < offset) {
+      receipts.clear();
+      offset = 0;
+    }
+    for (; offset < entries.length; offset++) {
+      const entry = entries[offset];
+      for (const id of completionIdsFromManifest(entry))
+        if (id.startsWith("workflow:")) receipts.add(id);
+      const consumed = consumptionFromEntry(entry);
+      if (!consumed || consumed.reason === "lifecycle") continue;
+      if ("completionIds" in consumed) {
+        for (const id of consumed.completionIds)
+          if (id.startsWith("workflow:")) receipts.add(id);
+      } else if (consumed.source === "workflow")
+        receipts.add("workflow:" + consumed.sourceId);
+    }
+    return receipts.has(id);
+  };
+}
 export function retireSessionScopedCompletions(
   owner: SessionOwnerToken,
   includeInteractive = false,
@@ -2093,6 +2122,16 @@ export function retireSessionScopedCompletions(
   reconcileState(state);
   const completionIds = [...state.records.values()]
     .filter((record) => includeInteractive || record.source !== "interactive")
+    .filter(
+      (record) =>
+        !(
+          record.source === "workflow" &&
+          record.references.some(
+            (ref) =>
+              ref.label === "checkpoint" && ref.value.startsWith("checkpoint:"),
+          )
+        ),
+    )
     .filter((record) => !state.consumed.has(record.completionId))
     .map((record) => record.completionId);
   if (completionIds.length === 0) return;

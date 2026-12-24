@@ -1,3 +1,4 @@
+import { recoverWorkflowNotices } from "./workflow-delivery";
 import {
   recentCheckpointIds,
   workflowRecoveryNote,
@@ -885,6 +886,11 @@ export function registerSessionHandlers(
     }
     ensureInteractivePoller(globalState);
     scope.workflowAdmissionClosed = false;
+    if (allowRootLineage && recoveryReason) {
+      void recoverWorkflowNotices(sessionOwner(scope)).catch((error) =>
+        logSessionError("workflow_notification_recovery_failed", error),
+      );
+    }
     if (allowRootLineage) resumeWorkflows(scope, ctx, event.reason);
     if (ctx.mode === "tui" && ctx.hasUI) startupMux = observeStartupMux();
   });

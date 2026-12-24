@@ -208,6 +208,23 @@ these tokens. Replayed responses show the budget as it was at each response.
 A changed definition or request stops replay. A different session or directory
 starts independent work. Automatic recovery is off by default.
 
+### Recovery of completion notices
+
+For a new background checkpoint with individual notifications (`completionPolicy:
+"each"`), the parent saves the job ID in the same record as the final result
+or explicit cancellation. A private index under `~/.pi-subagentura/workflow-notices/`
+locates that record even if the session did not save the launch message.
+
+At startup, reload or resume in the same session and directory, the parent
+checks for a delivery receipt. If it finds none, it queues the notice again
+through the completion coordinator. This does not run the workflow again.
+The notice references `checkpoint:<id>` and contains no result text. A crash
+after dispatch but before the receipt can produce a duplicate. Reading the
+saved result does not erase it.
+
+This recovery does not apply to group notices, inline results, checkpoints
+created before this feature or interrupted runs without a terminal record.
+
 ### Recovery reminder
 
 After startup, reload or resume, the next interactive turn can include one

@@ -193,6 +193,10 @@ const approvalBinding = {
 // Invalidate old UI authority even if Pi reuses numeric scope IDs after restart.
 let hostGeneration: string | undefined;
 
+const noticeSchema = Type.Object(
+  { jobId: Type.String({ pattern: "^wf_[a-f0-9]{10}$" }), completedAt: count },
+  exact,
+);
 const entry = Type.Union([
   Type.Object(
     {
@@ -260,13 +264,18 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("done"),
+      notice: Type.Optional(noticeSchema),
       runEpoch: attemptNumber,
       result: Type.String(),
     },
     exact,
   ),
   Type.Object(
-    { kind: Type.Literal("cancelled"), runEpoch: attemptNumber },
+    {
+      kind: Type.Literal("cancelled"),
+      runEpoch: attemptNumber,
+      notice: Type.Optional(noticeSchema),
+    },
     exact,
   ),
   Type.Object({ kind: Type.Literal("join"), id }, exact),
@@ -343,6 +352,8 @@ export interface CheckpointOptions {
   expectedRevision?: number;
   /** Host policy, never supplied by workflow scripts. */
   resumeOnReload?: boolean;
+  /** Parent-assigned live job ID for background delivery. */
+  noticeJobId?: string;
 }
 const maxRecord = 4 * 1024 * 1024;
 const maxHistory = 64 * 1024 * 1024;
@@ -655,8 +666,108 @@ function collectOldTemps(dir: string, names: string[]) {
     }
   }
 }
+// This directory is a discovery index, not authority. Publish the locator
+// first: a crash can leave a harmless hint, never an undiscoverable result.
+function noticeDirectory(
+  root: string,
+  cwd: string,
+  sessionId: string,
+  create: boolean,
+) {
+  const base = join(root, "workflow-notices");
+  const dir = join(base, digest([cwd, sessionId]));
+  for (const path of [root, base, dir]) {
+    if (create) ensureDirectory(path);
+    else {
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) return undefined;
+      if (!stat.isDirectory())
+        throw new Error("Unsafe workflow notice directory.");
+    }
+  }
+  if (create) {
+    syncDirectory(root);
+    syncDirectory(base);
+  }
+  return dir;
+}
+function prepareNotice(
+  root: string,
+  cwd: string,
+  sessionId: string,
+  runId: string,
+  jobId: string,
+) {
+  const notice = { jobId, completedAt: Date.now() };
+  if (!Value.Check(noticeSchema, notice))
+    throw new Error("Invalid workflow notice.");
+  const dir = noticeDirectory(root, cwd, sessionId, true)!;
+  const file = join(dir, jobId + "." + runId);
+  try {
+    const fd = openSync(file, "wx", 0o600);
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code !== "EEXIST" ||
+      !lstatSync(file).isFile()
+    )
+      throw error;
+  }
+  syncDirectory(dir);
+  return notice;
+}
+export async function* workflowNotices(
+  cwd: string,
+  sessionId: string,
+  valid: () => boolean,
+) {
+  const realCwd = realpathSync(cwd);
+  const dir = noticeDirectory(
+    join(homedir(), ".pi-subagentura"),
+    realCwd,
+    sessionId,
+    false,
+  );
+  if (!dir) return;
+  const directory = opendirSync(dir, { bufferSize: 8 });
+  try {
+    for (;;) {
+      if (!valid()) return;
+      const file = await directory.read();
+      if (!file) return;
+      if (!file.isFile()) continue;
+      const match = /^(wf_[a-f0-9]{10})\.(.+)$/.exec(file.name);
+      if (!match || !Value.Check(id, match[2])) continue;
+      const [, jobId, runId] = match;
+      if (!valid()) return;
+      let notice;
+      try {
+        notice = readJournal({ runId, sessionId }, realCwd)?.notice();
+      } catch {
+        continue;
+      }
+      if (!notice || notice.jobId !== jobId) continue;
+      yield {
+        ...notice,
+        runId,
+        retire() {
+          if (valid()) {
+            unlinkSync(join(dir, file.name));
+            syncDirectory(dir);
+          }
+        },
+      };
+    }
+  } finally {
+    await directory.close();
+  }
+}
 function readJournal(
-  options: Location,
+  options: Location & { noticeJobId?: string },
   cwd: string,
   definition?: string,
   create = false,
@@ -1383,6 +1494,10 @@ function readJournal(
     return revision;
   }
   return {
+    notice: () =>
+      terminal?.notice
+        ? { ...terminal.notice, status: terminal.kind, runEpoch }
+        : undefined,
     inspect,
     claim,
     requestApproval,
@@ -1443,6 +1558,18 @@ function readJournal(
       });
       collectOldTemps(dir, temps);
     }
+    function noticeFields() {
+      if (!options.noticeJobId) return {};
+      return {
+        notice: prepareNotice(
+          root,
+          realCwd,
+          sessionId,
+          runId,
+          options.noticeJobId,
+        ),
+      };
+    }
     const historyLength = calls.length;
     let cursor = 0;
     let responseCursor = 0;
@@ -1478,7 +1605,11 @@ function readJournal(
       usage,
       cancel() {
         if (closed || terminal) return;
-        append({ kind: "cancelled", runEpoch });
+        append({
+          kind: "cancelled",
+          runEpoch,
+          ...noticeFields(),
+        });
         terminal = { kind: "cancelled", runEpoch };
       },
       recovering(operationId: string) {
@@ -1748,7 +1879,13 @@ function readJournal(
         if (terminal) {
           if (terminal.kind !== "done" || terminal.result !== text)
             throw invalid();
-        } else append({ kind: "done", runEpoch, result: text });
+        } else
+          append({
+            kind: "done",
+            runEpoch,
+            result: text,
+            ...noticeFields(),
+          });
       },
       // The worker coordinator calls close only after all provider promises
       // settle. A saved dispatch without a result can then be retried.

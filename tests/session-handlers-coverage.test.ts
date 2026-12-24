@@ -342,6 +342,38 @@ describe("session handler lifecycle callbacks", () => {
       vi.unstubAllEnvs();
     }
   });
+  it.each(["startup", "reload", "resume"])(
+    "reconciles a missed terminal notification on %s without a live job",
+    async (reason) => {
+      vi.useRealTimers();
+      vi.stubEnv("HOME", root);
+      const registration = registerHandlers();
+      try {
+        const checkpoint = {
+          sessionId: "delivery",
+          runId: "orphan",
+          model: "m",
+          noticeJobId: "wf_0123456789",
+        };
+        openCheckpoint(checkpoint, root, "original", undefined, 5).finish(
+          "private result",
+        );
+        startSession(registration, root, "delivery", undefined, reason);
+        await vi.waitFor(() =>
+          expect(registration.pi.sendMessage).toHaveBeenCalledWith(
+            expect.objectContaining({
+              customType: "subagent-manifest",
+              content: expect.stringContaining("checkpoint:orphan"),
+            }),
+            expect.anything(),
+          ),
+        );
+        expect(workflowJobRegistry.size).toBe(0);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
   it("skips a large but valid journal without losing explicit status", async () => {
     vi.stubEnv("HOME", root);
     try {
