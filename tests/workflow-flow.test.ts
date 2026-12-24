@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { WorkflowAgentRejection } from "../src/workflow-core";
 import { runWorkflow } from "../src/workflow-worker";
 import type { WorkflowAgentRunner } from "../src/workflow-core";
@@ -32,8 +33,8 @@ it("rejects unsupported assignments and self-review", () => {
 it("does not advance on an out-of-order or duplicate operation", () => {
   const run = new FlowRun(task);
   expect(() => run.accept("flow:2", null)).toThrow();
-  run.accept("flow:1", null);
-  expect(() => run.accept("flow:1", null)).toThrow();
+  run.accept(new FlowRun(task).next()!.operation, null);
+  expect(() => run.accept(new FlowRun(task).next()!.operation, null)).toThrow();
   expect(run.result().reason).toBe("agent_failure");
 });
 
@@ -48,7 +49,7 @@ function fixture() {
   };
 }
 const opts = {
-  id: "flow:1",
+  id: new FlowRun(task).next()!.operation,
   flowProfile: "merchant",
   isolation: "in-process" as const,
 };
@@ -78,7 +79,7 @@ it("stops instead of repeating an interrupted effect", async () => {
     const job = f.open();
     const run = job.startFlow(task);
     await job.begin(run.prompt(), opts);
-    job.dispatch("flow:1");
+    job.dispatch(new FlowRun(task).next()!.operation);
     job.close();
     const retry = f.open();
     retry.startFlow(task);
@@ -110,13 +111,33 @@ const reply = (value: unknown) => ({
     turns: 1,
   },
 });
+function operation(n: number) {
+  const role = n % 2 ? task.owner : consultation;
+  const prior = n % 2 ? n - 2 : n - 1;
+  return (
+    "flow:" +
+    createHash("sha256")
+      .update(
+        JSON.stringify([
+          task.id,
+          task.version,
+          role.role,
+          role.profile,
+          n,
+          prior > 0 ? "r" + prior : "",
+          prior > 0 ? "balance " + prior : null,
+        ]),
+      )
+      .digest("hex")
+  );
+}
 const work = (n: number) => ({
-  operation: "flow:" + n,
+  operation: operation(n),
   revision: "r" + n,
   output: "balance " + n,
 });
 const review = (n: number, verdict = "approved") => ({
-  operation: "flow:" + n,
+  operation: operation(n),
   revision: "r" + (n - 1),
   verdict,
   feedback: "rounding",
@@ -323,3 +344,46 @@ it.each([1, 2])(
     }
   },
 );
+
+it("rejects a check of a different proposal even with the same revision label", () => {
+  const run = new FlowRun({ ...task, consultation });
+  run.accept(operation(1), JSON.stringify({ ...work(1), output: "changed" }));
+  run.accept(run.next()!.operation, JSON.stringify(review(2)));
+  expect(run.result().reason).toBe("invalid_response");
+});
+it("binds ordinary named agent identity for compatibility with #336", async () => {
+  const f = fixture();
+  try {
+    const job = f.open();
+    const options = {
+      id: "same",
+      isolation: "in-process" as const,
+      agent: "returns",
+    };
+    await job.begin("prompt", options);
+    job.dispatch("same");
+    job.commit("same", "saved", {
+      input: 1,
+      output: 2,
+      totalTokens: 3,
+      cacheRead: 0,
+      cacheWrite: 0,
+      costUsd: 0,
+      turns: 1,
+    });
+    job.close();
+    const retry = f.open();
+    try {
+      expect(() =>
+        retry.begin("prompt", { ...options, agent: "payments" }),
+      ).toThrow("replay_diverged");
+      expect((await retry.begin("prompt", options))?.result.value).toBe(
+        "saved",
+      );
+    } finally {
+      retry.close();
+    }
+  } finally {
+    f.clean();
+  }
+});

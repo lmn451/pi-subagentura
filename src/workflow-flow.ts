@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { FlowTask, FlowEvent, FlowResult } from "../types/workflow";
@@ -68,7 +69,21 @@ export class FlowRun {
       : this.task.owner;
     const attempt = this.history.length + 1;
     return {
-      operation: "flow:" + attempt,
+      operation:
+        "flow:" +
+        createHash("sha256")
+          .update(
+            JSON.stringify([
+              this.task.id,
+              this.task.version,
+              role,
+              profile,
+              attempt,
+              this.revision,
+              this.output,
+            ]),
+          )
+          .digest("hex"),
       attempt,
       role,
       profile,

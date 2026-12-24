@@ -2347,7 +2347,7 @@ function readJournal(
       },
       begin(
         prompt: string,
-        opts: WorkflowAgentOpts & { flowProfile?: string },
+        opts: WorkflowAgentOpts & { flowProfile?: string; agent?: string },
         join?: (value: string | null, rejection?: string) => void,
         nested = false,
       ): Promise<Reply | undefined> | null {
@@ -2379,6 +2379,8 @@ function readJournal(
             throw invalid();
         } else if (opts.flowProfile) throw invalid();
         const request = digest([
+          // Omit absent bindings to preserve legacy request hashes.
+          ...(opts.agent !== undefined ? [["agent", opts.agent]] : []),
           ...(opts.flowProfile ? [["flow", opts.flowProfile]] : []),
           prompt,
           opts.phase,
