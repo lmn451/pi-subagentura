@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import {
   publishCompletion,
+  beginWorkflowNoticeScan,
   workflowDeliveryReceipts,
 } from "./completion-coordinator";
 import {
@@ -9,7 +10,7 @@ import {
 } from "./session-scope";
 import { workflowNotices } from "./workflow-checkpoint";
 
-/** Replay an individual terminal notification, never the workflow itself. */
+/** Replay checkpoint notifications, never the workflow itself. */
 export async function recoverWorkflowNotices(owner: SessionOwnerToken) {
   const scope = resolveLiveSessionScope(owner);
   const sessionId = scope?.sessionManager?.getSessionId?.();
@@ -24,32 +25,60 @@ export async function recoverWorkflowNotices(owner: SessionOwnerToken) {
     realpathSync(scope.cwd) === cwd;
   if (!valid()) return;
   const hasReceipt = workflowDeliveryReceipts(owner);
-  for await (const notice of workflowNotices(cwd, sessionId, valid)) {
-    if (!valid()) return;
-    const completionId = "workflow:" + notice.jobId;
-    if (hasReceipt(completionId)) {
-      try {
-        notice.retire();
-      } catch {
-        /* A later session can retry removal. */
+  const scan = beginWorkflowNoticeScan(owner);
+  if (!scan) return;
+  const grouped: Array<() => void> = [];
+  try {
+    for await (const notice of workflowNotices(cwd, sessionId, valid)) {
+      if (!valid()) return;
+      const completionId = "workflow:" + notice.jobId;
+      const received = hasReceipt(completionId);
+      if (notice.groupId) scan.register(notice.groupId, notice.jobId, received);
+      if (received) {
+        try {
+          notice.retire();
+        } catch {
+          /* A later session can retry removal. */
+        }
+        continue;
       }
-      continue;
+      if (notice.status === "running") continue;
+      const status = notice.status === "interrupted" ? "error" : notice.status;
+      const publish = () => {
+        if (hasReceipt(completionId)) {
+          if (notice.groupId) scan.register(notice.groupId, notice.jobId, true);
+          return;
+        }
+        publishCompletion(
+          {
+            schemaVersion: 1,
+            completionId,
+            source: "workflow",
+            sourceId: notice.jobId,
+            status,
+            label:
+              notice.status === "interrupted"
+                ? "Interrupted workflow"
+                : "Recovered workflow",
+            policy: notice.groupId ? "group" : "each",
+            ...(notice.groupId ? { groupId: notice.groupId } : {}),
+            references: [
+              { label: "checkpoint", value: "checkpoint:" + notice.runId },
+            ],
+            completedAt: notice.completedAt,
+          },
+          owner,
+        );
+      };
+      if (notice.groupId) grouped.push(publish);
+      else publish();
     }
-    publishCompletion(
-      {
-        schemaVersion: 1,
-        completionId,
-        source: "workflow",
-        sourceId: notice.jobId,
-        status: notice.status,
-        label: "Recovered workflow",
-        policy: "each",
-        references: [
-          { label: "checkpoint", value: "checkpoint:" + notice.runId },
-        ],
-        completedAt: notice.completedAt,
-      },
-      owner,
-    );
+    // Keep the barrier through publication, including reentrant flushes.
+    for (const publish of grouped) {
+      if (!valid()) return;
+      publish();
+    }
+  } finally {
+    scan.finish();
   }
 }

@@ -18,6 +18,11 @@ import {
 } from "../src/session-scope";
 import {
   clearCompletionCoordinator,
+  consumeCompletionSource,
+  sealCompletionGroups,
+  markCompletionTurnStarting,
+  registerCompletionMember,
+  prepareCompletionManifest,
   retireSessionScopedCompletions,
   markCompletionHumanInput,
   settleCompletionParentTurn,
@@ -260,4 +265,233 @@ it("does not report completion after an oversized terminal write fails", async (
   expect(host.manifests().flatMap((m: any) => m.details.completionIds)).toEqual(
     ["workflow:wf_0987654321"],
   );
+});
+
+function member(n: number, group = "batch") {
+  const location = {
+    ...checkpoint,
+    noticeJobId: "wf_" + String(n).padStart(10, "0"),
+    runId: "member-" + n,
+    noticeGroupId: group,
+  };
+  return openCheckpoint(location, cwd, "script", undefined, 100);
+}
+it("rebuilds a sealed group before publishing either recovered notice", async () => {
+  const a = member(1),
+    b = member(2);
+  a.finish("secret A");
+  a.close();
+  b.cancel();
+  b.close();
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  await host.recover();
+  const messages = host.manifests();
+  expect(messages).toHaveLength(1);
+  expect(messages[0].details.groups).toEqual(["batch"]);
+  expect(messages[0].details.completionIds.sort()).toEqual([
+    "workflow:wf_0000000001",
+    "workflow:wf_0000000002",
+  ]);
+  expect(messages[0].content).toContain("checkpoint:member-1");
+  expect(messages[0].content).toContain("cancelled");
+  expect(messages[0].content).not.toContain("secret");
+  expect(() =>
+    registerCompletionMember("workflow", "new", "group", "batch", host.owner),
+  ).toThrow("sealed");
+  const next = parent();
+  await next.recover();
+  expect(next.manifests()).toHaveLength(0);
+});
+it("preserves a live group barrier and releases both results after the other member finishes", async () => {
+  const a = member(1),
+    b = member(2);
+  a.finish("first");
+  a.close();
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  await host.recover();
+  expect(host.manifests()).toEqual([]);
+  expect(prepareCompletionManifest(host.owner)).toBeUndefined();
+  b.finish("second");
+  b.close();
+  await host.recover();
+  expect(host.manifests()[0].details.completionIds).toHaveLength(2);
+});
+it("does not resend a group member with a receipt", async () => {
+  for (const n of [1, 2]) {
+    const job = member(n);
+    job.finish("ok");
+    job.close();
+  }
+  entries.push({
+    type: "custom_message",
+    customType: "subagent-manifest",
+    details: { completionIds: ["workflow:wf_0000000001"] },
+  });
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  await host.recover();
+  expect(host.manifests()[0].details).toMatchObject({
+    groups: ["batch"],
+    completionIds: ["workflow:wf_0000000002"],
+  });
+});
+it("keeps the persisted group on a real background launch and recovers the missing sibling", async () => {
+  const host = parent();
+  registerWorkflowTool(host.pi, host.scope);
+  markCompletionTurnStarting(host.owner);
+  const launch = async (id: string) =>
+    host.tools.get("workflow").execute(
+      "id",
+      {
+        script: 'export const meta={name:"test",description:"test"};return 3;',
+        checkpointId: id,
+        completionPolicy: "group",
+        completionGroupId: "g",
+      },
+      undefined,
+      undefined,
+      {
+        sessionManager: host.sessionManager,
+        cwd,
+        model: { provider: "test", id: "one" },
+        ui: { notify: vi.fn() },
+      },
+    );
+  const jobs = await Promise.all([launch("a"), launch("b")]);
+  await Promise.all(
+    jobs.map((j) => workflowJobRegistry.get(j.details.workflowId)!.promise),
+  );
+  expect(entries).toHaveLength(2);
+  entries.pop();
+  clearCompletionCoordinator(host.owner);
+  workflowJobRegistry.clear();
+  const next = parent();
+  sealCompletionGroups(next.owner);
+  const scan = next.recover();
+  expect(prepareCompletionManifest(next.owner)).toBeUndefined();
+  await scan;
+  expect(next.manifests()).toHaveLength(1);
+  expect(next.manifests()[0].details.groups).toEqual(["g"]);
+  expect(next.manifests()[0].details.completionIds).toHaveLength(2);
+});
+
+it("reports an interrupted group attempt as an error without launching it again", async () => {
+  const a = member(1),
+    b = member(2);
+  a.finish("ok");
+  a.close();
+  b.close();
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  await host.recover();
+  const messages = host.manifests();
+  expect(messages).toHaveLength(1);
+  expect(messages[0].details.completionIds).toHaveLength(2);
+  expect(messages[0].content).toContain("Interrupted workflow");
+  expect(messages[0].content).toContain('"status":"error"');
+  expect(
+    inspectCheckpoint({ ...checkpoint, runId: "member-2" }, cwd)?.status,
+  ).toBe("interrupted");
+  expect(workflowJobRegistry.size).toBe(0);
+});
+it("ignores superseded group claims and does not mix later epochs into the old group", async () => {
+  const previous = member(1);
+  previous.close();
+  const newer = openCheckpoint(
+    {
+      ...checkpoint,
+      runId: "member-1",
+      noticeJobId: "wf_9876543210",
+      expectedEpoch: 1,
+      noticeGroupId: "replacement",
+    },
+    cwd,
+    "script",
+    undefined,
+    100,
+  );
+  newer.finish("ok");
+  newer.close();
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  await host.recover();
+  expect(host.manifests()[0].details).toMatchObject({
+    groups: ["replacement"],
+    completionIds: ["workflow:wf_9876543210"],
+  });
+});
+it("does not hold a different group while a sibling is still active", async () => {
+  const open = member(1);
+  try {
+    const b = member(2);
+    b.finish("wait");
+    b.close();
+    const c = member(3, "separate");
+    c.finish("ready");
+    c.close();
+    const host = parent();
+    sealCompletionGroups(host.owner);
+    await host.recover();
+    expect(host.manifests()[0].details).toMatchObject({
+      groups: ["separate"],
+      completionIds: ["workflow:wf_0000000003"],
+    });
+  } finally {
+    open.close();
+  }
+});
+
+it("does not replay a manually collected member or hold its siblings", async () => {
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  for (const n of [1, 2]) {
+    const job = member(n);
+    job.finish("ok");
+    job.close();
+  }
+  consumeCompletionSource(
+    host.pi,
+    { source: "workflow", sourceId: "wf_0000000001" },
+    host.owner,
+  );
+  await host.recover();
+  expect(host.manifests()[0].details.completionIds).toEqual([
+    "workflow:wf_0000000002",
+  ]);
+  expect(
+    entries.find(
+      (entry) => entry.data?.completionId === "workflow:wf_0000000002",
+    )?.data.groupComplete,
+  ).toBe(true);
+});
+it("holds the barrier during reentrant flush and handles a late sibling receipt", async () => {
+  const host = parent();
+  sealCompletionGroups(host.owner);
+  for (const n of [1, 2]) {
+    const job = member(n);
+    job.finish("ok");
+    job.close();
+  }
+  let early: unknown = "not called";
+  host.pi.appendEntry.mockImplementationOnce(
+    (customType: string, data: any) => {
+      entries.push({ type: "custom", customType, data });
+      const other =
+        data.sourceId === "wf_0000000001" ? "wf_0000000002" : "wf_0000000001";
+      entries.push({
+        type: "custom_message",
+        customType: "subagent-manifest",
+        details: { completionIds: ["workflow:" + other] },
+      });
+      early = prepareCompletionManifest(host.owner);
+    },
+  );
+  await host.recover();
+  expect(early).toBeUndefined();
+  expect(host.manifests()).toHaveLength(1);
+  expect(host.manifests()[0].details.completionIds).toEqual([
+    entries[0].data.completionId,
+  ]);
 });

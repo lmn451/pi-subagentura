@@ -197,6 +197,10 @@ const noticeSchema = Type.Object(
   { jobId: Type.String({ pattern: "^wf_[a-f0-9]{10}$" }), completedAt: count },
   exact,
 );
+const groupMemberSchema = Type.Object(
+  { jobId: noticeSchema.properties.jobId, groupId: id, registeredAt: count },
+  exact,
+);
 const entry = Type.Union([
   Type.Object(
     {
@@ -282,6 +286,7 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("claim"),
+      member: Type.Optional(groupMemberSchema),
       definition: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
       runEpoch: Type.Optional(attemptNumber),
       resumeOnReload: Type.Optional(Type.Literal(true)),
@@ -354,6 +359,7 @@ export interface CheckpointOptions {
   resumeOnReload?: boolean;
   /** Parent-assigned live job ID for background delivery. */
   noticeJobId?: string;
+  noticeGroupId?: string;
 }
 const maxRecord = 4 * 1024 * 1024;
 const maxHistory = 64 * 1024 * 1024;
@@ -767,7 +773,7 @@ export async function* workflowNotices(
   }
 }
 function readJournal(
-  options: Location & { noticeJobId?: string },
+  options: Location & Pick<CheckpointOptions, "noticeJobId" | "noticeGroupId">,
   cwd: string,
   definition?: string,
   create = false,
@@ -831,6 +837,7 @@ function readJournal(
   const blockedIds = new Set<string>();
   const skipped = new Set<string>();
   let versioned = false;
+  let member: Static<typeof groupMemberSchema> | undefined;
   let resumeOnReload = false;
   // Keep provider totals separate from the workflow's replay-time budget cursor.
   let settled = zeroWorkflowUsage();
@@ -1073,6 +1080,7 @@ function readJournal(
         if (
           !runEpoch ||
           record.runEpoch !== runEpoch ||
+          (member && record.notice && member.jobId !== record.notice.jobId) ||
           (record.kind === "done" &&
             (!owner ||
               (savedPlan &&
@@ -1108,6 +1116,7 @@ function readJournal(
           versioned = true;
         } else if (versioned || record.processStart) throw invalid();
         resumeOnReload = record.resumeOnReload === true;
+        member = record.member;
         owner = record;
         break;
       case "release":
@@ -1494,10 +1503,28 @@ function readJournal(
     return revision;
   }
   return {
-    notice: () =>
-      terminal?.notice
-        ? { ...terminal.notice, status: terminal.kind, runEpoch }
-        : undefined,
+    notice: () => {
+      if (terminal?.notice)
+        return {
+          ...terminal.notice,
+          status: terminal.kind,
+          runEpoch,
+          groupId: member?.groupId,
+        };
+      if (!member) return undefined;
+      // A stopped attempt is not a completed workflow. Report it as an
+      // interruption without resuming or claiming the saved run.
+      const status =
+        terminal?.kind ??
+        (running ? ("running" as const) : ("interrupted" as const));
+      return {
+        jobId: member.jobId,
+        status,
+        runEpoch,
+        groupId: member.groupId,
+        completedAt: member.registeredAt,
+      };
+    },
     inspect,
     claim,
     requestApproval,
@@ -1544,9 +1571,28 @@ function readJournal(
     // Linking the next immutable slot selects one winner. Every subsequent
     // record is bound to that claim by the hash chain, including release.
     if (!terminal) {
+      // Save membership before dispatch. An index file alone cannot admit a
+      // member: discovery verifies the job ID against the latest claim.
+      if (options.noticeGroupId !== undefined) {
+        if (!options.noticeJobId || !Value.Check(id, options.noticeGroupId))
+          throw new Error("Invalid workflow notification group.");
+        const hint = prepareNotice(
+          root,
+          realCwd,
+          sessionId,
+          runId,
+          options.noticeJobId,
+        );
+        member = {
+          jobId: hint.jobId,
+          groupId: options.noticeGroupId,
+          registeredAt: hint.completedAt,
+        };
+      } else member = undefined;
       runEpoch++;
       append({
         kind: "claim",
+        ...(member ? { member } : {}),
         ...(runEpoch === 1 && plan
           ? { plan, planBudget: supplied?.budget ?? undefined }
           : {}),

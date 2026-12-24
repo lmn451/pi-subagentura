@@ -222,8 +222,18 @@ The notice references `checkpoint:<id>` and contains no result text. A crash
 after dispatch but before the receipt can produce a duplicate. Reading the
 saved result does not erase it.
 
-This recovery does not apply to group notices, inline results, checkpoints
-created before this feature or interrupted runs without a terminal record.
+For `completionPolicy: "group"`, each background checkpoint records the group
+and job IDs before dispatch. Recovery rebuilds membership before it releases
+successful results. It skips members with receipts and retains the group ID.
+A running member holds its group until completion or a later recovery check.
+A stopped attempt without a terminal result is reported as interrupted, not
+successful. The run remains available for manual recovery. Errors can bypass
+the group barrier as in live delivery. Use a new group ID for a new batch.
+
+This path does not reconstruct members without durable checkpoints, inline
+results or checkpoints created before the relevant notification records were
+introduced. Individual interrupted runs without a terminal result have no
+completion notice.
 
 ### Recovery reminder
 

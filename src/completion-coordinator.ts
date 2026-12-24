@@ -162,6 +162,7 @@ interface CompletionCoordinatorState {
   groupReservations: Map<string, number>;
   reservedGroups: Set<string>;
   groupsSealed: boolean;
+  workflowScans?: number;
   overflow: CompletionOverflowState;
   manifestRetryAttempt: number;
   manifestRetryExhausted: boolean;
@@ -1383,6 +1384,7 @@ function readyRecords(state: CompletionCoordinatorState): CompletionRecord[] {
     (record) =>
       !state.consumed.has(record.completionId) &&
       !state.dispatchAttempted.has(record.completionId) &&
+      !(state.workflowScans && record.policy === "group") &&
       (record.status === "error" || groupIsReady(state, record)),
   );
 }
@@ -1806,6 +1808,47 @@ export function registerCompletionExpectations(
   pruneCoordinatorState(state);
 }
 
+/** Restore existing members only. Never open the recovered group to new work.
+ * Keep already persisted group notices behind the barrier during discovery. */
+export function beginWorkflowNoticeScan(owner: SessionOwnerToken) {
+  const state = getState(owner);
+  if (!state) return;
+  state.workflowScans = (state.workflowScans ?? 0) + 1;
+  let finished = false;
+  return {
+    register(groupId: string, sourceId: string, received = false) {
+      if (finished || getState(owner) !== state) return;
+      const key = completionMemberKey("workflow", sourceId);
+      const normalized = normalizeGroupId(groupId);
+      let group = state.groups.get(normalized);
+      if (!group) {
+        if (
+          state.groups.size + state.reservedGroups.size >=
+          MAX_COMPLETION_GROUPS
+        )
+          throw new Error("Too many recovered workflow groups");
+        group = {
+          groupId: normalized,
+          members: new Set(),
+          terminalMembers: new Set(),
+          sealed: true,
+        };
+        state.groups.set(normalized, group);
+      }
+      if (!group.members.has(key) && group.members.size >= MAX_GROUP_MEMBERS)
+        throw new Error("Recovered group is full");
+      group.members.add(key);
+      if (received) group.terminalMembers.add(key);
+    },
+    finish() {
+      if (finished) return;
+      finished = true;
+      state.workflowScans = (state.workflowScans ?? 1) - 1;
+      if (!state.workflowScans && getState(owner) === state)
+        scheduleFlush(state);
+    },
+  };
+}
 export function publishCompletion(
   value: CompletionRecord,
   owner?: SessionOwnerToken,

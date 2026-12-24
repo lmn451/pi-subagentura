@@ -1179,8 +1179,12 @@ export function registerWorkflowTool(
         : undefined;
       const baseOpts = (workflowId: string) => ({
         checkpoint:
-          checkpoint && params.async !== false && completion.policy === "each"
-            ? { ...checkpoint, noticeJobId: workflowId }
+          checkpoint && params.async !== false
+            ? {
+                ...checkpoint,
+                noticeJobId: workflowId,
+                noticeGroupId: completion.groupId,
+              }
             : checkpoint,
         ...(plan ? { plan } : {}),
         args: params.args,
@@ -1233,11 +1237,7 @@ export function registerWorkflowTool(
             script,
             baseOpts,
             jobStartedAt,
-            (job) =>
-              notifyWorkflowCompletion(
-                job,
-                completion.policy === "each" ? durableId : undefined,
-              ),
+            (job) => notifyWorkflowCompletion(job, durableId),
             workflowOwner,
             "async",
             {
