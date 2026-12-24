@@ -80,7 +80,7 @@ safety outside the sample. Do not change the default based on these results.
 | JavaScript                       | Text calls with explicit IDs and isolation are supported.                                               | Nested workflows, schema retries and replay of all error or cancellation outcomes are not supported.    |
 | Result and delivery              | Results survive registry loss.                                                                          | No proof of automatic reconciliation between a terminal record and notification delivery.               |
 | Storage safety                   | Tests exercise checksums, symlinks, quota and temporary files.                                          | No complete ENOSPC or torn-write fault matrix.                                                          |
-| Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Run the minimum and latest SDK lanes before release.                                                    |
+| Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                  |
 
 ## Local integration snapshot
 
@@ -88,7 +88,7 @@ Node 26.2.0, Pi SDK 1.5.0. The default test command excludes the real
 multiplexer and terminal suites. These separate checks used isolated sessions.
 
 - Packed tarball import checks: 12 passed. Real tmux 3.8a: 13 passed.
-- Terminal E2E: 52 passed with the local SDK, not the pinned minimum SDK.
+- Terminal E2E: 52 passed with the development SDK. See the minimum SDK run below.
 - Stage 30: Zellij 0.46.2 passed all 14 real CLI tests. In the earlier run,
   11 failed. A detached session could list no initial shell yet, or acknowledge
   a new tab while the welcome plugin was floating without creating a tab.
@@ -102,4 +102,21 @@ multiplexer and terminal suites. These separate checks used isolated sessions.
   same session are serialized on the adapter. An isolated unit test checks
   overlap across two sessions. Explicit pane cleanup and manual key operations
   still use synchronous calls.
-- Minimum Pi 1.2.0, latest Pi and the pinned terminal lane are still required.
+
+## Stage 32: local SDK matrix
+
+Tested commit `02725265` in isolated snapshots on macOS, Node 26.2.0.
+Each snapshot used the same version of pi-agent-core, pi-ai, pi-coding-agent
+and pi-tui. Pi 1.11.0 was the registry's latest version at the time of the run.
+No project dependency pins changed.
+
+| Pi SDK          | Offline extension load | Type check | Default suite            | Terminal E2E |
+| --------------- | ---------------------- | ---------- | ------------------------ | ------------ |
+| 1.2.0 (minimum) | pass                   | pass       | 3,665 passed, 16 skipped | 52 passed    |
+| 1.11.0          | pass                   | pass       | 3,665 passed, 16 skipped | not run      |
+
+The load check verified the Pi version and the extension's `--workflow-eager`
+flag in offline help. Tests used two workers. The minimum terminal run used
+the snapshot's Pi executable and the repository's fixture provider. These
+runs do not replace Linux CI with its pinned Zellij build or the strict
+routing gate. Keep automatic routing off by default.
