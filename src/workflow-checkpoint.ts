@@ -1,3 +1,4 @@
+import { FlowRun, FlowTaskSchema, validateFlowTask } from "./workflow-flow";
 import { acquireWorkflowLease, withWorkflowLease } from "./workflow-lease";
 import {
   validateWorkflowPlan,
@@ -219,6 +220,7 @@ const rootDefinition = Type.Object(
   exact,
 );
 const entry = Type.Union([
+  Type.Object({ kind: Type.Literal("flow_task"), task: FlowTaskSchema }, exact),
   Type.Object(
     {
       kind: Type.Literal("definition"),
@@ -1116,6 +1118,7 @@ function readJournal(
     op.feedback = feedback;
     op.retries = (op.retries ?? 0) + 1;
   }
+  let flow: FlowRun | undefined;
   const operations: Operation[] = [];
   function checkPlanStart(plan: PlanIndex | undefined, id: string) {
     if (!plan) return;
@@ -1357,6 +1360,7 @@ function readJournal(
           (member && record.notice && member.jobId !== record.notice.jobId) ||
           (record.kind === "done" &&
             (!owner ||
+              flow?.next() ||
               (savedPlan &&
                 operations.length + skipped.size !== savedPlan.tasks.length) ||
               operations.some((op) => !op.result)))
@@ -1418,7 +1422,18 @@ function readJournal(
           request: record.request,
         });
         break;
+      case "flow_task":
+        if (!owner || flow || savedPlan || calls.length || boundaries.size)
+          throw invalid();
+        flow = new FlowRun(validateFlowTask(record.task));
+        break;
       case "start":
+        if (
+          flow &&
+          (flow.next()?.operation !== record.id ||
+            operations.some((op) => !op.result))
+        )
+          throw invalid();
         if (!owner || seen.has(record.id)) throw invalid();
         checkPlanStart(savedPlan, record.id);
         operations.push(record);
@@ -1556,6 +1571,7 @@ function readJournal(
           attempts++;
           incomplete = true;
         }
+        flow?.accept(operation.id, record.agentOutcome ? null : record.value);
         operation.result = record;
         responses.push({ operation, after: calls.length + boundaries.size });
         break;
@@ -1713,6 +1729,19 @@ function readJournal(
       status: terminal?.kind ?? (running ? "running" : "interrupted"),
       runEpoch,
       usage: usage(),
+      ...(flow
+        ? {
+            flow: {
+              id: flow.task.id,
+              version: flow.task.version,
+              owner: flow.task.owner.role,
+              ownerGeneration: 1,
+              history: flow.history.map((event) => ({ ...event })),
+              next: flow.next() ? { ...flow.next()! } : null,
+              reason: flow.next() ? null : flow.result().reason,
+            },
+          }
+        : {}),
       ...(planBudget !== undefined ? { budgetTotal: planBudget } : {}),
       ...(requests.size
         ? {
@@ -2026,6 +2055,7 @@ function readJournal(
       };
     }
     const historyLength = calls.length + boundaries.size;
+    let flowClaimed = false;
     let boundaryCount = 0;
     let cursor = 0;
     let responseCursor = 0;
@@ -2093,6 +2123,26 @@ function readJournal(
         queueMicrotask(advance);
       },
       usage,
+      startFlow(value: unknown) {
+        if (
+          closed ||
+          plan ||
+          flowClaimed ||
+          cursor ||
+          terminal?.kind === "cancelled"
+        )
+          throw invalid();
+        const task = validateFlowTask(value);
+        if (flow) {
+          if (digest(flow.task) !== digest(task)) throw invalid();
+        } else {
+          if (historyLength || terminal) throw invalid();
+          append({ kind: "flow_task", task });
+          flow = new FlowRun(task);
+        }
+        flowClaimed = true;
+        return new FlowRun(task);
+      },
       cancel() {
         if (closed || terminal) return;
         append({
@@ -2278,7 +2328,7 @@ function readJournal(
       },
       begin(
         prompt: string,
-        opts: WorkflowAgentOpts,
+        opts: WorkflowAgentOpts & { flowProfile?: string },
         join?: (value: string | null, rejection?: string) => void,
         nested = false,
       ): Promise<Reply | undefined> | null {
@@ -2295,7 +2345,22 @@ function readJournal(
           throw new Error(
             "Checkpoint requires an explicit agent id and explicit isolation.",
           );
+        if (flow) {
+          if (!flowClaimed || !opts.flowProfile) throw invalid();
+          const prior = seen.get(opts.id);
+          if (prior?.attempt && !prior.result)
+            throw new Error(
+              "Uncertain Flow attempt. Inspect work before starting another task.",
+            );
+          if (
+            !prior &&
+            (flow.next()?.operation !== opts.id ||
+              flow.next()?.profile !== opts.flowProfile)
+          )
+            throw invalid();
+        } else if (opts.flowProfile) throw invalid();
         const request = digest([
+          ...(opts.flowProfile ? [["flow", opts.flowProfile]] : []),
           prompt,
           opts.phase,
           opts.label,
@@ -2406,6 +2471,7 @@ function readJournal(
         };
         append(result);
         settle(op, !partial);
+        flow?.accept(operationId, agentOutcome ? null : value);
         op.result = result;
         deliver(op);
       },
@@ -2424,6 +2490,7 @@ function readJournal(
       finish(result: unknown) {
         if (closed) throw new Error("Workflow checkpoint closed.");
         if (
+          (flow && (!flowClaimed || flow.next())) ||
           (plan && operations.length + skipped.size !== plan.tasks.length) ||
           cursor !== calls.length + boundaryCount ||
           operations.some((op) => !op.result)
