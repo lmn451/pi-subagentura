@@ -177,6 +177,18 @@ these tokens. Replayed responses show the budget as it was at each response.
 A changed definition or request stops replay. A different session or directory
 starts independent work. Automatic recovery is off by default.
 
+### Recovery reminder
+
+After startup, reload or resume, the next interactive turn can include one
+private context note for interrupted workflows. The extension checks up to
+three recent checkpoint references from the last 128 branch entries. It reads
+only checkpoints from the current session and working directory. Each check
+skips directories with 128 or more entries or over 256 KiB of journal records.
+
+The note contains IDs, versions, usage and task counts, not task text or
+outputs. It does not start work, approve requests or consume results. Use
+`get_workflow_status` for an explicit check, including for larger journals.
+
 ### Optional recovery on reload
 
 Set `PI_SUBAGENTURA_WORKFLOW_RESUME=reload` before starting Pi to allow
