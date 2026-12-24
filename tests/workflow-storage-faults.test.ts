@@ -530,3 +530,41 @@ it.each(["move", "close error"])(
     }
   },
 );
+
+it.each(["approve", "deny", "cancel"] as const)(
+  "reconciles a published %s after directory replacement without consuming the decision twice",
+  (action) => {
+    const { request, approvals } = pendingDecision();
+    const before = prefix();
+    const original = dir();
+    const moved = join(checkpoint.root, "moved");
+    const decide = () =>
+      action === "cancel"
+        ? inspectCheckpoint(checkpoint, cwd, 1)
+        : approvals.decide(request, action === "approve");
+    vi.mocked(linkSync).mockImplementationOnce((from, to) => {
+      real.linkSync(from, to);
+      real.renameSync(original, moved);
+      real.mkdirSync(original);
+    });
+    expect(decide).toThrow(/directory changed.*Read status/);
+    expect(readdirSync(original)).toEqual([]);
+    rmSync(original, { recursive: true });
+    real.renameSync(moved, original);
+    const after = prefix();
+    expect(after).toHaveLength(before.length + 1);
+    expect(after.slice(0, -1)).toEqual(before);
+    if (action === "cancel") {
+      expect(read()?.status).toBe("cancelled");
+      expect(() => approvals.decide(request, true)).toThrow();
+    } else {
+      expect(read()).toMatchObject({
+        budgetTotal: action === "approve" ? 200 : 100,
+        plan: { revision: action === "approve" ? 2 : 1 },
+        approvals: [{ status: action === "approve" ? "approved" : "denied" }],
+      });
+      expect(() => approvals.decide(request, action !== "approve")).toThrow();
+    }
+    expect(prefix()).toEqual(after);
+  },
+);

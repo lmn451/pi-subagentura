@@ -3,6 +3,16 @@
 **Do not enable automatic routing by default.** The local regression suite is
 not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for the routing sample and stage 65 for release checks. No provider or production traffic was used.
 
+## Stage 68: approvals and cancellation after a directory move
+
+The storage tests now move the run directory immediately after publishing an
+approval, denial or cancellation but before syncing the directory. Each case
+reports an uncertain write. The replacement stays empty. After restoring the
+original directory, inspection finds the original prefix and one new record.
+A pending request cannot override a cancellation, and a second decision cannot
+reverse the first. These tests do not claim that a move is recoverable if the
+original directory is lost.
+
 ## Stage 67: journal path changes during publication
 
 The session lease alone does not detect replacement of the separate run
