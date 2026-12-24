@@ -16,7 +16,6 @@ import {
   openSync,
   opendirSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   unlinkSync,
   writeFileSync,
@@ -592,20 +591,65 @@ export function workflowRecoveryNote(
       JSON.stringify(rows)
     );
 }
-function reminderFiles(dir: string) {
-  const directory = opendirSync(dir, { bufferSize: 1 });
+function journalFiles(dir: string, reminder: boolean) {
+  const directory = opendirSync(dir, { bufferSize: reminder ? 1 : 32 });
+  const temps: string[] = [];
   const files: string[] = [];
   try {
     for (let count = 0; ; count++) {
-      if (count >= 128) throw new Error("Checkpoint exceeds reminder limit.");
+      // Even the smallest record has a 64-byte digest. Bound directory
+      // traversal before allocating an array for untrusted filenames.
+      if (count >= (reminder ? 128 : maxHistory / 64))
+        throw new Error("Checkpoint directory entry limit exceeded.");
       const file = directory.readSync();
       if (!file) break;
       if (file.name.endsWith(".json")) files.push(file.name);
+      else if (
+        !reminder &&
+        temps.length < 32 &&
+        /^\.workflow-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/.test(
+          file.name,
+        )
+      )
+        temps.push(file.name);
     }
   } finally {
     directory.closeSync();
   }
-  return files.sort();
+  return { files: files.sort(), temps };
+}
+function writerLimit() {
+  const configured = process.env.PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES;
+  if (configured === undefined) return maxHistory;
+  const limit = Number(configured);
+  if (!Number.isSafeInteger(limit) || limit < 4096 || limit > maxHistory)
+    throw new Error(
+      "PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES must be between 4096 and 67108864.",
+    );
+  return limit;
+}
+function collectOldTemps(dir: string, names: string[]) {
+  const hours = Number(process.env.PI_SUBAGENTURA_CHECKPOINT_TMP_TTL_HOURS);
+  if (!Number.isSafeInteger(hours) || hours < 24) return;
+  const cutoff = Date.now() - hours * 3600000;
+  for (const name of names) {
+    try {
+      const path = join(dir, name);
+      const stat = lstatSync(path);
+      if (
+        !stat.isFile() ||
+        stat.nlink !== 1 ||
+        stat.mtimeMs >= cutoff ||
+        stat.size > maxRecord ||
+        (stat.mode & 0o077) !== 0
+      )
+        continue;
+      if (process.getuid && stat.uid !== process.getuid()) continue;
+      unlinkSync(path);
+    } catch {
+      /* Losing a cleanup race cannot invalidate the new writer. */
+    }
+  }
 }
 function readJournal(
   options: Location,
@@ -827,11 +871,7 @@ function readJournal(
         change: request.change,
       });
   }
-  const files = reminder
-    ? reminderFiles(dir)
-    : readdirSync(dir)
-        .filter((name) => name.endsWith(".json"))
-        .sort();
+  const { files, temps } = journalFiles(dir, reminder);
   const filename = () => String(index).padStart(8, "0") + ".json";
   for (const name of files) {
     if (name !== filename()) throw invalid();
@@ -1085,13 +1125,17 @@ function readJournal(
     const hash = digest([previous, record]);
     const data = JSON.stringify([record, hash]);
     const size = Buffer.byteLength(data);
+    // A lower host limit cannot prevent cancellation or release of a prior claim.
+    const closing = record.kind === "release" || record.kind === "cancelled";
+    const limit = closing ? maxHistory : writerLimit();
     if (
       !Value.Check(entry, record) ||
       size > maxRecord ||
-      bytes + size + (record.kind === "release" ? 0 : 128) > maxHistory
+      bytes + size + (closing ? (record.kind === "release" ? 0 : 128) : 384) >
+        limit
     )
       throw new Error("Invalid or oversized workflow checkpoint.");
-    const temp = join(dir, randomUUID() + ".tmp");
+    const temp = join(dir, ".workflow-" + randomUUID() + ".tmp");
     const fd = openSync(temp, "wx", 0o600);
     try {
       try {
@@ -1393,6 +1437,7 @@ function readJournal(
         ...(allowReload ? { resumeOnReload: true as const } : {}),
         runEpoch,
       });
+      collectOldTemps(dir, temps);
     }
     const historyLength = calls.length;
     let cursor = 0;

@@ -263,7 +263,20 @@ Do not use nested workflows or schemas with checkpoints. An agent error stops
 the run. Without a checkpoint ID, the normal
 workflow rules apply. Checkpoints store unencrypted output in private files
 under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
-run). Use local storage. There is no automatic deletion.
+run). Use local storage. Committed records and results are never deleted by
+the extension.
+
+### Host storage settings
+
+- `PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES` sets the per-run write limit in
+  bytes (4,096 to 67,108,864). Lowering it leaves existing history readable.
+  Writers reserve space for cancellation and release. If a result does not fit,
+  the task can repeat on retry. Verify external effects before retrying.
+- Temporary file cleanup is off by default. Set
+  `PI_SUBAGENTURA_CHECKPOINT_TMP_TTL_HOURS` to a whole number of at least 24.
+  After a successful claim, the writer checks at most 32 temporary files in
+  that run. It only removes old, private, single-link files with the reserved
+  `.workflow-<UUID>.tmp` name. Reading status never runs cleanup.
 
 ## Authoring contract
 

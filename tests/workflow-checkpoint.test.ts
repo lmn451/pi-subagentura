@@ -4,10 +4,15 @@ import {
   appendEvent,
   artifactPath,
 } from "../src/artifact";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   readFileSync,
   mkdtempSync,
+  existsSync,
+  utimesSync,
+  chmodSync,
+  truncateSync,
+  linkSync,
   readdirSync,
   rmSync,
   symlinkSync,
@@ -893,4 +898,97 @@ it("requires a start event before a process completion", async () => {
   await expect(
     runWorkflow(childBody, { checkpoint, runAgent: vi.fn() }),
   ).rejects.toThrow("Mismatched process turn");
+});
+
+it("keeps committed history readable when a lower host limit refuses the next write", async () => {
+  const active = acquire();
+  const opts = { id: "a", isolation: "in-process" as const };
+  await active.begin("first", opts);
+  active.dispatch("a");
+  const sample = {
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 2,
+    costUsd: 0,
+    turns: 1,
+  };
+  active.commit("a", "x".repeat(5000), sample);
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES", "4096");
+  expect(() => active.begin("more", { ...opts, id: "b" })).toThrow("oversized");
+  active.close();
+  expect(inspect()).toMatchObject({ status: "interrupted", runEpoch: 1 });
+  expect(acquire).toThrow("oversized");
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES", "bad");
+  expect(acquire).toThrow("MAX_BYTES");
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES", "8192");
+  const retry = acquire();
+  expect((await retry.begin("first", opts))?.result.value).toHaveLength(5000);
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES", "4096");
+  retry.cancel();
+  retry.close();
+  expect(inspect()?.status).toBe("cancelled");
+});
+it("only a winning writer cleans old private scratch files when the host opts in", () => {
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_TMP_TTL_HOURS", "0");
+  const owner = acquire();
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  const dir = join(base, readdirSync(base)[0]);
+  const name = () => join(dir, ".workflow-" + randomUUID() + ".tmp");
+  const stale = name(),
+    fresh = name(),
+    linked = name(),
+    symlink = name(),
+    other = join(dir, "user.tmp");
+  const past = Date.now() / 1000 - 48 * 3600;
+  for (const path of [stale, fresh, linked, other]) {
+    writeFileSync(path, "test", { mode: 0o600 });
+    if (path !== fresh) utimesSync(path, past, past);
+  }
+  linkSync(linked, join(dir, "linked"));
+  symlinkSync(other, symlink);
+  owner.close();
+  acquire().close();
+  expect(existsSync(stale)).toBe(true);
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_TMP_TTL_HOURS", "24");
+  expect(inspect()?.runEpoch).toBe(2);
+  expect(existsSync(stale)).toBe(true);
+  const shared = name(),
+    large = name();
+  for (const path of [shared, large])
+    writeFileSync(path, "test", { mode: 0o600 });
+  chmodSync(shared, 0o644);
+  truncateSync(large, 4 * 1024 * 1024 + 1);
+  for (const path of [shared, large]) utimesSync(path, past, past);
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES", "invalid");
+  expect(acquire).toThrow("MAX_BYTES");
+  expect(existsSync(stale)).toBe(true);
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES", "8192");
+  const current = acquire();
+  expect(existsSync(stale)).toBe(false);
+  for (const path of [fresh, linked, symlink, other, shared, large])
+    expect(existsSync(path)).toBe(true);
+  current.close();
+  expect(inspect()?.runEpoch).toBe(3);
+});
+
+it("removes at most 32 expired scratch files per claim", () => {
+  vi.stubEnv("PI_SUBAGENTURA_CHECKPOINT_TMP_TTL_HOURS", "24");
+  acquire().close();
+  const base = join(checkpoint.root, "workflow-checkpoints");
+  const dir = join(base, readdirSync(base)[0]);
+  const past = Date.now() / 1000 - 48 * 3600;
+  for (let i = 0; i < 35; i++) {
+    const file = join(dir, ".workflow-" + randomUUID() + ".tmp");
+    writeFileSync(file, "test", { mode: 0o600 });
+    utimesSync(file, past, past);
+  }
+  const count = () =>
+    readdirSync(dir).filter((name) => name.endsWith(".tmp")).length;
+  acquire().close();
+  expect(count()).toBe(3);
+  acquire().close();
+  expect(count()).toBe(0);
+  expect(inspect()?.runEpoch).toBe(3);
 });
