@@ -429,6 +429,11 @@ segment is damaged, recovery stops rather than repeating work.
 
 ### Host storage settings
 
+Use a private, trusted local directory. Do not move or replace the run
+directory while a writer is active. A change of directory identity stops
+publication even if the session lock is still valid. Restore the original
+directory and inspect the run before resuming.
+
 - `PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES` sets the per-run write limit in
   bytes (4,096 to 67,108,864). Lowering it leaves existing history readable.
   Writers reserve space for cancellation and release. If a result does not fit,

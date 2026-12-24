@@ -214,3 +214,42 @@ it.each([true, false])(
   },
   30000,
 );
+
+it.each(["directory", "link", "parent link"] as const)(
+  "does not redirect a live checkpoint writer through a replacement %s",
+  (kind) => {
+    const job = open("first");
+    const base = join(root, "workflow-checkpoints");
+    const dir = join(base, readdirSync(base)[0]);
+    const target = kind === "parent link" ? base : dir;
+    const displaced = join(root, "displaced");
+    renameSync(target, displaced);
+    const replacement = join(root, "replacement");
+    mkdirSync(replacement);
+    if (kind === "directory") mkdirSync(target);
+    else
+      symlinkSync(
+        kind === "parent link" ? displaced : replacement,
+        target,
+        "junction",
+      );
+    try {
+      expect(() =>
+        job.begin("work", { id: "step", isolation: "in-process" }),
+      ).toThrow(/directory changed/);
+      expect(readdirSync(kind === "directory" ? target : replacement)).toEqual(
+        [],
+      );
+      expect(readdirSync(kind === "parent link" ? dir : displaced)).toEqual([
+        "00000000.json",
+      ]);
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+      renameSync(displaced, target);
+      job.close();
+    }
+    expect(inspectCheckpoint(options("first"), cwd)?.status).toBe(
+      "interrupted",
+    );
+  },
+);

@@ -1030,6 +1030,22 @@ function readJournal(
     syncDirectory(root);
     syncDirectory(base);
   }
+  // The session lock can remain valid when only the journal is moved.
+  const pinned = assertLease
+    ? [root, base, dir].map((path) => {
+        const stat = lstatSync(path, { bigint: true });
+        if (!stat.isDirectory())
+          throw new Error("Workflow checkpoint directory changed.");
+        return { path, dev: stat.dev, ino: stat.ino };
+      })
+    : [];
+  function checkDirectories() {
+    for (const { path, dev, ino } of pinned) {
+      const now = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!now?.isDirectory() || now.dev !== dev || now.ino !== ino)
+        throw new Error("Workflow checkpoint directory changed.");
+    }
+  }
   let terminal: Extract<Entry, { kind: "done" | "cancelled" }> | undefined;
   let previous = definition;
   let seed = definition;
@@ -1552,6 +1568,7 @@ function readJournal(
   let uncertain = false;
   function append(record: Entry, authorized?: () => boolean) {
     if (!assertLease) throw new Error("A workflow writer lease is required.");
+    checkDirectories();
     assertLease();
     if (uncertain && record.kind !== "release")
       throw new Error(
@@ -1581,13 +1598,22 @@ function readJournal(
       throw new Error("Invalid or oversized workflow checkpoint.");
     const temp = join(dir, ".workflow-" + randomUUID() + ".tmp");
     const fd = openSync(temp, "wx", 0o600);
+    let closeFailure: unknown;
+    // Keep the descriptor open through publication and cleanup so the
+    // original inode cannot be recycled while we check its pathname.
+    function checkScratch() {
+      const scratch = fstatSync(fd, { bigint: true });
+      const stat = lstatSync(temp, { bigint: true });
+      if (
+        !stat.isFile() ||
+        stat.dev !== scratch.dev ||
+        stat.ino !== scratch.ino
+      )
+        throw new Error("Workflow checkpoint scratch file changed.");
+    }
     try {
-      try {
-        writeFileSync(fd, data);
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
+      writeFileSync(fd, data);
+      fsyncSync(fd);
       try {
         if (
           (record.kind === "revision" ||
@@ -1597,6 +1623,8 @@ function readJournal(
         )
           throw new Error("The plan owner changed.");
         assertLease();
+        checkDirectories();
+        checkScratch();
         linkSync(temp, join(dir, filename()));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST")
@@ -1610,13 +1638,24 @@ function readJournal(
       bytes += size;
     } finally {
       try {
+        checkDirectories();
+        checkScratch();
         unlinkSync(temp);
       } catch {
         /* Scratch is not authority. Never hide the write error or skip directory sync. */
+      } finally {
+        try {
+          closeSync(fd);
+        } catch (error) {
+          closeFailure = error;
+        }
       }
     }
     try {
+      checkDirectories();
       syncDirectory(dir);
+      checkDirectories();
+      if (closeFailure) throw closeFailure;
     } catch (error) {
       // The immutable slot may already be visible to the next reader. Never
       // append a second outcome from this stale in-memory projection.

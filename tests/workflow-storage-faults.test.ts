@@ -7,6 +7,7 @@ import {
   readdirSync,
   writeFileSync,
   linkSync,
+  closeSync,
   fsyncSync,
   unlinkSync,
   fstatSync,
@@ -28,6 +29,7 @@ vi.mock("node:fs", async (original) => {
     ...fs,
     writeFileSync: vi.fn(fs.writeFileSync),
     linkSync: vi.fn(fs.linkSync),
+    closeSync: vi.fn(fs.closeSync),
     fsyncSync: vi.fn(fs.fsyncSync),
     unlinkSync: vi.fn(fs.unlinkSync),
   };
@@ -430,3 +432,101 @@ it("blocks the first dispatch until the creation directory sync succeeds", async
   expect(prefix()[0]).toEqual(published[0]);
   expect(runAgent).toHaveBeenCalledOnce();
 });
+
+it("leaves a replacement directory untouched when the journal moves during scratch sync", () => {
+  const job = open();
+  const original = dir();
+  const moved = join(checkpoint.root, "moved");
+  let scratch = "";
+  vi.mocked(fsyncSync).mockImplementationOnce((fd) => {
+    real.fsyncSync(fd);
+    scratch = readdirSync(original).find((f) => f.endsWith(".tmp"))!;
+    real.renameSync(original, moved);
+    real.mkdirSync(original);
+    real.writeFileSync(join(original, scratch), "unrelated");
+  });
+  try {
+    expect(() => job.begin("first", task)).toThrow("directory changed");
+    expect(readFileSync(join(original, scratch), "utf8")).toBe("unrelated");
+    expect(readdirSync(original)).toEqual([scratch]);
+  } finally {
+    if (scratch) {
+      rmSync(original, { recursive: true, force: true });
+      real.renameSync(moved, original);
+    }
+    job.close();
+  }
+  expect(read()?.status).toBe("interrupted");
+});
+
+it("does not publish or unlink a substituted scratch file", () => {
+  const job = open();
+  let scratch = "";
+  const before = prefix();
+  vi.mocked(fsyncSync).mockImplementationOnce((fd) => {
+    real.fsyncSync(fd);
+    scratch = join(
+      dir(),
+      readdirSync(dir()).find((name) => name.endsWith(".tmp"))!,
+    );
+    real.renameSync(scratch, join(checkpoint.root, "displaced"));
+    real.writeFileSync(scratch, "not the journal");
+  });
+  try {
+    expect(() => job.begin("first", task)).toThrow(/scratch file changed/);
+    expect(readFileSync(scratch, "utf8")).toBe("not the journal");
+    expect(prefix()).toEqual(before);
+  } finally {
+    job.close();
+  }
+});
+
+it.each(["move", "close error"])(
+  "recovers an uncertain result after post-link %s without publishing it twice",
+  async (mode) => {
+    const job = open();
+    await job.begin("first", task);
+    job.dispatch("a").observe(usage);
+    const original = dir();
+    const moved = join(checkpoint.root, "moved");
+    let synced = false;
+    if (mode === "move")
+      vi.mocked(linkSync).mockImplementationOnce((from, to) => {
+        real.linkSync(from, to);
+        real.renameSync(original, moved);
+        real.mkdirSync(original);
+      });
+    else {
+      vi.mocked(closeSync).mockImplementationOnce((fd) => {
+        real.closeSync(fd);
+        throw failure("EIO");
+      });
+      vi.mocked(fsyncSync).mockImplementation((fd) => {
+        if (fstatSync(fd).isDirectory()) synced = true;
+        real.fsyncSync(fd);
+      });
+    }
+    try {
+      expect(() => job.commit("a", "saved", usage)).toThrow(
+        /may already exist/,
+      );
+      if (mode === "move") {
+        expect(readdirSync(original)).toEqual([]);
+        rmSync(original, { recursive: true });
+        real.renameSync(moved, original);
+      } else expect(synced).toBe(true);
+      const before = prefix();
+      expect(() => job.commit("a", "duplicate", usage)).toThrow();
+      expect(prefix()).toEqual(before);
+    } finally {
+      job.close();
+    }
+    const retry = open();
+    try {
+      expect((await retry.begin("first", task))?.result.value).toBe("saved");
+      expect(retry.usage()).toMatchObject({ attempts: 1, output: 3 });
+    } finally {
+      retry.close();
+    }
+  },
+);

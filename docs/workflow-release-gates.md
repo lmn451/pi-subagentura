@@ -3,6 +3,17 @@
 **Do not enable automatic routing by default.** The local regression suite is
 not a release decision. The stage 28 and 29 measurements are historical. See stage 53 for the routing sample and stage 65 for release checks. No provider or production traffic was used.
 
+## Stage 67: journal path changes during publication
+
+The session lease alone does not detect replacement of the separate run
+directory. Writers now check the device and inode of the storage root,
+checkpoint directory and run directory before writing and publishing. They
+compare the scratch pathname with the open file before linking or removing it.
+Tests replace a directory, redirect a parent through a symlink, and move the
+journal or replace the scratch file during sync. These checks detect changes
+at the tested boundaries. They do not make pathname operations atomic against
+an untrusted local account. Keep the storage location private.
+
 ## Stage 66: isolate tmux startup configuration
 
 A private socket isolates the server but does not disable startup commands.
