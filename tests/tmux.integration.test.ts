@@ -88,6 +88,12 @@ echo "fake pi started: $*" >> "$ARTIFACT_DIR/fake-pi.log"
 if [[ -f "$ARTIFACT_DIR/.workflow-started" ]]; then
   # The fixture CLI uses the process turn when there is no Pi session.
   echo '{"version":2,"type":"turn_started","turnId":"process","eventId":"start","ts":1,"status":"running"}' >> "$ARTIFACT_DIR/events.ndjson"
+  if [[ -f crash-child ]]; then
+    # The wrapper survives the child and publishes process_exit evidence.
+    [[ "$1" == --session ]]
+    echo '{"type":"message","message":{"role":"assistant","usage":{"input":1,"output":7,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}}}' >> "$2"
+    kill -KILL "$$"
+  fi
   while [[ -f wait-for-adoption && ! -f adopted ]]; do sleep 0.1; done
 fi
 echo "fake initial result" > "$ARTIFACT_DIR/output.md"
@@ -719,6 +725,8 @@ test.each([
   ["before-enter", "submitted"],
   ["after-enter", "submitted"],
   ["live", "submitted"],
+  ["child-crash", "submitted"],
+  ["stale-pane", "submitted"],
 ] as const)(
   "workflow parent exit %s never duplicates a tmux launch",
   async (point, stage) => {
@@ -732,20 +740,23 @@ test.each([
     const script =
       'export const meta={name:"test",description:"crash"};\nreturn await agent("review",{id:"child",isolation:"process"});';
     const live = point === "live";
+    const crashPoint =
+      point === "stale-pane"
+        ? "before-enter"
+        : live || point === "child-crash"
+          ? "after-enter"
+          : point;
+    if (point === "child-crash") writeFileSync(join(cwd, "crash-child"), "");
     if (live) writeFileSync(join(cwd, "wait-for-adoption"), "");
     const fixture = fileURLToPath(
       new URL("./helpers/workflow-tmux-crash.mjs", import.meta.url),
     );
-    const writer = spawnSync(
-      process.execPath,
-      [fixture, live ? "after-enter" : point, script],
-      {
-        cwd,
-        env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
-        encoding: "utf8",
-        timeout: 15000,
-      },
-    );
+    const writer = spawnSync(process.execPath, [fixture, crashPoint, script], {
+      cwd,
+      env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
+      encoding: "utf8",
+      timeout: 15000,
+    });
     expect(writer.status, writer.error?.message ?? writer.stderr).toBe(77);
     const dir = readFileSync(join(cwd, "artifact-path"), "utf8");
     const inspect = () => inspectCheckpoint(checkpoint, cwd);
@@ -764,11 +775,79 @@ test.each([
         .stdout.trim()
         .split("\n")
         .filter(Boolean);
+    if (point === "child-crash") {
+      const events = join(dir, "events.ndjson");
+      await waitFor(
+        () =>
+          existsSync(events) &&
+          readFileSync(events, "utf8").includes('"type":"process_exited"'),
+        "missing wrapper exit",
+      );
+      expect(
+        readFileSync(events, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line)),
+      ).toContainEqual(
+        expect.objectContaining({
+          type: "completion",
+          source: "process_exit",
+          outcome: "error",
+          exitCode: 137,
+        }),
+      );
+      await waitFor(
+        () => panes().length === 0,
+        "dead child pane did not close",
+      );
+    }
     const original = panes();
-    expect(original).toHaveLength(point === "before-pane" ? 0 : 1);
+    expect(original).toHaveLength(
+      point === "before-pane" || point === "child-crash" ? 0 : 1,
+    );
     const runAgent = vi.fn();
     const resume = () => runWorkflow(script, { cwd, checkpoint, runAgent });
-    if (point === "after-enter" || live) {
+    if (point === "child-crash") {
+      for (let i = 0; i < 2; i++)
+        expect(await resume()).toMatchObject({
+          result: null,
+          errorCount: 1,
+          usage: { attempts: 1, output: 7, completeness: "lower_bound" },
+        });
+      expect(
+        readFileSync(join(dir, "fake-pi.log"), "utf8").match(
+          /fake pi started:/g,
+        ),
+      ).toHaveLength(1);
+    } else if (point === "stale-pane") {
+      // Reuse the same pane ID for unrelated work on this test's private server.
+      const input = join(cwd, "replacement-input");
+      tmux([
+        "respawn-pane",
+        "-k",
+        "-c",
+        cwd,
+        "-t",
+        original[0],
+        "stty raw -echo && exec dd bs=1 of=replacement-input",
+      ]);
+      await waitFor(() => existsSync(input), "replacement pane was not ready");
+      const owner = () =>
+        tmux([
+          "display-message",
+          "-p",
+          "-t",
+          original[0],
+          "#{pane_pid}",
+        ]).trim();
+      const replacement = owner();
+      expect(replacement).toMatch(/^\d+$/);
+      await expect(resume()).rejects.toThrow(/unconfirmed/);
+      expect(owner()).toBe(replacement);
+      expect(readFileSync(input)).toHaveLength(0);
+      expect(existsSync(join(dir, ".workflow-started"))).toBe(false);
+      expect(existsSync(join(dir, "fake-pi.log"))).toBe(false);
+    } else if (point === "after-enter" || live) {
       const artifact = artifactPath(dirname(dir), basename(dir));
       if (!live)
         await waitFor(

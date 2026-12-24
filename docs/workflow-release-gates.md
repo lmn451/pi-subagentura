@@ -166,9 +166,18 @@ detached tmux socket, a private directory and a fake Pi executable.
   until the new owner records its turn. Replay returns the same output. Both
   cases retain one attempt and report lower-bound usage.
 
-These tests check pane identity, fixture starts and runner calls. They do not
-prove stale pane cleanup, child-process death handling, provider billing or
-behavior on other multiplexers. The test harness removes its own server.
+The test harness removes its own server. These checks do not establish
+provider billing or behavior on other multiplexers.
+
+### Stage 56: child death and pane reuse
+
+The same suite kills the fake Pi child after it writes a usage sample.
+The surviving wrapper records a process-exit error. Recovery and replay
+return null with one error, one attempt and seven output tokens marked as a
+lower bound, even after the pane closes. A separate test replaces the shell
+after the launch text but before Enter. The new process has the same tmux
+pane ID. Recovery refuses to retry, leaves its PID unchanged and sends it
+no bytes. Refusal protects the replacement; it is not stale-pane cleanup.
 
 ### Stage 54: terminal rejections
 
