@@ -827,6 +827,7 @@ export function buildLiveUpdate(
 // ── startSubagentJob ────────────────────────────────────────────────
 
 export interface StartSubagentJobParams {
+  flowSession?: SessionManager;
   resolvedModel?: Model<Api>;
   systemPrompt?: string;
   tools?: string[];
@@ -1056,7 +1057,7 @@ export async function startSubagentJob(
         ...(tools && excludeImplicitMcp(tools)
           ? { excludeTools: ["mcp__*"] }
           : {}),
-        sessionManager: SessionManager.inMemory(),
+        sessionManager: params.flowSession ?? SessionManager.inMemory(),
         model: targetModel,
         cwd,
         modelRuntime: sessionRuntime,
@@ -1298,14 +1299,21 @@ export async function startSubagentJob(
     thinkingLevel: effectiveThinkingLevel,
     errorMessage: "No subagent result captured.",
   };
+  const priorMessages = params.flowSession
+    ? session.agent.state.messages.length
+    : 0;
   const currentSessionUsage = (): Usage => {
     const fallback = observedUsageEvent
       ? { ...liveStatus.usage }
       : usageFromAssistantMessages(
-          session.agent.state.messages as readonly unknown[],
+          session.agent.state.messages.slice(
+            priorMessages,
+          ) as readonly unknown[],
           liveStatus.usage,
         );
-    return usageFromSessionStats(session, fallback);
+    return params.flowSession
+      ? fallback
+      : usageFromSessionStats(session, fallback);
   };
   const jobPromise = (async (): Promise<SubagentResult> => {
     try {
@@ -1365,7 +1373,7 @@ export async function startSubagentJob(
       }
 
       // Extract final assistant output
-      const messages = session.agent.state.messages;
+      const messages = session.agent.state.messages.slice(priorMessages);
       debugLog("info", "messages_extracted", {
         jobId,
         messageCount: messages.length,

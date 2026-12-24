@@ -442,7 +442,10 @@ async function executeScript(
   let planFailure: Error | undefined;
   const runAgentCall = async (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts & { flowProfile?: string };
+    opts?: WorkflowAgentOpts & {
+      flowProfile?: string;
+      flowInstance?: import("./workflow-instances").InstanceRequest;
+    };
   }): Promise<AgentResponse> => {
     if (typeof payload.prompt !== "string" || payload.prompt.trim() === "") {
       throw new Error("agent(prompt): prompt must be a non-empty string.");
@@ -556,7 +559,12 @@ async function executeScript(
                     ? { processJournal: dispatch.launch }
                     : {}),
                   ...(agentOpts.flowProfile
-                    ? { flowProfile: agentOpts.flowProfile }
+                    ? {
+                        flowProfile: agentOpts.flowProfile,
+                        ...(agentOpts.flowInstance
+                          ? { flowInstance: agentOpts.flowInstance }
+                          : {}),
+                      }
                     : {}),
                   prompt: finalPrompt,
                   persona: agentOpts.persona,
@@ -912,7 +920,10 @@ function runWorkflowWorker(
   emit: (p: WorkflowProgressUpdate) => void,
   runAgentCall: (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts & { flowProfile?: string };
+    opts?: WorkflowAgentOpts & {
+      flowProfile?: string;
+      flowInstance?: import("./workflow-instances").InstanceRequest;
+    };
   }) => Promise<AgentResponse>,
 ): Promise<{ meta: WorkflowMeta; result: unknown }> {
   return new Promise((resolve, reject) => {
@@ -1041,7 +1052,10 @@ async function handleWorkerRpc(
   engine: Engine,
   runAgentCall: (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts & { flowProfile?: string };
+    opts?: WorkflowAgentOpts & {
+      flowProfile?: string;
+      flowInstance?: import("./workflow-instances").InstanceRequest;
+    };
   }) => Promise<AgentResponse>,
 ): Promise<void> {
   if (msg.method === "flow") {
@@ -1056,6 +1070,7 @@ async function handleWorkerRpc(
       const opts = {
         id: step.operation,
         flowProfile: step.profile,
+        ...(run.instance ? { flowInstance: run.instance } : {}),
         label: step.role,
         isolation: "in-process" as const,
       };
@@ -1066,6 +1081,9 @@ async function handleWorkerRpc(
         run.accept(
           step.operation,
           saved.result.agentOutcome ? null : saved.result.value,
+          saved.result.agentOutcome === "rejected"
+            ? saved.result.value
+            : undefined,
         );
         continue;
       }
@@ -1086,7 +1104,7 @@ async function handleWorkerRpc(
         undefined,
         outcome,
       );
-      run.accept(step.operation, outcome ? null : text);
+      run.accept(step.operation, outcome ? null : text, response.rejection);
     }
     const output = journal.usage().output;
     postWorkerResponse(worker, {
@@ -1099,6 +1117,11 @@ async function handleWorkerRpc(
     return;
   }
   if (msg.method === "agent") {
+    if (
+      msg.payload.opts &&
+      ("flowInstance" in msg.payload.opts || "flowProfile" in msg.payload.opts)
+    )
+      throw new Error("Reserved Flow options.");
     const checkpoint = engine.checkpoint;
     if (checkpoint && msg.payload.scope) {
       const local = msg.payload.opts?.id;

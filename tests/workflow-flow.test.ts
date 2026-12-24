@@ -419,3 +419,56 @@ it("reassigns only on explicit preference and rejects late replies from the old 
     });
   }
 });
+
+it.each(["prefer", "require", "create"])(
+  "replays %s assignment without a second dispatch",
+  async (mode) => {
+    const f = fixture();
+    try {
+      const old = "00000000-0000-4000-8000-000000000001";
+      const args = {
+        ...task,
+        owner: {
+          ...task.owner,
+          assignment: mode === "create" ? { mode } : { mode, instanceId: old },
+        },
+      };
+      const runner = vi.fn<WorkflowAgentRunner>(
+        async ({ flowInstance, prompt }) => {
+          if (flowInstance?.id === old)
+            throw new WorkflowAgentRejection(
+              "Flow instance missing before launch.",
+            );
+          expect(flowInstance?.create).toBe(true);
+          return reply({
+            operation: JSON.parse(prompt.split("\n")[1]).step.operation,
+            output: "ok",
+            revision: "r",
+          });
+        },
+      );
+      for (let i = 0; i < 2; i++)
+        expect(
+          await runWorkflow(script, {
+            args,
+            checkpoint: f.options,
+            runAgent: runner,
+          }),
+        ).toMatchObject({
+          result: [
+            {
+              state: mode === "require" ? "blocked" : "done",
+              ownerGeneration: mode === "prefer" ? 2 : 1,
+            },
+            mode === "require" ? 0 : 2,
+          ],
+        });
+      expect(runner).toHaveBeenCalledTimes(mode === "prefer" ? 2 : 1);
+      expect(inspectCheckpoint(f.options, process.cwd())?.flow).toMatchObject({
+        instanceId: runner.mock.calls.at(-1)![0].flowInstance!.id,
+      });
+    } finally {
+      f.clean();
+    }
+  },
+);

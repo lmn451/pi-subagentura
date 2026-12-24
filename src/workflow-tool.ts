@@ -1,3 +1,6 @@
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { FlowInstances, MissingInstance } from "./workflow-instances";
+import { missingInstanceMessage } from "./workflow-flow";
 import { resolveAgentLaunch } from "./named-agent-launch";
 import { registerWorkflowEager } from "./workflow-eager";
 import { realpathSync } from "node:fs";
@@ -47,6 +50,7 @@ import {
   deleteWorkflowScript,
   type WorkflowAgentRunner,
   WorkflowExecutionError,
+  WorkflowAgentRejection,
   type WorkflowMeta,
   type WorkflowProgress,
   type WorkflowRunResult,
@@ -396,6 +400,7 @@ export function registerWorkflowTool(
   debugLog("info", "workflow_registered", {});
   const owner = (): SessionOwnerToken | undefined =>
     sessionScope ? sessionOwner(sessionScope) : undefined;
+  const instances = new WeakMap<SessionScope, FlowInstances<SessionManager>>();
   function durableQuery(
     workflowId: string,
     ctx: ExtensionContext,
@@ -473,6 +478,7 @@ export function registerWorkflowTool(
       onCancellationSnapshot,
       processJournal,
       flowProfile,
+      flowInstance,
     }) => {
       const launchRequestedAt = Date.now();
       const tryProcess = isolation !== "in-process";
@@ -648,179 +654,228 @@ export function registerWorkflowTool(
         );
       };
 
-      // Own the child session so its parent abort cascades to it and exact-scope
-      // shutdown can drain it from the authoritative job map.
-      const abort = new AbortController();
-      const forwardAbort = () => abort.abort(signal?.reason);
-      signal?.addEventListener("abort", forwardAbort, { once: true });
-      const spawnRequestedAt = Date.now();
-      let prepared: StartSubagentJobResult;
-      try {
-        const launch = flowProfile
+      const resolveLaunch = () =>
+        flowProfile
           ? resolveAgentLaunch(pi, ctx, { agent: flowProfile })
           : undefined;
-        prepared = await startSubagentJob({
-          task: prompt,
-          persona,
-          modelOverride: launch?.resolvedModel ? undefined : model,
-          ...(launch
-            ? {
-                resolvedModel: launch.resolvedModel,
-                systemPrompt: launch.systemPrompt,
-                tools: launch.tools,
-              }
-            : {}),
-          cwd: ctx.cwd,
-          contextText: null,
-          signal: abort.signal,
-          onUpdate: (partial) => {
-            const liveUsage = workflowUsageFromUsage(
-              partial.details?.subagentStatus?.usage,
-            );
-            const status = partial.details?.subagentStatus;
-            if (status?.activeTool) {
-              maybeEmitUpdate(`⚙ ${status.activeTool.name}`, liveUsage);
-            } else if (status?.output) {
-              const preview = (status.output || "")
-                .slice(0, 60)
-                .replace(/\s+/g, " ")
-                .trim();
-              if (preview) maybeEmitUpdate(`💭 ${preview}`, liveUsage);
-            } else if (liveUsage) maybeEmitUpdate("↻ usage", liveUsage);
-          },
-          defaultModel: ctx.model,
-          parentModelRegistry: ctx.modelRegistry,
-          onCancellationSnapshot,
-          cancellationSource: "workflow",
-          thinkingLevel: launch?.thinkingLevel ?? thinkingLevel,
-          // The child binds this depth into its own orchestration context, so a
-          // sub-agent it spawns counts from here. Left unset, the child bound
-          // depth 0 and its own children reported depth 1 — the same value as
-          // their parent — so the dimension was non-monotone within one spawn
-          // tree and the depth cap never saw a workflow grandchild.
-          depth: spawn.childDepth,
-          rootSessionId: spawn.rootSessionId,
-          owner: childOwner,
-          telemetry: childTelemetry
-            ? {
-                session: childTelemetry,
-                invocationSource: "workflow",
-                async: workflowAsync,
-                depth: spawn.childDepth,
-                completionPolicy: telemetryCompletionPolicy,
-              }
-            : undefined,
-          ...(isolation === "in-process" && schema !== undefined
-            ? { workflowStructuredOutputSchema: schema }
-            : {}),
-          spawnRequestedAt,
-        });
-      } catch (error) {
-        const failureStage = spawnFailureStage(error) ?? "unknown";
-        captureSpawnFailure(failureStage, spawnRequestedAt);
-        signal?.removeEventListener("abort", forwardAbort);
-        resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
-        throw error;
-      }
-      if (signal?.aborted) {
-        signal.removeEventListener("abort", forwardAbort);
-        discardWorkflowChildSpawn(abort, prepared);
-        resolveFailedLaunch("cancelled");
-        throw new Error(
-          "Workflow agent cancelled before the child was registered.",
-        );
-      }
-      // The parent session can shut down while startSubagentJob is awaited above.
-      // session_shutdown drains the SessionScope registry, so registering now would re-insert
-      // into an already-drained registry and start a model turn that no abort path
-      // can reach (the PR #59 shutdown-escape hole).
-      if (childOwner && !isSessionOwnerLive(childOwner)) {
-        signal?.removeEventListener("abort", forwardAbort);
-        captureSpawnFailure("parent_shutdown", spawnRequestedAt);
-        discardWorkflowChildSpawn(abort, prepared);
-        resolveFailedLaunch("cancelled");
-        throw new Error(
-          "Workflow agent cancelled: parent session shut down before the child was registered.",
-        );
-      }
-
-      const childJob: JobState = {
-        id: prepared.jobId,
-        status: "running",
-        liveStatus: prepared.liveStatus,
-        session: prepared.session,
-        startedAt: Date.now(),
-        cwd: ctx.cwd,
-        promise: prepared.jobPromise,
-        modelLabel: prepared.modelLabel,
-        thinkingLevel: prepared.thinkingLevel,
-        abort,
-        workflowId: ownedWorkflowId,
-        completionOwner: "workflow",
-        deliveryOwner: {
-          pi,
-          sessionScopeId: childOwner?.id,
-          sessionScopeGeneration: childOwner?.generation,
-        },
-      };
-      if (childOwner) {
-        let registered: boolean;
+      const binding = (launch: ReturnType<typeof resolveLaunch>) =>
+        JSON.stringify([
+          supervisorOwner?.generation,
+          realpathSync(ctx.cwd),
+          flowProfile,
+          launch?.systemPrompt,
+          launch?.tools,
+          launch?.model ?? ctx.model?.provider,
+          ctx.model?.id,
+          launch?.thinkingLevel,
+        ]);
+      if (flowInstance) {
+        if (!childScope || !flowProfile || tryProcess)
+          throw new Error(
+            "Pinned Flow requires a live parent and an in-process profile.",
+          );
+        let pool = instances.get(childScope);
+        if (!pool) {
+          pool = new FlowInstances(() => SessionManager.inMemory());
+          instances.set(childScope, pool);
+        }
+        const key = binding(resolveLaunch());
+        let failed: Awaited<ReturnType<WorkflowAgentRunner>> | undefined;
         try {
-          registered = registerInProcessJob(childJob, childOwner);
+          return await pool.turn(flowInstance, key, signal, async (session) => {
+            if (!supervisorOwner || !isSessionOwnerLive(supervisorOwner))
+              throw new Error("Flow parent closed.");
+            const result = await executeTurn(session, key);
+            if (result.isError || result.cancelled) {
+              failed = result;
+              throw new Error("Failed Flow turn.");
+            }
+            return result;
+          });
         } catch (error) {
-          signal?.removeEventListener("abort", forwardAbort);
-          captureSpawnFailure("registration", spawnRequestedAt);
-          discardWorkflowChildSpawn(abort, prepared);
-          resolveFailedLaunch("rejected");
+          if (failed) return failed;
+          if (error instanceof MissingInstance)
+            throw new WorkflowAgentRejection(missingInstanceMessage);
           throw error;
         }
-        if (!registered) {
-          const failureStage = isSessionOwnerLive(childOwner)
-            ? "registration"
-            : "parent_shutdown";
-          signal?.removeEventListener("abort", forwardAbort);
+      }
+      return executeTurn();
+      async function executeTurn(flowSession?: SessionManager, key?: string) {
+        // Own the child session so its parent abort cascades to it and exact-scope
+        // shutdown can drain it from the authoritative job map.
+        const abort = new AbortController();
+        const forwardAbort = () => abort.abort(signal?.reason);
+        signal?.addEventListener("abort", forwardAbort, { once: true });
+        const spawnRequestedAt = Date.now();
+        let prepared: StartSubagentJobResult;
+        try {
+          const launch = resolveLaunch();
+          if (flowSession && key !== binding(launch))
+            throw new Error("Flow profile changed while queued.");
+          prepared = await startSubagentJob({
+            ...(flowSession ? { flowSession } : {}),
+            task: prompt,
+            persona,
+            modelOverride: launch?.resolvedModel ? undefined : model,
+            ...(launch
+              ? {
+                  resolvedModel: launch.resolvedModel,
+                  systemPrompt: launch.systemPrompt,
+                  tools: launch.tools,
+                }
+              : {}),
+            cwd: ctx.cwd,
+            contextText: null,
+            signal: abort.signal,
+            onUpdate: (partial) => {
+              const liveUsage = workflowUsageFromUsage(
+                partial.details?.subagentStatus?.usage,
+              );
+              const status = partial.details?.subagentStatus;
+              if (status?.activeTool) {
+                maybeEmitUpdate(`⚙ ${status.activeTool.name}`, liveUsage);
+              } else if (status?.output) {
+                const preview = (status.output || "")
+                  .slice(0, 60)
+                  .replace(/\s+/g, " ")
+                  .trim();
+                if (preview) maybeEmitUpdate(`💭 ${preview}`, liveUsage);
+              } else if (liveUsage) maybeEmitUpdate("↻ usage", liveUsage);
+            },
+            defaultModel: ctx.model,
+            parentModelRegistry: ctx.modelRegistry,
+            onCancellationSnapshot,
+            cancellationSource: "workflow",
+            thinkingLevel: launch?.thinkingLevel ?? thinkingLevel,
+            // The child binds this depth into its own orchestration context, so a
+            // sub-agent it spawns counts from here. Left unset, the child bound
+            // depth 0 and its own children reported depth 1 — the same value as
+            // their parent — so the dimension was non-monotone within one spawn
+            // tree and the depth cap never saw a workflow grandchild.
+            depth: spawn.childDepth,
+            rootSessionId: spawn.rootSessionId,
+            owner: childOwner,
+            telemetry: childTelemetry
+              ? {
+                  session: childTelemetry,
+                  invocationSource: "workflow",
+                  async: workflowAsync,
+                  depth: spawn.childDepth,
+                  completionPolicy: telemetryCompletionPolicy,
+                }
+              : undefined,
+            ...(isolation === "in-process" && schema !== undefined
+              ? { workflowStructuredOutputSchema: schema }
+              : {}),
+            spawnRequestedAt,
+          });
+        } catch (error) {
+          const failureStage = spawnFailureStage(error) ?? "unknown";
           captureSpawnFailure(failureStage, spawnRequestedAt);
+          signal?.removeEventListener("abort", forwardAbort);
+          resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
+          throw error;
+        }
+        if (signal?.aborted) {
+          signal.removeEventListener("abort", forwardAbort);
           discardWorkflowChildSpawn(abort, prepared);
-          resolveFailedLaunch(
-            failureStage === "parent_shutdown" ? "cancelled" : "rejected",
-          );
+          resolveFailedLaunch("cancelled");
           throw new Error(
-            `Workflow agent could not start: ${MAX_REGISTRY_SIZE} in-process sub-agent jobs are retained or running.`,
+            "Workflow agent cancelled before the child was registered.",
           );
         }
-        // Without settlement the row would stay "running" forever: cancellable in
-        // the supervisor after it finished, double-counted against its own
-        // workflow in the footer, and given a false cancellation record on quit.
-        attachAsyncJobSettlement(childJob.id, childJob);
-      } else {
-        debugLog("warn", "workflow_child_unregistered", {
-          jobId: childJob.id,
+        // The parent session can shut down while startSubagentJob is awaited above.
+        // session_shutdown drains the SessionScope registry, so registering now would re-insert
+        // into an already-drained registry and start a model turn that no abort path
+        // can reach (the PR #59 shutdown-escape hole).
+        if (childOwner && !isSessionOwnerLive(childOwner)) {
+          signal?.removeEventListener("abort", forwardAbort);
+          captureSpawnFailure("parent_shutdown", spawnRequestedAt);
+          discardWorkflowChildSpawn(abort, prepared);
+          resolveFailedLaunch("cancelled");
+          throw new Error(
+            "Workflow agent cancelled: parent session shut down before the child was registered.",
+          );
+        }
+
+        const childJob: JobState = {
+          id: prepared.jobId,
+          status: "running",
+          liveStatus: prepared.liveStatus,
+          session: prepared.session,
+          startedAt: Date.now(),
+          cwd: ctx.cwd,
+          promise: prepared.jobPromise,
+          modelLabel: prepared.modelLabel,
+          thinkingLevel: prepared.thinkingLevel,
+          abort,
           workflowId: ownedWorkflowId,
-          reason: "no live session scope to own the child",
+          completionOwner: "workflow",
+          deliveryOwner: {
+            pi,
+            sessionScopeId: childOwner?.id,
+            sessionScopeGeneration: childOwner?.generation,
+          },
+        };
+        if (childOwner) {
+          let registered: boolean;
+          try {
+            registered = registerInProcessJob(childJob, childOwner);
+          } catch (error) {
+            signal?.removeEventListener("abort", forwardAbort);
+            captureSpawnFailure("registration", spawnRequestedAt);
+            discardWorkflowChildSpawn(abort, prepared);
+            resolveFailedLaunch("rejected");
+            throw error;
+          }
+          if (!registered) {
+            const failureStage = isSessionOwnerLive(childOwner)
+              ? "registration"
+              : "parent_shutdown";
+            signal?.removeEventListener("abort", forwardAbort);
+            captureSpawnFailure(failureStage, spawnRequestedAt);
+            discardWorkflowChildSpawn(abort, prepared);
+            resolveFailedLaunch(
+              failureStage === "parent_shutdown" ? "cancelled" : "rejected",
+            );
+            throw new Error(
+              `Workflow agent could not start: ${MAX_REGISTRY_SIZE} in-process sub-agent jobs are retained or running.`,
+            );
+          }
+          // Without settlement the row would stay "running" forever: cancellable in
+          // the supervisor after it finished, double-counted against its own
+          // workflow in the footer, and given a false cancellation record on quit.
+          attachAsyncJobSettlement(childJob.id, childJob);
+        } else {
+          debugLog("warn", "workflow_child_unregistered", {
+            jobId: childJob.id,
+            workflowId: ownedWorkflowId,
+            reason: "no live session scope to own the child",
+          });
+        }
+        const started = prepared.start?.() ?? false;
+        launchResolution({
+          outcome: started
+            ? fallbackAttempted
+              ? "recovered"
+              : "started"
+            : "cancelled",
+          ...(started ? { execution: "in-process" as const } : {}),
+          mux: started ? "none" : (initialFailure?.mux ?? "unknown"),
+          fallback_attempted: fallbackAttempted,
+          ...(initialFailure
+            ? {
+                initial_failure_stage: initialFailure.stage,
+                initial_failure_operation: initialFailure.operation,
+              }
+            : {}),
         });
-      }
-      const started = prepared.start?.() ?? false;
-      launchResolution({
-        outcome: started
-          ? fallbackAttempted
-            ? "recovered"
-            : "started"
-          : "cancelled",
-        ...(started ? { execution: "in-process" as const } : {}),
-        mux: started ? "none" : (initialFailure?.mux ?? "unknown"),
-        fallback_attempted: fallbackAttempted,
-        ...(initialFailure
-          ? {
-              initial_failure_stage: initialFailure.stage,
-              initial_failure_operation: initialFailure.operation,
-            }
-          : {}),
-      });
-      try {
-        return await prepared.jobPromise;
-      } finally {
-        signal?.removeEventListener("abort", forwardAbort);
-        if (childOwner) removeInProcessJob(childJob.id, childOwner);
+        try {
+          return await prepared.jobPromise;
+        } finally {
+          signal?.removeEventListener("abort", forwardAbort);
+          if (childOwner) removeInProcessJob(childJob.id, childOwner);
+        }
       }
     };
   }
