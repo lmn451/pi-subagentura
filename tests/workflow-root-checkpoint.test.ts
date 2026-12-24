@@ -1,3 +1,6 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { mkdirSync } from "node:fs";
 import {
   mkdtempSync,
   rmSync,
@@ -83,10 +86,10 @@ function host() {
     ctx,
     scope,
     pi,
-    resume: () =>
+    resume: (input: unknown = args) =>
       commands
         .get("workflow-plan")
-        .handler("resume root 1 " + JSON.stringify(args), ctx),
+        .handler("resume root 1 " + JSON.stringify(input), ctx),
     run: (params: object) =>
       tools.get("workflow").execute("id", params, undefined, undefined, ctx),
   };
@@ -206,4 +209,79 @@ it("keeps the epoch unchanged if the first claim exceeds the host limit", () => 
   const job = open();
   expect(job.runEpoch).toBe(1);
   job.close();
+});
+
+it("replays a committed child after a writer exits and both saved files disappear", () => {
+  const dir = join(cwd, ".pi-subagentura", "workflows");
+  mkdirSync(dir, { recursive: true });
+  const header = 'export const meta={name:"saved",description:"test"};\n';
+  const rootFile = join(dir, "original.js"),
+    childFile = join(dir, "child.js");
+  writeFileSync(
+    rootFile,
+    header +
+      'const prior=await workflow("child",args,{id:"nested"});return await agent("finish:"+prior,{id:"last",isolation:"in-process"});',
+  );
+  writeFileSync(
+    childFile,
+    header +
+      'return await agent(args.value,{id:"first",isolation:"in-process"});',
+  );
+  const fixture = fileURLToPath(
+    new URL("./helpers/workflow-root-crash.mjs", import.meta.url),
+  );
+  const call = (step: string) =>
+    spawnSync(process.execPath, [fixture, step], {
+      cwd,
+      env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+  const first = call("start");
+  expect(first.status, first.error?.message ?? first.stderr).toBe(77);
+  expect(inspect()).toMatchObject({
+    status: "interrupted",
+    runEpoch: 1,
+    usage: { attempts: 2, output: 2 },
+  });
+  unlinkSync(rootFile);
+  unlinkSync(childFile);
+  const next = call("resume");
+  expect(next.status, next.error?.message ?? next.stderr).toBe(0);
+  expect(JSON.parse(next.stdout)).toEqual({
+    calls: ["finish:cached"],
+    output: "complete",
+    attempts: 3,
+    tokens: 4,
+  });
+  expect(inspect()).toMatchObject({
+    status: "done",
+    runEpoch: 2,
+    result: "complete",
+  });
+  expect(readdirSync(dir)).toEqual([]);
+}, 35000);
+
+it("refuses changed inputs in both the command and the writer admission check", async () => {
+  open().close();
+  const h = host();
+  const changed = { value: "changed" };
+  await h.resume(changed);
+  expect(h.ctx.ui.confirm).not.toHaveBeenCalled();
+  expect(workflowJobRegistry.size).toBe(0);
+  for (const [input, budget] of [
+    [changed, 42],
+    [args, 43],
+  ] as const) {
+    expect(() =>
+      openCheckpoint(
+        { ...location, expectedEpoch: 1 },
+        cwd,
+        script,
+        input,
+        budget,
+      ),
+    ).toThrow("replay_diverged");
+  }
+  expect(inspect()?.runEpoch).toBe(1);
 });

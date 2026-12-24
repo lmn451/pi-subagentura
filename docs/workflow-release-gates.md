@@ -82,6 +82,15 @@ safety outside the sample. Do not change the default based on these results.
 | Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                         | No real device power loss or exhaustive filesystem fault matrix.                                         |
 | Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                   |
 
+### Root and child snapshot recovery
+
+Run `npm test -- tests/workflow-root-checkpoint.test.ts`. A separate Node
+process loads a root and a child from an isolated workflow directory. It
+commits the first agent result and exits during the second call. The test
+removes both source files before another process resumes. Only the unfinished
+call can run again. The test checks output, attempts and known token counts.
+The agent is a fixture. Separate tests use a simulated Pi confirmation dialog.
+
 ### Session writer checks
 
 Run `npm test -- tests/workflow-lease.test.ts`. Two Node processes wait for
