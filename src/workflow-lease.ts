@@ -38,8 +38,10 @@ function lock(path: string): HeldLease {
   const db = new sqlite.DatabaseSync(path);
   try {
     // A lock-only transaction must never leave a rollback journal after a crash.
+    // IMMEDIATE reserves the single writer without upgrading to an exclusive
+    // lock. Two simultaneous readers otherwise can both lose the upgrade.
     db.exec(
-      "PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE",
+      "PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE",
     );
     const current = identity(path);
     if (

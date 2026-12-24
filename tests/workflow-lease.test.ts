@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { fork, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import {
   mkdtempSync,
   rmSync,
@@ -149,3 +150,67 @@ it("treats different working directories as separate owner namespaces", () => {
     local.close();
   }
 });
+
+function reply(child: ChildProcess) {
+  return new Promise<unknown>((resolve, reject) => {
+    const failed = (code: number | null) => {
+      child.off("message", received);
+      reject(new Error("Peer exited before replying: " + code));
+    };
+    const received = (value: unknown) => {
+      child.off("exit", failed);
+      resolve(value);
+    };
+    child.once("exit", failed);
+    child.once("message", received);
+  });
+}
+it.each([true, false])(
+  "admits only one simultaneous recovery, same run: %s",
+  async (same) => {
+    const ids = ["first", same ? "first" : "second"];
+    for (const runId of new Set(ids)) open(runId).close();
+    const fixture = fileURLToPath(
+      new URL("./helpers/workflow-lease-peer.mjs", import.meta.url),
+    );
+    const children = ids.map((runId) =>
+      fork(fixture, [root, "contend", "owner", runId], {
+        env: { ...process.env, HOME: root },
+        execArgv: [],
+        silent: true,
+        timeout: 20000,
+      }),
+    );
+    const exits = children.map((child) => once(child, "exit"));
+    try {
+      expect(await Promise.all(children.map(reply))).toEqual([
+        "ready",
+        "ready",
+      ]);
+      const responses = children.map(reply);
+      for (const child of children) child.send("start");
+      const outcomes = await Promise.all(responses);
+      expect([...outcomes].sort()).toEqual(["busy", "claimed"]);
+      const winner = ids[outcomes.indexOf("claimed")];
+      expect(inspectCheckpoint(options(winner), cwd)).toMatchObject({
+        runEpoch: 2,
+        status: "running",
+      });
+      if (!same)
+        expect(
+          inspectCheckpoint(options(ids[outcomes.indexOf("busy")]), cwd)
+            ?.runEpoch,
+        ).toBe(1);
+      expect(() => open("third")).toThrow("another process");
+    } finally {
+      for (const child of children) if (child.connected) child.send("release");
+      expect(await Promise.all(exits)).toEqual([
+        [0, null],
+        [0, null],
+      ]);
+    }
+    const next = open("third");
+    next.close();
+  },
+  30000,
+);

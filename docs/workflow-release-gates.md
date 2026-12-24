@@ -82,6 +82,19 @@ safety outside the sample. Do not change the default based on these results.
 | Storage safety                   | Tests inject partial writes, ENOSPC, sync and cleanup failures.                                         | No real device power loss or exhaustive filesystem fault matrix.                                        |
 | Legacy scripts                   | Default suite includes existing script and named workflow tests.                                        | Recheck the CI matrix at release time.                                                                  |
 
+### Session writer checks
+
+Run `npm test -- tests/workflow-lease.test.ts`. Two Node processes wait for
+a start signal and then try to resume work in one session. The winner keeps
+the lock until both processes have reported their results. The test requires
+one winner, one refusal and no epoch change for the losing run. It covers
+both the same checkpoint and different checkpoints in one session.
+
+The eight lease tests passed locally on Node 22.23.2, 24.15.0 and 26.2.0.
+The first run on Node 22 exposed a race during exclusive lock acquisition.
+The lease now reserves a writer with `BEGIN IMMEDIATE`. The tests use local
+storage. They do not establish lock behavior on network file systems.
+
 ### Storage failure checks
 
 Run `npm test -- tests/workflow-storage-faults.test.ts`. The tests inject
