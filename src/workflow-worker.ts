@@ -67,6 +67,7 @@ import {
   type WorkflowProgress,
   type WorkflowProgressUpdate,
   type WorkflowRunResultWithUsage,
+  FlowSuspended,
   WorkflowExecutionError,
   WorkflowFailureError,
   WorkflowWallTimeoutError,
@@ -359,6 +360,12 @@ export function startWorkflowExecution(
         phases: [...engine.phases],
       };
     } catch (error) {
+      if (
+        error instanceof FlowSuspended &&
+        !abort.signal.aborted &&
+        !cancelError
+      )
+        throw error;
       const cause = workflowFailureCause(error, opts.signal);
       if (!abort.signal.aborted) abort.abort(error);
       await drainActiveAgentRuns(engine);
@@ -556,11 +563,23 @@ async function executeScript(
               );
             engine.signal.throwIfAborted();
             if (engine.closed) throw new Error("Workflow stopped.");
+            const flowOperationId =
+              agentOpts.flowProfile && agentOpts.id ? agentOpts.id : undefined;
+            let flowMarked = false;
+            const markFlowStarted = () => {
+              if (!flowOperationId || flowMarked) return;
+              flowMarked = true;
+              engine.checkpoint?.markFlowStarted(flowOperationId);
+            };
+            if (flowOperationId && !agentOpts.flowInstance) markFlowStarted();
             return engine.runAgent({
               ...(dispatch?.launch ? { processJournal: dispatch.launch } : {}),
               ...(agentOpts.flowProfile
                 ? {
                     flowProfile: agentOpts.flowProfile,
+                    ...(flowOperationId && agentOpts.flowInstance
+                      ? { onFlowStart: markFlowStarted }
+                      : {}),
                     ...(agentOpts.flowInstance
                       ? { flowInstance: agentOpts.flowInstance }
                       : {}),
@@ -702,7 +721,8 @@ async function executeScript(
               tokensDelta,
               agentOutcome: status,
               checkpointUsage: { ...engine.usage },
-              partial: !terminalUsage || !!dispatch?.recovery,
+              partial:
+                !terminalUsage || !!dispatch?.recovery || !!res.usagePartial,
             };
           }
           if (res.cancelled) {
@@ -732,14 +752,15 @@ async function executeScript(
               agentOpts.id,
               res.output,
               engine.usage,
-              !terminalUsage || !!dispatch?.recovery,
+              !terminalUsage || !!dispatch?.recovery || !!res.usagePartial,
             );
           }
           if (!hasSchema)
             return {
               value: res.output,
               tokensDelta,
-              partial: !terminalUsage || !!dispatch?.recovery,
+              partial:
+                !terminalUsage || !!dispatch?.recovery || !!res.usagePartial,
               checkpointUsage: engine.checkpoint
                 ? { ...engine.usage }
                 : undefined,
@@ -749,7 +770,8 @@ async function executeScript(
             agentOpts.schema,
             isProcess,
           );
-          const partial = !terminalUsage || !!dispatch?.recovery;
+          const partial =
+            !terminalUsage || !!dispatch?.recovery || !!res.usagePartial;
           if (validation.ok)
             return {
               value: validation.value,
@@ -1062,12 +1084,13 @@ async function handleWorkerRpc(
     const run = journal.startFlow(parseJsonValue(msg.payload));
     // Rebuild the script-visible sequence by consuming each original start in
     // order. The journal supplies committed responses without a model call.
-    for (
-      let pending = run.pendingSteps();
-      pending.length;
-      pending = run.pendingSteps()
-    ) {
+    while (run.gate || run.next()) {
       engine.signal.throwIfAborted();
+      const gate = run.gate ? journal.reconcileGate(run) : undefined;
+      if (gate)
+        throw new FlowSuspended(gate.id, gate.deadline, journal.runEpoch);
+      const pending = run.pendingSteps();
+      if (!pending.length) continue;
       const wave = pending.map((step) => {
         const prompt = run.prompt(step);
         const opts = {

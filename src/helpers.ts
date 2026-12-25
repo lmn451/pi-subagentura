@@ -146,28 +146,30 @@ export const ACTIVE_TOOL_DEBOUNCE_MS = 150;
 // ── Types ───────────────────────────────────────────────────────────
 
 /** Use Pi's aggregate session accounting when the SDK exposes it. */
-function usageFromSessionStats(session: unknown, fallback: Usage): Usage {
+type SessionTotals = Partial<Omit<Usage, "turns" | "costSource">>;
+
+function sessionTotals(session: unknown): SessionTotals | undefined {
   const getSessionStats = (
     session as {
       getSessionStats?: () => unknown;
     }
   ).getSessionStats;
-  if (typeof getSessionStats !== "function") return { ...fallback };
+  if (typeof getSessionStats !== "function") return undefined;
 
   let stats: unknown;
   try {
     stats = getSessionStats.call(session);
   } catch {
     // Stats are an optional compatibility enhancement, not a spawn failure.
-    return { ...fallback };
+    return undefined;
   }
   if (!stats || typeof stats !== "object" || Array.isArray(stats)) {
-    return { ...fallback };
+    return undefined;
   }
   const rawStats = stats as Record<string, unknown>;
   const rawTokens = rawStats.tokens;
   if (!rawTokens || typeof rawTokens !== "object" || Array.isArray(rawTokens)) {
-    return { ...fallback };
+    return undefined;
   }
   const tokens = rawTokens as Record<string, unknown>;
   const input = nonNegativeFiniteNumber(tokens.input);
@@ -175,6 +177,13 @@ function usageFromSessionStats(session: unknown, fallback: Usage): Usage {
   const cacheRead = nonNegativeFiniteNumber(tokens.cacheRead);
   const cacheWrite = nonNegativeFiniteNumber(tokens.cacheWrite);
   const cost = nonNegativeFiniteNumber(rawStats.cost);
+  return { input, output, cacheRead, cacheWrite, cost };
+}
+
+function usageFromSessionStats(session: unknown, fallback: Usage): Usage {
+  const totals = sessionTotals(session);
+  if (!totals) return { ...fallback };
+  const { input, output, cacheRead, cacheWrite, cost } = totals;
   if (
     input === undefined ||
     output === undefined ||
@@ -211,6 +220,7 @@ export type SubagentResult =
       isError: false;
       output: string;
       usage: Usage;
+      usagePartial?: boolean;
       model?: string;
       thinkingLevel?: ThinkingLevel;
       /** Set when the sub-agent was aborted before producing a final answer. */
@@ -221,6 +231,7 @@ export type SubagentResult =
       isError: true;
       output: string;
       usage: Usage;
+      usagePartial?: boolean;
       model?: undefined;
       thinkingLevel?: ThinkingLevel;
       /** Never set on the error branch; present so the union can be probed. */
@@ -1302,7 +1313,11 @@ export async function startSubagentJob(
   const priorMessages = params.flowSession
     ? session.agent.state.messages.length
     : 0;
-  const currentSessionUsage = (): Usage => {
+  let baseline: SessionTotals | undefined;
+  const currentSessionUsage = (): Pick<
+    SubagentResult,
+    "usage" | "usagePartial"
+  > => {
     const fallback = observedUsageEvent
       ? { ...liveStatus.usage }
       : usageFromAssistantMessages(
@@ -1311,9 +1326,37 @@ export async function startSubagentJob(
           ) as readonly unknown[],
           liveStatus.usage,
         );
-    return params.flowSession
-      ? fallback
-      : usageFromSessionStats(session, fallback);
+    if (!params.flowSession)
+      return { usage: usageFromSessionStats(session, fallback) };
+
+    // A pinned session includes earlier operations. Only the delta captures
+    // this prompt's compaction and tool charges without billing history again.
+    const terminal = sessionTotals(session);
+    if (!baseline || !terminal) return { usage: fallback, usagePartial: true };
+    const usage = { ...fallback };
+    let usagePartial = false;
+    for (const key of [
+      "input",
+      "output",
+      "cacheRead",
+      "cacheWrite",
+      "cost",
+    ] as const) {
+      // A stale or malformed counter must not erase other valid deltas.
+      const before = baseline[key];
+      const after = terminal[key];
+      if (
+        before === undefined ||
+        after === undefined ||
+        after - before < fallback[key]
+      ) {
+        usagePartial = true;
+        continue;
+      }
+      usage[key] = after - before;
+    }
+    if (usage.cost > fallback.cost) usage.costSource = "estimated";
+    return usagePartial ? { usage, usagePartial } : { usage };
   };
   const jobPromise = (async (): Promise<SubagentResult> => {
     try {
@@ -1342,6 +1385,7 @@ export async function startSubagentJob(
         };
         return result;
       }
+      if (params.flowSession) baseline = sessionTotals(session);
       debugLog("info", "prompt_start", { jobId });
       // Bind ownership + depth so any nested sub-agent spawned during this
       // prompt can discover its owner (for cascade) and its depth (for the cap).
@@ -1363,7 +1407,7 @@ export async function startSubagentJob(
           isError: false,
           cancelled: true,
           output: `Sub-agent cancelled before completion${info.reason ? `: ${info.reason}` : ""}.`,
-          usage: currentSessionUsage(),
+          ...currentSessionUsage(),
           model: session.model
             ? `${session.model.provider}/${session.model.id}`
             : undefined,
@@ -1404,13 +1448,13 @@ export async function startSubagentJob(
         }
       }
 
-      const usage = currentSessionUsage();
+      const accounting = currentSessionUsage();
 
       if (session.agent.state.errorMessage) {
         result = attachWorkflowStructuredOutput({
           isError: true,
           output: finalOutput,
-          usage,
+          ...accounting,
           model: undefined,
           thinkingLevel: effectiveThinkingLevel,
           errorMessage: session.agent.state.errorMessage,
@@ -1419,7 +1463,7 @@ export async function startSubagentJob(
         result = attachWorkflowStructuredOutput({
           isError: false,
           output: finalOutput,
-          usage,
+          ...accounting,
           model: session.model
             ? `${session.model.provider}/${session.model.id}`
             : undefined,
@@ -1442,7 +1486,7 @@ export async function startSubagentJob(
         );
         result = attachWorkflowStructuredOutput({
           output: `Sub-agent cancelled before completion${info.reason ? `: ${info.reason}` : ""}.`,
-          usage: currentSessionUsage(),
+          ...currentSessionUsage(),
           model: session.model
             ? `${session.model.provider}/${session.model.id}`
             : undefined,
@@ -1453,7 +1497,7 @@ export async function startSubagentJob(
       } else {
         result = attachWorkflowStructuredOutput({
           output: `Sub-agent crashed: ${msg}`,
-          usage: currentSessionUsage(),
+          ...currentSessionUsage(),
           model: undefined,
           thinkingLevel: effectiveThinkingLevel,
           isError: true,
