@@ -21,18 +21,23 @@ A whole-request match or new-child recommendation is a single handoff, not a spl
 Only on `split_needed`, separate the independent authorized parts. Call the
 advisor with `part: true` and a distinct safe description for each part alone.
 Repeat this assessment at every level, including when no children are eligible.
-On `split_uncertain`, ask whether to split that scope. Do not split or dispatch
-it until the user answers.
 
-Only a confident match or new-child recommendation confirms readiness for one owner.
-The advisor's `readyForOneOwner` marker does not grant authority. Check current
-responsibilities before sending or creating a child. A `no_match` with reason
-`low_confidence` or `ambiguous` has no ready marker. When only the owner is
-uncertain, check authoritative responsibilities for that unchanged scope. Reuse
-an exact live authorized owner, or create one specialist only if fresh, complete
-discovery establishes that none fits. If the choice between plausible owners
-remains unresolved, ask which owner to use, not whether to split. If discovery
-is unreliable, report the blocker. Never guess a split or dispatch unresolved work.
+On `split_uncertain`, the advisor abstained on decomposition and selected no
+owner. Keep that scope together and apply the base owner-selection policy to
+the intact scope. Do not split it, repeat the assessment, or ask whether to
+split merely because the advisor abstained. If it is a part, do not reopen its
+parent plan. Continue assessing and routing sibling parts under the normal rules.
+
+The advisor's `readyForOneOwner` marker reports only a match or new-child
+recommendation, not authority. Check current responsibilities before sending
+or creating a child. `split_uncertain` and `no_match` with `low_confidence` or
+`ambiguous` have no ready marker. For these results, use current authoritative
+responsibilities to reuse an exact live authorized owner, or create one
+specialist for the clear authorized task only if fresh, complete discovery
+establishes that none fits. If the choice between plausible owners remains
+unresolved, ask which owner to use, not whether to split. If discovery is
+unreliable, report the blocker. Never replace a stale or unknown owner, guess
+a split, or dispatch unresolved work.
 
 With or without an advisor, each new part must have a strictly smaller scope
 than its parent. Stop if a split makes no progress. Do not split a branch more

@@ -226,14 +226,18 @@ The prompt requires strictly smaller scopes and at most four levels of
 decomposition. Stop at a limit or if the scope does not shrink; do not send
 unassessed or intermediate work. Extra assessments can incur provider charges.
 
-**Ask the right question.** Weak evidence for a split (`split_uncertain`)
-means ask whether to split and wait. An uncertain owner (`no_match` with
-`low_confidence` or `ambiguous`) does not mean the work needs a split. Check
-current authority: reuse an exact authorized owner, ask **which owner** if
-the choice remains unresolved, or create one specialist if complete discovery
-shows no suitable owner. An error or unavailable result authorizes neither a
-split nor a handoff. The advisor never dispatches; the parent sends each
-authorized handoff separately.
+**Keep an uncertain split intact.** On `split_uncertain`, the advisor abstained
+on decomposition. It did not select an owner or mark the scope ready for one.
+Keep the whole request, or just the affected recursive part, intact and apply
+the normal owner-selection rule. Continue assessing siblings separately.
+Do not ask whether to split merely because the advisor abstained. Reuse an
+exact live authorized owner or create one specialist for the clear authorized
+task only when fresh, complete discovery shows no suitable exact owner. Do not
+replace stale or unknown ownership. For `split_uncertain` and for uncertain
+owner selection (`no_match` with `low_confidence` or `ambiguous`), ask **which
+owner** only if the choice among plausible owners remains unresolved.
+An error or unavailable result authorizes neither a split nor a handoff. The
+advisor never dispatches; the parent sends each authorized handoff separately.
 
 For example, suppose the user asks for two read-only reviews and supplies an
 internal compatibility matrix and draft release notes. With
@@ -274,10 +278,12 @@ rules to decompose broad requests into independent handoffs. The advisor never
 applies to explicitly selected targets, explicit new-child requests, attach
 or focus, or host-managed routing.
 
-Apart from the owner-selection and privacy rules, ask for clarification only
-when a substantive request requirement or permission remains unclear, such as
-target, deliverable, read/write/PR scope, or continuation versus new work.
-Do not expand read-only/reviewer permissions. Aliases remain discovery hints.
+Use the active user conversation to understand the request. Apart from the
+owner-selection and privacy rules, ask a focused question only when a material
+outcome, constraint, deliverable, or permission remains unclear. For example,
+ask about publication if the conversation does not clearly authorize it.
+Do not expand read-only/reviewer permissions or infer permission to push or merge.
+Conversation context is not routing authority. Aliases remain discovery hints.
 
 The advisor builds candidates from the current parent session's authority and
 runtime state, not a model-supplied list. Only live, actionable, non-stale direct

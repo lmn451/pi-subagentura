@@ -608,13 +608,20 @@ describe("split assessment", () => {
       modelRegistry.classify.mockResolvedValue(
         classifierResult(choice, probabilities, 0.5),
       );
-      await expect(
-        engine.decide({ ...assessment, recursiveSplit: true }),
-      ).resolves.toMatchObject({ kind, reason: "low_confidence" });
-      await expect(engine.decide(assessment)).resolves.toMatchObject({
+      const recursive = await engine.decide({
+        ...assessment,
+        recursiveSplit: true,
+      });
+      const ordinary = await engine.decide(assessment);
+      expect(recursive).toMatchObject({ kind, reason: "low_confidence" });
+      expect(ordinary).toMatchObject({
         kind: choice === "split" ? "split_uncertain" : "no_match",
         reason: "low_confidence",
       });
+      for (const decision of [recursive, ordinary]) {
+        expect(decision).not.toHaveProperty("childId");
+        expect(decision).not.toHaveProperty("readyForOneOwner");
+      }
     },
   );
 
