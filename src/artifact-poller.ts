@@ -16,10 +16,11 @@ import type {
 import {
   artifactPath,
   assertNever,
+  eventLogEndOffset,
+  hasActiveFailedRecoveryTombstone,
   isCompletionEvent,
   readEventBatch,
-  removeInteractiveState,
-  updateInteractiveStates,
+  mutateInteractiveStatesAsync,
   type CompletionEvent,
   type CompletionOutcome,
   type EventReadIssue,
@@ -32,13 +33,19 @@ import {
   getInteractivePaneLivenessDiagnosticAsync,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
-import type { PaneLivenessFailureReason } from "./multiplexer-contracts";
+import type {
+  PaneLivenessDiagnostic,
+  PaneLivenessFailureReason,
+} from "./multiplexer-contracts";
 import { isOrchestratorMode, isOrchestratorV2Enabled } from "./completion-turn";
 import { shouldNotify } from "./notifications";
+import { isDeepStrictEqual } from "node:util";
 import {
   deliveryIdFor,
   enqueueDelivery,
-  flushDeliveries,
+  flushPolledDeliveries,
+  matchesDeliveryCheckpoint,
+  ownsRecoveryEntry,
   MAX_DELIVERY_RECORDS,
 } from "./delivery";
 import { completionDisplayLabel } from "./completion-presentation";
@@ -65,6 +72,7 @@ import {
 } from "./workflow-jobs";
 import {
   type SessionOwnerToken,
+  type SessionScope,
   resolveLiveSessionScope,
 } from "./session-scope";
 import { isAgentListHidden } from "./settings";
@@ -714,24 +722,241 @@ function persistPolledState(
   }
 }
 
-function persistPolledStates(
-  states: readonly InteractiveSubagentState[],
+type PolledPane = readonly [InteractiveSubagentState, PaneLivenessDiagnostic];
+type PollStatePlan = {
+  live: InteractiveSubagentState;
+  before: InteractiveSubagentState;
+  next: InteractiveSubagentState;
+  kind: "events" | "receipts" | "remove";
+  afterCommit?: () => void;
+};
+
+function hasUnfoldedBytes(state: InteractiveSubagentState): boolean {
+  const art = artifactPath(
+    dirname(state.artifactDir),
+    basename(state.artifactDir),
+  );
+  return eventLogEndOffset(art) > (state.eventByteCursor ?? 0);
+}
+
+function copyPolledState(
+  state: InteractiveSubagentState,
+): InteractiveSubagentState {
+  return {
+    ...state,
+    lifecycle: state.lifecycle && { ...state.lifecycle },
+    pendingDeliveries: state.pendingDeliveries?.map((intent) => ({
+      ...intent,
+    })),
+    deliveryReceipts: state.deliveryReceipts?.slice(),
+    telemetryTurnMessageCounts:
+      state.telemetryTurnMessageCounts &&
+      new Map(state.telemetryTurnMessageCounts),
+  };
+}
+
+function sameCompletionPolicy(
+  entry: InteractiveSubagentPersistedStateV2,
+  state: InteractiveSubagentState,
+): boolean {
+  return (
+    (entry.completionPolicy ?? "each") === (state.completionPolicy ?? "each") &&
+    entry.completionGroupId === state.completionGroupId
+  );
+}
+
+function adoptRecoveryCheckpoint(
+  state: InteractiveSubagentState,
+  entry: InteractiveSubagentPersistedStateV2,
 ): void {
-  const statesByCwd = new Map<string, InteractiveSubagentState[]>();
-  for (const state of states) {
-    const grouped = statesByCwd.get(state.cwd) ?? [];
-    grouped.push(state);
-    statesByCwd.set(state.cwd, grouped);
-  }
-  for (const [cwd, grouped] of statesByCwd) {
-    updateInteractiveStates(
-      cwd,
-      grouped.map((state) => ({
-        id: state.id,
-        update: (entry) => persistPolledState(state, entry),
-      })),
+  state.eventByteCursor = entry.eventByteCursor ?? 0;
+  state.activeTurnId = entry.activeTurnId;
+  state.pendingDeliveries = entry.pendingDeliveries;
+  state.deliveryReceipts = entry.deliveryReceipts;
+  state.lifecycle = entry.lifecycle;
+  state.completionPolicy = entry.completionPolicy;
+  state.completionGroupId = entry.completionGroupId;
+  if (
+    state.telemetryEligible &&
+    entry.telemetry?.correlationId === state.telemetryCorrelationId
+  ) {
+    state.telemetryActiveTurnId = entry.telemetry?.activeTurnId;
+    state.telemetryTurnStartedAt = entry.telemetry?.turnStartedAt;
+    state.telemetryMessageTurnId = entry.telemetry?.messageTurnId;
+    state.telemetryTurnMessageCounts = new Map(
+      Object.entries(entry.telemetry?.messageCounts ?? {}),
     );
   }
+}
+
+async function commitPollStatePlans(
+  cwd: string,
+  plans: readonly PollStatePlan[],
+  isLive: () => boolean,
+): Promise<ReadonlySet<InteractiveSubagentState>> {
+  const rebased = new Set<InteractiveSubagentState>();
+  if (plans.length === 0) return rebased;
+  let accepted: (() => void)[] = [];
+  const isCurrent = () =>
+    isLive() &&
+    plans.every(
+      ({ live, before, kind }) =>
+        isDeepStrictEqual(copyPolledState(live), before) &&
+        (kind !== "remove" || !hasUnfoldedBytes(before)),
+    );
+  const accept = (plan: PollStatePlan): void => {
+    accepted.push(() => {
+      Object.assign(plan.live, plan.next);
+      if (plan.kind === "remove") plan.live.recoveryStatePersisted = false;
+      plan.afterCommit?.();
+    });
+  };
+  await mutateInteractiveStatesAsync(
+    cwd,
+    (payload) => {
+      accepted = [];
+      let changed = false;
+      for (const plan of plans) {
+        const { live, before, next, kind } = plan;
+        const entry = payload?.states[live.id];
+        if (!payload || !entry) {
+          // Do not downgrade a lost recovery index to an in-memory cursor.
+          if (kind === "remove" || !before.recoveryStatePersisted) accept(plan);
+          continue;
+        }
+        if (
+          !ownsRecoveryEntry(before, entry) ||
+          hasActiveFailedRecoveryTombstone(entry)
+        )
+          continue;
+        if (
+          !matchesDeliveryCheckpoint(before, entry) ||
+          !sameCompletionPolicy(entry, before)
+        ) {
+          // Another writer completed this checkpoint. Discard the speculative
+          // fold and resume from the last durable cursor of this exact pane.
+          if ((entry.eventByteCursor ?? 0) >= (before.eventByteCursor ?? 0)) {
+            accepted.push(() => {
+              adoptRecoveryCheckpoint(live, entry);
+              rebased.add(live);
+            });
+          }
+          continue;
+        }
+        accept(plan);
+        if (kind === "remove") {
+          delete payload.states[live.id];
+        } else if (kind === "events") {
+          persistPolledState(next, entry);
+        } else {
+          entry.pendingDeliveries = next.pendingDeliveries;
+          entry.deliveryReceipts = next.deliveryReceipts;
+        }
+        changed = true;
+      }
+      return changed;
+    },
+    isCurrent,
+    () => {
+      for (const commit of accepted) commit();
+    },
+  );
+  return rebased;
+}
+
+async function pollCwd(
+  cwd: string,
+  panes: readonly PolledPane[],
+  scope: SessionScope,
+  owner: SessionOwnerToken | undefined,
+): Promise<void> {
+  const stateMap = scope.interactiveStates;
+  const currentStates = panes.filter(
+    ([state]) => stateMap.get(state.id) === state,
+  );
+  const isCurrent = () =>
+    resolveLiveSessionScope(owner)?.interactiveStates === stateMap &&
+    currentStates.every(([state]) => stateMap.get(state.id) === state);
+  const eventPlans: PollStatePlan[] = [];
+  for (const [live, diagnostic] of currentStates) {
+    const before = copyPolledState(live);
+    const next = copyPolledState(before);
+    const effects: (() => void)[] = [];
+    foldPolledPane(live, next, diagnostic, scope, (...params) => {
+      effects.push(() => captureTelemetry(...params));
+    });
+    const afterCommit = () => {
+      for (const effect of effects) effect();
+    };
+    if (
+      next.parentSessionId &&
+      next.recoveryStatePersisted !== false &&
+      (next.eventByteCursor ?? 0) !== (before.eventByteCursor ?? 0)
+    ) {
+      eventPlans.push({ live, before, next, kind: "events", afterCommit });
+    } else {
+      Object.assign(live, next);
+      afterCommit();
+    }
+  }
+  // Publish neither intents nor cursors in memory until the queue and its
+  // advanced physical cursor have reached disk in one replacement.
+  const rebased = await commitPollStatePlans(cwd, eventPlans, isCurrent);
+  if (!isCurrent()) return;
+  await finishPollCwd(
+    cwd,
+    currentStates.filter(([state]) => !rebased.has(state)),
+    owner,
+    isCurrent,
+  );
+}
+
+async function finishPollCwd(
+  cwd: string,
+  panes: readonly PolledPane[],
+  owner: SessionOwnerToken | undefined,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const states = panes.map(([live]) => {
+    const before = copyPolledState(live);
+    return { live, before, next: copyPolledState(before) };
+  });
+  // The coordinator can only see intents that were durable before this flush.
+  flushPolledDeliveries(
+    states.map(({ next }) => next),
+    owner,
+  );
+  if (!isCurrent()) return;
+  const plans: PollStatePlan[] = [];
+  for (const { live, before, next } of states) {
+    if (!isDeepStrictEqual(copyPolledState(live), before)) continue;
+    const terminal = next.status === "cancelled" || next.status === "exited";
+    if (next.parentSessionId && next.recoveryStatePersisted !== false) {
+      if (
+        terminal &&
+        (next.pendingDeliveries?.length ?? 0) === 0 &&
+        !hasUnfoldedBytes(next)
+      ) {
+        plans.push({ live, before, next, kind: "remove" });
+        continue;
+      }
+      if (
+        !isDeepStrictEqual(
+          before.pendingDeliveries ?? [],
+          next.pendingDeliveries ?? [],
+        ) ||
+        !isDeepStrictEqual(
+          before.deliveryReceipts ?? [],
+          next.deliveryReceipts ?? [],
+        )
+      ) {
+        plans.push({ live, before, next, kind: "receipts" });
+        continue;
+      }
+    }
+    Object.assign(live, next);
+  }
+  await commitPollStatePlans(cwd, plans, isCurrent);
 }
 
 /**
@@ -757,6 +982,255 @@ function rebindTelemetryTurn(
     }
   }
   state.telemetryActiveTurnId = nextTurnId;
+}
+
+function foldPolledPane(
+  live: InteractiveSubagentState,
+  state: InteractiveSubagentState,
+  livenessDiagnostic: PaneLivenessDiagnostic,
+  ownerContext: SessionScope,
+  stageTelemetry: typeof captureTelemetry,
+): void {
+  const paneLiveness = livenessDiagnostic.liveness;
+  if (paneLiveness === "unknown") {
+    logMuxProbeUnknown(live, livenessDiagnostic.failureReason);
+  } else {
+    clearRuntimeFailureEpisodeForState(live, "mux_probe");
+  }
+  // Cancelled is terminal. Unknown means pane liveness is unavailable, so keep polling
+  // the artifact log: a later done/error event must still reach the parent.
+  // 'exited' is intentionally not skipped: a follow-up user entry can revive it to "running".
+  const art = artifactPath(
+    dirname(state.artifactDir),
+    basename(state.artifactDir),
+  );
+
+  const cursor = state.eventByteCursor ?? 0;
+  const batch = readEventBatch(art, cursor);
+  reportArtifactReadIssues(live, ownerContext.telemetry, batch.issues);
+  const records = batch.records;
+  const lifecycle = (state.lifecycle ??= {});
+  let nextCursor = cursor;
+  let queueBlocked = false;
+  for (const record of records) {
+    const ev = record.event;
+    const queuesCompletion =
+      state.completionOwner !== "workflow" &&
+      shouldNotify(ev) &&
+      isCompletionEvent(ev);
+    if (
+      queuesCompletion &&
+      (state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS
+    ) {
+      queueBlocked = true;
+      break;
+    }
+    nextCursor = record.endOffset;
+    foldInteractiveLifecycle(lifecycle, ev);
+    if ("version" in ev && ev.version === 2 && ev.type === "tool_activity") {
+      if (ev.tool !== undefined) state.lastToolName = ev.tool;
+      if (
+        ev.summary !== undefined &&
+        HAS_VISIBLE_ACTIVITY_TEXT.test(ev.summary)
+      ) {
+        state.lastToolSummary = ev.summary;
+      } else if (
+        ev.tool !== undefined &&
+        HAS_VISIBLE_ACTIVITY_TEXT.test(ev.tool)
+      ) {
+        state.lastToolSummary = ev.tool;
+      }
+      state.lastActivityAt = ev.ts;
+    }
+
+    if ("version" in ev && ev.version === 2 && ev.type === "turn_started") {
+      state.activeTurnId = ev.turnId;
+      const telemetryEligible =
+        state.telemetryEligible === true &&
+        state.telemetryCorrelationId === ownerContext?.telemetry?.correlationId;
+      if (telemetryEligible) {
+        if (state.telemetryActiveTurnId !== undefined) {
+          rebindTelemetryTurn(state, ev.turnId);
+        } else {
+          state.telemetryActiveTurnId = ev.turnId;
+          state.telemetryTurnStartedAt = ev.ts;
+          state.telemetryMessageTurnId = ev.turnId;
+          stageTelemetry(
+            ownerContext?.telemetry,
+            {
+              event: "task_started",
+              execution: "interactive",
+              mux: state.mux,
+              unit: "turn",
+              invocation_source:
+                state.telemetryInvocationSource ?? "interactive",
+              model: state.telemetryModel,
+              async: state.telemetryAsync ?? true,
+              depth: state.telemetryDepth,
+              depth_bucket: state.telemetryDepthBucket ?? "unknown",
+              completion_policy: state.telemetryCompletionPolicy ?? "each",
+            },
+            {
+              dedupeKey: `task-started:interactive:${state.id}:${ev.eventId}`,
+            },
+          );
+        }
+      }
+    }
+    const terminalTelemetryEvent =
+      ev.type === "completion" || ev.type === "process_exited";
+    const terminalTurnId =
+      ev.type === "completion" ? ev.turnId : state.telemetryActiveTurnId;
+    if (
+      terminalTelemetryEvent &&
+      terminalTurnId !== undefined &&
+      (ev.type !== "completion" || state.telemetryActiveTurnId === ev.turnId) &&
+      state.telemetryCorrelationId === ownerContext?.telemetry?.correlationId
+    ) {
+      const status =
+        ev.type === "process_exited" ? ev.status : deliveryStatusFromEvent(ev);
+      const messageTurnId = state.telemetryMessageTurnId;
+      const directMessageCount =
+        state.telemetryTurnMessageCounts?.get(terminalTurnId);
+      const fallbackMessageCount =
+        directMessageCount === undefined &&
+        messageTurnId !== undefined &&
+        messageTurnId !== terminalTurnId
+          ? state.telemetryTurnMessageCounts?.get(messageTurnId)
+          : undefined;
+      const messageCount = directMessageCount ?? fallbackMessageCount;
+      const terminalReason = terminalReasonFromEvent(ev);
+      const errorCategory = errorCategoryFromEvent(ev, status, terminalReason);
+      const errorStage = taskErrorStageFromEvent(ev, status, terminalReason);
+      const agentStopReason = taskAgentStopReason(ev, status);
+      const exitCodeBucket = taskExitCodeBucket(ev);
+      stageTelemetry(
+        ownerContext?.telemetry,
+        {
+          event: "task_completed",
+          execution: "interactive",
+          mux: state.mux,
+          unit: "turn",
+          invocation_source: state.telemetryInvocationSource ?? "interactive",
+          model: state.telemetryModel,
+          async: state.telemetryAsync ?? true,
+          depth: state.telemetryDepth,
+          depth_bucket: state.telemetryDepthBucket ?? "unknown",
+          completion_policy: state.telemetryCompletionPolicy ?? "each",
+          status: status === "done" ? "success" : status,
+          terminal_reason: terminalReason,
+          ...(errorCategory === undefined
+            ? {}
+            : { error_category: errorCategory }),
+          ...(errorStage === undefined ? {} : { error_stage: errorStage }),
+          ...(agentStopReason === undefined
+            ? {}
+            : { agent_stop_reason: agentStopReason }),
+          ...(exitCodeBucket === undefined
+            ? {}
+            : { exit_code_bucket: exitCodeBucket }),
+          duration_ms:
+            state.telemetryTurnStartedAt === undefined
+              ? undefined
+              : ev.ts - state.telemetryTurnStartedAt,
+          child_conversation_message_count: messageCount,
+        },
+        {
+          dedupeKey: `task-completed:interactive:${state.id}:${terminalTurnId}:${ev.type}:${record.startOffset}`,
+        },
+      );
+      state.telemetryActiveTurnId = undefined;
+      state.telemetryTurnStartedAt = undefined;
+      if (directMessageCount !== undefined) {
+        state.telemetryTurnMessageCounts?.delete(terminalTurnId);
+      } else if (
+        messageTurnId !== undefined &&
+        messageTurnId !== terminalTurnId &&
+        fallbackMessageCount !== undefined
+      ) {
+        state.telemetryTurnMessageCounts?.delete(messageTurnId);
+      }
+      if (
+        messageTurnId === terminalTurnId ||
+        (directMessageCount === undefined && fallbackMessageCount !== undefined)
+      ) {
+        state.telemetryMessageTurnId = undefined;
+      }
+    }
+    if (!queuesCompletion) continue;
+    const completion = ev.type === "completion" ? ev : undefined;
+    const turnId = ev.turnId;
+    const eventId = ev.eventId;
+    const status = deliveryStatusFromEvent(ev);
+    enqueueDelivery(state, {
+      deliveryId: deliveryIdFor({
+        parentSessionId: state.parentSessionId ?? "pi",
+        subagentId: state.id,
+        turnId,
+      }),
+      subagentId: state.id,
+      turnId,
+      eventId,
+      status,
+      artifactDir: state.artifactDir,
+      completedAt: ev.ts,
+      output: completion?.output,
+      message: deliveryMessageFromEvent(ev),
+      completionPolicy: state.completionPolicy ?? "each",
+      ...(state.completionPolicy === "group" && state.completionGroupId
+        ? { completionGroupId: state.completionGroupId }
+        : {}),
+      state: "queued",
+    });
+  }
+  if (!queueBlocked) {
+    for (const issue of batch.issues) {
+      if (
+        issue.kind !== "record_too_large" ||
+        issue.endOffset > batch.endOffset
+      ) {
+        continue;
+      }
+      if (state.completionOwner === "workflow") continue;
+      const identity = `record-overflow-${issue.startOffset}`;
+      if ((state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS) {
+        queueBlocked = true;
+        break;
+      }
+      enqueueDelivery(state, {
+        deliveryId: deliveryIdFor({
+          parentSessionId: state.parentSessionId ?? "pi",
+          subagentId: state.id,
+          turnId: identity,
+        }),
+        subagentId: state.id,
+        turnId: identity,
+        eventId: identity,
+        status: "error",
+        artifactDir: state.artifactDir,
+        message: `Artifact record at byte ${issue.startOffset} exceeded the ${issue.maxBytes}-byte limit and was skipped.`,
+        completionPolicy: state.completionPolicy ?? "each",
+        ...(state.completionPolicy === "group" && state.completionGroupId
+          ? { completionGroupId: state.completionGroupId }
+          : {}),
+        state: "queued",
+      });
+    }
+  }
+  if (!queueBlocked) nextCursor = batch.endOffset;
+  state.eventByteCursor = nextCursor;
+  const next = deriveInteractiveSubagentStatusFromLifecycle(
+    lifecycle,
+    paneLiveness,
+  );
+  if (next !== state.status) state.status = next;
+  if (next === "exited") {
+    if (lifecycle.processExitCode !== undefined) {
+      state.exitCode = lifecycle.processExitCode;
+    } else if (lifecycle.completionExitCode !== undefined) {
+      state.exitCode = lifecycle.completionExitCode;
+    }
+  }
 }
 
 /**
@@ -787,7 +1261,6 @@ async function runPollArtifactChanges(
   try {
     const ownerContext = owner ? resolveLiveSessionScope(owner) : undefined;
     if (!ownerContext) return;
-    const interactivePi = ownerContext.pi;
     const stateMap = ownerContext.interactiveStates;
     const states = [...stateMap.values()];
     const liveness = await Promise.all(
@@ -815,310 +1288,29 @@ async function runPollArtifactChanges(
         return;
       }
     }
-    const ui = ownerContext.ui;
-    const persistedStates: InteractiveSubagentState[] = [];
-    for (const [state, livenessDiagnostic] of liveness) {
-      if (stateMap.get(state.id) !== state) continue;
-      const paneLiveness = livenessDiagnostic.liveness;
-      if (paneLiveness === "unknown") {
-        logMuxProbeUnknown(state, livenessDiagnostic.failureReason);
-      } else {
-        clearRuntimeFailureEpisodeForState(state, "mux_probe");
-      }
-      // Cancelled is terminal. Unknown means pane liveness is unavailable, so keep polling
-      // the artifact log: a later done/error event must still reach the parent.
-      // 'exited' is intentionally not skipped: a follow-up user entry can revive it to "running".
-      const art = artifactPath(
-        dirname(state.artifactDir),
-        basename(state.artifactDir),
-      );
-
-      const cursor = state.eventByteCursor ?? 0;
-      const batch = readEventBatch(art, cursor);
-      reportArtifactReadIssues(state, ownerContext?.telemetry, batch.issues);
-      const records = batch.records;
-      const lifecycle = (state.lifecycle ??= {});
-      let nextCursor = cursor;
-      let queueBlocked = false;
-      for (const record of records) {
-        const ev = record.event;
-        const queuesCompletion =
-          state.completionOwner !== "workflow" &&
-          shouldNotify(ev) &&
-          isCompletionEvent(ev);
-        if (
-          queuesCompletion &&
-          (state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS
-        ) {
-          flushDeliveries(interactivePi, ui, owner);
-          if ((state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS) {
-            queueBlocked = true;
-            break;
-          }
-        }
-        nextCursor = record.endOffset;
-        foldInteractiveLifecycle(lifecycle, ev);
-        if (
-          "version" in ev &&
-          ev.version === 2 &&
-          ev.type === "tool_activity"
-        ) {
-          if (ev.tool !== undefined) state.lastToolName = ev.tool;
-          if (
-            ev.summary !== undefined &&
-            HAS_VISIBLE_ACTIVITY_TEXT.test(ev.summary)
-          ) {
-            state.lastToolSummary = ev.summary;
-          } else if (
-            ev.tool !== undefined &&
-            HAS_VISIBLE_ACTIVITY_TEXT.test(ev.tool)
-          ) {
-            state.lastToolSummary = ev.tool;
-          }
-          state.lastActivityAt = ev.ts;
-        }
-
-        if ("version" in ev && ev.version === 2 && ev.type === "turn_started") {
-          state.activeTurnId = ev.turnId;
-          const telemetryEligible =
-            state.telemetryEligible === true &&
-            state.telemetryCorrelationId ===
-              ownerContext?.telemetry?.correlationId;
-          if (telemetryEligible) {
-            if (state.telemetryActiveTurnId !== undefined) {
-              rebindTelemetryTurn(state, ev.turnId);
-            } else {
-              state.telemetryActiveTurnId = ev.turnId;
-              state.telemetryTurnStartedAt = ev.ts;
-              state.telemetryMessageTurnId = ev.turnId;
-              captureTelemetry(
-                ownerContext?.telemetry,
-                {
-                  event: "task_started",
-                  execution: "interactive",
-                  mux: state.mux,
-                  unit: "turn",
-                  invocation_source:
-                    state.telemetryInvocationSource ?? "interactive",
-                  model: state.telemetryModel,
-                  async: state.telemetryAsync ?? true,
-                  depth: state.telemetryDepth,
-                  depth_bucket: state.telemetryDepthBucket ?? "unknown",
-                  completion_policy: state.telemetryCompletionPolicy ?? "each",
-                },
-                {
-                  dedupeKey: `task-started:interactive:${state.id}:${ev.eventId}`,
-                },
-              );
-            }
-          }
-        }
-        const terminalTelemetryEvent =
-          ev.type === "completion" || ev.type === "process_exited";
-        const terminalTurnId =
-          ev.type === "completion" ? ev.turnId : state.telemetryActiveTurnId;
-        if (
-          terminalTelemetryEvent &&
-          terminalTurnId !== undefined &&
-          (ev.type !== "completion" ||
-            state.telemetryActiveTurnId === ev.turnId) &&
-          state.telemetryCorrelationId ===
-            ownerContext?.telemetry?.correlationId
-        ) {
-          const status =
-            ev.type === "process_exited"
-              ? ev.status
-              : deliveryStatusFromEvent(ev);
-          const messageTurnId = state.telemetryMessageTurnId;
-          const directMessageCount =
-            state.telemetryTurnMessageCounts?.get(terminalTurnId);
-          const fallbackMessageCount =
-            directMessageCount === undefined &&
-            messageTurnId !== undefined &&
-            messageTurnId !== terminalTurnId
-              ? state.telemetryTurnMessageCounts?.get(messageTurnId)
-              : undefined;
-          const messageCount = directMessageCount ?? fallbackMessageCount;
-          const terminalReason = terminalReasonFromEvent(ev);
-          const errorCategory = errorCategoryFromEvent(
-            ev,
-            status,
-            terminalReason,
-          );
-          const errorStage = taskErrorStageFromEvent(
-            ev,
-            status,
-            terminalReason,
-          );
-          const agentStopReason = taskAgentStopReason(ev, status);
-          const exitCodeBucket = taskExitCodeBucket(ev);
-          captureTelemetry(
-            ownerContext?.telemetry,
-            {
-              event: "task_completed",
-              execution: "interactive",
-              mux: state.mux,
-              unit: "turn",
-              invocation_source:
-                state.telemetryInvocationSource ?? "interactive",
-              model: state.telemetryModel,
-              async: state.telemetryAsync ?? true,
-              depth: state.telemetryDepth,
-              depth_bucket: state.telemetryDepthBucket ?? "unknown",
-              completion_policy: state.telemetryCompletionPolicy ?? "each",
-              status: status === "done" ? "success" : status,
-              terminal_reason: terminalReason,
-              ...(errorCategory === undefined
-                ? {}
-                : { error_category: errorCategory }),
-              ...(errorStage === undefined ? {} : { error_stage: errorStage }),
-              ...(agentStopReason === undefined
-                ? {}
-                : { agent_stop_reason: agentStopReason }),
-              ...(exitCodeBucket === undefined
-                ? {}
-                : { exit_code_bucket: exitCodeBucket }),
-              duration_ms:
-                state.telemetryTurnStartedAt === undefined
-                  ? undefined
-                  : ev.ts - state.telemetryTurnStartedAt,
-              child_conversation_message_count: messageCount,
-            },
-            {
-              dedupeKey: `task-completed:interactive:${state.id}:${terminalTurnId}:${ev.type}:${record.startOffset}`,
-            },
-          );
-          state.telemetryActiveTurnId = undefined;
-          state.telemetryTurnStartedAt = undefined;
-          if (directMessageCount !== undefined) {
-            state.telemetryTurnMessageCounts?.delete(terminalTurnId);
-          } else if (
-            messageTurnId !== undefined &&
-            messageTurnId !== terminalTurnId &&
-            fallbackMessageCount !== undefined
-          ) {
-            state.telemetryTurnMessageCounts?.delete(messageTurnId);
-          }
-          if (
-            messageTurnId === terminalTurnId ||
-            (directMessageCount === undefined &&
-              fallbackMessageCount !== undefined)
-          ) {
-            state.telemetryMessageTurnId = undefined;
-          }
-        }
-        if (!queuesCompletion) continue;
-        const completion = ev.type === "completion" ? ev : undefined;
-        const turnId = ev.turnId;
-        const eventId = ev.eventId;
-        const status = deliveryStatusFromEvent(ev);
-        enqueueDelivery(
-          state,
-          {
-            deliveryId: deliveryIdFor({
-              parentSessionId: state.parentSessionId ?? "pi",
-              subagentId: state.id,
-              turnId,
-            }),
-            subagentId: state.id,
-            turnId,
-            eventId,
-            status,
-            artifactDir: state.artifactDir,
-            completedAt: ev.ts,
-            output: completion?.output,
-            message: deliveryMessageFromEvent(ev),
-            completionPolicy: state.completionPolicy ?? "each",
-            ...(state.completionPolicy === "group" && state.completionGroupId
-              ? { completionGroupId: state.completionGroupId }
-              : {}),
-            state: "queued",
-          },
-          { persist: false },
-        );
-      }
-      if (!queueBlocked) {
-        for (const issue of batch.issues) {
-          if (
-            issue.kind !== "record_too_large" ||
-            issue.endOffset > batch.endOffset
-          ) {
-            continue;
-          }
-          if (state.completionOwner === "workflow") continue;
-          const identity = `record-overflow-${issue.startOffset}`;
-          if ((state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS) {
-            flushDeliveries(interactivePi, ui, owner);
-            if (
-              (state.pendingDeliveries?.length ?? 0) >= MAX_DELIVERY_RECORDS
-            ) {
-              queueBlocked = true;
-              break;
-            }
-          }
-          enqueueDelivery(
-            state,
-            {
-              deliveryId: deliveryIdFor({
-                parentSessionId: state.parentSessionId ?? "pi",
-                subagentId: state.id,
-                turnId: identity,
-              }),
-              subagentId: state.id,
-              turnId: identity,
-              eventId: identity,
-              status: "error",
-              artifactDir: state.artifactDir,
-              message: `Artifact record at byte ${issue.startOffset} exceeded the ${issue.maxBytes}-byte limit and was skipped.`,
-              completionPolicy: state.completionPolicy ?? "each",
-              ...(state.completionPolicy === "group" && state.completionGroupId
-                ? { completionGroupId: state.completionGroupId }
-                : {}),
-              state: "queued",
-            },
-            { persist: false },
-          );
-        }
-      }
-      if (!queueBlocked) nextCursor = batch.endOffset;
-      state.eventByteCursor = nextCursor;
-      const next = deriveInteractiveSubagentStatusFromLifecycle(
-        lifecycle,
-        paneLiveness,
-      );
-      if (next !== state.status) state.status = next;
-      if (next === "exited") {
-        if (lifecycle.processExitCode !== undefined) {
-          state.exitCode = lifecycle.processExitCode;
-        } else if (lifecycle.completionExitCode !== undefined) {
-          state.exitCode = lifecycle.completionExitCode;
-        }
-      }
-      if (state.parentSessionId) persistedStates.push(state);
+    const byCwd = new Map<string, PolledPane[]>();
+    for (const pane of liveness) {
+      const cwd = pane[0].cwd;
+      const grouped = byCwd.get(cwd) ?? [];
+      grouped.push(pane);
+      byCwd.set(cwd, grouped);
     }
-    // Queue state and its advanced byte cursor reach disk atomically. A crash
-    // before this write replays the old cursor; deterministic delivery ids dedupe it.
-    persistPolledStates(persistedStates);
+    await Promise.all(
+      [...byCwd].map(async ([cwd, panes]) => {
+        try {
+          await pollCwd(cwd, panes, ownerContext, owner);
+        } catch (error) {
+          debugLog("error", "poller_error", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }),
+    );
+    if (resolveLiveSessionScope(owner)?.interactiveStates !== stateMap) return;
+    const ui = ownerContext.ui;
     // One clock for both widgets so their coarse elapsed buckets stay aligned.
     const now = Date.now();
     const widgetRows = projectActivityWidgetRows(ui, owner, now);
-    flushDeliveries(interactivePi, ui, owner);
-    for (const state of states) {
-      if (stateMap.get(state.id) !== state) continue;
-      const terminal =
-        state.status === "cancelled" || state.status === "exited";
-      if (
-        terminal &&
-        state.parentSessionId &&
-        (state.pendingDeliveries?.length ?? 0) === 0
-      ) {
-        try {
-          removeInteractiveState(state.cwd, state.id);
-        } catch {
-          /* retry cleanup on the next poll */
-        }
-      }
-    }
 
     // Cap widget rows to prevent TUI overflow.
     if (widgetRows.length > MAX_WIDGET_ROWS) {

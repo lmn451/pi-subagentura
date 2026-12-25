@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { MAX_DELIVERY_RECEIPTS, updateInteractiveStates } from "./artifact";
 import type {
   PersistedDeliveryIntent,
@@ -67,39 +68,102 @@ export function deliveryIdFor(params: {
   );
 }
 
-function copyDeliveryState(
+export function matchesDeliveryCheckpoint(
   state: InteractiveSubagentState,
   entry: InteractiveSubagentPersistedStateV2,
-): void {
-  entry.eventByteCursor = state.eventByteCursor ?? 0;
-  entry.activeTurnId = state.activeTurnId;
-  entry.pendingDeliveries = state.pendingDeliveries ?? [];
-  entry.deliveryReceipts = state.deliveryReceipts ?? [];
-  entry.lifecycle = state.lifecycle;
+): boolean {
+  const comparable = (intent: PersistedDeliveryIntent) => ({
+    ...intent,
+    output: intent.output,
+    message: intent.message?.slice(0, 500),
+    completedAt: intent.completedAt,
+    completionGroupId: intent.completionGroupId,
+  });
+  return (
+    (state.eventByteCursor ?? 0) === (entry.eventByteCursor ?? 0) &&
+    isDeepStrictEqual(
+      state.pendingDeliveries?.map(comparable) ?? [],
+      entry.pendingDeliveries?.map(comparable) ?? [],
+    ) &&
+    isDeepStrictEqual(
+      state.deliveryReceipts ?? [],
+      entry.deliveryReceipts ?? [],
+    )
+  );
 }
 
-function persistStates(states: readonly InteractiveSubagentState[]): void {
-  const statesByCwd = new Map<string, Map<string, InteractiveSubagentState>>();
-  for (const state of states) {
-    compactDeliveryReceipts(state);
-    if (!state.parentSessionId) continue;
-    const grouped = statesByCwd.get(state.cwd) ?? new Map();
-    grouped.set(state.id, state);
-    statesByCwd.set(state.cwd, grouped);
+export function ownsRecoveryEntry(
+  state: InteractiveSubagentState,
+  entry: InteractiveSubagentPersistedStateV2,
+): boolean {
+  return (
+    entry.artifactDir === state.artifactDir &&
+    entry.sessionFile === state.sessionFile &&
+    (entry.parentSessionId === undefined ||
+      entry.parentSessionId === state.parentSessionId)
+  );
+}
+
+type StagedReceipts = {
+  live: InteractiveSubagentState;
+  next: InteractiveSubagentState;
+};
+
+function copyReceipts({ live, next }: StagedReceipts): void {
+  live.pendingDeliveries = next.pendingDeliveries;
+  live.deliveryReceipts = next.deliveryReceipts;
+}
+
+function persistStagedReceipts(changes: readonly StagedReceipts[]): void {
+  const byCwd = new Map<string, StagedReceipts[]>();
+  for (const change of changes) {
+    const { live } = change;
+    if (!live.parentSessionId || live.recoveryStatePersisted === false) {
+      copyReceipts(change);
+      continue;
+    }
+    const group = byCwd.get(live.cwd) ?? [];
+    group.push(change);
+    byCwd.set(live.cwd, group);
   }
-  for (const [cwd, grouped] of statesByCwd) {
+  for (const [cwd, group] of byCwd) {
+    const seen = new Set<StagedReceipts>();
+    const committed = new Set<StagedReceipts>();
     updateInteractiveStates(
       cwd,
-      [...grouped.values()].map((state) => ({
-        id: state.id,
-        update: (entry) => copyDeliveryState(state, entry),
+      group.map((change) => ({
+        id: change.live.id,
+        update: (entry) => {
+          const { live, next } = change;
+          seen.add(change);
+          if (
+            !ownsRecoveryEntry(live, entry) ||
+            !matchesDeliveryCheckpoint(live, entry)
+          )
+            return false;
+          entry.pendingDeliveries = next.pendingDeliveries;
+          entry.deliveryReceipts = next.deliveryReceipts;
+          committed.add(change);
+          return true;
+        },
       })),
     );
+    for (const change of group) {
+      if (
+        committed.has(change) ||
+        (!seen.has(change) && !change.live.recoveryStatePersisted)
+      ) {
+        copyReceipts(change);
+      }
+    }
   }
 }
 
-function persistState(state: InteractiveSubagentState): void {
-  persistStates([state]);
+function stageReceipts(live: InteractiveSubagentState): StagedReceipts {
+  return {
+    live,
+    next: { ...live, deliveryReceipts: live.deliveryReceipts?.slice() },
+  };
 }
 
 function queueBytes(queue: PersistedDeliveryIntent[]): number {
@@ -129,7 +193,6 @@ function maxKnownCompletionAge(
 export function enqueueDelivery(
   state: InteractiveSubagentState,
   intent: PersistedDeliveryIntent,
-  options: { persist?: boolean } = {},
 ): void {
   if (typeof intent.message !== "string") {
     intent.message = undefined;
@@ -168,7 +231,6 @@ export function enqueueDelivery(
       `Coordinated delivery queue exceeded its ${MAX_DELIVERY_RECORDS}-record bound before it could be drained; delivery ${intent.deliveryId} remains in the artifact log for retry`,
     );
   }
-  if (options.persist !== false) persistState(state);
 }
 
 /** Mark a completion as handled by the parent tool without sending it to LLM context. */
@@ -176,13 +238,16 @@ export function acknowledgeDeliveryWithoutDispatch(
   state: InteractiveSubagentState,
   deliveryId: string,
 ): void {
-  state.pendingDeliveries = (state.pendingDeliveries ?? []).filter(
+  const change = stageReceipts(state);
+  const { next } = change;
+  next.pendingDeliveries = (next.pendingDeliveries ?? []).filter(
     (intent) => intent.deliveryId !== deliveryId,
   );
-  if (!state.deliveryReceipts?.includes(deliveryId)) {
-    (state.deliveryReceipts ??= []).push(deliveryId);
+  if (!next.deliveryReceipts?.includes(deliveryId)) {
+    (next.deliveryReceipts ??= []).push(deliveryId);
   }
-  persistState(state);
+  compactDeliveryReceipts(next);
+  persistStagedReceipts([change]);
 }
 
 function publishCoordinatedInteractiveCompletion(
@@ -232,14 +297,40 @@ export function flushDeliveries(
   owner?: SessionOwnerToken,
 ): void {
   reconcileAllDeliveryReceipts(owner);
-  for (const state of interactiveStatesForOwner(owner)) {
+  publishPendingDeliveries(interactiveStatesForOwner(owner), owner);
+  reconcileAllDeliveryReceipts(owner);
+}
+
+function publishPendingDeliveries(
+  states: Iterable<InteractiveSubagentState>,
+  owner?: SessionOwnerToken,
+): void {
+  for (const state of states) {
     if (!interactiveStateBelongsToOwner(state, owner)) continue;
     if (state.completionOwner === "workflow") continue;
     for (const intent of state.pendingDeliveries ?? []) {
       publishCoordinatedInteractiveCompletion(state, intent, owner);
     }
   }
-  reconcileAllDeliveryReceipts(owner);
+}
+
+/** Reconcile staged poller copies; the caller commits them as a batch. */
+export function flushPolledDeliveries(
+  states: readonly InteractiveSubagentState[],
+  owner: SessionOwnerToken | undefined,
+): void {
+  const reconcile = () => {
+    const entries =
+      resolveLiveSessionScope(owner)?.sessionManager?.getEntries?.();
+    if (!Array.isArray(entries)) return;
+    for (const state of states) {
+      if (!interactiveStateBelongsToOwner(state, owner)) continue;
+      reconcileDeliveryReceiptsInMemory(state, entries);
+    }
+  };
+  reconcile();
+  publishPendingDeliveries(states, owner);
+  reconcile();
 }
 
 function objectRecord(value: unknown): Record<string, unknown> | undefined {
@@ -328,8 +419,9 @@ export function reconcileDeliveryReceipts(
   entries: unknown[],
   _owner?: SessionOwnerToken,
 ): void {
-  if (reconcileDeliveryReceiptsInMemory(state, entries)) {
-    persistState(state);
+  const change = stageReceipts(state);
+  if (reconcileDeliveryReceiptsInMemory(change.next, entries)) {
+    persistStagedReceipts([change]);
   }
 }
 
@@ -338,12 +430,13 @@ export function reconcileAllDeliveryReceipts(owner?: SessionOwnerToken): void {
   const entries =
     resolveLiveSessionScope(owner)?.sessionManager?.getEntries?.();
   if (!Array.isArray(entries)) return;
-  const changedStates: InteractiveSubagentState[] = [];
+  const changes: StagedReceipts[] = [];
   for (const state of interactiveStatesForOwner(owner)) {
     if (!interactiveStateBelongsToOwner(state, owner)) continue;
-    if (reconcileDeliveryReceiptsInMemory(state, entries)) {
-      changedStates.push(state);
+    const change = stageReceipts(state);
+    if (reconcileDeliveryReceiptsInMemory(change.next, entries)) {
+      changes.push(change);
     }
   }
-  persistStates(changedStates);
+  persistStagedReceipts(changes);
 }

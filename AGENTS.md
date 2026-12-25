@@ -222,9 +222,12 @@ The `session_start` handler checks `event.reason` and rehydrates when the
 reason is `"startup"`, `"reload"`, or `"resume"`. This means subagents that
 survived a Ctrl+D (quit) will reappear in the registry on the next pi launch.
 On explicit fresh starts (`"new"`, `"fork"`) the state file is ignored — previous
-session's subagents should not pollute the new session's view. The state file is
-deleted on `session_shutdown(reason="new")` to give the next session a clean slate.
-On `session_shutdown(reason="quit")` the panes and state file are preserved so the
+session's subagents should not pollute the new session's view. On
+`session_shutdown(reason="new")`, remove only rows whose `parentSessionId` exactly
+matches the outgoing session. Preserve rows from peer processes in the shared
+checkout; remove the state file only when no rows or telemetry metadata remain.
+Do not remove the shared routing cache. On
+`session_shutdown(reason="quit")` panes and state are preserved so the
 subagents survive a restart.
 
 Standalone interactive panes are preserved for continuity transitions (`startup`,
