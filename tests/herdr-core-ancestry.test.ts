@@ -100,7 +100,7 @@ describe("automatic Herdr Core launch on macOS", () => {
   afterEach(() => vi.unstubAllEnvs());
 
   function timeout(): never {
-    now += 1619;
+    now += query.mock.lastCall![2].timeout + 119;
     throw Object.assign(new Error("timed out"), {
       code: null,
       killed: true,
@@ -108,8 +108,20 @@ describe("automatic Herdr Core launch on macOS", () => {
     });
   }
 
+  it("shares three seconds across both reads before checking the host", async () => {
+    linkTime = 1619;
+    detailTime = 1380;
+    const launch = await resolveMuxForLaunch();
+    expect(launch.context.mux).toBe("herdr-core");
+    expect(query.mock.calls.map(([, , options]) => options.timeout)).toEqual([
+      3000, 1381, 1500,
+    ]);
+  });
+
   it("restarts both reads after a details timeout, then verifies the host", async () => {
     query.mockReturnValueOnce(graph).mockImplementationOnce(timeout);
+    linkTime = 3200;
+    detailTime = 1799;
     const launch = await resolveMuxForLaunch();
     expect(launch.context).toMatchObject({ mux: "herdr-core", paneId: "t1" });
     expect(query.mock.calls.map(([file, args]) => [file, args[0]])).toEqual([
@@ -119,7 +131,9 @@ describe("automatic Herdr Core launch on macOS", () => {
       ["ps", "-p"],
       ["hc", "get"],
     ]);
-    expect(query.mock.calls[2]![2].timeout).toBe(1500);
+    expect(query.mock.calls.map(([, , options]) => options.timeout)).toEqual([
+      3000, 3000, 5000, 1800, 1500,
+    ]);
   });
 
   it("stops after one retry and reports the final failure", async () => {
@@ -128,10 +142,23 @@ describe("automatic Herdr Core launch on macOS", () => {
       .mockReturnValueOnce(graph)
       .mockImplementationOnce(timeout);
     await expect(resolveMuxForLaunch()).rejects.toThrow(
-      /stage=details, reason=ps_timeout, elapsed=1619 ms.*No pane was created/,
+      /stage=details, reason=ps_timeout, elapsed=5119 ms.*No pane was created/,
     );
     expect(query).toHaveBeenCalledTimes(3);
   });
+
+  it.each([false, true])(
+    "rejects late ownership evidence (retry=%s)",
+    async (retry) => {
+      if (retry) query.mockImplementationOnce(timeout);
+      linkTime = 1000;
+      detailTime = retry ? 4000 : 2000;
+      await expect(resolveMuxForLaunch()).rejects.toThrow(
+        /stage=details, reason=deadline_elapsed/,
+      );
+      expect(query).toHaveBeenCalledTimes(retry ? 3 : 2);
+    },
+  );
 
   it("rejects an unrelated host after a links timeout", async () => {
     query.mockImplementationOnce(timeout);
@@ -154,6 +181,7 @@ describe("automatic Herdr Core launch on macOS", () => {
       /stage=process_table, reason=ps_timeout/,
     );
     expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]![2].timeout).toBe(1500);
   });
 
   it("does not retry malformed evidence", async () => {

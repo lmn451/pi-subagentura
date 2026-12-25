@@ -48,7 +48,9 @@ export interface ProcessContext {
 const MAX_PROCESS_BYTES = 1024 * 1024;
 const MAX_PROCESS_RECORDS = 8192;
 const MAX_ANCESTOR_LINKS = 64;
-const INSPECTION_TIMEOUT_MS = 1500;
+const INSPECTION_TIMEOUT_MS = 1_500;
+const CORE_LAUNCH_TIMEOUT_MS = 3_000;
+const CORE_RETRY_TIMEOUT_MS = 5_000;
 const DETAIL_FIELDS = "pid=,ppid=,tty=,comm=";
 type ProcessLink = Pick<ProcessIdentity, "pid" | "parentPid">;
 type InspectionScope = "all" | "ancestry";
@@ -140,6 +142,7 @@ function* inspectProcesses(
   pid: number,
   scope: InspectionScope,
   report?: ReportFailure,
+  budgetMs = INSPECTION_TIMEOUT_MS,
 ): Generator<
   Inspection,
   ProcessContext | undefined,
@@ -148,7 +151,7 @@ function* inspectProcesses(
   if (!supportedProcessPid(pid)) return undefined;
   const scoped = scope === "ancestry" && process.platform === "darwin";
   const start = performance.now();
-  const deadline = start + INSPECTION_TIMEOUT_MS;
+  const deadline = start + budgetMs;
   const reject = (
     stage: ProcessInspectionFailure["stage"],
     reason: ProcessInspectionFailure["reason"],
@@ -162,7 +165,7 @@ function* inspectProcesses(
   };
   let expected: ProcessLink[] | undefined;
   let args = ["-axo", DETAIL_FIELDS];
-  let timeout = INSPECTION_TIMEOUT_MS;
+  let timeout = budgetMs;
   if (scoped) {
     const links = yield { args: ["-axo", "pid=,ppid="], timeout };
     if (typeof links !== "string") return reject("links", links.reason);
@@ -234,29 +237,32 @@ export async function readProcessContextAsync(
   retryCoreTimeout = false,
 ): Promise<ProcessContext | undefined> {
   const scoped = scope === "ancestry" && process.platform === "darwin";
-  const inspect = (onFailure = report) =>
-    inspectProcessesAsync(pid, scope, scoped, signal, onFailure);
+  const inspect = (budgetMs = INSPECTION_TIMEOUT_MS, onFailure = report) =>
+    inspectProcessesAsync(
+      inspectProcesses(pid, scope, onFailure, budgetMs),
+      scoped,
+      signal,
+    );
   if (!scoped) return inspect();
   return withCoreInspectionSlot(async () => {
     if (!retryCoreTimeout) return inspect();
     // Keep the slot, but never reuse links or time from the failed attempt.
     let timedOut = false;
-    const context = await inspect((failure) => {
+    const context = await inspect(CORE_LAUNCH_TIMEOUT_MS, (failure) => {
       if (failure.reason === "ps_timeout") timedOut = true;
       else report?.(failure);
     });
-    return timedOut && !signal?.aborted ? inspect() : context;
+    return timedOut && !signal?.aborted
+      ? inspect(CORE_RETRY_TIMEOUT_MS)
+      : context;
   }, signal);
 }
 
 async function inspectProcessesAsync(
-  pid: number,
-  scope: InspectionScope,
+  plan: ReturnType<typeof inspectProcesses>,
   scoped: boolean,
   signal?: AbortSignal,
-  report?: ReportFailure,
 ): Promise<ProcessContext | undefined> {
-  const plan = inspectProcesses(pid, scope, report);
   let step = plan.next();
   try {
     while (!step.done) {
