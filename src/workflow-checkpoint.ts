@@ -1439,19 +1439,20 @@ function readJournal(
           throw invalid();
         flow = new FlowRun(validateFlowTask(record.task), record.newId);
         break;
-      case "start":
-        if (
-          flow &&
-          (flow.next()?.operation !== record.id ||
-            operations.some((op) => !op.result))
-        )
-          throw invalid();
+      case "start": {
+        if (flow) {
+          const next = flow
+            .pendingSteps()
+            .find((step) => !seen.has(step.operation));
+          if (!next || next.operation !== record.id) throw invalid();
+        }
         if (!owner || seen.has(record.id)) throw invalid();
         checkPlanStart(savedPlan, record.id);
         operations.push(record);
         calls.push(record);
         seen.set(record.id, record);
         break;
+      }
       case "join": {
         const op = seen.get(record.id);
         if (savedPlan || !owner || !op || op.result) throw invalid();
@@ -1741,10 +1742,12 @@ function readJournal(
         append(terminal);
       }
     }
+    const pendingSteps = flow?.pendingSteps() ?? [];
     const pendingStep = flow?.next();
     const cancelled = terminal?.kind === "cancelled";
     const uncertain =
-      !running && pendingStep && !!seen.get(pendingStep.operation)?.attempt;
+      !running &&
+      pendingSteps.some((step) => !!seen.get(step.operation)?.attempt);
     return {
       status: terminal?.kind ?? (running ? "running" : "interrupted"),
       runEpoch,
@@ -1768,6 +1771,9 @@ function readJournal(
                       : "interrupted"
                     : flow.result().state,
               next: pendingStep && !cancelled ? { ...pendingStep } : null,
+              pending: cancelled
+                ? []
+                : pendingSteps.map((step) => ({ ...step })),
               reason: cancelled
                 ? "cancelled"
                 : uncertain
@@ -2391,12 +2397,16 @@ function readJournal(
             throw new Error(
               "Uncertain Flow attempt. Inspect work before starting another task.",
             );
-          if (
-            !prior &&
-            (flow.next()?.operation !== opts.id ||
-              flow.next()?.profile !== opts.flowProfile)
-          )
-            throw invalid();
+          if (!prior) {
+            const expected = flow
+              .pendingSteps()
+              .find((step) => !seen.has(step.operation));
+            if (
+              expected?.operation !== opts.id ||
+              expected.profile !== opts.flowProfile
+            )
+              throw invalid();
+          }
         } else if (opts.flowProfile) throw invalid();
         const request = digest([
           // Omit absent bindings to preserve legacy request hashes.

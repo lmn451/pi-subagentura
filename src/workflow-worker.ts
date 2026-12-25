@@ -547,59 +547,57 @@ async function executeScript(
           const dispatch = agentOpts.id
             ? engine.checkpoint?.dispatch(agentOpts.id, isProcess)
             : undefined;
-          const agentRun = Promise.resolve().then(() =>
-            dispatch?.recovery
-              ? awaitRecordedChild(
-                  dispatch.recovery,
-                  engine.signal,
-                  dispatch.started,
-                )
-              : engine.runAgent({
-                  ...(dispatch?.launch
-                    ? { processJournal: dispatch.launch }
-                    : {}),
-                  ...(agentOpts.flowProfile
-                    ? {
-                        flowProfile: agentOpts.flowProfile,
-                        ...(agentOpts.flowInstance
-                          ? { flowInstance: agentOpts.flowInstance }
-                          : {}),
-                      }
-                    : {}),
-                  prompt: finalPrompt,
-                  persona: agentOpts.persona,
-                  model: agentOpts.model,
-                  signal: engine.signal,
-                  isolation,
-                  label: agentOpts.label,
-                  ...(hasSchema && !isProcess
-                    ? { schema: agentOpts.schema }
-                    : {}),
-                  onCancellationSnapshot: engine.onCancellationSnapshot,
-                  thinkingLevel: agentOpts.thinkingLevel,
-                  onProgress: (ev) => {
-                    if (ev.liveUsage) {
-                      activeRun.liveUsage = { ...ev.liveUsage };
-                      dispatch?.observe(activeRun.liveUsage);
-                    }
-                    if (ev.kind === "phase") {
-                      if (ev.phase) {
-                        emit({
-                          ...ev,
-                          phase: resolvedPhase ?? ev.phase,
-                          agentId,
-                        });
-                      }
-                      return;
-                    }
+          const agentRun = Promise.resolve().then(() => {
+            if (dispatch?.recovery)
+              return awaitRecordedChild(
+                dispatch.recovery,
+                engine.signal,
+                dispatch.started,
+              );
+            engine.signal.throwIfAborted();
+            if (engine.closed) throw new Error("Workflow stopped.");
+            return engine.runAgent({
+              ...(dispatch?.launch ? { processJournal: dispatch.launch } : {}),
+              ...(agentOpts.flowProfile
+                ? {
+                    flowProfile: agentOpts.flowProfile,
+                    ...(agentOpts.flowInstance
+                      ? { flowInstance: agentOpts.flowInstance }
+                      : {}),
+                  }
+                : {}),
+              prompt: finalPrompt,
+              persona: agentOpts.persona,
+              model: agentOpts.model,
+              signal: engine.signal,
+              isolation,
+              label: agentOpts.label,
+              ...(hasSchema && !isProcess ? { schema: agentOpts.schema } : {}),
+              onCancellationSnapshot: engine.onCancellationSnapshot,
+              thinkingLevel: agentOpts.thinkingLevel,
+              onProgress: (ev) => {
+                if (ev.liveUsage) {
+                  activeRun.liveUsage = { ...ev.liveUsage };
+                  dispatch?.observe(activeRun.liveUsage);
+                }
+                if (ev.kind === "phase") {
+                  if (ev.phase) {
                     emit({
                       ...ev,
                       phase: resolvedPhase ?? ev.phase,
                       agentId,
                     });
-                  },
-                }),
-          );
+                  }
+                  return;
+                }
+                emit({
+                  ...ev,
+                  phase: resolvedPhase ?? ev.phase,
+                  agentId,
+                });
+              },
+            });
+          });
           activeRun.promise = agentRun;
           engine.activeAgentRuns.add(activeRun);
           try {
@@ -1064,47 +1062,79 @@ async function handleWorkerRpc(
     const run = journal.startFlow(parseJsonValue(msg.payload));
     // Rebuild the script-visible sequence by consuming each original start in
     // order. The journal supplies committed responses without a model call.
-    for (let step = run.next(); step; step = run.next()) {
+    for (
+      let pending = run.pendingSteps();
+      pending.length;
+      pending = run.pendingSteps()
+    ) {
       engine.signal.throwIfAborted();
-      const prompt = run.prompt();
-      const opts = {
-        id: step.operation,
-        flowProfile: step.profile,
-        ...(run.instance ? { flowInstance: run.instance } : {}),
-        label: step.role,
-        isolation: "in-process" as const,
-      };
-      const saved = await journal.begin(prompt, opts);
-      if (saved) {
-        engine.counters.agentsSpawned++;
-        if (saved.result.agentOutcome) engine.counters.errorCount++;
-        run.accept(
-          step.operation,
-          saved.result.agentOutcome ? null : saved.result.value,
-          saved.result.agentOutcome === "rejected"
-            ? saved.result.value
-            : undefined,
-        );
-        continue;
-      }
-      const response = await runAgentCall({ prompt, opts });
-      engine.signal.throwIfAborted();
-      if (engine.closed || !response.checkpointUsage)
-        throw new Error("Flow stopped before recording result.");
-      const outcome =
-        response.rejection !== undefined ? "rejected" : response.agentOutcome;
-      const text = response.rejection ?? (outcome ? "null" : response.value);
-      if (typeof text !== "string")
-        throw new Error("Expected Flow text response.");
-      journal.commit(
-        step.operation,
-        text,
-        response.checkpointUsage,
-        response.partial,
-        undefined,
-        outcome,
+      const wave = pending.map((step) => {
+        const prompt = run.prompt(step);
+        const opts = {
+          id: step.operation,
+          flowProfile: step.profile,
+          ...(run.instance ? { flowInstance: run.instance } : {}),
+          label: step.role,
+          isolation: "in-process" as const,
+        };
+        return { step, prompt, opts };
+      });
+      // Journal every sibling start in declaration order before dispatch.
+      const replies = await Promise.all(
+        wave.map(({ prompt, opts }) => journal.begin(prompt, opts)),
       );
-      run.accept(step.operation, outcome ? null : text, response.rejection);
+      const fresh: typeof wave = [];
+      for (let i = 0; i < wave.length; i++) {
+        const item = wave[i]!;
+        const saved = replies[i];
+        if (saved) {
+          engine.counters.agentsSpawned++;
+          if (saved.result.agentOutcome) engine.counters.errorCount++;
+          run.accept(
+            item.step.operation,
+            saved.result.agentOutcome ? null : saved.result.value,
+            saved.result.agentOutcome === "rejected"
+              ? saved.result.value
+              : undefined,
+          );
+          continue;
+        }
+        fresh.push(item);
+      }
+      if (!fresh.length) continue;
+      engine.signal.throwIfAborted();
+      const settled = await Promise.allSettled(
+        fresh.map(async ({ step, prompt, opts }) => {
+          engine.signal.throwIfAborted();
+          if (engine.closed) throw new Error("Workflow stopped.");
+          const response = await runAgentCall({ prompt, opts });
+          engine.signal.throwIfAborted();
+          if (engine.closed || !response.checkpointUsage)
+            throw new Error("Flow stopped before recording result.");
+          const outcome =
+            response.rejection !== undefined
+              ? "rejected"
+              : response.agentOutcome;
+          const text =
+            response.rejection ?? (outcome ? "null" : response.value);
+          if (typeof text !== "string")
+            throw new Error("Expected Flow text response.");
+          journal.commit(
+            step.operation,
+            text,
+            response.checkpointUsage,
+            response.partial,
+            undefined,
+            outcome,
+          );
+          run.accept(step.operation, outcome ? null : text, response.rejection);
+        }),
+      );
+      const failed = settled.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === "rejected",
+      );
+      if (failed) throw failed.reason;
     }
     const output = journal.usage().output;
     postWorkerResponse(worker, {
