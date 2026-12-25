@@ -49,8 +49,8 @@ const MAX_PROCESS_BYTES = 1024 * 1024;
 const MAX_PROCESS_RECORDS = 8192;
 const MAX_ANCESTOR_LINKS = 64;
 const INSPECTION_TIMEOUT_MS = 1_500;
-const CORE_LAUNCH_TIMEOUT_MS = 3_000;
-const CORE_RETRY_TIMEOUT_MS = 5_000;
+const LAUNCH_TIMEOUT_MS = 3_000;
+const LAUNCH_RETRY_TIMEOUT_MS = 5_000;
 const DETAIL_FIELDS = "pid=,ppid=,tty=,comm=";
 type ProcessLink = Pick<ProcessIdentity, "pid" | "parentPid">;
 type InspectionScope = "all" | "ancestry";
@@ -137,12 +137,12 @@ interface Inspection {
   timeout: number;
 }
 
-// Share the evidence checks and time budget between launch and advisory readers.
+// Each attempt gets a fresh deadline shared by all reads in that attempt.
 function* inspectProcesses(
   pid: number,
   scope: InspectionScope,
   report?: ReportFailure,
-  budgetMs = INSPECTION_TIMEOUT_MS,
+  launchBudgetMs?: number,
 ): Generator<
   Inspection,
   ProcessContext | undefined,
@@ -151,6 +151,7 @@ function* inspectProcesses(
   if (!supportedProcessPid(pid)) return undefined;
   const scoped = scope === "ancestry" && process.platform === "darwin";
   const start = performance.now();
+  const budgetMs = launchBudgetMs ?? INSPECTION_TIMEOUT_MS;
   const deadline = start + budgetMs;
   const reject = (
     stage: ProcessInspectionFailure["stage"],
@@ -197,7 +198,10 @@ function* inspectProcesses(
       chain.some((row, index) => row.pid !== expected[index]!.pid))
   )
     return reject(detailStage, "chain_mismatch");
-  if (expected && performance.now() >= deadline)
+  if (
+    (expected || launchBudgetMs !== undefined) &&
+    performance.now() >= deadline
+  )
     return reject(detailStage, "deadline_elapsed");
   return { pid, processes, ancestors: chain.slice(1) };
 }
@@ -234,28 +238,28 @@ export async function readProcessContextAsync(
   scope: InspectionScope = "all",
   signal?: AbortSignal,
   report?: ReportFailure,
-  retryCoreTimeout = false,
+  purpose: "advisory" | "launch" = "advisory",
 ): Promise<ProcessContext | undefined> {
   const scoped = scope === "ancestry" && process.platform === "darwin";
-  const inspect = (budgetMs = INSPECTION_TIMEOUT_MS, onFailure = report) =>
+  const attempt = (launchBudgetMs?: number, onFailure = report) =>
     inspectProcessesAsync(
-      inspectProcesses(pid, scope, onFailure, budgetMs),
+      inspectProcesses(pid, scope, onFailure, launchBudgetMs),
       scoped,
       signal,
     );
-  if (!scoped) return inspect();
-  return withCoreInspectionSlot(async () => {
-    if (!retryCoreTimeout) return inspect();
-    // Keep the slot, but never reuse links or time from the failed attempt.
+  const inspect = async () => {
+    if (purpose === "advisory") return attempt();
+    // Restart from scratch on a command timeout, not on rejected evidence.
     let timedOut = false;
-    const context = await inspect(CORE_LAUNCH_TIMEOUT_MS, (failure) => {
+    const context = await attempt(LAUNCH_TIMEOUT_MS, (failure) => {
       if (failure.reason === "ps_timeout") timedOut = true;
       else report?.(failure);
     });
     return timedOut && !signal?.aborted
-      ? inspect(CORE_RETRY_TIMEOUT_MS)
+      ? attempt(LAUNCH_RETRY_TIMEOUT_MS)
       : context;
-  }, signal);
+  };
+  return scoped ? withCoreInspectionSlot(inspect, signal) : inspect();
 }
 
 async function inspectProcessesAsync(

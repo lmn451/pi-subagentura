@@ -174,14 +174,18 @@ describe("automatic Herdr Core launch on macOS", () => {
     ]);
   });
 
-  it("does not retry a Linux process table timeout", async () => {
+  it("retries the full process table on Linux before verifying Core", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("linux");
-    query.mockImplementationOnce(timeout);
-    await expect(resolveMuxForLaunch()).rejects.toThrow(
-      /stage=process_table, reason=ps_timeout/,
-    );
-    expect(query).toHaveBeenCalledTimes(1);
-    expect(query.mock.calls[0]![2].timeout).toBe(1500);
+    query.mockImplementationOnce(timeout).mockReturnValueOnce(details);
+    const launch = await resolveMuxForLaunch();
+    expect(launch.context.mux).toBe("herdr-core");
+    expect(
+      query.mock.calls.map(([file, , options]) => [file, options.timeout]),
+    ).toEqual([
+      ["ps", 3000],
+      ["ps", 5000],
+      ["hc", 1500],
+    ]);
   });
 
   it("does not retry malformed evidence", async () => {

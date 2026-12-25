@@ -267,7 +267,7 @@ export async function resolveCurrentMuxContextAsync(
     inspectionScope(targets),
     signal,
     recordFailure,
-    purpose === "launch",
+    purpose,
   );
   signal?.throwIfAborted();
   if (!context)
