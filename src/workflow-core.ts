@@ -546,6 +546,17 @@ export class WorkflowExecutionError extends Error {
     this.usage = usage;
   }
 }
+export class FlowSuspended extends Error {
+  constructor(
+    readonly gateId: string,
+    readonly deadline: number,
+    readonly epoch: number,
+  ) {
+    super(`Flow suspended at gate ${gateId} (epoch ${epoch}).`);
+    this.name = "FlowSuspended";
+  }
+}
+
 /** Typed evidence for the workflow VM's exact wall-clock timeout branch. */
 export class WorkflowWallTimeoutError extends Error {
   readonly timeoutMs: number;
