@@ -1,7 +1,23 @@
 import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import type { FlowTask, FlowEvent, FlowResult } from "pi-subagentura/workflow";
+import type {
+  FlowRole,
+  FlowTask,
+  FlowEvent,
+  FlowResult,
+  FlowDecisionSummary,
+} from "pi-subagentura/workflow";
+import {
+  GatePolicySchema,
+  makeGate,
+  validateDecision,
+  validateGate,
+  decisionFeedback,
+  type FlowGate,
+  type GateDecision,
+  type GatePolicy,
+} from "./workflow-flow-gate";
 const exact = { additionalProperties: false };
 const name = Type.String({ pattern: "^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,127}$" });
 const text = Type.String({ pattern: "\\S", maxLength: 8192 });
@@ -63,6 +79,7 @@ export const FlowTaskSchema = Type.Object(
         maxItems: 4,
       }),
     ),
+    gate: Type.Optional(GatePolicySchema),
   },
   exact,
 );
@@ -78,6 +95,7 @@ export function validateFlowTask(value: unknown) {
     maxCorrections,
     consultation: c,
     checks,
+    gate,
   } = value;
   if (
     owner.assignment?.mode === "reassign" &&
@@ -92,11 +110,26 @@ export function validateFlowTask(value: unknown) {
     throw new Error("Flow maxCorrections conflicts with consultation.");
   const seenRoles = new Set([owner.role]);
   const seenProfiles = new Set([owner.profile]);
+  if (c) {
+    seenRoles.add(c.role);
+    seenProfiles.add(c.profile);
+  }
   for (const check of checks ?? []) {
     if (seenRoles.has(check.role) || seenProfiles.has(check.profile))
       throw new Error("Flow checks require distinct roles and profiles.");
     seenRoles.add(check.role);
     seenProfiles.add(check.profile);
+  }
+  if (gate) {
+    validateGate(gate);
+    if (
+      gate.transfer &&
+      (seenRoles.has(gate.transfer.role) ||
+        seenProfiles.has(gate.transfer.profile))
+    )
+      throw new Error(
+        "Flow gate transfer requires a distinct role and profile.",
+      );
   }
   return {
     id,
@@ -124,6 +157,19 @@ export function validateFlowTask(value: unknown) {
           checks: checks.map(({ role, profile }) => ({ role, profile })),
         }
       : {}),
+    ...(gate
+      ? {
+          gate: {
+            questions: gate.questions.map((entry) => ({
+              id: entry.id,
+              question: entry.question,
+              options: [...entry.options],
+            })),
+            timeoutMs: gate.timeoutMs,
+            ...(gate.transfer ? { transfer: { ...gate.transfer } } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -146,6 +192,7 @@ interface FlowCheckRoundOptions {
   readonly firstAttempt: number;
   readonly maxCorrections?: number;
   readonly corrections?: number;
+  readonly decisions?: readonly FlowDecisionSummary[];
 }
 
 type FlowCheckRoundResult =
@@ -174,6 +221,7 @@ export class FlowCheckRound {
   private readonly feedback: string | null;
   private readonly maxCorrections?: number;
   private readonly corrections: number;
+  private readonly decisions: readonly FlowDecisionSummary[];
   private readonly entries: Array<{
     readonly step: FlowEvent;
     accepted: boolean;
@@ -226,6 +274,9 @@ export class FlowCheckRound {
     this.feedback = options.feedback ?? null;
     this.maxCorrections = options.maxCorrections;
     this.corrections = options.corrections ?? 0;
+    this.decisions = options.decisions
+      ? structuredClone(options.decisions)
+      : [];
     this.entries = frozenReviewers.map((reviewer, index) => ({
       step: this.step(reviewer, options.firstAttempt + index),
       accepted: false,
@@ -297,6 +348,7 @@ export class FlowCheckRound {
         step: pending,
         previous: this.output,
         feedback: this.feedback,
+        ...(this.decisions.length ? { decisions: this.decisions } : {}),
       }),
     ].join("\n");
   }
@@ -399,13 +451,29 @@ export class FlowCheckRound {
 
 // A consultation is a check, never an ownership transfer. The parent selects
 // the next role. A model may propose only a verdict, not a destination.
+type GateBindingSource = {
+  readonly operation: string;
+  readonly role: string;
+  readonly profile: string;
+};
+
 export class FlowRun {
   readonly history: FlowEvent[] = [];
+  readonly decisions: FlowDecisionSummary[] = [];
   private output: string | null = null;
   private feedback: string | null = null;
   private reason?: FlowResult["reason"];
   private revision = "";
   private check?: FlowCheckRound;
+  gate?: FlowGate;
+  private gatePolicy: GatePolicy | undefined;
+  private gateOwner: FlowRole | undefined;
+  private gateTransfer = false;
+  private gateWork: GateBindingSource = {
+    operation: "",
+    role: "",
+    profile: "",
+  };
   private corrections = 0;
   generation = 1;
   constructor(
@@ -423,11 +491,23 @@ export class FlowRun {
       throw new Error("Invalid Flow instance binding.");
   }
   get currentId() {
+    if (this.gateTransfer) return;
     const a = this.task.owner.assignment;
     if (a?.mode === "reassign" && this.generation === 2) return a.onMissing;
     return a && a.mode !== "create" && this.generation === 1
       ? a.instanceId
       : this.newId;
+  }
+  get currentOwner(): FlowRole {
+    return (
+      this.gateOwner ?? {
+        role: this.task.owner.role,
+        profile: this.task.owner.profile,
+      }
+    );
+  }
+  get visibleHistory(): readonly FlowEvent[] {
+    return [...this.history, ...(this.check ? this.check.history : [])];
   }
   get instance() {
     const id = this.currentId;
@@ -438,11 +518,62 @@ export class FlowRun {
         id === this.newId && !this.history.some((e) => e.instanceId === id),
     };
   }
+  private revisionUsed(revision: string): boolean {
+    return (
+      this.history.some((event) => event.revision === revision) ||
+      !!this.check?.history.some((event) => event.revision === revision)
+    );
+  }
+  private maxCorrections(): number {
+    return (
+      this.task.consultation?.maxCorrections ?? this.task.maxCorrections ?? 2
+    );
+  }
+  private startGate() {
+    if (!this.gatePolicy) return;
+    this.gate = makeGate(this.gatePolicy, {
+      taskId: this.task.id,
+      version: this.task.version,
+      operation: this.gateWork.operation,
+      owner: this.currentOwner.role,
+      generation: this.generation,
+      revision: this.revision,
+      output: this.output!,
+    });
+  }
+  private startCheck() {
+    const reviewers =
+      this.task.checks ??
+      (this.task.consultation ? [this.task.consultation] : []);
+    if (!reviewers.length) return false;
+    const consultation = this.task.consultation;
+    this.check = new FlowCheckRound({
+      task: this.gateTransfer
+        ? { ...this.task, owner: this.currentOwner }
+        : this.task,
+      reviewers,
+      owner: {
+        ...this.currentOwner,
+        ...(this.currentId ? { instanceId: this.currentId } : {}),
+        generation: this.generation,
+      },
+      revision: this.revision,
+      output: this.output!,
+      feedback: this.feedback,
+      firstAttempt: this.history.length + 1,
+      ...(consultation
+        ? { maxCorrections: consultation.maxCorrections }
+        : { maxCorrections: this.task.maxCorrections ?? 2 }),
+      corrections: this.corrections,
+      ...(this.decisions.length ? { decisions: this.decisions } : {}),
+    });
+    return true;
+  }
   pendingSteps(): readonly FlowEvent[] {
-    if (this.reason) return [];
+    if (this.reason || this.gate) return [];
     if (this.check) return this.check.pendingSteps();
-    const { role, profile } = this.task.owner;
-    const attempt = this.history.length + 1;
+    const { role, profile } = this.currentOwner;
+    const attempt = this.visibleHistory.length + 1;
     return [
       {
         operation:
@@ -480,28 +611,97 @@ export class FlowRun {
       (entry) => entry.operation === step?.operation,
     );
     if (!pending) throw new Error("Invalid Flow transition.");
+    const owner = this.currentOwner;
     return [
       "Return only a JSON object. Do the work. Echo operation. Include a new revision string identifying the work and a nonempty output string.",
       JSON.stringify({
-        task: this.task,
+        task: this.gateTransfer ? { ...this.task, owner } : this.task,
         step: pending,
         previous: this.output,
         feedback: this.feedback,
+        ...(this.decisions.length ? { decisions: this.decisions } : {}),
       }),
     ].join("\n");
   }
+  decide(id: string, decision: GateDecision) {
+    const gate = this.gate;
+    if (!gate || this.reason) throw new Error("Invalid Flow transition.");
+    if (gate.id !== id) throw new Error("Invalid Flow transition.");
+    validateDecision(gate, decision);
+    if (decision.action === "transfer" && this.gateTransfer)
+      throw new Error("Gate transfer is not allowed.");
+    const feedback = decisionFeedback(gate, decision);
+    this.decisions.push({
+      gateId: gate.id,
+      action: decision.action,
+      answers:
+        decision.action === "expired"
+          ? []
+          : gate.policy.questions.map(
+              (entry, index) => entry.options[decision.answers[index]!]!,
+            ),
+      ...(decision.action === "transfer" && gate.policy.transfer
+        ? {
+            role: gate.policy.transfer.role,
+            profile: gate.policy.transfer.profile,
+          }
+        : {}),
+    });
+    this.gate = undefined;
+    this.feedback = feedback;
+    switch (decision.action) {
+      case "approve":
+        this.reason = "accepted";
+        break;
+      case "reject":
+        this.reason = "human_rejected";
+        break;
+      case "expired":
+        this.reason = "human_timeout";
+        break;
+      case "changes":
+        if (this.corrections >= this.maxCorrections()) {
+          this.reason = "correction_limit";
+        } else {
+          this.corrections++;
+        }
+        break;
+      case "transfer":
+        if (!gate.policy.transfer)
+          throw new Error("Gate transfer is not allowed.");
+        this.gateTransfer = true;
+        this.generation++;
+        this.gateOwner = {
+          role: gate.policy.transfer.role,
+          profile: gate.policy.transfer.profile,
+        };
+        this.gatePolicy = {
+          questions: gate.policy.questions,
+          timeoutMs: gate.policy.timeoutMs,
+        };
+        this.gateWork = { operation: "", role: "", profile: "" };
+        break;
+      default: {
+        const exhaustive: never = decision.action;
+        return assertNever(exhaustive);
+      }
+    }
+  }
   accept(operation: string, raw: string | null, rejection?: string) {
+    if (this.gate) throw new Error("Invalid Flow transition.");
     if (this.check) {
       const check = this.check;
       check.accept(operation, raw);
       const outcome = check.result();
       if (!outcome) return;
-      this.history.push(...check.history);
+      const settledCheck = check.history;
       this.check = undefined;
+      this.history.push(...settledCheck);
       switch (outcome.status) {
         case "approved":
           this.feedback = outcome.feedback;
-          this.reason = "accepted";
+          this.startGate();
+          if (!this.gate) this.reason = "accepted";
           break;
         case "changes":
           this.feedback = outcome.feedback;
@@ -538,6 +738,7 @@ export class FlowRun {
       (this.task.consultation ? [this.task.consultation] : []);
     let outcome: FlowEvent["outcome"] = "invalid";
     let startCheck = false;
+    let startGate = false;
     if (
       raw === null &&
       rejection === missingInstanceMessage &&
@@ -559,51 +760,49 @@ export class FlowRun {
       if (
         valid(value.output) &&
         Value.Check(name, value.revision) &&
-        !this.history.some((event) => event.revision === value.revision)
+        !this.revisionUsed(value.revision)
       ) {
         this.output = value.output;
         this.revision = value.revision;
         outcome = "ready";
         this.feedback = null;
+        this.gateWork = {
+          operation: step.operation,
+          role: step.role,
+          profile: step.profile,
+        };
+        if (this.gatePolicy || this.task.gate) {
+          if (!this.gatePolicy) {
+            const policy = this.task.gate!;
+            this.gatePolicy = {
+              questions: policy.questions,
+              timeoutMs: policy.timeoutMs,
+              ...(policy.transfer ? { transfer: policy.transfer } : {}),
+            };
+          }
+        }
         if (reviewers.length) startCheck = true;
+        else if (this.gatePolicy) startGate = true;
         else this.reason = "accepted";
       }
     }
     if (outcome === "invalid") this.reason = "invalid_response";
     this.history.push({ ...step, revision: this.revision, outcome });
-    if (startCheck) {
-      const consultation = this.task.consultation;
-      this.check = new FlowCheckRound({
-        task: this.task,
-        reviewers,
-        owner: {
-          role: this.task.owner.role,
-          profile: this.task.owner.profile,
-          ...(this.currentId ? { instanceId: this.currentId } : {}),
-          generation: this.generation,
-        },
-        revision: this.revision,
-        output: this.output!,
-        feedback: this.feedback,
-        firstAttempt: this.history.length + 1,
-        ...(consultation
-          ? { maxCorrections: consultation.maxCorrections }
-          : { maxCorrections: this.task.maxCorrections ?? 2 }),
-        corrections: this.corrections,
-      });
-    }
+    if (startCheck) this.startCheck();
+    if (startGate) this.startGate();
   }
   result(): FlowResult {
     if (!this.reason) throw new Error("Flow task is not settled.");
     return {
       id: this.task.id,
       version: this.task.version,
-      owner: this.task.owner.role,
+      owner: this.currentOwner.role,
       ownerGeneration: this.generation,
       ...(this.currentId ? { instanceId: this.currentId } : {}),
       state: this.reason === "accepted" ? "done" : "blocked",
       reason: this.reason,
-      history: this.history,
+      history: this.visibleHistory,
+      ...(this.decisions.length ? { decisions: this.decisions } : {}),
       output: this.reason === "accepted" ? this.output : null,
       feedback: this.feedback,
     };

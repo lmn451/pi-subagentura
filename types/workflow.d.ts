@@ -109,6 +109,33 @@ export interface FlowRole {
   readonly role: string;
   readonly profile: string;
 }
+export interface GatePolicy {
+  readonly questions: {
+    readonly id: string;
+    readonly question: string;
+    readonly options: string[];
+  }[];
+  readonly timeoutMs: number;
+  readonly transfer?: FlowRole & { readonly reason: string };
+}
+export type GateDecision = {
+  readonly action: "approve" | "reject" | "changes" | "transfer" | "expired";
+  readonly answers: number[];
+};
+export interface FlowGate {
+  readonly id: string;
+  readonly policy: GatePolicy;
+  readonly revision: string;
+  readonly generation: number;
+  readonly owner: string;
+}
+export interface FlowDecisionSummary {
+  readonly gateId: string;
+  readonly action: GateDecision["action"];
+  readonly answers: string[];
+  readonly role?: string;
+  readonly profile?: string;
+}
 export interface FlowTask {
   readonly id: string;
   readonly version: string;
@@ -126,6 +153,7 @@ export interface FlowTask {
     readonly maxCorrections: number;
   };
   readonly checks?: readonly FlowRole[];
+  readonly gate?: GatePolicy;
 }
 export interface FlowEvent {
   readonly operation: string;
@@ -156,8 +184,11 @@ export interface FlowResult {
     | "correction_limit"
     | "invalid_response"
     | "instance_missing"
-    | "agent_failure";
+    | "agent_failure"
+    | "human_rejected"
+    | "human_timeout";
   readonly history: readonly FlowEvent[];
+  readonly decisions?: readonly FlowDecisionSummary[];
   readonly output: string | null;
   readonly feedback: string | null;
 }
