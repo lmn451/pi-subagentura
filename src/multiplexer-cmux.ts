@@ -428,18 +428,30 @@ export class CmuxMultiplexer implements Multiplexer {
     session?: string,
     server?: string,
   ): Promise<PaneLiveness> {
-    if (!isCmuxId(paneId) || !isCmuxId(session) || !isMuxSocketPath(server)) {
-      return "unknown";
+    if (!isCmuxId(paneId)) return "unknown";
+    return (await this.getPaneLivenessSnapshotAsync(session, server))(paneId);
+  }
+
+  async getPaneLivenessSnapshotAsync(session?: string, server?: string) {
+    if (!isCmuxId(session) || !isMuxSocketPath(server)) {
+      return (): PaneLiveness => "unknown";
     }
     try {
       const result = await cmuxRequestAsync(server, "surface.list", {
         workspace_id: session,
       });
-      return terminalSurface(listedSurfaces(result, session), paneId)
-        ? "alive"
-        : "dead";
+      const surfaces = listedSurfaces(result, session);
+      const ids = new Set<string>();
+      for (const surface of surfaces) {
+        if (surface.type === "terminal" && isCmuxId(surface.id))
+          ids.add(surface.id.toLowerCase());
+      }
+      return (paneId: string): PaneLiveness => {
+        if (!isCmuxId(paneId)) return "unknown";
+        return ids.has(paneId.toLowerCase()) ? "alive" : "dead";
+      };
     } catch {
-      return "unknown";
+      return (): PaneLiveness => "unknown";
     }
   }
 
