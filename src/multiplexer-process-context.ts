@@ -48,7 +48,9 @@ export interface ProcessContext {
 const MAX_PROCESS_BYTES = 1024 * 1024;
 const MAX_PROCESS_RECORDS = 8192;
 const MAX_ANCESTOR_LINKS = 64;
-const INSPECTION_TIMEOUT_MS = 1500;
+const INSPECTION_TIMEOUT_MS = 1_500;
+const LAUNCH_TIMEOUT_MS = 3_000;
+const LAUNCH_RETRY_TIMEOUT_MS = 5_000;
 const DETAIL_FIELDS = "pid=,ppid=,tty=,comm=";
 type ProcessLink = Pick<ProcessIdentity, "pid" | "parentPid">;
 type InspectionScope = "all" | "ancestry";
@@ -135,11 +137,12 @@ interface Inspection {
   timeout: number;
 }
 
-// Share the evidence checks and time budget between launch and advisory readers.
+// Each attempt gets a fresh deadline shared by all reads in that attempt.
 function* inspectProcesses(
   pid: number,
   scope: InspectionScope,
   report?: ReportFailure,
+  launchBudgetMs?: number,
 ): Generator<
   Inspection,
   ProcessContext | undefined,
@@ -148,7 +151,8 @@ function* inspectProcesses(
   if (!supportedProcessPid(pid)) return undefined;
   const scoped = scope === "ancestry" && process.platform === "darwin";
   const start = performance.now();
-  const deadline = start + INSPECTION_TIMEOUT_MS;
+  const budgetMs = launchBudgetMs ?? INSPECTION_TIMEOUT_MS;
+  const deadline = start + budgetMs;
   const reject = (
     stage: ProcessInspectionFailure["stage"],
     reason: ProcessInspectionFailure["reason"],
@@ -162,7 +166,7 @@ function* inspectProcesses(
   };
   let expected: ProcessLink[] | undefined;
   let args = ["-axo", DETAIL_FIELDS];
-  let timeout = INSPECTION_TIMEOUT_MS;
+  let timeout = budgetMs;
   if (scoped) {
     const links = yield { args: ["-axo", "pid=,ppid="], timeout };
     if (typeof links !== "string") return reject("links", links.reason);
@@ -194,7 +198,10 @@ function* inspectProcesses(
       chain.some((row, index) => row.pid !== expected[index]!.pid))
   )
     return reject(detailStage, "chain_mismatch");
-  if (expected && performance.now() >= deadline)
+  if (
+    (expected || launchBudgetMs !== undefined) &&
+    performance.now() >= deadline
+  )
     return reject(detailStage, "deadline_elapsed");
   return { pid, processes, ancestors: chain.slice(1) };
 }
@@ -231,21 +238,35 @@ export async function readProcessContextAsync(
   scope: InspectionScope = "all",
   signal?: AbortSignal,
   report?: ReportFailure,
+  purpose: "advisory" | "launch" = "advisory",
 ): Promise<ProcessContext | undefined> {
   const scoped = scope === "ancestry" && process.platform === "darwin";
-  const inspect = () =>
-    inspectProcessesAsync(pid, scope, scoped, signal, report);
+  const attempt = (launchBudgetMs?: number, onFailure = report) =>
+    inspectProcessesAsync(
+      inspectProcesses(pid, scope, onFailure, launchBudgetMs),
+      scoped,
+      signal,
+    );
+  const inspect = async () => {
+    if (purpose === "advisory") return attempt();
+    // Restart from scratch on a command timeout, not on rejected evidence.
+    let timedOut = false;
+    const context = await attempt(LAUNCH_TIMEOUT_MS, (failure) => {
+      if (failure.reason === "ps_timeout") timedOut = true;
+      else report?.(failure);
+    });
+    return timedOut && !signal?.aborted
+      ? attempt(LAUNCH_RETRY_TIMEOUT_MS)
+      : context;
+  };
   return scoped ? withCoreInspectionSlot(inspect, signal) : inspect();
 }
 
 async function inspectProcessesAsync(
-  pid: number,
-  scope: InspectionScope,
+  plan: ReturnType<typeof inspectProcesses>,
   scoped: boolean,
   signal?: AbortSignal,
-  report?: ReportFailure,
 ): Promise<ProcessContext | undefined> {
-  const plan = inspectProcesses(pid, scope, report);
   let step = plan.next();
   try {
     while (!step.done) {
