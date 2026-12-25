@@ -342,22 +342,22 @@ it("rolls up overlapping work, waits, checks and decisions safely", () => {
         role: "__proto__",
         work: 1,
         checks: 0,
-        workDuration: { totalMs: 0, measured: 0, unknown: 0 },
-        queueDuration: { totalMs: 0, measured: 0, unknown: 0 },
+        workDuration: { totalMs: 0, measured: 0, unknown: 1 },
+        queueDuration: { totalMs: 0, measured: 0, unknown: 1 },
       },
       {
         role: "reviewer",
         work: 0,
         checks: 3,
-        workDuration: { totalMs: 0, measured: 0, unknown: 0 },
-        queueDuration: { totalMs: 0, measured: 0, unknown: 0 },
+        workDuration: { totalMs: 0, measured: 0, unknown: 3 },
+        queueDuration: { totalMs: 0, measured: 0, unknown: 3 },
       },
       {
         role: "toString",
         work: 0,
         checks: 1,
-        workDuration: { totalMs: 0, measured: 0, unknown: 0 },
-        queueDuration: { totalMs: 0, measured: 0, unknown: 0 },
+        workDuration: { totalMs: 0, measured: 0, unknown: 1 },
+        queueDuration: { totalMs: 0, measured: 0, unknown: 1 },
       },
       {
         role: "worker",
@@ -368,8 +368,8 @@ it("rolls up overlapping work, waits, checks and decisions safely", () => {
       },
     ],
     // Overlapping intervals are summed: 100 + 100, 10 + 45 + 10, 20 + 30 + 10 + 5.
-    work: { totalMs: 230, measured: 3, unknown: 0 },
-    queueWait: { totalMs: 65, measured: 3, unknown: 0 },
+    work: { totalMs: 230, measured: 3, unknown: 5 },
+    queueWait: { totalMs: 65, measured: 3, unknown: 5 },
     humanWait: { totalMs: 65, measured: 4, unknown: 0 },
     handoffs: 3,
     rework: 1,
@@ -389,4 +389,75 @@ it("rolls up overlapping work, waits, checks and decisions safely", () => {
     ],
   });
   expect(({} as Record<string, unknown>).work).toBeUndefined();
+});
+
+it("counts a replacement only after the backup attempts work, even in the same role", () => {
+  const missing = event("owner", "work", "missing", "first");
+  const backup = event("owner", "work", "ready", "backup");
+  const [before, after] = summarizeFlows([
+    row("before", "v1", { state: "interrupted", history: [missing] }),
+    row("after", "v2", { history: [missing, backup] }),
+  ]);
+  expect(before).toMatchObject({ handoffs: 0, rework: 0 });
+  expect(after).toMatchObject({ handoffs: 1, rework: 0 });
+});
+
+it("counts one retry per parallel changes round and none at the correction limit", () => {
+  const [metric] = summarizeFlows([
+    row("a", "v1", {
+      state: "blocked",
+      reason: "correction_limit",
+      history: [
+        event("owner", "work", "ready", "first"),
+        event("review", "consult", "changes", "a"),
+        event("audit", "consult", "changes", "b"),
+        event("owner", "work", "ready", "retry"),
+        event("review", "consult", "changes", "c"),
+      ],
+    }),
+  ]);
+  expect(metric).toMatchObject({
+    rework: 1,
+    handoffs: 0,
+    checks: { changes: 3 },
+  });
+});
+
+it("matches human changes to retries without treating a transfer as rework", () => {
+  const first = event("owner", "work", "ready", "first");
+  const transferred = event("backup", "work", "ready", "second");
+  const retry = event("backup", "work", "ready", "third");
+  const decisions = [
+    {
+      action: "transfer",
+      from: "owner",
+      to: "backup",
+      requestedAt: 0,
+      decidedAt: 1,
+    },
+    { action: "changes", from: "backup", requestedAt: 2, decidedAt: 3 },
+  ];
+  const [limit, corrected] = summarizeFlows([
+    row("a", "v1", {
+      state: "blocked",
+      reason: "correction_limit",
+      history: [first, transferred],
+      decisions,
+    }),
+    row("b", "v2", { history: [first, transferred, retry], decisions }),
+  ]);
+  expect(limit).toMatchObject({ handoffs: 1, rework: 0 });
+  expect(corrected).toMatchObject({ handoffs: 1, rework: 1 });
+});
+
+it("counts legacy operations without timings as unknown per role and overall", () => {
+  const [metric] = summarizeFlows([
+    row("legacy", "v1", { history: [event("owner", "work", "ready", "op")] }),
+  ]);
+  const unknown = { totalMs: 0, measured: 0, unknown: 1 };
+  expect(metric).toMatchObject({
+    work: unknown,
+    queueWait: unknown,
+    roles: [{ role: "owner", workDuration: unknown, queueDuration: unknown }],
+  });
 });

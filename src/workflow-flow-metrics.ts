@@ -93,7 +93,7 @@ export interface FlowVersionMetrics {
   /** Human wait uses decidedAt - requestedAt. Parallel waits sum. */
   readonly humanWait: FlowDurationMetric;
   readonly handoffs: number;
-  /** Work attempts after the first work attempt in each checkpoint. */
+  /** Reviewer or human correction rounds followed by another work attempt. */
   readonly rework: number;
   readonly checks: FlowCheckMetric;
   /** Completed checks that did not approve, including changes. */
@@ -250,21 +250,44 @@ export function summarizeFlows(
     )
       accumulator.interruptions += 1;
 
-    let workAttempts = 0;
+    const timed = new Set(flow.timings?.map((timing) => timing.operation));
+    let previousWork: FlowMetricHistoryEvent | undefined;
+    let reviewerChanges = false;
+    let gateIndex = 0;
     for (const event of flow.history) {
       const role = roleMetric(accumulator, event.role);
-      if (event.kind === "work") role.work += 1;
-      else if (event.kind === "consult") role.checks += 1;
+      if (!timed.has(event.operation)) {
+        // Legacy checkpoints may have history but no timing records.
+        accumulator.work.unknown += 1;
+        accumulator.queueWait.unknown += 1;
+        role.workDuration.unknown += 1;
+        role.queueDuration.unknown += 1;
+      }
       if (event.kind === "work") {
-        workAttempts += 1;
-        if (workAttempts > 1) accumulator.rework += 1;
+        role.work += 1;
+        // Only a subsequent attempt confirms a fallback or correction. A
+        // missing pinned instance can be replaced without changing roles.
+        if (previousWork?.outcome === "missing") {
+          accumulator.handoffs += 1;
+        } else if (reviewerChanges) {
+          accumulator.rework += 1;
+        } else if (previousWork?.outcome === "ready") {
+          // Gates follow approved checks only. Consume decisions in order,
+          // including transfers, which are counted separately below.
+          if (flow.decisions?.[gateIndex++]?.action === "changes")
+            accumulator.rework += 1;
+        }
+        previousWork = event;
+        reviewerChanges = false;
       } else if (event.kind === "consult") {
+        role.checks += 1;
         accumulator.checks.total += 1;
         switch (event.outcome) {
           case "approved":
             accumulator.checks.approved += 1;
             break;
           case "changes":
+            reviewerChanges = true;
             accumulator.checks.changes += 1;
             break;
           case "failed":
@@ -299,6 +322,7 @@ export function summarizeFlows(
       }
       metric.count += 1;
       if (
+        decision.action !== "changes" &&
         typeof decision.to === "string" &&
         decision.to !== "" &&
         decision.to !== decision.from
