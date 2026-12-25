@@ -462,6 +462,7 @@ export class FlowRun {
   readonly decisions: FlowDecisionSummary[] = [];
   private output: string | null = null;
   private feedback: string | null = null;
+  private reviewerFeedback: string | null = null;
   private reason?: FlowResult["reason"];
   private revision = "";
   private check?: FlowCheckRound;
@@ -489,6 +490,9 @@ export class FlowRun {
           (a?.mode === "prefer" && a.instanceId === newId)))
     )
       throw new Error("Invalid Flow instance binding.");
+  }
+  get proposal() {
+    return this.gate ? this.output : null;
   }
   get currentId() {
     if (this.gateTransfer) return;
@@ -619,6 +623,9 @@ export class FlowRun {
         step: pending,
         previous: this.output,
         feedback: this.feedback,
+        ...(this.reviewerFeedback
+          ? { reviewerFeedback: this.reviewerFeedback }
+          : {}),
         ...(this.decisions.length ? { decisions: this.decisions } : {}),
       }),
     ].join("\n");
@@ -701,7 +708,8 @@ export class FlowRun {
         case "approved":
           this.feedback = outcome.feedback;
           this.startGate();
-          if (!this.gate) this.reason = "accepted";
+          if (this.gate) this.reviewerFeedback = outcome.feedback;
+          else this.reason = "accepted";
           break;
         case "changes":
           this.feedback = outcome.feedback;
@@ -766,6 +774,7 @@ export class FlowRun {
         this.revision = value.revision;
         outcome = "ready";
         this.feedback = null;
+        this.reviewerFeedback = null;
         this.gateWork = {
           operation: step.operation,
           role: step.role,

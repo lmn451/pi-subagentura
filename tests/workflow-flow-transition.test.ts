@@ -255,10 +255,13 @@ it("gates after all checks and binds to the last ready work operation", () => {
         operation: step.operation,
         revision: "r1",
         verdict: "approved",
-        feedback: "ok",
+        feedback: `${step.role} evidence`,
       }),
     );
-    if (step === second) expect(run.gate).toBeUndefined();
+    if (step === second) {
+      expect(run.proposal).toBeNull();
+      expect(run.gate).toBeUndefined();
+    }
   }
   expect(run.gate!.id).toBe(
     makeGate(checked.gate, {
@@ -271,7 +274,13 @@ it("gates after all checks and binds to the last ready work operation", () => {
       output: "one",
     }).id,
   );
+  expect(run.proposal).toBe("one");
   run.decide(run.gate!.id, { action: "transfer", answers: [0] });
+  expect(run.proposal).toBeNull();
+  const handoff = JSON.parse(run.prompt().split("\n")[1]);
+  expect(handoff.reviewerFeedback).toBe("payments evidence\nrisk evidence");
+  expect(handoff.feedback).toContain("Gate transfer to specialist/expert");
+  expect(handoff.feedback).not.toContain("evidence");
   acceptWork(run, "r2", "two");
   const fresh = run.pendingSteps();
   expect(fresh).toHaveLength(2);
@@ -290,6 +299,12 @@ it("gates after all checks and binds to the last ready work operation", () => {
   expect(run.gate!.owner).toBe("specialist");
   expect(run.gate!.revision).toBe("r2");
   expect(run.gate!.policy.transfer).toBeUndefined();
+  expect(run.proposal).toBe("two");
+  run.decide(run.gate!.id, { action: "changes", answers: [1] });
+  const correction = JSON.parse(run.prompt().split("\n")[1]);
+  expect(correction.previous).toBe("two");
+  expect(correction.reviewerFeedback).toBe("ok\nok");
+  expect(correction.feedback).toContain("Gate changes requested.");
 });
 
 it("blocks rejected and expired gates", () => {
