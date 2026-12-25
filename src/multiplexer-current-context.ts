@@ -252,6 +252,7 @@ export function resolveCurrentMuxContext(
 export async function resolveCurrentMuxContextAsync(
   env: NodeJS.ProcessEnv = process.env,
   signal?: AbortSignal,
+  purpose: "advisory" | "launch" = "advisory",
 ): Promise<CurrentMuxContext> {
   signal?.throwIfAborted();
   const observation = { ...env };
@@ -266,6 +267,7 @@ export async function resolveCurrentMuxContextAsync(
     inspectionScope(targets),
     signal,
     recordFailure,
+    purpose === "launch",
   );
   signal?.throwIfAborted();
   if (!context)

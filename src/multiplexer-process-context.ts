@@ -231,11 +231,22 @@ export async function readProcessContextAsync(
   scope: InspectionScope = "all",
   signal?: AbortSignal,
   report?: ReportFailure,
+  retryCoreTimeout = false,
 ): Promise<ProcessContext | undefined> {
   const scoped = scope === "ancestry" && process.platform === "darwin";
-  const inspect = () =>
-    inspectProcessesAsync(pid, scope, scoped, signal, report);
-  return scoped ? withCoreInspectionSlot(inspect, signal) : inspect();
+  const inspect = (onFailure = report) =>
+    inspectProcessesAsync(pid, scope, scoped, signal, onFailure);
+  if (!scoped) return inspect();
+  return withCoreInspectionSlot(async () => {
+    if (!retryCoreTimeout) return inspect();
+    // Keep the slot, but never reuse links or time from the failed attempt.
+    let timedOut = false;
+    const context = await inspect((failure) => {
+      if (failure.reason === "ps_timeout") timedOut = true;
+      else report?.(failure);
+    });
+    return timedOut && !signal?.aborted ? inspect() : context;
+  }, signal);
 }
 
 async function inspectProcessesAsync(

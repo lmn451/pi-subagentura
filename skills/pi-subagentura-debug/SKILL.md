@@ -63,8 +63,11 @@ Herdr, or other terminal.
    `ps -axo pid=,ppid=`, then reads TTY and command names only for Pi and its
    ancestors. The links must agree in both snapshots within one 1.5-second
    process-inspection budget. Async Core ancestry reads share two slots per
-   Pi process. Each admitted read starts a fresh budget. A full queue, expired
-   wait, or failed inspection cannot authorize a launch. Other macOS and
+   Pi process. For an automatic launch only, a `ps_timeout` on either read
+   starts one more inspection in the same slot. It starts again with `links`
+   and a new 1.5-second budget. The error describes the final attempt only.
+   Startup and activity checks do not retry. A full queue, expired wait, or
+   failed inspection cannot authorize a launch. Other macOS and
    Linux paths use `ps -axo pid=,ppid=,tty=,comm=`. An ancestry failure stops
    the selector before host verification; it does not establish a host CLI
    failure. For any failed mux process read, save `stage`, `reason`, and

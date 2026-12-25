@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveMuxForLaunch } from "../src/multiplexer";
+import { muxEnvironmentKeys } from "./helpers/mux-environment";
 import {
   resolveCurrentMuxContext,
   resolveCurrentMuxContextAsync,
@@ -89,6 +91,89 @@ beforeEach(() => {
   });
 });
 afterEach(() => vi.restoreAllMocks());
+
+describe("automatic Herdr Core launch on macOS", () => {
+  beforeEach(() => {
+    for (const key of muxEnvironmentKeys) vi.stubEnv(key, undefined);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  function timeout(): never {
+    now += 1619;
+    throw Object.assign(new Error("timed out"), {
+      code: null,
+      killed: true,
+      signal: "SIGKILL",
+    });
+  }
+
+  it("restarts both reads after a details timeout, then verifies the host", async () => {
+    query.mockReturnValueOnce(graph).mockImplementationOnce(timeout);
+    const launch = await resolveMuxForLaunch();
+    expect(launch.context).toMatchObject({ mux: "herdr-core", paneId: "t1" });
+    expect(query.mock.calls.map(([file, args]) => [file, args[0]])).toEqual([
+      ["ps", "-axo"],
+      ["ps", "-p"],
+      ["ps", "-axo"],
+      ["ps", "-p"],
+      ["hc", "get"],
+    ]);
+    expect(query.mock.calls[2]![2].timeout).toBe(1500);
+  });
+
+  it("stops after one retry and reports the final failure", async () => {
+    query
+      .mockImplementationOnce(timeout)
+      .mockReturnValueOnce(graph)
+      .mockImplementationOnce(timeout);
+    await expect(resolveMuxForLaunch()).rejects.toThrow(
+      /stage=details, reason=ps_timeout, elapsed=1619 ms.*No pane was created/,
+    );
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects an unrelated host after a links timeout", async () => {
+    query.mockImplementationOnce(timeout);
+    reportPid = self + 3;
+    await expect(resolveMuxForLaunch()).rejects.toThrow(
+      /host ownership not verified/,
+    );
+    expect(query.mock.calls.map(([file]) => file)).toEqual([
+      "ps",
+      "ps",
+      "ps",
+      "hc",
+    ]);
+  });
+
+  it("does not retry a Linux process table timeout", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    query.mockImplementationOnce(timeout);
+    await expect(resolveMuxForLaunch()).rejects.toThrow(
+      /stage=process_table, reason=ps_timeout/,
+    );
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry malformed evidence", async () => {
+    query.mockReturnValueOnce("invalid\n");
+    await expect(resolveMuxForLaunch()).rejects.toThrow(/invalid_table/);
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry after cancellation", async () => {
+    const controller = new AbortController();
+    query.mockImplementationOnce(() => {
+      controller.abort(new Error("cancel launch"));
+      return timeout();
+    });
+    await expect(resolveMuxForLaunch({}, controller.signal)).rejects.toThrow(
+      /cancel launch/,
+    );
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+});
 
 for (const resolve of [
   resolveCurrentMuxContext,
