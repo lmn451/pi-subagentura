@@ -46,6 +46,7 @@ export const FlowTaskSchema = Type.Object(
       },
       exact,
     ),
+    maxCorrections: Type.Optional(Type.Integer({ minimum: 0, maximum: 8 })),
     consultation: Type.Optional(
       Type.Object(
         {
@@ -56,13 +57,28 @@ export const FlowTaskSchema = Type.Object(
         exact,
       ),
     ),
+    checks: Type.Optional(
+      Type.Array(Type.Object({ ...role }, exact), {
+        minItems: 1,
+        maxItems: 4,
+      }),
+    ),
   },
   exact,
 );
-export function validateFlowTask(value: unknown): FlowTask {
+export function validateFlowTask(value: unknown) {
   if (!Value.Check(FlowTaskSchema, value))
     throw new Error("Invalid Flow task or unsupported assignment.");
-  const { id, version, goal, acceptance, owner, consultation: c } = value;
+  const {
+    id,
+    version,
+    goal,
+    acceptance,
+    owner,
+    maxCorrections,
+    consultation: c,
+    checks,
+  } = value;
   if (
     owner.assignment?.mode === "reassign" &&
     owner.assignment.instanceId === owner.assignment.onMissing
@@ -70,6 +86,18 @@ export function validateFlowTask(value: unknown): FlowTask {
     throw new Error("Reassignment requires a different instance.");
   if (c && (c.profile === owner.profile || c.role === owner.role))
     throw new Error("Flow consultation requires a distinct role and profile.");
+  if (c && checks)
+    throw new Error("Flow checks and consultation are mutually exclusive.");
+  if (c && maxCorrections !== undefined)
+    throw new Error("Flow maxCorrections conflicts with consultation.");
+  const seenRoles = new Set([owner.role]);
+  const seenProfiles = new Set([owner.profile]);
+  for (const check of checks ?? []) {
+    if (seenRoles.has(check.role) || seenProfiles.has(check.profile))
+      throw new Error("Flow checks require distinct roles and profiles.");
+    seenRoles.add(check.role);
+    seenProfiles.add(check.profile);
+  }
   return {
     id,
     version,
@@ -80,6 +108,7 @@ export function validateFlowTask(value: unknown): FlowTask {
       profile: owner.profile,
       ...(owner.assignment ? { assignment: { ...owner.assignment } } : {}),
     },
+    ...(maxCorrections !== undefined ? { maxCorrections } : {}),
     ...(c
       ? {
           consultation: {
@@ -88,6 +117,11 @@ export function validateFlowTask(value: unknown): FlowTask {
             reason: c.reason,
             maxCorrections: c.maxCorrections,
           },
+        }
+      : {}),
+    ...(checks
+      ? {
+          checks: checks.map(({ role, profile }) => ({ role, profile })),
         }
       : {}),
   };
@@ -241,18 +275,26 @@ export class FlowCheckRound {
       }));
   }
 
+  pendingSteps(): readonly FlowEvent[] {
+    return this.entries
+      .filter((entry) => !entry.accepted)
+      .map((entry) => ({ ...entry.step }));
+  }
+
   next(): FlowEvent | undefined {
-    const entry = this.entries.find((entry) => !entry.accepted);
-    return entry ? { ...entry.step } : undefined;
+    return this.pendingSteps()[0];
   }
 
   prompt(step = this.next()): string {
-    if (!step) throw new Error("Invalid Flow transition.");
+    const pending = this.pendingSteps().find(
+      (entry) => entry.operation === step?.operation,
+    );
+    if (!pending) throw new Error("Invalid Flow transition.");
     return [
       "Return only a JSON object. Check the exact proposal. Echo revision and operation. verdict must be approved or changes. Include a nonempty feedback string.",
       JSON.stringify({
         task: this.task,
-        step,
+        step: pending,
         previous: this.output,
         feedback: this.feedback,
       }),
@@ -364,7 +406,6 @@ export class FlowRun {
   private reason?: FlowResult["reason"];
   private revision = "";
   private check?: FlowCheckRound;
-  private checkIndex = 0;
   private corrections = 0;
   generation = 1;
   constructor(
@@ -397,45 +438,53 @@ export class FlowRun {
         id === this.newId && !this.history.some((e) => e.instanceId === id),
     };
   }
-  next(): FlowEvent | undefined {
-    if (this.reason) return;
-    if (this.check) return this.check.steps[this.checkIndex];
+  pendingSteps(): readonly FlowEvent[] {
+    if (this.reason) return [];
+    if (this.check) return this.check.pendingSteps();
     const { role, profile } = this.task.owner;
     const attempt = this.history.length + 1;
-    return {
-      operation:
-        "flow:" +
-        createHash("sha256")
-          .update(
-            JSON.stringify([
-              ...(this.currentId ? [this.currentId, this.generation] : []),
-              this.task.id,
-              this.task.version,
-              role,
-              profile,
-              attempt,
-              this.revision,
-              this.output,
-            ]),
-          )
-          .digest("hex"),
-      attempt,
-      ...(this.instance ? { instanceId: this.instance.id } : {}),
-      role,
-      profile,
-      kind: "work",
-      revision: this.revision,
-      outcome: "pending",
-    };
+    return [
+      {
+        operation:
+          "flow:" +
+          createHash("sha256")
+            .update(
+              JSON.stringify([
+                ...(this.currentId ? [this.currentId, this.generation] : []),
+                this.task.id,
+                this.task.version,
+                role,
+                profile,
+                attempt,
+                this.revision,
+                this.output,
+              ]),
+            )
+            .digest("hex"),
+        attempt,
+        ...(this.instance ? { instanceId: this.instance.id } : {}),
+        role,
+        profile,
+        kind: "work",
+        revision: this.revision,
+        outcome: "pending",
+      },
+    ];
   }
-  prompt() {
-    const step = this.next()!;
+  next(): FlowEvent | undefined {
+    return this.pendingSteps()[0];
+  }
+  prompt(step: FlowEvent | undefined = this.next()) {
     if (this.check) return this.check.prompt(step);
+    const pending = this.pendingSteps().find(
+      (entry) => entry.operation === step?.operation,
+    );
+    if (!pending) throw new Error("Invalid Flow transition.");
     return [
       "Return only a JSON object. Do the work. Echo operation. Include a new revision string identifying the work and a nonempty output string.",
       JSON.stringify({
         task: this.task,
-        step,
+        step: pending,
         previous: this.output,
         feedback: this.feedback,
       }),
@@ -444,10 +493,7 @@ export class FlowRun {
   accept(operation: string, raw: string | null, rejection?: string) {
     if (this.check) {
       const check = this.check;
-      if (check.steps[this.checkIndex].operation !== operation)
-        throw new Error("Invalid Flow transition.");
       check.accept(operation, raw);
-      this.checkIndex++;
       const outcome = check.result();
       if (!outcome) return;
       this.history.push(...check.history);
@@ -487,6 +533,9 @@ export class FlowRun {
     }
     const valid = (v: unknown): v is string =>
       typeof v === "string" && !!v.trim() && v.length <= 16384;
+    const reviewers =
+      this.task.checks ??
+      (this.task.consultation ? [this.task.consultation] : []);
     let outcome: FlowEvent["outcome"] = "invalid";
     let startCheck = false;
     if (
@@ -516,18 +565,17 @@ export class FlowRun {
         this.revision = value.revision;
         outcome = "ready";
         this.feedback = null;
-        if (this.task.consultation) startCheck = true;
+        if (reviewers.length) startCheck = true;
         else this.reason = "accepted";
       }
     }
     if (outcome === "invalid") this.reason = "invalid_response";
     this.history.push({ ...step, revision: this.revision, outcome });
     if (startCheck) {
-      const consultation = this.task.consultation!;
-      this.checkIndex = 0;
+      const consultation = this.task.consultation;
       this.check = new FlowCheckRound({
         task: this.task,
-        reviewers: [consultation],
+        reviewers,
         owner: {
           role: this.task.owner.role,
           profile: this.task.owner.profile,
@@ -538,7 +586,9 @@ export class FlowRun {
         output: this.output!,
         feedback: this.feedback,
         firstAttempt: this.history.length + 1,
-        maxCorrections: consultation.maxCorrections,
+        ...(consultation
+          ? { maxCorrections: consultation.maxCorrections }
+          : { maxCorrections: this.task.maxCorrections ?? 2 }),
         corrections: this.corrections,
       });
     }

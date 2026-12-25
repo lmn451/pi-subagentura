@@ -791,6 +791,212 @@ it("requires all checks again after a new proposal", () => {
   );
   expect(run.result()).toMatchObject({ state: "done", output: "two" });
 });
+const checks = [
+  { role: "payments", profile: "accountant" },
+  { role: "risk", profile: "auditor" },
+];
+const checkedTask = { ...task, checks };
+function acceptWork(run: FlowRun, revision: string, output: string) {
+  const step = run.next()!;
+  run.accept(
+    step.operation,
+    JSON.stringify({ operation: step.operation, revision, output }),
+  );
+}
+function acceptCheck(
+  run: FlowRun,
+  step: { operation: string },
+  revision: string,
+  verdict = "approved",
+  feedback = "ok",
+) {
+  run.accept(
+    step.operation,
+    JSON.stringify({
+      operation: step.operation,
+      revision,
+      verdict,
+      feedback,
+    }),
+  );
+}
+it("validates distinct checks, limits, and consultation exclusivity", () => {
+  expect(validateFlowTask(checkedTask).checks).toEqual(checks);
+  for (const bad of [
+    { ...task, checks: [] },
+    {
+      ...task,
+      checks: Array.from({ length: 5 }, (_, i) => ({
+        role: "r" + i,
+        profile: "p" + i,
+      })),
+    },
+    {
+      ...task,
+      checks: [checks[0], { ...checks[1], role: "payments" }],
+    },
+    {
+      ...task,
+      checks: [checks[0], { ...checks[1], profile: "accountant" }],
+    },
+    {
+      ...task,
+      checks: [{ role: task.owner.role, profile: "other" }],
+    },
+    {
+      ...task,
+      checks: [{ role: "other", profile: task.owner.profile }],
+    },
+    { ...checkedTask, consultation },
+    { ...task, consultation, maxCorrections: 1 },
+    { ...checkedTask, maxCorrections: 9 },
+    { ...task, checks: [{ ...checks[0], reason: "extra" }] },
+  ])
+    expect(() => validateFlowTask(bad)).toThrow();
+});
+it.each([false, true])(
+  "accepts reversed partial and full check replies with independent history",
+  (reversed) => {
+    const run = new FlowRun(checkedTask);
+    acceptWork(run, "r1", "one");
+    const pending = run.pendingSteps();
+    expect(pending).toHaveLength(2);
+    expect(run.next()).toEqual(pending[0]);
+    expect(run.prompt(pending[1]!)).toContain(JSON.stringify(pending[1]));
+    const replies = [
+      [pending[0]!, "first ok"],
+      [pending[1]!, "second ok"],
+    ] as const;
+    const ordered = reversed ? [...replies].reverse() : replies;
+    acceptCheck(run, ordered[0][0], "r1", "approved", ordered[0][1]);
+    expect(run.pendingSteps()).toHaveLength(1);
+    expect(run.next()!.operation).not.toBe(ordered[0][0].operation);
+    expect(() => run.accept(ordered[0][0].operation, "late")).toThrow();
+    expect(() => run.prompt(ordered[0][0])).toThrow();
+    acceptCheck(run, ordered[1][0], "r1", "approved", ordered[1][1]);
+    expect(run.result()).toMatchObject({ state: "done", output: "one" });
+    expect(run.history.map((event) => event.outcome)).toEqual([
+      "ready",
+      "approved",
+      "approved",
+    ]);
+    expect(run.history.map((event) => event.role)).toEqual([
+      "returns",
+      "payments",
+      "risk",
+    ]);
+  },
+);
+it("blocks a failed reviewer and ignores late sibling replies", () => {
+  const run = new FlowRun(checkedTask);
+  acceptWork(run, "r1", "one");
+  const [first, second] = run.pendingSteps();
+  run.accept(second!.operation, null);
+  expect(run.pendingSteps()).toEqual([first]);
+  acceptCheck(run, first!, "r1");
+  expect(run.result()).toMatchObject({
+    state: "blocked",
+    reason: "agent_failure",
+  });
+  expect(run.pendingSteps()).toEqual([]);
+  expect(() => run.accept(second!.operation, null)).toThrow();
+});
+it("rechecks every reviewer after a correction and preserves owner generation", () => {
+  const old = "00000000-0000-4000-8000-000000000001";
+  const fresh = "00000000-0000-4000-8000-000000000002";
+  const run = new FlowRun(
+    validateFlowTask({
+      ...checkedTask,
+      owner: {
+        ...task.owner,
+        assignment: { mode: "prefer", instanceId: old },
+      },
+    }),
+    fresh,
+  );
+  const missing = run.next()!;
+  run.accept(missing.operation, null, "Flow instance missing before launch.");
+  expect(run.generation).toBe(2);
+  expect(run.pendingSteps()[0].instanceId).toBe(fresh);
+  acceptWork(run, "r1", "one");
+  const firstRound = run.pendingSteps();
+  expect(firstRound).toHaveLength(2);
+  expect(firstRound.map((step) => step.instanceId)).toEqual([
+    undefined,
+    undefined,
+  ]);
+  acceptCheck(run, firstRound[0]!, "r1", "changes", "fix one");
+  expect(run.pendingSteps()).toEqual([firstRound[1]]);
+  acceptCheck(run, firstRound[1]!, "r1", "approved");
+  expect(run.next()!.kind).toBe("work");
+  expect(run.next()!.instanceId).toBe(fresh);
+  acceptWork(run, "r2", "two");
+  const secondRound = run.pendingSteps();
+  expect(secondRound).toHaveLength(2);
+  expect(secondRound.map((step) => step.revision)).toEqual(["r2", "r2"]);
+  expect(secondRound[0].attempt).toBe(6);
+  expect(secondRound[1].attempt).toBe(7);
+  for (const step of secondRound) acceptCheck(run, step, "r2");
+  expect(run.result()).toMatchObject({
+    state: "done",
+    output: "two",
+    ownerGeneration: 2,
+    instanceId: fresh,
+  });
+});
+it("stops checks at maxCorrections of 0", () => {
+  const run = new FlowRun({ ...checkedTask, maxCorrections: 0 });
+  acceptWork(run, "r1", "one");
+  const [first, second] = run.pendingSteps();
+  acceptCheck(run, first!, "r1", "changes", "fix one");
+  acceptCheck(run, second!, "r1");
+  expect(run.result()).toMatchObject({
+    state: "blocked",
+    reason: "correction_limit",
+    output: null,
+  });
+  expect(run.pendingSteps()).toEqual([]);
+});
+it("does not reopen a cancelled checked task on a late reply", async () => {
+  const f = fixture();
+  try {
+    const controller = new AbortController();
+    const runAgent = vi.fn<WorkflowAgentRunner>(async ({ prompt }) => {
+      const { step } = JSON.parse(prompt.split("\n")[1]);
+      if (step.kind === "work")
+        return reply({
+          operation: step.operation,
+          revision: "r1",
+          output: "one",
+        });
+      controller.abort();
+      return reply({
+        operation: step.operation,
+        revision: "r1",
+        verdict: "approved",
+        feedback: "ok",
+      });
+    });
+    await expect(
+      runWorkflow(script, {
+        args: checkedTask,
+        checkpoint: f.options,
+        signal: controller.signal,
+        runAgent,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      runWorkflow(script, {
+        args: checkedTask,
+        checkpoint: f.options,
+        runAgent,
+      }),
+    ).rejects.toThrow();
+    expect(runAgent).toHaveBeenCalledTimes(2);
+  } finally {
+    f.clean();
+  }
+});
 it("routes corrections to the selected instance and restores the saved proposal on explicit reassignment", async () => {
   const f = fixture();
   try {

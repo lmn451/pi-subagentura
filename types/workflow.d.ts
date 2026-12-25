@@ -120,10 +120,12 @@ export interface FlowTask {
       | { mode: "reassign"; instanceId: string; onMissing: string }
       | { mode: "require" | "prefer"; instanceId: string };
   };
+  readonly maxCorrections?: number;
   readonly consultation?: FlowRole & {
     readonly reason: string;
     readonly maxCorrections: number;
   };
+  readonly checks?: readonly FlowRole[];
 }
 export interface FlowEvent {
   readonly operation: string;
