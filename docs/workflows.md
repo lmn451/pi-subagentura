@@ -177,9 +177,10 @@ a saved budget cannot increase it.
 
 In a trusted project workflow, return one `flow()` call at the root. Give the
 `workflow` tool a new `checkpointId` per task, for example `refund-17`. Use
-that ID in the arguments too. Define the named agents `returns` and
-`payments` first. By default, both run as fresh in-process agents with their profile's
-model, instructions and tool restrictions. No existing session is reused.
+that ID in the arguments too. Define the named agents first. By default,
+owners, checkers and gate transfers run as fresh in-process agents with their
+profile's model, instructions and tool restrictions. No existing session is
+reused unless you pin the owner.
 
 ```js
 export const meta = { name: "refund", description: "Check a partial refund" };
@@ -191,42 +192,114 @@ const task = {
   owner: { role: "returns", profile: "returns" },
 };
 // The project chooses the route, not a model response.
-if (args.change !== "copy")
-  task.consultation = {
-    role: "payments",
-    profile: "payments",
-    reason: "Check the shared discount and rounding on the sample order.",
-    maxCorrections: 2,
+if (args.change === "copy") {
+  task.gate = {
+    questions: [
+      {
+        id: "copy",
+        question: "Publish the new refund label?",
+        options: ["Yes", "No"],
+      },
+    ],
+    timeoutMs: 3_600_000,
   };
+} else if (args.change === "adjust") {
+  task.checks = [
+    { role: "payments", profile: "payments" },
+    { role: "risk", profile: "risk" },
+  ];
+  task.maxCorrections = 2;
+  task.gate = {
+    questions: [
+      {
+        id: "scope",
+        question: "Approve the adjusted refund?",
+        options: ["Approve", "Reject", "Changes"],
+      },
+    ],
+    timeoutMs: 3_600_000,
+    transfer: {
+      role: "merchant",
+      profile: "merchant",
+      reason: "Needs merchant approval",
+    },
+  };
+}
 return await flow(task);
 ```
 
 Use `args: {id:'refund-17', change:'copy', goal:'Fix the refund label'}` for
-one owner, or supply a calculation task with a sample order for independent
-review. The owner returns JSON with `operation`, a new `revision` identifier
-and `output`. The reviewer echoes its operation and the proposal revision,
-then returns `verdict` (`approved` or `changes`) and `feedback`. A correction
-returns to the original role with the proposal and feedback. The reviewer
-never takes ownership. Revision labels correlate replies; they do not verify
-filesystem contents. Use trusted read-only tools for independent reviewers.
+one owner with a human gate, or `{id:'refund-18', change:'adjust', goal:'...'}`
+for two checkers and a gate. Omit `change` for one owner without a gate.
+
+`checks` accepts 1 to 4 roles. All roles and profiles must be distinct from
+each other and from the owner. All checks must approve. `checks` and
+`consultation` are mutually exclusive. Top-level `maxCorrections` is 0 to 8
+and defaults to 2; a legacy `consultation` keeps its own required
+`maxCorrections` and conflicts with the top-level field. Owner modes are
+unchanged.
+
+Optional `gate` has `questions` (`{id, question, options}`), `timeoutMs` and
+optional `transfer` (`{role, profile, reason}`). Enable a gate per task in the
+script; the host does not infer it. A gate starts after the final successful
+check, or directly after owner work when there are no checks.
+
+The owner returns JSON with `operation`, a new `revision` identifier and
+`output`. Each checker echoes its operation and the proposal revision, then
+returns `verdict` (`approved` or `changes`) and `feedback`. A correction
+returns to the original role with the proposal and feedback. Checkers never
+take ownership. Revision labels correlate replies; they do not verify
+filesystem contents. Use trusted read-only tools for independent checkers.
 
 Call `get_workflow_status` with `workflowId: "checkpoint:refund-17"`. The
-`flow` summary lists the owner, version, pending assignment and step outcomes
-without prompts or transcripts. Use `get_workflow_result` for the final output.
-A finished workflow can report a **blocked** task. Invalid or stale replies,
-agent failures and exhausted corrections do not approve an output.
+`flow` summary lists the owner, version, pending assignment, gate and step
+outcomes without prompts or transcripts. Use `get_workflow_result` for the
+final output. A finished workflow can report a **blocked** task. Invalid or
+stale replies, agent failures, exhausted corrections, rejected gates and
+expired gates do not approve an output.
 
-Resume with the original script, arguments, session, directory and budget.
-Recorded checks are reused. An interrupted dispatch without a result is
-**uncertain**: inspect the work before starting a new task. Flow does not
-retry it automatically. Do not mix Flow and other agent or nested workflow
-calls in one run. Cross-profile transfers, human waits, parallel checks
-and aggregate timing reports are not supported yet.
+### Human gates
+
+A pending gate waits without dispatching more agents. Only the parent user in
+the parent session can decide it. Run:
+
+```text
+/workflow-plan <checkpointId> <epoch> gate <gateId>
+```
+
+Choose `approve`, `reject`, `changes` or `transfer` and answer every question.
+`transfer` is allowed only when the gate policy sets it. `approve` accepts the
+output. `reject` blocks the task. `changes` returns to the owner unless the
+correction limit is reached. `transfer` starts a new owner generation and a
+fresh conversation. The new owner receives the brief, last proposal, feedback
+and prior decisions, not the previous conversation. The gate deadline is
+enforced on resume; no background timer or remote service watches it. The
+parent command and decision are saved. Then resume with:
+
+```text
+/workflow-plan resume <checkpointId> <epoch> [JSON args]
+```
+
+Use the original JSON arguments. Resume with the original script, arguments,
+session, directory and budget. Recorded checks and decisions are reused. An
+interrupted dispatch without a result is **uncertain**: inspect the work before
+starting a new task. Flow does not retry it automatically. Do not mix Flow and
+other agent or nested workflow calls in one run. Cancellation with the current
+epoch is permanent.
+
+### Compare flow versions
+
+Use `/workflow-plan metrics <checkpointId> ...` in the current parent session
+with up to 32 checkpoints. It groups checkpoints by flow version and compares
+two versions. It reports work and queue time; overlapping operations and waits
+are summed, not merged. `unknown` counts missing or invalid timestamps. It also
+reports rework, failed checks and human waits. Output omits prompts, outputs,
+flow IDs and checkpoint IDs.
 
 ### Pin the owner to a conversation
 
 Set `owner.assignment` in the task above. Omit it for a fresh conversation
-on each turn. The reviewer always starts fresh.
+on each turn. Checkers always start fresh.
 
 - `{mode: "create"}` starts a conversation. Save the returned `instanceId`.
 - `{mode: "require", instanceId}` continues that conversation. If it is gone,

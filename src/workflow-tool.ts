@@ -49,6 +49,7 @@ import {
   saveWorkflowScript,
   deleteWorkflowScript,
   type WorkflowAgentRunner,
+  FlowSuspended,
   WorkflowExecutionError,
   WorkflowAgentRejection,
   type WorkflowMeta,
@@ -130,7 +131,56 @@ import {
   approvalJournal,
   ApprovalProposal,
 } from "./workflow-checkpoint";
+import { summarizeFlows, type FlowMetricRow } from "./workflow-flow-metrics";
+import type { GateDecision } from "./workflow-flow-gate";
 import { parseJsonValue } from "./json-input";
+
+function terminalSafeGateText(value: string): string {
+  return value
+    .replace(
+      /[\u0000-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g,
+      " ",
+    )
+    .slice(0, 512);
+}
+
+// RPC clients can supply UI responses too. Only the original parent TUI
+// may review or decide a gate, including after each asynchronous prompt.
+function flowParent(ctx: ExtensionContext, owner: SessionOwnerToken) {
+  try {
+    const ui = ctx.ui;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const cwd = realpathSync(ctx.cwd);
+    const authorized = () => {
+      try {
+        const scope = resolveLiveSessionScope(owner);
+        return (
+          !!sessionId &&
+          !!scope &&
+          scope.lineageMode === "root" &&
+          scope.pi.getActiveTools().includes("workflow") &&
+          !scope.workflowAdmissionClosed &&
+          !getOrchestrationContext() &&
+          ctx.mode === "tui" &&
+          ctx.hasUI === true &&
+          ctx.ui === ui &&
+          (!scope.ui || scope.ui === ui) &&
+          sessionId === ctx.sessionManager.getSessionId() &&
+          sessionId === scope.sessionManager?.getSessionId?.() &&
+          !!scope.cwd &&
+          cwd === realpathSync(scope.cwd) &&
+          cwd === realpathSync(ctx.cwd)
+        );
+      } catch {
+        return false;
+      }
+    };
+    if (authorized()) return { sessionId, cwd, authorized, ui };
+  } catch {
+    /* No live UI or directory. */
+  }
+  return undefined;
+}
 
 const WORKFLOW_SESSION_SCOPE_MESSAGE =
   "Workflow jobs are scoped to the current parent session and do not survive reload/resume/new/quit.";
@@ -479,6 +529,7 @@ export function registerWorkflowTool(
       processJournal,
       flowProfile,
       flowInstance,
+      onFlowStart,
     }) => {
       const launchRequestedAt = Date.now();
       const tryProcess = isolation !== "in-process";
@@ -683,8 +734,13 @@ export function registerWorkflowTool(
         let failed: Awaited<ReturnType<WorkflowAgentRunner>> | undefined;
         try {
           return await pool.turn(flowInstance, key, signal, async (session) => {
-            if (!supervisorOwner || !isSessionOwnerLive(supervisorOwner))
+            if (
+              resolveLiveSessionScope(supervisorOwner) !== childScope ||
+              childScope.workflowAdmissionClosed
+            )
               throw new Error("Flow parent closed.");
+            // A pinned turn starts only once its instance queue has drained.
+            onFlowStart?.();
             const result = await executeTurn(session, key);
             if (result.isError || result.cancelled) {
               failed = result;
@@ -1246,6 +1302,17 @@ export function registerWorkflowTool(
       const durableId = checkpoint
         ? `checkpoint:${checkpoint.runId}`
         : undefined;
+      const parent = checkpoint && flowParent(ctx, workflowOwner);
+      function suspension(error: FlowSuspended) {
+        const command = `/workflow-plan ${params.checkpointId} ${error.epoch} gate ${error.gateId}`;
+        const text = `Workflow ${durableId} suspended at gate ${error.gateId}. Parent user review required: ${command}`;
+        try {
+          if (parent?.authorized()) parent.ui.notify(text, "info");
+        } catch {
+          /* Notification failure must not change the durable outcome. */
+        }
+        return { command, text };
+      }
       const baseOpts = (workflowId: string) => ({
         checkpoint:
           checkpoint && params.async !== false
@@ -1355,6 +1422,14 @@ export function registerWorkflowTool(
             plan,
           );
         if (plan && checkpoint) eager?.observe(checkpoint.runId, plan, ctx);
+        void job.promise.catch((error) => {
+          if (
+            checkpoint &&
+            error instanceof FlowSuspended &&
+            job.status !== "cancelled"
+          )
+            suspension(error);
+        });
         return {
           content: [
             {
@@ -1471,6 +1546,24 @@ export function registerWorkflowTool(
           },
         };
       } catch (err) {
+        if (
+          checkpoint &&
+          err instanceof FlowSuspended &&
+          job?.status !== "cancelled"
+        ) {
+          const { command, text } = suspension(err);
+          return {
+            content: [{ type: "text", text }],
+            details: {
+              runEpoch: err.epoch,
+              deadline: err.deadline,
+              status: "interrupted",
+              gateId: err.gateId,
+              ...(durableId ? { durableId } : {}),
+              command,
+            },
+          };
+        }
         const msg = err instanceof Error ? err.message : String(err);
         emitWorkflowResultReadTelemetry(
           job,
@@ -2349,7 +2442,7 @@ export function registerWorkflowTool(
 
     registerCommandWithTelemetry(pi, "workflow-plan", {
       description:
-        "Start with create <task>, resume <checkpointId> <epoch> [JSON args], or edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+        "Start with create <task>, resume <checkpointId> <epoch> [JSON args], decide a waiting gate with <checkpointId> <epoch> gate <64hex>, summarize Flow metrics with metrics <checkpointId>..., or edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
       handler: async (raw: string, ctx: ExtensionCommandContext) => {
         const current = owner();
         if (
@@ -2362,6 +2455,171 @@ export function registerWorkflowTool(
         )
           return;
         try {
+          const metrics = /^metrics(?:\s+([\s\S]+))?$/.exec(raw.trim());
+          const gateMatch =
+            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+gate\s+([a-f0-9]{64})$/.exec(
+              raw.trim(),
+            );
+          const match =
+            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+([1-9]\d*)\s+(block|unblock|skip|append|budget|review)\s+([\s\S]+)$/.exec(
+              raw.trim(),
+            );
+          if (gateMatch || (metrics && !match)) {
+            const parent = flowParent(ctx, current);
+            if (!parent) return;
+            const { sessionId, cwd, authorized, ui } = parent;
+            try {
+              if (metrics && !gateMatch) {
+                const ids = (metrics[1] ?? "").split(/\s+/).filter(Boolean);
+                if (
+                  ids.length < 1 ||
+                  ids.length > 32 ||
+                  ids.some(
+                    (id) => !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(id),
+                  )
+                )
+                  throw new Error(
+                    "Use /workflow-plan metrics <checkpointId> ... with 1 to 32 checkpoint IDs.",
+                  );
+
+                const rows: FlowMetricRow[] = [];
+                for (const id of ids) {
+                  const data = inspectCheckpoint({ sessionId, runId: id }, cwd);
+                  if (!data)
+                    throw new Error(
+                      "Checkpoint " +
+                        id +
+                        " not found in this session and directory.",
+                    );
+                  if (!data.flow)
+                    throw new Error("Checkpoint " + id + " has no Flow state.");
+                  rows.push({ id, flow: data.flow });
+                }
+                if (authorized())
+                  ui.notify(JSON.stringify(summarizeFlows(rows), null, 2));
+                return;
+              }
+              if (gateMatch) {
+                const [, runId, epochText, gateId] = gateMatch;
+                const epoch = Number(epochText);
+                if (!Number.isSafeInteger(epoch) || epoch < 1)
+                  throw new Error("Invalid checkpoint epoch.");
+
+                const location = { sessionId, runId };
+                const saved = inspectCheckpoint(location, cwd);
+                if (
+                  saved?.status !== "interrupted" ||
+                  saved.runEpoch !== epoch ||
+                  saved.flow?.state !== "waiting" ||
+                  saved.flow.gate?.id !== gateId
+                )
+                  throw new Error(
+                    "Read current status before deciding a waiting Flow gate.",
+                  );
+                const journal = approvalJournal(
+                  location,
+                  cwd,
+                  current,
+                  authorized,
+                );
+                const gate = journal.reviewGate(epoch, gateId);
+                const stillWaiting = () => {
+                  if (!authorized()) return false;
+                  if (Date.now() >= gate.deadline)
+                    throw new Error("Gate expired.");
+                  return true;
+                };
+                if (!stillWaiting()) return;
+                const answers: number[] = [];
+                for (const question of gate.policy.questions) {
+                  const labels = question.options.map(
+                    (option, index) =>
+                      `${index + 1}. ${terminalSafeGateText(option)}`,
+                  );
+                  const selected = await ui.select(
+                    `Checkpoint ${runId}, ${gate.owner}, revision ${gate.revision}. Question: ${terminalSafeGateText(question.question)}`,
+                    labels,
+                  );
+                  if (!stillWaiting()) return;
+                  if (selected == null) return;
+                  const answer = labels.indexOf(selected);
+                  if (answer < 0) return;
+                  answers.push(answer);
+                }
+                const actionLabels: GateDecision["action"][] = [
+                  "approve",
+                  "reject",
+                  "changes",
+                ];
+                if (gate.policy.transfer) actionLabels.push("transfer");
+                const selectedAction = await ui.select(
+                  "Select gate action for " +
+                    runId +
+                    " (" +
+                    gate.revision +
+                    "):",
+                  actionLabels,
+                );
+                if (!stillWaiting()) return;
+                if (selectedAction == null) return;
+                const action = actionLabels.find(
+                  (candidate) => candidate === selectedAction,
+                );
+                if (!action) return;
+                const decision: GateDecision = { action, answers };
+                const summary = [
+                  "Checkpoint: " + runId + " (epoch " + epoch + ")",
+                  "Deadline: " + new Date(gate.deadline).toISOString(),
+                  "Action: " + action,
+                  "Owner: " + terminalSafeGateText(gate.owner),
+                  "Revision: " + terminalSafeGateText(gate.revision),
+                  ...gate.policy.questions.map(
+                    (question, index) =>
+                      `${terminalSafeGateText(question.question)}: ${terminalSafeGateText(question.options[answers[index]!]!)}`,
+                  ),
+                ];
+                if (action === "transfer" && gate.policy.transfer) {
+                  summary.push(
+                    "Transfer recipient: " +
+                      terminalSafeGateText(gate.policy.transfer.role) +
+                      "/" +
+                      terminalSafeGateText(gate.policy.transfer.profile),
+                  );
+                  summary.push(
+                    "Transfer reason: " +
+                      terminalSafeGateText(gate.policy.transfer.reason),
+                  );
+                }
+                summary.push(
+                  "This does not resume the workflow. Resume separately with the existing /workflow-plan resume command.",
+                );
+                const confirmed = await ui.confirm(
+                  "Decide Flow gate " + gateId + "?",
+                  summary.join("\n"),
+                );
+                if (confirmed !== true || !stillWaiting()) return;
+                journal.decideGate(epoch, gateId, decision);
+                if (!authorized()) return;
+                ui.notify(
+                  "Gate decision recorded. Resume separately with /workflow-plan resume " +
+                    runId +
+                    " " +
+                    epoch +
+                    " [JSON args].",
+                );
+                return;
+              }
+            } catch (error) {
+              if (authorized())
+                ui.notify(
+                  gateMatch && error instanceof Error
+                    ? error.message
+                    : "Use /workflow-plan metrics with 1 to 32 valid Flow checkpoint IDs in this session and directory.",
+                  "error",
+                );
+            }
+            return;
+          }
           const create = /^create(?:\s+([\s\S]*))?$/.exec(raw.trim());
           if (create && eager) {
             await eager.start(create[1] ?? "", ctx);
@@ -2443,13 +2701,9 @@ export function registerWorkflowTool(
               );
             return;
           }
-          const match =
-            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+([1-9]\d*)\s+(block|unblock|skip|append|budget|review)\s+([\s\S]+)$/.exec(
-              raw.trim(),
-            );
           if (!match)
             throw new Error(
-              "Use /workflow-plan <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+              "Use /workflow-plan <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total>, review <requestId>, <checkpointId> <epoch> gate <64hex> or metrics <checkpointId>....",
             );
           const [, runId, epochText, revisionText, action, target] = match;
           const epoch = Number(epochText),
