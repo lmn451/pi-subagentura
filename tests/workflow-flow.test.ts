@@ -8,7 +8,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { openCheckpoint, inspectCheckpoint } from "../src/workflow-checkpoint";
 import { it, expect } from "vitest";
-import { FlowRun, validateFlowTask } from "../src/workflow-flow";
+import {
+  FlowCheckRound,
+  FlowRun,
+  validateFlowTask,
+} from "../src/workflow-flow";
 const task = {
   id: "refund-1",
   version: "v1",
@@ -473,6 +477,320 @@ it.each(["prefer", "require", "create"])(
   },
 );
 
+const secondReviewer = {
+  role: "risk",
+  profile: "auditor",
+};
+const multiReviewers = [consultation, secondReviewer];
+const owner = {
+  role: task.owner.role,
+  profile: task.owner.profile,
+  instanceId: "00000000-0000-4000-8000-000000000001",
+  generation: 2,
+};
+type MultiRoundOptions = ConstructorParameters<typeof FlowCheckRound>[0];
+function multiRound(overrides: Partial<MultiRoundOptions> = {}) {
+  return new FlowCheckRound({
+    task: { ...task, consultation },
+    reviewers: multiReviewers,
+    owner,
+    revision: "r1",
+    output: "balance 1",
+    feedback: null,
+    firstAttempt: 2,
+    maxCorrections: 1,
+    ...overrides,
+  });
+}
+function roundReply(
+  step: { operation: string },
+  verdict: string,
+  feedback: string,
+) {
+  return JSON.stringify({
+    operation: step.operation,
+    revision: "r1",
+    verdict,
+    feedback,
+  });
+}
+it("derives frozen ordered reviewer operations and attempts in declaration order", () => {
+  const reviewers = [{ ...consultation }, { ...secondReviewer }];
+  const round = multiRound({ reviewers });
+  reviewers[0].role = "mutated";
+  const steps = round.steps;
+  expect(steps.map((step) => [step.role, step.profile, step.attempt])).toEqual([
+    ["payments", "accountant", 2],
+    ["risk", "auditor", 3],
+  ]);
+  expect(steps[0].operation).toBe(
+    "flow:" +
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            owner.instanceId,
+            owner.generation,
+            task.id,
+            task.version,
+            consultation.role,
+            consultation.profile,
+            2,
+            "r1",
+            "balance 1",
+          ]),
+        )
+        .digest("hex"),
+  );
+  for (const step of steps) expect(step).not.toHaveProperty("instanceId");
+  expect(() =>
+    multiRound({
+      reviewers: [consultation, { ...secondReviewer, role: "payments" }],
+    }),
+  ).toThrow();
+  expect(() =>
+    multiRound({
+      reviewers: [consultation, { ...secondReviewer, profile: "accountant" }],
+    }),
+  ).toThrow();
+  expect(() => multiRound({ reviewers: [] })).toThrow();
+});
+it.each([false, true])(
+  "records identical history, feedback and outcome for completion order reversed=%s",
+  (reversed) => {
+    const round = multiRound();
+    const [first, second] = round.steps;
+    expect(round.prompt()).toContain(JSON.stringify(first));
+    const entries = [
+      [first, roundReply(first, "approved", "first ok")],
+      [second, roundReply(second, "approved", "second ok")],
+    ] as const;
+    const ordered = reversed ? [...entries].reverse() : entries;
+    for (const [index, [step, raw]] of ordered.entries()) {
+      round.accept(step.operation, raw);
+      if (index === 0) expect(round.result()).toBeUndefined();
+      else
+        expect(round.result()).toEqual({
+          status: "approved",
+          feedback: "first ok\nsecond ok",
+        });
+    }
+    expect(round.result()).toEqual({
+      status: "approved",
+      feedback: "first ok\nsecond ok",
+    });
+    expect(round.history).toEqual([
+      {
+        ...first,
+        revision: "r1",
+        outcome: "approved",
+      },
+      {
+        ...second,
+        revision: "r1",
+        outcome: "approved",
+      },
+    ]);
+  },
+);
+it("waits for all reviewers and aggregates mixed verdicts in declaration order", () => {
+  const round = multiRound();
+  const [first, second] = round.steps;
+  round.accept(second.operation, roundReply(second, "changes", "second fix"));
+  expect(round.result()).toBeUndefined();
+  expect(() => round.accept(second.operation, "late")).toThrow();
+  expect(() => round.accept("flow:unknown", "late")).toThrow();
+  expect(round.history.map((event) => event.outcome)).toEqual(["changes"]);
+  round.accept(first.operation, roundReply(first, "approved", "first ok"));
+  expect(round.result()).toEqual({
+    status: "changes",
+    feedback: "second fix",
+    nextCorrections: 1,
+  });
+});
+it("charges one correction for two change requests at the limit", () => {
+  const round = multiRound({ maxCorrections: 1, corrections: 0 });
+  const [first, second] = round.steps;
+  round.accept(first.operation, roundReply(first, "changes", "first fix"));
+  round.accept(second.operation, roundReply(second, "changes", "second fix"));
+  expect(round.result()).toEqual({
+    status: "changes",
+    feedback: "first fix\nsecond fix",
+    nextCorrections: 1,
+  });
+  const limited = multiRound({ maxCorrections: 1, corrections: 1 });
+  const [limitedFirst, limitedSecond] = limited.steps;
+  limited.accept(
+    limitedFirst.operation,
+    roundReply(limitedFirst, "changes", "first fix"),
+  );
+  limited.accept(
+    limitedSecond.operation,
+    roundReply(limitedSecond, "changes", "second fix"),
+  );
+  expect(limited.result()).toEqual({
+    status: "correction_limit",
+    feedback: "first fix\nsecond fix",
+  });
+});
+it("rejects stale, duplicate and late replies without mutation", () => {
+  const round = multiRound();
+  const [first, second] = round.steps;
+  const before = round.history;
+  const changedOutput =
+    "flow:" +
+    createHash("sha256")
+      .update(
+        JSON.stringify([
+          owner.instanceId,
+          owner.generation,
+          task.id,
+          task.version,
+          consultation.role,
+          consultation.profile,
+          2,
+          "r1",
+          "changed output",
+        ]),
+      )
+      .digest("hex");
+  expect(changedOutput).not.toBe(first.operation);
+  for (const bad of [
+    () => round.accept("flow:unknown", roundReply(first, "approved", "x")),
+    () =>
+      round.accept(
+        changedOutput,
+        roundReply({ operation: changedOutput }, "approved", "x"),
+      ),
+  ])
+    expect(bad).toThrow();
+  expect(round.history).toEqual(before);
+  expect(round.next()).toEqual(first);
+  round.accept(first.operation, roundReply(first, "approved", "ok"));
+  expect(() => round.accept(first.operation, "duplicate")).toThrow();
+  round.accept(second.operation, roundReply(second, "approved", "ok"));
+  expect(round.result()?.status).toBe("approved");
+  expect(() => round.accept(first.operation, "late")).toThrow();
+  expect(() => round.accept(second.operation, "late")).toThrow();
+  expect(round.history).toHaveLength(2);
+});
+it("blocks malformed revisions inside current operations after sibling settles", () => {
+  for (const index of [0, 1]) {
+    const round = multiRound();
+    const [first, second] = round.steps;
+    const target = index === 0 ? first : second;
+    const sibling = index === 0 ? second : first;
+    round.accept(
+      target.operation,
+      JSON.stringify({
+        operation: target.operation,
+        revision: "stale",
+        verdict: "approved",
+        feedback: "x",
+      }),
+    );
+    expect(round.result()).toBeUndefined();
+    round.accept(sibling.operation, roundReply(sibling, "approved", "ok"));
+    expect(round.result()).toEqual({
+      status: "blocked",
+      reason: "invalid_response",
+      feedback: null,
+    });
+  }
+});
+it("blocks malformed and failed reviews", () => {
+  const round = multiRound();
+  const [first, second] = round.steps;
+  round.accept(second.operation, "{");
+  round.accept(first.operation, roundReply(first, "approved", "ok"));
+  expect(round.result()).toEqual({
+    status: "blocked",
+    reason: "invalid_response",
+    feedback: null,
+  });
+  const failed = multiRound();
+  const [failedFirst, failedSecond] = failed.steps;
+  failed.accept(failedFirst.operation, null);
+  failed.accept(
+    failedSecond.operation,
+    roundReply(failedSecond, "approved", "ok"),
+  );
+  expect(failed.result()).toEqual({
+    status: "blocked",
+    reason: "agent_failure",
+    feedback: null,
+  });
+  for (const raw of [
+    JSON.stringify({
+      operation: first.operation,
+      revision: "wrong",
+      verdict: "approved",
+      feedback: "ok",
+    }),
+    JSON.stringify({
+      operation: first.operation,
+      revision: "r1",
+      verdict: "changes",
+      feedback: "   ",
+    }),
+  ]) {
+    const changed = multiRound();
+    changed.accept(changed.steps[0].operation, raw);
+    changed.accept(
+      changed.steps[1].operation,
+      roundReply(changed.steps[1], "approved", "ok"),
+    );
+    expect(changed.result()).toEqual({
+      status: "blocked",
+      reason: "invalid_response",
+      feedback: null,
+    });
+  }
+});
+it("requires all checks again after a new proposal", () => {
+  const run = new FlowRun({ ...task, consultation });
+  const workOp = run.next()!;
+  run.accept(
+    workOp.operation,
+    JSON.stringify({
+      operation: workOp.operation,
+      revision: "r1",
+      output: "one",
+    }),
+  );
+  const firstCheck = run.next()!;
+  run.accept(
+    firstCheck.operation,
+    JSON.stringify({
+      operation: firstCheck.operation,
+      revision: "r1",
+      verdict: "changes",
+      feedback: "fix",
+    }),
+  );
+  expect(() => run.result()).toThrow();
+  const nextWork = run.next()!;
+  run.accept(
+    nextWork.operation,
+    JSON.stringify({
+      operation: nextWork.operation,
+      revision: "r2",
+      output: "two",
+    }),
+  );
+  const secondCheck = run.next()!;
+  expect(secondCheck.revision).toBe("r2");
+  expect(secondCheck.attempt).toBe(4);
+  run.accept(
+    secondCheck.operation,
+    JSON.stringify({
+      operation: secondCheck.operation,
+      revision: "r2",
+      verdict: "approved",
+      feedback: "ok",
+    }),
+  );
+  expect(run.result()).toMatchObject({ state: "done", output: "two" });
+});
 it("routes corrections to the selected instance and restores the saved proposal on explicit reassignment", async () => {
   const f = fixture();
   try {
