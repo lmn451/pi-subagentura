@@ -1,4 +1,5 @@
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
 import { FlowInstances, MissingInstance } from "./workflow-instances";
 import { missingInstanceMessage } from "./workflow-flow";
 import { resolveAgentLaunch } from "./named-agent-launch";
@@ -134,6 +135,67 @@ import {
 import { summarizeFlows, type FlowMetricRow } from "./workflow-flow-metrics";
 import type { GateDecision } from "./workflow-flow-gate";
 import { parseJsonValue } from "./json-input";
+
+// A read-only pager, not an editor or a notification in the transcript.
+// ASCII JSON preserves every code unit without terminal or bidi interpretation.
+function reviewFlowProposal(
+  ui: ExtensionContext["ui"],
+  proposal: string,
+  authorized: () => boolean,
+) {
+  const text = JSON.stringify(proposal).replace(
+    /[^ -~]/g,
+    (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  return ui.custom<boolean>((tui, _theme, _keys, done) => {
+    let page = 0;
+    let capacity = 0;
+    let rendered = false;
+    return {
+      invalidate() {},
+      render(width) {
+        rendered = false;
+        if (!authorized()) return [];
+        const rows = tui.terminal.rows - 6;
+        if (width < 40 || rows < 1)
+          return ["Enlarge terminal or Esc to cancel".slice(0, width)];
+        const columns = width - 4;
+        if (capacity !== rows * columns) page = 0;
+        capacity = rows * columns;
+        const start = page * capacity;
+        const lines = [
+          "UNTRUSTED PROPOSAL (JSON string)",
+          "Page " + (page + 1) + "/" + Math.ceil(text.length / capacity),
+        ];
+        for (
+          let i = start;
+          i < Math.min(start + capacity, text.length);
+          i += columns
+        )
+          lines.push("| " + text.slice(i, i + columns) + " |");
+        lines.push(
+          "End of untrusted page",
+          start + capacity < text.length
+            ? "n: next   p: back   Esc: cancel"
+            : "Enter: continue   p: back   Esc: cancel",
+        );
+        rendered = true;
+        return lines;
+      },
+      handleInput(key) {
+        if (matchesKey(key, "escape") || !authorized()) return done(false);
+        if (!rendered) return;
+        const last = (page + 1) * capacity >= text.length;
+        if (matchesKey(key, "enter") && last) return done(true);
+        if (matchesKey(key, "n") && !last) page++;
+        else if (matchesKey(key, "p") && page > 0) page--;
+        else return;
+        rendered = false;
+        tui.requestRender();
+      },
+    };
+  });
+}
 
 function terminalSafeGateText(value: string): string {
   return value
@@ -2530,6 +2592,12 @@ export function registerWorkflowTool(
                   return true;
                 };
                 if (!stillWaiting()) return;
+                const reviewed = await reviewFlowProposal(
+                  ui,
+                  gate.proposal,
+                  authorized,
+                );
+                if (reviewed !== true || !stillWaiting()) return;
                 const answers: number[] = [];
                 for (const question of gate.policy.questions) {
                   const labels = question.options.map(

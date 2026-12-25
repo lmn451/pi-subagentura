@@ -33,7 +33,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   rmSync(cwd, { recursive: true, force: true });
 });
-function host() {
+function host(proposal = "private output") {
   cwd = mkdtempSync(join(tmpdir(), "flow-ui-"));
   vi.stubEnv("HOME", cwd);
   runner.mockReset().mockImplementation(async ({ prompt }) => {
@@ -43,7 +43,7 @@ function host() {
       output: JSON.stringify({
         operation: step.operation,
         revision: "r1",
-        output: "private output",
+        output: proposal,
       }),
       usage: {
         input: 1,
@@ -68,6 +68,22 @@ function host() {
   const scope = createSessionScope(pi);
   const ui = {
     notify: vi.fn(),
+    custom: vi.fn(async (factory: any): Promise<boolean | undefined> => {
+      let reviewed: boolean | undefined;
+      const pager = factory(
+        { terminal: { rows: 12 }, requestRender: vi.fn() },
+        {},
+        {},
+        (value: boolean) => {
+          reviewed = value;
+        },
+      );
+      const lines = pager.render(80);
+      expect(lines[0]).toContain("UNTRUSTED PROPOSAL");
+      expect(lines[2]).toBe("| " + JSON.stringify(proposal) + " |");
+      pager.handleInput("\r");
+      return reviewed;
+    }),
     select: vi.fn(async (_title: string, options: string[]) => options[1]),
     confirm: vi.fn(async () => true),
   };
@@ -149,6 +165,8 @@ it("suspends synchronously, confirms the grouped answers and transfer, and repor
     .mockResolvedValueOnce("2. Credit")
     .mockResolvedValueOnce("transfer");
   await gate();
+  expect(ui.custom).toHaveBeenCalledBefore(ui.select);
+  expect(JSON.stringify([result, status()])).not.toContain("private output");
   expect(ui.confirm).toHaveBeenCalledWith(
     expect.stringContaining(result.details.gateId),
     expect.stringContaining("payments/accountant"),
@@ -169,6 +187,49 @@ it("suspends synchronously, confirms the grouped answers and transfer, and repor
   expect(message).not.toMatch(/private|receipt|Credit|refund/);
   await command("metrics private-prompt");
   expect(ui.notify.mock.calls.at(-1)![0]).not.toContain("private-prompt");
+});
+
+it("shows the complete escaped bound output before questions and fails closed on dismissal", async () => {
+  const proposal =
+    "private output\x1b]52;c;test\x07\r\nEnter: continue\u202e\u2067" +
+    "x".repeat(700) +
+    "\\u202e\u009b\u200f✅end";
+  const { ui, start, gate, status } = host(proposal);
+  await start();
+  let displayed = "";
+  const done = vi.fn();
+  ui.custom.mockImplementationOnce(async (factory) => {
+    const pager = factory(
+      { terminal: { rows: 9 }, requestRender: vi.fn() },
+      {},
+      {},
+      done,
+    );
+    for (let page = 0; page < 20; page++) {
+      const lines: string[] = pager.render(50);
+      displayed += lines
+        .slice(2, -2)
+        .map((line) => line.slice(2, -2))
+        .join("");
+      if (lines.at(-1)?.startsWith("Enter:")) break;
+      pager.handleInput("\r");
+      pager.handleInput("n");
+    }
+    pager.handleInput("\x1b");
+    return done.mock.calls[0]?.[0];
+  });
+  await gate();
+  expect(done.mock.calls).toEqual([[false]]);
+  expect(displayed).toMatch(/^[ -~]+$/);
+  expect(JSON.parse(displayed)).toBe(proposal);
+  ui.custom.mockResolvedValueOnce(undefined);
+  await gate();
+  expect(ui.select).not.toHaveBeenCalled();
+  expect(ui.confirm).not.toHaveBeenCalled();
+  expect(status().flow?.state).toBe("waiting");
+  expect(JSON.stringify([status(), ui.notify.mock.calls])).not.toContain(
+    "private output",
+  );
 });
 
 it("requires an interactive parent and the exact waiting gate", async () => {
@@ -194,6 +255,7 @@ it("requires an interactive parent and the exact waiting gate", async () => {
   ctx.sessionManager = { getSessionId: () => "other" };
   await gate();
   expect(ui.notify).not.toHaveBeenCalled();
+  expect(ui.custom).not.toHaveBeenCalled();
   ctx.sessionManager = { getSessionId: () => "parent" };
   await command("receipt 2 gate " + status().flow!.gate!.id);
   await command("receipt 1 gate " + "0".repeat(64));

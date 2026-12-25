@@ -197,8 +197,8 @@ if (args.change === "copy") {
     questions: [
       {
         id: "copy",
-        question: "Publish the new refund label?",
-        options: ["Yes", "No"],
+        question: "Which term should the label use?",
+        options: ["Refund", "Credit"],
       },
     ],
     timeoutMs: 3_600_000,
@@ -212,9 +212,9 @@ if (args.change === "copy") {
   task.gate = {
     questions: [
       {
-        id: "scope",
-        question: "Approve the adjusted refund?",
-        options: ["Approve", "Reject", "Changes"],
+        id: "discount",
+        question: "Which discount rule applies?",
+        options: ["Prorate across items", "Apply to eligible items only"],
       },
     ],
     timeoutMs: 3_600_000,
@@ -242,7 +242,8 @@ unchanged.
 Optional `gate` has `questions` (`{id, question, options}`), `timeoutMs` and
 optional `transfer` (`{role, profile, reason}`). Enable a gate per task in the
 script; the host does not infer it. A gate starts after the final successful
-check, or directly after owner work when there are no checks.
+check, or directly after owner work when there are no checks. Grouped
+completion is incompatible with a human gate.
 
 The owner returns JSON with `operation`, a new `revision` identifier and
 `output`. Each checker echoes its operation and the proposal revision, then
@@ -253,8 +254,9 @@ filesystem contents. Use trusted read-only tools for independent checkers.
 
 Call `get_workflow_status` with `workflowId: "checkpoint:refund-17"`. The
 `flow` summary lists the owner, version, pending assignment, gate and step
-outcomes without prompts or transcripts. Use `get_workflow_result` for the
-final output. A finished workflow can report a **blocked** task. Invalid or
+outcomes. Status omits proposals, gate answers, prompts and transcripts.
+Use `get_workflow_result` for the final output. A finished workflow can
+report a **blocked** task. Invalid or
 stale replies, agent failures, exhausted corrections, rejected gates and
 expired gates do not approve an output.
 
@@ -267,11 +269,15 @@ the parent session can decide it. Run:
 /workflow-plan <checkpointId> <epoch> gate <gateId>
 ```
 
-Choose `approve`, `reject`, `changes` or `transfer` and answer every question.
+Inspect the exact proposal in the parent gate UI and answer every question.
+Ask about facts or rules, such as the discount basis, independently of the
+final action. Answers do not approve or reject the proposal. Choose the
+final action separately: `approve`, `reject`, `changes` or `transfer`.
 `transfer` is allowed only when the gate policy sets it. `approve` accepts the
 output. `reject` blocks the task. `changes` returns to the owner unless the
 correction limit is reached. `transfer` starts a new owner generation and a
-fresh conversation. The new owner receives the brief, last proposal, feedback
+fresh conversation. On changes or transfer, the owner receives the brief,
+last proposal, all approving reviewers' feedback separately from gate feedback,
 and prior decisions, not the previous conversation. The gate deadline is
 enforced on resume; no background timer or remote service watches it. The
 parent command and decision are saved. Then resume with:

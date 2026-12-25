@@ -784,7 +784,10 @@ export function approvalJournal(
       withWorkflowLease(location, cwd, (assertLease) =>
         open(assertLease).decideApproval(request, approved, owner, authorized),
       ),
-    reviewGate: (epoch: number, id: string): FlowGate & { deadline: number } =>
+    reviewGate: (
+      epoch: number,
+      id: string,
+    ): FlowGate & { deadline: number; proposal: string } =>
       open().reviewGate(epoch, id),
     decideGate: (epoch: number, id: string, decision: GateDecision): void =>
       withWorkflowLease(location, cwd, (assertLease) =>
@@ -2161,6 +2164,8 @@ function readJournal(
     if (!flow || terminal || running || epoch !== runEpoch)
       throw new Error("Stale epoch or the gate is not interrupted.");
     const gate = flow.gate;
+    const proposal = flow.proposal;
+    if (proposal == null) throw invalid();
     const request = gateRequests.get(id);
     if (
       !gate ||
@@ -2173,6 +2178,7 @@ function readJournal(
     if (Date.now() >= request.deadline) throw new Error("Gate expired.");
     return {
       id: gate.id,
+      proposal,
       policy: structuredClone(gate.policy),
       revision: gate.revision,
       generation: gate.generation,
