@@ -191,12 +191,38 @@ describe("workflow flow gate", () => {
         transfer: {
           role: "reviewer",
           profile: "merchant",
-          reason: "A".repeat(8193),
+          reason: "A".repeat(513),
         },
       },
       {
         ...policy,
-        transfer: { role: "reviewer", profile: "reviewer", reason: "Why" },
+        questions: [
+          { id: "scope", question: "Q\u2028", options: ["Yes", "No"] },
+        ],
+      },
+      {
+        ...policy,
+        questions: [
+          { id: "scope", question: "Q\u2029", options: ["Yes", "No"] },
+        ],
+      },
+      {
+        ...policy,
+        questions: [
+          { id: "scope", question: "Q\u202E", options: ["Yes", "No"] },
+        ],
+      },
+      {
+        ...policy,
+        questions: [
+          { id: "scope", question: "Q\u2066", options: ["Yes", "No"] },
+        ],
+      },
+      {
+        ...policy,
+        questions: [
+          { id: "scope", question: "Q\u2069", options: ["Yes", "No"] },
+        ],
       },
     ];
     for (const bad of badPolicies)
@@ -206,7 +232,13 @@ describe("workflow flow gate", () => {
     ).toThrow();
   });
 
-  it("rejects invalid transfer bindings and bindings", () => {
+  it("accepts transfer role equal to profile and allows current owner here", () => {
+    expect(() =>
+      validateGate({
+        ...policy,
+        transfer: { role: "returns", profile: "returns", reason: "Why" },
+      }),
+    ).not.toThrow();
     expect(() =>
       makeGate(
         {
@@ -215,7 +247,10 @@ describe("workflow flow gate", () => {
         },
         binding,
       ),
-    ).toThrow();
+    ).not.toThrow();
+  });
+
+  it("rejects invalid bindings", () => {
     for (const [key, value] of Object.entries({
       taskId: "",
       version: "bad version",
@@ -232,6 +267,19 @@ describe("workflow flow gate", () => {
         } as unknown as GateBinding),
       ).toThrow();
     }
+  });
+
+  it("caps the whole policy at 16384 UTF-8 bytes", () => {
+    const questions = Array.from({ length: 16 }, (_, index) => ({
+      id: `q${index}`,
+      question: "Q".repeat(512),
+      options: ["A".repeat(512), "B".repeat(512)],
+    }));
+    const large = { ...policy, questions };
+    expect(Buffer.byteLength(JSON.stringify(large), "utf8")).toBeGreaterThan(
+      16384,
+    );
+    expect(() => validateGate(large)).toThrow(/exceeds maximum size/);
   });
 
   it("validates complete, in-range decisions", () => {

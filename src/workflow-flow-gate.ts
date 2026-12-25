@@ -6,9 +6,11 @@ const exact = { additionalProperties: false };
 const name = Type.String({ pattern: "^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,127}$" });
 const safeText = Type.String({
   minLength: 1,
-  maxLength: 8192,
-  pattern: "^(?=.*\\S)[^\\u0000-\\u001F\\u007F-\\u009F]+$",
+  maxLength: 512,
+  pattern:
+    "^(?=.*\\S)[^\\u0000-\\u001F\\u007F-\\u009F\\u2028\\u2029\\u202A-\\u202E\\u2066-\\u2069]+$",
 });
+const MAX_POLICY_BYTES = 16384;
 const MAX_QUESTIONS = 16;
 const MAX_OPTIONS = 16;
 const MIN_TIMEOUT_MS = 1000;
@@ -86,6 +88,8 @@ const bindingSchema = Type.Object(
 export function validateGate(policy: GatePolicy): void {
   if (!Value.Check(GatePolicySchema, policy))
     throw new Error("Invalid Flow gate policy.");
+  if (Buffer.byteLength(canonicalJson(policy), "utf8") > MAX_POLICY_BYTES)
+    throw new Error("Flow gate policy exceeds maximum size.");
   const ids = new Set<string>();
   const questions = new Set<string>();
   for (const entry of policy.questions) {
@@ -96,8 +100,6 @@ export function validateGate(policy: GatePolicy): void {
     if (new Set(entry.options).size !== entry.options.length)
       throw new Error("Flow gate options must be distinct.");
   }
-  if (policy.transfer && policy.transfer.role === policy.transfer.profile)
-    throw new Error("Flow gate transfer requires distinct role and profile.");
 }
 
 export type FlowGate = {
@@ -159,8 +161,6 @@ export function makeGate(policy: GatePolicy, binding: GateBinding): FlowGate {
   validateGate(policy);
   if (!Value.Check(bindingSchema, binding))
     throw new Error("Invalid Flow gate binding.");
-  if (policy.transfer && policy.transfer.role === binding.owner)
-    throw new Error("Flow gate transfer requires a distinct owner.");
   const id = createHash("sha256")
     .update(canonicalJson({ policy, binding }))
     .digest("hex");

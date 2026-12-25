@@ -138,6 +138,7 @@
     "src/workflow-plan.ts",
     "src/workflow-flow.ts",
     "src/workflow-flow-gate.ts",
+    "src/workflow-flow-metrics.ts",
     "src/workflow-instances.ts",
     "src/workflow-checkpoint.ts",
     "src/workflow-lease.ts",
