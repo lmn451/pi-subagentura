@@ -29,7 +29,9 @@ type Context = Pick<ExtensionContext, "cwd"> & {
   isProjectTrusted?: () => boolean;
 };
 
-const runtime = new WeakMap<ExtensionAPI, Map<string, NamedAgent>>();
+type RuntimeAgents = Pick<ReadonlyMap<string, NamedAgent>, "get" | "keys">;
+const runtime = new WeakMap<ExtensionAPI, RuntimeAgents>();
+const registryEvent = "pi-subagentura:runtime-agent-registry:v1";
 export const RUNTIME_AGENT_REGISTER_EVENT =
   "pi-subagentura:runtime-agent-register:v1";
 const MAX_AGENTS = 256;
@@ -189,9 +191,7 @@ function lookup(
       return new Error("Invalid named agent: " + name, { cause: error });
     }
   }
-  return registered
-    ? structuredClone(registered)
-    : new Error("Named agent not found: " + name);
+  return registered ?? new Error("Named agent not found: " + name);
 }
 
 export function resolveNamedAgent(
@@ -232,10 +232,21 @@ export function listNamedAgents(pi: ExtensionAPI, ctx: Context): NamedAgent[] {
     .filter((agent): agent is NamedAgent => !(agent instanceof Error));
 }
 
-export function registerNamedAgents(pi: ExtensionAPI): void {
-  if (runtime.has(pi)) return;
+function runtimeAgents(pi: ExtensionAPI): RuntimeAgents {
+  // Pi can replace the pre-trust extension with a project copy. Each gets
+  // its own API and events wrapper, but both use the same synchronous bus.
+  const query: { registry?: RuntimeAgents } = {};
+  pi.events?.emit?.(registryEvent, query);
+  if (query.registry) return query.registry;
+
   const agents = new Map<string, NamedAgent>();
-  runtime.set(pi, agents);
+  const registry = Object.freeze<RuntimeAgents>({
+    get: (name) => structuredClone(agents.get(name)),
+    keys: () => agents.keys(),
+  });
+  pi.events?.on?.(registryEvent, (request) => {
+    if (record(request)) request.registry = registry;
+  });
   pi.events?.on?.(RUNTIME_AGENT_REGISTER_EVENT, (request) => {
     if (!record(request) || request.result !== undefined) return;
     try {
@@ -256,6 +267,12 @@ export function registerNamedAgents(pi: ExtensionAPI): void {
       request.result = { ok: false, error };
     }
   });
+  return registry;
+}
+
+export function registerNamedAgents(pi: ExtensionAPI): void {
+  if (runtime.has(pi)) return;
+  runtime.set(pi, runtimeAgents(pi));
   if (!pi.registerCommand) return;
   registerCommandWithTelemetry(pi, "subagentura-agents", {
     description: "List available named sub-agents",

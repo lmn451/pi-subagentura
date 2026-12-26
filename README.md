@@ -716,6 +716,12 @@ an optional tool array, `model` and `thinkingLevel`. A second registration with
 the same name fails. If a file has the same name, lookup fails instead of
 silently selecting one definition.
 
+If Pi loads a global copy of pi-subagentura before it checks project trust
+and then selects a project copy, update both copies. They share runtime
+profiles through the same Pi event bus. An older global copy can accept a
+registration that the project copy cannot see. Use `/subagentura-agents` to
+check which profiles the active copy can see.
+
 ### `subagent_with_context`
 
 Starts a sub-agent with the parent's canonical projected conversation included

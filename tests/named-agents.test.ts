@@ -157,6 +157,40 @@ function register(tools: string[]) {
   return request.result;
 }
 
+it("resolves pre-trust registrations in the project copy on the same Pi bus", async () => {
+  // Pi wraps the same bus in a different API for each extension load.
+  vi.resetModules();
+  const project = await import("../src/named-agents");
+  const active = {
+    ...pi,
+    events: {
+      on: pi.events.on.bind(pi.events),
+      emit: pi.events.emit.bind(pi.events),
+    },
+  };
+  const separate = { ...pi, events: createEventBus() };
+  project.registerNamedAgents(active);
+  project.registerNamedAgents(separate);
+
+  const first = register(["read"]);
+  expect(first?.ok).toBe(true);
+  expect(project.resolveNamedAgent(active, { cwd }, "review").tools).toEqual([
+    "read",
+  ]);
+  expect(project.listNamedAgents(active, { cwd })).toEqual([
+    resolveNamedAgent(pi, { cwd }, "review"),
+  ]);
+  expect(project.listNamedAgents(separate, { cwd })).toEqual([]);
+  expect(register([])?.ok).toBe(false);
+  first?.registration?.dispose();
+  expect(project.listNamedAgents(active, { cwd })).toEqual([]);
+  expect(register([])?.ok).toBe(true);
+  first?.registration?.dispose();
+  expect(project.resolveNamedAgent(active, { cwd }, "review").tools).toEqual(
+    [],
+  );
+});
+
 it("isolates registrations, rejects duplicates and protects replacements from stale disposal", () => {
   expect(register(["+read"])).toMatchObject({
     ok: false,
