@@ -15,9 +15,9 @@ const SESSION_SCOPE_ID_COUNTER_KEY = "__piSubagenturaSessionScopeIdCounter";
 
 export type SessionScopeLifecycle = "registered" | "started" | "shutdown";
 
-export function parentBranchEntries(
-  ctx: Pick<ExtensionContext, "sessionManager">,
-): readonly SessionEntry[] {
+export function parentBranchEntries(ctx: {
+  sessionManager?: SessionScopeManager;
+}): readonly SessionEntry[] {
   try {
     const branch = ctx?.sessionManager?.getBranch?.();
     return Array.isArray(branch) ? branch : [];
@@ -30,7 +30,7 @@ export function parentBranchEntries(
 export interface SessionScopeManager extends Partial<
   Pick<
     ExtensionContext["sessionManager"],
-    "getEntries" | "getSessionId" | "getSessionDir"
+    "getBranch" | "getEntries" | "getSessionId" | "getSessionDir"
   >
 > {}
 

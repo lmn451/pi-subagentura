@@ -4,6 +4,7 @@ import type {
   ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { Value } from "typebox/value";
 import { isOrchestratorV2Enabled } from "../completion-turn";
 import {
   createRoutingEngine,
@@ -53,69 +54,70 @@ export const MAX_ORCHESTRATOR_ROUTE_TASK_BYTES = 16 * 1024;
 
 const MAX_ORCHESTRATOR_ROUTE_TASK_CHARS = MAX_ORCHESTRATOR_ROUTE_TASK_BYTES;
 
-const ResolveOrchestratorRouteParams = Type.Object({
-  scopeCheckChildId: Type.Optional(
-    Type.String({
-      pattern: "^(?:[a-f0-9]{8}|[a-f0-9]{16})$",
-      description:
-        "Optional separate scope check for a selected child, not owner selection. Supply only this ID and a minimal safe routingDescription. Does not authorize or send work.",
-    }),
-  ),
-  part: Type.Optional(
-    Type.Boolean({
-      description: "Set true only for one independent part after split_needed.",
-    }),
-  ),
-  routingDescription: Type.Optional(
-    Type.String({
-      minLength: 1,
-      maxLength: MAX_ORCHESTRATOR_ROUTE_TASK_CHARS,
-      description:
-        "Minimal classifier-safe description of action, scope, deliverable, and required access for the whole request or one part (max 4096 UTF-8 bytes in split mode). No embedded work material, secrets, private excerpts, or full request text. If a safe description is insufficient, do not call. Do not combine with task.",
-    }),
-  ),
-  task: Type.Optional(
-    Type.String({
-      minLength: 1,
-      maxLength: MAX_ORCHESTRATOR_ROUTE_TASK_CHARS,
-      description:
-        "Classifier-safe description for legacy optional non-split callers only. Use routingDescription for new calls. Never supply both fields or use task for forced or split routing.",
-    }),
-  ),
+const routingDescription = Type.String({
+  minLength: 1,
+  maxLength: MAX_ORCHESTRATOR_ROUTE_TASK_CHARS,
+  pattern: "\\S",
+  description:
+    "Minimal classifier-safe description of action, scope, deliverable, and required access (max 4096 UTF-8 bytes in split mode). No embedded work material, secrets, private excerpts, or full request text. If a safe description is insufficient, do not call.",
 });
+const scopeCheckChildId = Type.Optional(
+  Type.String({
+    pattern: "^(?:[a-f0-9]{8}|[a-f0-9]{16})$",
+    description:
+      "Only for a separate scope check of an existing child. Omit for owner selection. Never invent an ID.",
+  }),
+);
+const routeFields = { routingDescription, scopeCheckChildId };
+const splitParams = Type.Object(
+  {
+    ...routeFields,
+    part: Type.Optional(
+      Type.Boolean({
+        description:
+          "Set true only for one independent part after split_needed.",
+      }),
+    ),
+  },
+  {
+    additionalProperties: false,
+    not: { required: ["scopeCheckChildId", "part"] },
+  },
+);
+const forcedParams = Type.Object(routeFields, { additionalProperties: false });
+const optionalParams = Type.Object(
+  {
+    scopeCheckChildId,
+    routingDescription: Type.Optional(routingDescription),
+    task: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_ORCHESTRATOR_ROUTE_TASK_CHARS,
+        pattern: "\\S",
+        description:
+          "Legacy classifier-safe description only. Supply alone. Prefer routingDescription.",
+      }),
+    ),
+  },
+  {
+    additionalProperties: false,
+    oneOf: [{ required: ["routingDescription"] }, { required: ["task"] }],
+    not: { required: ["scopeCheckChildId", "task"] },
+  },
+);
+
+function routeParameters(split: boolean, forced: boolean) {
+  return split ? splitParams : forced ? forcedParams : optionalParams;
+}
+
+const routeCorrection =
+  'For the whole request, use only {"routingDescription":"<safe description>"}. Omit task, part and scopeCheckChildId. For a separate scope check, add only an existing scopeCheckChildId. In split mode, add part=true only for a distinct part after split_needed, never with a child ID.';
 
 interface RouteInput {
   scopeCheckChildId?: string;
   routingDescription?: string;
   task?: string;
   part?: boolean;
-}
-
-function readRoutingDescription(
-  input: RouteInput | undefined,
-  legacyAllowed: boolean,
-): string | undefined {
-  if (!input || (input.part !== undefined && typeof input.part !== "boolean")) {
-    return undefined;
-  }
-  if (
-    input.scopeCheckChildId !== undefined &&
-    (typeof input.scopeCheckChildId !== "string" ||
-      !/^(?:[a-f0-9]{8}|[a-f0-9]{16})$/.test(input.scopeCheckChildId) ||
-      Object.keys(input).some(
-        (key) => key !== "scopeCheckChildId" && key !== "routingDescription",
-      ))
-  )
-    return undefined;
-  if (input.task === undefined) return input.routingDescription;
-  if (
-    !legacyAllowed ||
-    input.part !== undefined ||
-    input.routingDescription !== undefined
-  ) {
-    return undefined;
-  }
-  return input.task;
 }
 
 const ROUTING_ERROR_REASONS: ReadonlySet<string> = new Set([
@@ -166,6 +168,34 @@ interface RuntimeSnapshot {
   completionOwner?: "standalone" | "workflow";
 }
 
+// Validation can stop a call before execute. Both paths must replace the same
+// plan slot: whole requests retire prior advice, parts preserve their siblings,
+// and separate scope checks never affect planning.
+function startAssessment(
+  scope: SessionScope,
+  ctx: Parameters<typeof parentBranchEntries>[0],
+  args: unknown,
+  signal?: AbortSignal,
+) {
+  const input = args && typeof args === "object" ? args : {};
+  if (
+    "scopeCheckChildId" in input &&
+    typeof input.scopeCheckChildId === "string" &&
+    Value.Check(splitParams, input)
+  )
+    return;
+  return beginSplitAssessment(
+    scope,
+    latestSplitRequest(parentBranchEntries(ctx))?.id,
+    "routingDescription" in input &&
+      typeof input.routingDescription === "string"
+      ? input.routingDescription
+      : undefined,
+    "part" in input && input.part === true,
+    signal,
+  );
+}
+
 interface RouterRegistrationOptions {
   createEngine?: () => RoutingEngine | undefined;
   modelRegistry?: unknown;
@@ -196,13 +226,25 @@ export function registerOrchestratorRouterTool(
     ? { id: registrationScope.id }
     : undefined;
 
+  const split = isOrchestratorSplitEnabled(pi);
+  const parameters = routeParameters(split, forceJev);
   registerToolWithDefaultGuidance(pi, {
     name: "resolve_orchestrator_route",
     label: "Resolve Orchestrator Route",
     description:
-      "Ask the enabled advisor to assess a classifier-safe routing description, not a worker handoff. In split mode, assess the whole request first. After split_needed assess at least two distinct parts with part=true before dispatch, then repeat the exact leaf routingDescription on each send or spawn. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
-    parameters: ResolveOrchestratorRouteParams,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      "For a whole request, supply only routingDescription. Use a classifier-safe description, not a worker handoff. In split mode, assess the whole request first. After split_needed assess at least two distinct parts with part=true before dispatch, then repeat the exact leaf routingDescription on each send or spawn. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
+    parameters,
+    // Parallel Pi batches prepare every call before executing the first one.
+    // Keep rejected replacements in order with successful assessments.
+    ...(split ? { executionMode: "sequential" as const } : {}),
+    prepareArguments(args) {
+      if (Value.Check(parameters, args)) return args;
+      // Reject before Pi can echo raw work material in a schema error.
+      const scope = split && resolveToolSessionScope(toolToken);
+      if (scope) startAssessment(scope, scope, args);
+      throw new Error(`Invalid routing arguments. ${routeCorrection}`);
+    },
+    async execute(_toolCallId, params: RouteInput, signal, _onUpdate, ctx) {
       let usage: Usage | undefined;
       const forceJev = isForceJevEnabled(pi);
       const createNativeEngine = () =>
@@ -215,16 +257,8 @@ export function registerOrchestratorRouterTool(
         });
       const scope = resolveToolSessionScope(toolToken);
       const record =
-        scope &&
-        params?.scopeCheckChildId === undefined &&
-        isOrchestratorSplitEnabled(pi)
-          ? beginSplitAssessment(
-              scope,
-              latestUserRequestIdentity(ctx)?.id,
-              params?.routingDescription,
-              params?.part === true,
-              signal,
-            )
+        scope && isOrchestratorSplitEnabled(pi)
+          ? startAssessment(scope, ctx, params, signal)
           : undefined;
       if (record === "cancelled")
         return routingAdviceResult({ kind: "cancelled" });
@@ -285,12 +319,13 @@ async function resolveOrchestratorRoute(params: {
 
   const splitMode = readOrchestratorSplitMode(params.pi);
   const split = splitMode !== "off";
+  const args = params.params;
+  if (!Value.Check(routeParameters(split, params.forceJev), args)) {
+    return routingAdviceResult(errorDecision("invalid_input"));
+  }
   const recursiveSplit =
-    splitMode === "recursive" && params.params.scopeCheckChildId === undefined;
-  const description = readRoutingDescription(
-    params.params,
-    !params.forceJev && !split,
-  );
+    splitMode === "recursive" && args.scopeCheckChildId === undefined;
+  const description = params.params.routingDescription ?? params.params.task;
   const maxBytes =
     split && params.params?.scopeCheckChildId === undefined
       ? MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES
@@ -584,9 +619,17 @@ function scopeAdviceResult(decision: RoutingDecision) {
         : decision.kind === "cancelled" || decision.kind === "error"
           ? decision
           : errorDecision("invalid_response");
+  const invalid =
+    decision.kind === "error" && decision.reason === "invalid_input";
   const text = `Handoff scope check: ${JSON.stringify(outcome)}. Advice only; no authorization or dispatch.`;
   return {
-    content: [{ type: "text" as const, text }],
+    ...(invalid ? { isError: true } : {}),
+    content: [
+      {
+        type: "text" as const,
+        text: invalid ? `${text} ${routeCorrection}` : text,
+      },
+    ],
     details: { status: "scope_advice" as const, decision: outcome },
   };
 }
@@ -1019,6 +1062,7 @@ type AdviceDetails = { status: "advice" } & (
   | { decision: RoutingDecision; readyForOneOwner?: never }
 );
 interface RoutingAdviceResult {
+  isError?: boolean;
   content: [{ type: "text"; text: string }];
   details: AdviceDetails;
 }
@@ -1052,7 +1096,9 @@ function adviceText(
     case "cancelled":
       return "Routing advisor cancelled this routing request.";
     case "error":
-      return `Routing advisor could not decide (${decision.reason}).`;
+      return decision.reason === "invalid_input"
+        ? `Invalid routing input. ${routeCorrection}`
+        : `Routing advisor could not decide (${decision.reason}).`;
     default:
       return assertNever(decision);
   }
@@ -1066,6 +1112,9 @@ function routingAdviceResult(
       ? { status: "advice", decision, readyForOneOwner: true }
       : { status: "advice", decision };
   return {
+    ...(decision.kind === "error" && decision.reason === "invalid_input"
+      ? { isError: true }
+      : {}),
     content: [
       {
         type: "text",
