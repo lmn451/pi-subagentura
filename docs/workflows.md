@@ -750,6 +750,12 @@ History also includes the operation ID and revision. If the provider supports
 `visibleReports()`, the summary can include a top-level `reports` array of
 `{ operation, output, recipients }`. Match by operation, not role or position.
 
+The host returns reports only for `next-tick-v1` and `next-tick-v2`. Both
+use event version `1`. V2 adds `nt-analyst` and `nt-team-lead`. All roles
+can report `ready`. Only `nt-critic` can report `changes` in v1. V2 also
+accepts `changes` from `nt-analyst`, `nt-team-lead` and `nt-refuter`. The
+recipient limit is 8 in v1 and 10 in v2, including `gate`.
+
 The trusted pi-kurator provider selects accepted Next Tick reports and actual
 recipients during replay. The host checks outcomes, roles, size and common
 sensitive markers. It never falls back to raw journal packets, tool traces or

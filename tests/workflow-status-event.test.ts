@@ -206,3 +206,70 @@ it("returns only accepted reports for the matching operation, directly to the re
     removeSessionScope(scope.id);
   }
 });
+
+const v1Roles = [
+  "nt-planner",
+  "nt-architect",
+  "nt-critic",
+  "nt-implementer",
+  "nt-reviewer",
+  "nt-refuter",
+  "nt-simplifier",
+];
+const v2Roles = [...v1Roles, "nt-analyst", "nt-team-lead"];
+
+it.each([
+  { version: "next-tick-v1", ready: v1Roles, changes: ["nt-critic"] },
+  {
+    version: "next-tick-v2",
+    ready: v2Roles,
+    changes: ["nt-critic", "nt-refuter", "nt-analyst", "nt-team-lead"],
+  },
+  { version: "next-tick-v3", ready: [], changes: [] },
+])("filters message reports for $version", ({ version, ready, changes }) => {
+  const { scope, events } = setup();
+  const receive = vi.fn();
+  const roles = [...v2Roles, "gate", "nt-unknown"];
+  const history = ["ready", "changes"].flatMap((outcome) =>
+    roles.map((role) => ({ role, outcome, operation: `${outcome}:${role}` })),
+  );
+  const reports = history.map(({ operation }) => ({
+    operation,
+    output: "Report",
+    recipients: ["gate"],
+  }));
+  const recipients = [...ready, "gate"];
+  for (const [operation, targets] of Object.entries({
+    limit: recipients,
+    excessive: [...recipients, "gate"],
+    newRoles: ["nt-analyst", "nt-team-lead"],
+    invalid: ["nt-unknown"],
+    sensitive: [],
+  })) {
+    history.push({ role: "nt-planner", outcome: "ready", operation });
+    reports.push({
+      operation,
+      output: operation === "sensitive" ? "<think>private</think>" : "Report",
+      recipients: targets,
+    });
+  }
+  try {
+    vi.spyOn(checkpoints, "inspectCheckpointMessages").mockReturnValue({
+      data: { status: "done", flow: { version, history, decisions: [] } },
+      reports,
+    } as any);
+    events.emit(messages, { ...query, messages: true, receive });
+    expect(receive).toHaveBeenCalledOnce();
+    const expected = [
+      ...ready.map((role) => `ready:${role}`),
+      ...changes.map((role) => `changes:${role}`),
+    ];
+    if (ready.length) expected.push("limit");
+    if (version === "next-tick-v2") expected.push("newRoles");
+    expect(receive.mock.calls[0][0].reports).toStrictEqual(
+      reports.filter(({ operation }) => expected.includes(operation)),
+    );
+  } finally {
+    removeSessionScope(scope.id);
+  }
+});

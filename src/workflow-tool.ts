@@ -631,17 +631,34 @@ function emitWorkflowResultReadTelemetry(
 type CheckpointFlow = NonNullable<
   NonNullable<ReturnType<typeof inspectCheckpoint>>["flow"]
 >;
-const reportRole =
-  /^nt-(planner|architect|critic|implementer|reviewer|refuter|simplifier)$/;
+const v1ReportRoles = [
+  "nt-planner",
+  "nt-architect",
+  "nt-critic",
+  "nt-implementer",
+  "nt-reviewer",
+  "nt-refuter",
+  "nt-simplifier",
+];
+const reportPolicies = {
+  "next-tick-v1": { ready: v1ReportRoles, changes: ["nt-critic"] },
+  "next-tick-v2": {
+    ready: [...v1ReportRoles, "nt-analyst", "nt-team-lead"],
+    changes: ["nt-analyst", "nt-team-lead", "nt-critic", "nt-refuter"],
+  },
+};
 
 function acceptedReports(flow: CheckpointFlow, reports: readonly FlowReport[]) {
-  if (flow.version !== "next-tick-v1") return [];
+  if (flow.version !== "next-tick-v1" && flow.version !== "next-tick-v2")
+    return [];
+  const { ready, changes } = reportPolicies[flow.version];
+  const maxRecipients = ready.length + 1; // All roles plus the gate.
   const accepted = new Set(
     flow.history
       .filter(
         ({ role, outcome }) =>
-          (reportRole.test(role) && outcome === "ready") ||
-          (role === "nt-critic" && outcome === "changes"),
+          (outcome === "ready" && ready.includes(role)) ||
+          (outcome === "changes" && changes.includes(role)),
       )
       .map(({ operation }) => operation),
   );
@@ -653,11 +670,10 @@ function acceptedReports(flow: CheckpointFlow, reports: readonly FlowReport[]) {
       !output.trim() ||
       output.length > 16384 ||
       !Array.isArray(recipients) ||
-      recipients.length > 8 ||
+      recipients.length > maxRecipients ||
       !recipients.every(
         (role) =>
-          typeof role === "string" &&
-          (role === "gate" || reportRole.test(role)),
+          typeof role === "string" && (role === "gate" || ready.includes(role)),
       ) ||
       sanitizeOutput(output) !== output ||
       /<\/?(?:think(?:ing)?|reasoning|analysis|tool[_-]?(?:call|result))\b|(?:password|api[_-]?key|secret|token)\s*["']?\s*[:=]|bearer\s+\S/i.test(
