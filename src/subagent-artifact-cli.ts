@@ -588,16 +588,16 @@ const resolvedExitIdentity = (prior, marker, attemptId) => {
       throw new Error("resolved journal conflicts with the original durable exit identity");
     return journal;
   }
-  const fact = uniqueAttemptFact(attemptId);
-  const eventId = attemptId;
-  if (fact?.hasCompletionEventId && fact.completionEventId !== attemptId) throw new Error("native durable completion identity contradicts the exact attempt");
-  if (!fact || !isAttemptId(eventId)) throw new Error("resolved legacy exit format cannot independently prove the original completion identity");
-  return { eventId, turnId: fact.turnId };
+  // A pre-journal observation needs both the retained identity and its unique
+  // deferred fact. Apply the same validation as the first settlement.
+  const observation = readObservation(attemptId);
+  if (!observation) throw new Error("resolved legacy exit lacks original identity");
+  return observation;
 };
-const restoreResolvedFence = (prior, marker, attemptId, outcome) => {
+const restoreResolvedFence = (prior, marker, attemptId, outcome, observed) => {
   if (marker) return;
   const identity = exitIdentity(prior.recovery?.observationIdentity, attemptId);
-  protocolWrite(pendingStopFile, { version: 1, attemptId, outcome, ...(prior.recovery?.observationStarted === true || prior.captureState !== undefined || identity ? { observationStarted: true } : {}), ...stopContext(prior.recovery?.cancellationOrigin, prior.recovery?.cancellationLifecycleReason), ...(identity ? { observationIdentity: identity } : {}) });
+  protocolWrite(pendingStopFile, { version: 1, attemptId, outcome, ...(observed || identity ? { observationStarted: true } : {}), ...stopContext(prior.recovery?.cancellationOrigin, prior.recovery?.cancellationLifecycleReason), ...(identity ? { observationIdentity: identity } : {}) });
 };
 const settleStop = (attemptId, outcome) => withStopLock(() => {
   if (!isAttemptId(attemptId) || !["confirmed", "rejected", "uncertain"].includes(outcome))
@@ -610,9 +610,12 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
     if (prior.captureState === "identity_unrecoverable") throw new Error("close verdict is known but the legacy exit identity requires explicit repair");
     const marker = currentStop();
     if (marker && marker.attemptId !== attemptId) throw new Error("pending-stop ownership changed");
+    // The earliest receipts omitted captureState even for an observed exit.
+    let observed = prior.captureState !== undefined || marker?.observationStarted === true || prior.recovery?.observationStarted === true || existsSync(observationPath(attemptId));
     try {
+      if (prior.ownsResult && !observed && !prior.recovery)
+        observed = !!uniqueAttemptFact(attemptId);
       let reference = prior.terminal;
-      const observed = prior.captureState !== undefined || marker?.observationStarted || prior.recovery?.observationStarted;
       const identity = prior.ownsResult && observed ? resolvedExitIdentity(prior, marker, attemptId) : null;
       if (!reference && identity) {
         const event = terminalFor(identity.turnId);
@@ -630,7 +633,7 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
         throw new Error("resolved terminal conflicts with the expected correlated verdict and attempt");
       if (!prior.ownsResult && outcome === "confirmed") assertLedgerBoundary();
     } catch (error) {
-      restoreResolvedFence(prior, marker, attemptId, outcome);
+      restoreResolvedFence(prior, marker, attemptId, outcome, observed);
       throw error;
     }
     if (marker?.attemptId === attemptId) rmSync(pendingStopFile);
