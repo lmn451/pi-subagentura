@@ -1,3 +1,9 @@
+import { runToolCall } from "@earendil-works/pi-agent-core";
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+  validateToolArguments,
+} from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -227,6 +233,114 @@ describe("composed native split and privacy guidance", () => {
       expect(prompt).not.toContain("send the original task");
     },
   );
+});
+
+describe("routing argument validation", () => {
+  const description = { routingDescription: apiWork };
+  const mixed = {
+    ...description,
+    scopeCheckChildId: "00000000",
+    part: false,
+    task: apiMaterial,
+  };
+
+  function route(s: Scenario, args: Parameters<typeof fauxToolCall>[1]) {
+    const call = fauxToolCall(advisor, args);
+    return runToolCall(call, {
+      tools: [
+        {
+          ...s.tool(advisor),
+          execute: (_id: string, params: Record<string, unknown>) =>
+            s.call(advisor, params),
+        },
+      ],
+      assistantMessage: fauxAssistantMessage(call),
+      context: { messages: [] },
+    });
+  }
+
+  it.each(["optional", "forced"] as const)(
+    "publishes only valid %s argument combinations",
+    async (mode) => {
+      for (const split of [false, true]) {
+        const s = await setup(mode, split);
+        const validate = (args: Parameters<typeof fauxToolCall>[1]) =>
+          validateToolArguments(s.tool(advisor), fauxToolCall(advisor, args));
+        const scope = { ...description, scopeCheckChildId: apiId };
+        for (const input of [description, scope])
+          expect(validate(input)).toEqual(input);
+        const invalid: Parameters<typeof fauxToolCall>[1][] = [
+          {},
+          mixed,
+          { ...description, task: apiMaterial },
+          { ...scope, part: false },
+          { scopeCheckChildId: apiId, task: apiWork },
+        ];
+        for (const input of invalid) expect(() => validate(input)).toThrow();
+        const legacy = { task: apiWork };
+        if (!split && mode === "optional")
+          expect(validate(legacy)).toEqual(legacy);
+        else expect(() => validate(legacy)).toThrow();
+        const part = { ...description, part: true };
+        if (split) expect(validate(part)).toEqual(part);
+        else expect(() => validate(part)).toThrow();
+      }
+    },
+  );
+
+  it("returns a safe correction for mixed arguments and accepts a description-only retry", async () => {
+    const s = await setup("forced", true, true);
+    const invalid = await route(s, mixed);
+    expect(invalid.isError).toBe(true);
+    const text = JSON.stringify(invalid.result.content);
+    expect(text).toContain("routingDescription");
+    expect(text).toContain("scopeCheckChildId");
+    expect(text).not.toContain(apiMaterial);
+    expect(s.modelRegistry.classify).not.toHaveBeenCalled();
+    s.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("none", { none: 1, split: 0 }),
+    );
+    const retry = await route(s, description);
+    expect(retry.isError).toBe(false);
+    expect(retry.result.details.decision.reason).toBe("new_child_recommended");
+    expect(s.modelRegistry.classify).toHaveBeenCalledOnce();
+    expectSafePayload(s, 0, apiWork);
+  });
+
+  it("does not reuse a plan after Pi rejects a replacement assessment", async () => {
+    const s = await setup("forced");
+    s.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("none", { none: 1, split: 0 }),
+    );
+    expect((await route(s, description)).isError).toBe(false);
+    expect(
+      (await route(s, { ...description, task: apiMaterial })).isError,
+    ).toBe(true);
+    expect(
+      (
+        await s.call("subagent_interactive", {
+          ...description,
+          task: apiMaterial,
+        })
+      ).details.status,
+    ).toBe("split_plan_required");
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("marks invalid direct calls as errors without echoing work material", async () => {
+    const s = await setup("forced");
+    for (const args of [
+      mixed,
+      { task: apiMaterial },
+      { routingDescription: " " },
+    ]) {
+      const result = await s.call(advisor, args);
+      expect(result.isError).toBe(true);
+      expect(result.details.decision.reason).toBe("invalid_input");
+      expect(result.content[0].text).toContain("routingDescription");
+      expect(result.content[0].text).not.toContain(apiMaterial);
+    }
+  });
 });
 
 describe("parent split planning before native dispatch", () => {
