@@ -218,6 +218,14 @@ assess at least two distinct parts before the first handoff. The combined
 request and intermediate split decisions cannot serve as parts. Only the
 assigned part's material belongs in `task`, `context`, or `message`.
 
+Use at most 4,096 UTF-8 bytes per split description so the exact value fits a
+new child's responsibility. Ordinary split plans can track up to 128 distinct
+parts. The next distinct part returns `planning_limit` instead of a recommendation.
+Reassessing a part replaces it in place. Recursive mode keeps its smaller
+assessment budget. Cancellation retires the current plan, including siblings.
+Stop routing on cancellation. If the user asks to resume, assess the whole
+request again before dispatch.
+
 A missing plan returns `split_plan_required` before dispatch. A named-child
 scope check does not count. Reassess after a new user request, session change,
 or reload. Plans are local to the live parent, not saved routing authority.
@@ -226,7 +234,8 @@ responsibility descriptions, with `routingDescription` equal to one entry.
 Use one entry only for indivisible work. For explicit child selections or an
 explicit new-child request only, supply `explicitTarget` instead: a short,
 non-sensitive exact quote of the instruction from the latest user message.
-This quote is checked locally. The runtime checks that the quote exists,
+This quote is checked locally before planning. It cannot override an assessment
+already started for this request. The runtime checks that the quote exists,
 not its meaning. A backend preference does not select a child. Never supply
 private text. Host-managed work and nested children do not use this check.
 

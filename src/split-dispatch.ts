@@ -2,13 +2,15 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { SessionScope } from "./session-scope";
 import { assertNever } from "./assert-never";
 import type { RoutingDecision } from "./routing-engine";
-import { MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES } from "./orchestrator-routing";
+import {
+  MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+  MAX_ORCHESTRATOR_ROUTING_RECORDS,
+} from "./orchestrator-routing";
 import { isOrchestratorSplitEnabled } from "./settings";
 
 const advisors = new WeakSet<ExtensionAPI>();
 const plans = new WeakMap<SessionScope, Plan>();
-export const MAX_SPLIT_PARTS = 32;
-export const MAX_ORCHESTRATOR_ROUTE_TASK_BYTES = 16 * 1024;
+export const MAX_LOCAL_SPLIT_PARTS = 32;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -52,35 +54,49 @@ export function beginSplitAssessment(
   requestId: string | undefined,
   description: string | undefined,
   part: boolean,
-): ((decision: RoutingDecision) => void) | undefined {
+):
+  | ((decision: RoutingDecision) => void)
+  | "planning_limit"
+  | "invalid_input"
+  | undefined {
   if (!part) plans.delete(scope);
   if (
     !requestId ||
     typeof description !== "string" ||
     !description.trim() ||
-    Buffer.byteLength(description) > MAX_ORCHESTRATOR_ROUTE_TASK_BYTES
+    Buffer.byteLength(description) > MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES
   )
     return;
   const key = description.trim();
   const assessment: Assessment = {};
   if (part) {
     const plan = currentPlan(scope, requestId);
+    if (plan?.assessment.decision?.kind !== "split_needed") return;
+    if (key === plan.whole) return "invalid_input";
     if (
-      plan?.assessment.decision?.kind !== "split_needed" ||
-      key === plan.whole
+      !plan.parts.has(key) &&
+      plan.parts.size >= MAX_ORCHESTRATOR_ROUTING_RECORDS
     )
-      return;
-    if (!plan.parts.has(key) && plan.parts.size >= MAX_SPLIT_PARTS) return;
+      return "planning_limit";
     plan.parts.set(key, assessment);
-  } else {
-    plans.set(scope, {
-      generation: scope.generation,
-      requestId,
-      whole: key,
-      assessment,
-      parts: new Map(),
-    });
+    return (decision) => {
+      if (plan.parts.get(key) !== assessment) return;
+      if (decision.kind === "cancelled") {
+        // Retire all siblings, not an unrelated replacement plan.
+        plan.assessment.decision = decision;
+        plan.parts.clear();
+        return;
+      }
+      assessment.decision = decision;
+    };
   }
+  plans.set(scope, {
+    generation: scope.generation,
+    requestId,
+    whole: key,
+    assessment,
+    parts: new Map(),
+  });
   return (decision) => {
     assessment.decision = decision;
   };
@@ -111,7 +127,11 @@ function containsQuote(content: unknown, quote: string): boolean {
 }
 
 function validLocalPlan(plan: unknown, key: string): boolean {
-  if (!Array.isArray(plan) || !plan.length || plan.length > MAX_SPLIT_PARTS)
+  if (
+    !Array.isArray(plan) ||
+    !plan.length ||
+    plan.length > MAX_LOCAL_SPLIT_PARTS
+  )
     return false;
   const scopes = new Set<string>();
   for (const description of plan) {
@@ -164,7 +184,10 @@ function splitDispatchError(
 ): string | undefined {
   if (!request)
     return "No current user request for split planning. Do not dispatch.";
+  const plan = currentPlan(scope, request.id);
   if (params.explicitTarget !== undefined) {
+    if (plan)
+      return "An explicit target cannot replace a plan already started for this request.";
     const quote = params.explicitTarget;
     if (
       typeof quote === "string" &&
@@ -184,7 +207,6 @@ function splitDispatchError(
       ? undefined
       : "Plan the independent responsibilities in the parent. Supply splitPlan with distinct descriptions and use one as routingDescription. Use one entry only for indivisible work.";
   }
-  const plan = currentPlan(scope, request.id);
   const decision = plan?.assessment.decision;
   if (!plan || !decision) {
     return "Before dispatch, call resolve_orchestrator_route with a safe routingDescription of the whole request, even with zero agents. Do not set part. Wait for the result.";

@@ -9,6 +9,7 @@ import {
   isRoutingEnabled,
 } from "../routing-factory";
 import {
+  MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
   listOrchestratorRoutingAuthorityEntries,
   loadOrchestratorAgentRegistryView,
   type OrchestratorAgentRegistryView,
@@ -40,12 +41,11 @@ import {
   beginSplitAssessment,
   latestSplitRequest,
   registerSplitAdvisor,
-  MAX_ORCHESTRATOR_ROUTE_TASK_BYTES,
 } from "../split-dispatch";
 import { assertNever } from "../artifact";
 
 /** Maximum task size handed to the provider adapter. */
-export { MAX_ORCHESTRATOR_ROUTE_TASK_BYTES };
+export const MAX_ORCHESTRATOR_ROUTE_TASK_BYTES = 16 * 1024;
 
 const MAX_ORCHESTRATOR_ROUTE_TASK_CHARS = MAX_ORCHESTRATOR_ROUTE_TASK_BYTES;
 
@@ -67,7 +67,7 @@ const ResolveOrchestratorRouteParams = Type.Object({
       minLength: 1,
       maxLength: MAX_ORCHESTRATOR_ROUTE_TASK_CHARS,
       description:
-        "Minimal classifier-safe description of action, scope, deliverable, and required access for the whole request or one part. No embedded work material, secrets, private excerpts, or full request text. If a safe description is insufficient, do not call. Do not combine with task.",
+        "Minimal classifier-safe description of action, scope, deliverable, and required access for the whole request or one part (max 4096 UTF-8 bytes in split mode). No embedded work material, secrets, private excerpts, or full request text. If a safe description is insufficient, do not call. Do not combine with task.",
     }),
   ),
   task: Type.Optional(
@@ -221,6 +221,8 @@ export function registerOrchestratorRouterTool(
               params?.part === true,
             )
           : undefined;
+      if (typeof record === "string")
+        return routingAdviceResult(errorDecision(record));
       const result = await resolveOrchestratorRoute({
         pi,
         toolToken,
@@ -282,10 +284,14 @@ async function resolveOrchestratorRoute(params: {
     params.params,
     !params.forceJev && !split,
   );
+  const maxBytes =
+    split && params.params?.scopeCheckChildId === undefined
+      ? MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES
+      : MAX_ORCHESTRATOR_ROUTE_TASK_BYTES;
   if (
     typeof description !== "string" ||
     description.trim().length === 0 ||
-    Buffer.byteLength(description, "utf8") > MAX_ORCHESTRATOR_ROUTE_TASK_BYTES
+    Buffer.byteLength(description, "utf8") > maxBytes
   ) {
     return routingAdviceResult(errorDecision("invalid_input"));
   }

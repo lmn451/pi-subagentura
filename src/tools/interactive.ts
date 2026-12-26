@@ -86,10 +86,7 @@ import {
   MAX_INTERACTIVE_CONTEXT_BYTES,
   SplitHandoffFields,
 } from "../schemas";
-import {
-  checkSplitHandoff,
-  MAX_ORCHESTRATOR_ROUTE_TASK_BYTES,
-} from "../split-dispatch";
+import { checkSplitHandoff } from "../split-dispatch";
 import { registerToolWithDefaultGuidance } from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
@@ -1286,7 +1283,7 @@ export function registerInteractiveSubagentTools(
       routingDescription: Type.Optional(
         Type.String({
           minLength: 1,
-          maxLength: MAX_ORCHESTRATOR_ROUTE_TASK_BYTES,
+          maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
           description:
             "For an implicit split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
         }),

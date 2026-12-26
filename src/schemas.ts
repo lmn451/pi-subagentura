@@ -1,5 +1,5 @@
 import { Type } from "typebox";
-import { MAX_SPLIT_PARTS } from "./split-dispatch";
+import { MAX_LOCAL_SPLIT_PARTS } from "./split-dispatch";
 import {
   MAX_ORCHESTRATOR_ROUTING_ALIASES,
   MAX_ORCHESTRATOR_ROUTING_ALIAS_BYTES,
@@ -142,7 +142,7 @@ export const SplitHandoffFields = {
       }),
       {
         minItems: 1,
-        maxItems: MAX_SPLIT_PARTS,
+        maxItems: MAX_LOCAL_SPLIT_PARTS,
         uniqueItems: true,
         description:
           "Only for a split parent without a routing advisor. List all independent responsibilities before dispatch. Use one entry only for indivisible work.",
