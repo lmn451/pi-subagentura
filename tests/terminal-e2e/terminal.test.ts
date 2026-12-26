@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -85,6 +86,34 @@ async function runGatedScenario(name: string): Promise<void> {
     (screen) => screen.includes(toolName),
     `${name} tool call rendered`,
   );
+  if (name === "flow-workflow") {
+    const pane = childPane()!;
+    // Use a control client so the test never needs a desktop terminal.
+    const attached = execFileSync(
+      "tmux",
+      ["-L", harness.socket, "-C", "attach-session", "-t", pane.session],
+      {
+        env: harness.env,
+        encoding: "utf8",
+        timeout: 5000,
+        input: [
+          "select-window -t " + pane.id,
+          "select-pane -t " + pane.id,
+          'display-message -p "attached=#{pane_id}"',
+          'send-keys -l "[E2E:CHILD_STEERED]"',
+          "send-keys Enter",
+          "detach-client",
+          "",
+        ].join("\n"),
+      },
+    );
+    expect(attached).toContain("attached=" + pane.id);
+    await harness.waitFor(
+      () => harness.paneScreen(pane.id).includes("CHILD_STEERED"),
+      "Flow child receives steering input",
+    );
+    harness.tmux(["select-window", "-t", harness.parentPane!]);
+  }
   harness.release(scenario.gate!);
   await harness.waitForProvider(
     (events) => hasStage(events, scenario.child!, "complete"),
@@ -340,17 +369,21 @@ describe("real Pi terminal E2E", () => {
     timeout,
   );
 
-  it(
-    "runs a named process-isolated workflow in a retained tmux pane",
-    async () => {
-      await runGatedScenario("process-workflow");
+  it.each(["process-workflow", "flow-workflow"])(
+    "runs a named %s in a retained tmux pane",
+    async (name) => {
+      await runGatedScenario(name);
       const pane = childPane();
       expect(pane).toBeDefined();
+      const marker =
+        name === "flow-workflow"
+          ? "[E2E:CHILD_STEERED]"
+          : "[E2E:CHILD_WORKFLOW_PROCESS]";
       await harness.waitFor(
         () =>
           harness
             .paneScreen(pane?.id)
-            .includes("Child result for [E2E:CHILD_WORKFLOW_PROCESS]."),
+            .includes("Child result for " + marker + "."),
         "process workflow child pane result",
       );
       expect(
@@ -373,6 +406,7 @@ describe("real Pi terminal E2E", () => {
             event.beforeStage === "initial",
         );
       expect(firstRequest).toMatchObject({
+        contextHasParentSentinel: false,
         namedWorkflowProfile: true,
         contextToolNames: ["read"],
         requestedReasoning: "low",

@@ -839,6 +839,12 @@ async function executeScript(
           error instanceof Error ? error : new Error(String(error));
         throw planFailure;
       }
+      // Abort before releasing the process slot. Otherwise a queued Flow role
+      // can start while the failed wave waits for its active siblings.
+      if (agentOpts.flowProfile && isProcess && !engine.signal.aborted) {
+        const message = error instanceof Error ? error.message : String(error);
+        engine.abort.abort(new WorkerTerminalFailure(message, error));
+      }
       throw new WorkerRpcFailure(error, tokensDelta, runnerFailure);
     } finally {
       sem.release();
@@ -982,7 +988,12 @@ function runWorkflowWorker(
       terminateWorker();
       resolve(value);
     };
-    const onAbort = () => fail(new Error("Workflow aborted."));
+    const onAbort = () =>
+      fail(
+        engine.signal.reason instanceof WorkerTerminalFailure
+          ? engine.signal.reason
+          : new Error("Workflow aborted."),
+      );
     const timeout = setTimeout(() => {
       const err = new WorkflowWallTimeoutError(engine.workflowTimeoutMs);
       fail(err);
@@ -1088,6 +1099,9 @@ async function handleWorkerRpc(
     const journal = engine.checkpoint;
     if (!journal) throw new Error("Flow requires a checkpoint.");
     const run = journal.startFlow(parseJsonValue(msg.payload));
+    const isolation: "process" | "in-process" = journal.interactive
+      ? "process"
+      : "in-process";
     // Rebuild the script-visible sequence by consuming each original start in
     // order. The journal supplies committed responses without a model call.
     while (run.gate || run.next()) {
@@ -1104,7 +1118,7 @@ async function handleWorkerRpc(
           flowProfile: step.profile,
           ...(run.instance ? { flowInstance: run.instance } : {}),
           label: step.role,
-          isolation: "in-process" as const,
+          isolation,
         };
         return { step, prompt, opts };
       });

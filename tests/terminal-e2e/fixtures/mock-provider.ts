@@ -1,3 +1,4 @@
+import { registerFixtureFlow } from "../../helpers/flow-fixture";
 import { appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -157,6 +158,7 @@ const KNOWN_MARKERS = new Set([
   "[E2E:WORKFLOW_SYNC]",
   "[E2E:WORKFLOW_ASYNC]",
   "[E2E:WORKFLOW_PROCESS]",
+  "[E2E:WORKFLOW_FLOW]",
   "[E2E:WORKFLOW_PARTIAL]",
   "[E2E:ASYNC_STATUS]",
   "[E2E:ASYNC_RESULT]",
@@ -188,6 +190,7 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CHILD_ASYNC_ISOLATED]",
   "[E2E:CHILD_WORKFLOW]",
   "[E2E:CHILD_WORKFLOW_PROCESS]",
+  "[E2E:CHILD_STEERED]",
   "[E2E:CHILD_WORKFLOW_OK]",
   "[E2E:CHILD_WORKFLOW_ERROR]",
   "[E2E:CHILD_INTERACTIVE]",
@@ -810,6 +813,22 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       },
     );
   }
+  if (marker === "[E2E:WORKFLOW_FLOW]") {
+    return toolCall("e2e-flow-1", "workflow", {
+      script:
+        'export const meta = { name: "e2e-workflow", description: "Flow fixture" }; return (await flow(args)).output;',
+      async: false,
+      checkpointId: "interactive-flow",
+      interactive: true,
+      args: {
+        id: "review",
+        version: "1",
+        goal: "[E2E:CHILD_WORKFLOW_PROCESS] Review the fixture.",
+        acceptance: "ok",
+        owner: { role: "reviewer", profile: "workflow-reviewer" },
+      },
+    });
+  }
   if (marker.includes("WORKFLOW_PARTIAL")) {
     return toolCall("e2e-workflow-partial-1", "workflow", {
       script: `export const meta = { name: "e2e-partial", description: "partial failure fixture", phases: [{ title: "phase" }] }; phase("phase"); return await parallel([() => agent("[E2E:CHILD_WORKFLOW_OK] Return success.", { label: "ok", model: "subagentura-e2e/mock", isolation: "in-process" }), () => agent("[E2E:CHILD_WORKFLOW_ERROR] Fail deterministically.", { label: "error", model: "subagentura-e2e/mock", isolation: "in-process" })]);`,
@@ -929,6 +948,8 @@ export function createMockProviderConfig() {
 }
 
 export default function registerMockProvider(pi: ExtensionAPI): void {
+  const unregister = registerFixtureFlow();
+  pi.on("session_shutdown", () => unregister());
   pi.registerProvider(E2E_PROVIDER, createMockProviderConfig() as any);
   pi.on("session_start", (_event, ctx) => {
     const ui = ctx.ui as typeof ctx.ui & {

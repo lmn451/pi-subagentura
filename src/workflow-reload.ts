@@ -16,6 +16,7 @@ import {
 // Never evaluate script text read from a checkpoint. Only a live, admitted job
 // can hand its original inputs to the next generation in this Pi process.
 interface Inputs {
+  interactive?: boolean;
   script?: string;
   plan?: WorkflowPlan;
   args?: unknown;
@@ -65,6 +66,7 @@ export function trackWorkflowReload(
         : { script, args: structuredClone(args) }),
       budget,
       checkpointId: checkpoint.runId,
+      ...(checkpoint.interactive ? { interactive: true } : {}),
       resumeEpoch: record.runEpoch,
       ...(record.plan ? { planRevision: record.plan.revision } : {}),
     };

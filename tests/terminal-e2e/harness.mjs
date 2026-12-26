@@ -14,6 +14,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -243,7 +244,9 @@ export class TerminalHarness {
   constructor({ scenario = "smoke", keep = false } = {}) {
     this.scenario = scenario;
     this.keep = keep;
-    this.root = mkdtempSync(join(tmpdir(), "pi-subagentura-terminal-e2e-"));
+    this.root = mkdtempSync(
+      join(realpathSync(tmpdir()), "pi-subagentura-terminal-e2e-"),
+    );
     this.workspace = join(this.root, "workspace");
     this.home = join(this.root, "home");
     this.agentDir = join(this.root, "agent");
@@ -254,7 +257,10 @@ export class TerminalHarness {
     this.networkLog = join(this.root, "network.ndjson");
     this.diagnosticsDir =
       process.env.SUBAGENTURA_E2E_DIAGNOSTICS ?? join(this.root, "diagnostics");
-    this.socket = `subagentura-e2e-${process.pid}-${Math.random().toString(16).slice(2)}`;
+    // Keep Unix socket paths short in workspace-only sandboxes.
+    this.socket = process.env.TMUX_TMPDIR
+      ? Math.random().toString(16).slice(2)
+      : `subagentura-e2e-${process.pid}-${Math.random().toString(16).slice(2)}`;
     this.session = `e2e-${process.pid}-${Math.random().toString(16).slice(2)}`;
     this.parentPane = undefined;
     this.trackedPids = new Set();
@@ -319,6 +325,9 @@ export class TerminalHarness {
       .join(":");
     this._env = {
       HOME: this.home,
+      ...(process.env.TMUX_TMPDIR
+        ? { TMUX_TMPDIR: process.env.TMUX_TMPDIR }
+        : {}),
       PATH: safePath,
       TERM: "xterm-256color",
       PI_OFFLINE: "1",
