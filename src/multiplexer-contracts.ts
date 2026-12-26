@@ -206,6 +206,9 @@ export interface PaneRef {
 /** The backend may have allocated a pane, but its identity was not confirmed. */
 export class UnconfirmedPaneAllocationError extends Error {}
 
+/** A launch command may have been submitted; its outcome is not confirmed. */
+export class UnconfirmedLaunchSubmissionError extends Error {}
+
 /** A close may have taken effect; retrying against this ref is unsafe. */
 export class UnconfirmedPaneStopError extends Error {}
 

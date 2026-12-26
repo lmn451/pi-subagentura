@@ -87,7 +87,7 @@ beforeEach(() => {
   writeFileSync(
     join(cwd, "wezterm"),
     `#!/usr/bin/env node
-const { appendFileSync, existsSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, unlinkSync, writeFileSync } = require("node:fs");
 const releasePath = ${JSON.stringify(join(cwd, "release"))};
 const closedPath = ${JSON.stringify(join(cwd, "pane-closed"))};
 const replacementPath = ${JSON.stringify(join(cwd, "pane-replaced"))};
@@ -101,6 +101,18 @@ process.stdin.setEncoding('utf8').on('data', text => { input += text; });
 function finish() {
   if (process.env.TEST_WEZTERM_HOLD_OP === (input === '\\r' ? 'enter' : op) && !existsSync(releasePath)) {
     setTimeout(finish, 10);
+    return;
+  }
+  if (input === '\\r' && process.env.TEST_WEZTERM_FAIL === 'lost-rpc-reply') {
+    writeFileSync(${JSON.stringify(join(cwd, "enter-applied"))}, 'remote task started');
+    record('finished', input);
+    process.stderr.write('Error while decoding response pdu: unexpected end of file; terminating');
+    process.exitCode = 1;
+    return;
+  }
+  if (process.env.TEST_WEZTERM_FAIL === 'missing-before-enter' && op === 'send-text' && input !== '\\r') {
+    unlinkSync(process.argv[1]);
+    record('finished', input);
     return;
   }
   const failure = process.env.TEST_WEZTERM_FAIL;
@@ -325,7 +337,7 @@ it.each([
     error: "closed-enter",
   },
   {
-    name: "ordinary CLI error, no cancellation",
+    name: "declined Enter acknowledgement, no cancellation",
     cancel: false,
     error: "enter",
   },
@@ -347,13 +359,19 @@ it.each([
       if (cancel) await cancelProcessChild(supervisor);
       else releaseCommand();
       const workflow = await result;
-      expect.soft(prepareInProcess).toHaveBeenCalledTimes(cancel ? 0 : 1);
-      expect.soft(startInProcess).toHaveBeenCalledTimes(cancel ? 0 : 1);
-      expect.soft(workflow.details).toMatchObject({
-        status: "done",
-        errorCount: 0,
-        cancelledCount: cancel ? 1 : 0,
-      });
+      expect.soft(prepareInProcess).not.toHaveBeenCalled();
+      expect.soft(startInProcess).not.toHaveBeenCalled();
+      if (cancel) {
+        expect.soft(workflow.details).toMatchObject({
+          status: "done",
+          cancelledCount: 1,
+        });
+      } else {
+        expect.soft(workflow.details).toMatchObject({ status: "error" });
+        expect
+          .soft(JSON.stringify(workflow))
+          .toContain("WezTerm launch submission outcome unconfirmed");
+      }
       const settled = readTrace().filter(({ stage }) => stage !== "started");
       expect.soft(settled.filter(({ op }) => op === "send-text")).toEqual([
         expect.objectContaining({
@@ -384,6 +402,72 @@ it.each([
     }
   },
 );
+
+it("does not replay the workflow child when the final Enter acknowledgement times out", async () => {
+  prepareFallbackFixture();
+  vi.stubEnv("TEST_WEZTERM_HOLD_OP", "enter");
+  const { result, scope, controller } = startProcessWorkflow();
+  try {
+    const workflow = await result;
+    expect(prepareInProcess).not.toHaveBeenCalled();
+    expect(startInProcess).not.toHaveBeenCalled();
+    expect(JSON.stringify(workflow)).toContain(
+      "WezTerm launch submission outcome unconfirmed",
+    );
+    expect(operations()).toContain("kill-pane");
+    expect(scope.interactiveStates.size).toBe(0);
+  } finally {
+    controller.abort();
+    releaseCommand();
+    await result;
+  }
+}, 15_000);
+
+it("does not fall back after delivered Enter followed by a lost RPC reply and exit 1", async () => {
+  prepareFallbackFixture();
+  vi.stubEnv("TEST_WEZTERM_HOLD_OP", "enter");
+  vi.stubEnv("TEST_WEZTERM_FAIL", "lost-rpc-reply");
+  const { result, scope, controller } = startProcessWorkflow();
+  try {
+    await waitForEnter();
+    releaseCommand();
+    const workflow = await result;
+    expect(readFileSync(join(cwd, "enter-applied"), "utf8")).toBe(
+      "remote task started",
+    );
+    expect(JSON.stringify(workflow)).toContain(
+      "WezTerm launch submission outcome unconfirmed",
+    );
+    expect(prepareInProcess).not.toHaveBeenCalled();
+    expect(startInProcess).not.toHaveBeenCalled();
+    expect(operations().filter((op) => op === "send-text")).toHaveLength(2);
+    expect(operations().filter((op) => op === "kill-pane")).toHaveLength(1);
+    expect(workflow.details).toMatchObject({ status: "error" });
+    expect(scope.interactiveStates.size).toBe(0);
+  } finally {
+    controller.abort();
+    releaseCommand();
+    await result;
+  }
+});
+
+it("does not replay when the Enter spawn is missing and its pane close is unconfirmed", async () => {
+  prepareFallbackFixture();
+  vi.stubEnv("TEST_WEZTERM_FAIL", "missing-before-enter");
+  const { result, scope, controller } = startProcessWorkflow();
+  try {
+    const workflow = await result;
+    expect(JSON.stringify(workflow)).toContain(
+      "pane close could not be confirmed",
+    );
+    expect(prepareInProcess).not.toHaveBeenCalled();
+    expect(startInProcess).not.toHaveBeenCalled();
+    expect(scope.interactiveStates.size).toBe(0);
+  } finally {
+    controller.abort();
+    await result;
+  }
+});
 
 it.each(["declined", "lost-replaced"])(
   "keeps an unconfirmed pending stop tracked without closing again: %s",
@@ -709,22 +793,32 @@ it("closes the known pane once if cancelled while Enter is being acknowledged", 
 });
 
 it.each([
-  { failed: "send-text", commands: ["split-pane", "send-text", "kill-pane"] },
+  {
+    failed: "send-text",
+    commands: ["split-pane", "send-text", "kill-pane"],
+    error: expect.stringContaining("fixture declined send-text"),
+  },
   {
     failed: "enter",
     commands: ["split-pane", "send-text", "send-text", "kill-pane"],
+    error: expect.stringContaining(
+      "WezTerm launch submission outcome unconfirmed",
+    ),
   },
-])("does not retry unacknowledged $failed", async ({ failed, commands }) => {
-  vi.stubEnv("TEST_WEZTERM_FAIL", failed);
-  const { result, scope } = startLaunch("wezterm", false);
-  await expect(result).resolves.toMatchObject({
-    isError: true,
-    details: { error: expect.stringContaining("fixture declined send-text") },
-  });
-  expect(operations()).toEqual(commands);
-  expect(scope.interactiveStates.size).toBe(0);
-  expect(Object.keys(loadInteractiveStates(cwd)?.states ?? {})).toEqual([]);
-});
+])(
+  "does not retry unacknowledged $failed",
+  async ({ failed, commands, error }) => {
+    vi.stubEnv("TEST_WEZTERM_FAIL", failed);
+    const { result, scope } = startLaunch("wezterm", false);
+    await expect(result).resolves.toMatchObject({
+      isError: true,
+      details: { error },
+    });
+    expect(operations()).toEqual(commands);
+    expect(scope.interactiveStates.size).toBe(0);
+    expect(Object.keys(loadInteractiveStates(cwd)?.states ?? {})).toEqual([]);
+  },
+);
 
 it("submits once even when best-effort background naming fails", async () => {
   vi.stubEnv("TEST_WEZTERM_FAIL", "set-tab-title");

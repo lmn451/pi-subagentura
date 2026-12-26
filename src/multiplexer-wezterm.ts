@@ -7,6 +7,7 @@ import {
   MUX_CAPABILITIES,
   shellEscape,
   UnconfirmedPaneStopError,
+  UnconfirmedLaunchSubmissionError,
   validateMuxLaunchContext,
   type CapturePaneOptions,
   type CapturePaneResult,
@@ -17,6 +18,8 @@ import {
   type PaneRef,
 } from "./multiplexer-contracts";
 import { parseJsonValue } from "./json-input";
+
+class PreDispatchSubmissionError extends Error {}
 
 function paneId(value: string): string {
   if (!/^\d+$/.test(value)) throw new Error("Invalid WezTerm pane id");
@@ -60,9 +63,11 @@ function runAsync(
   args: string[],
   server: string,
   input?: string,
+  classifySubmission = false,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let inputError: Error | undefined;
+    let spawned = false;
     const child = execFile(
       "wezterm",
       ["cli", "--no-auto-start", ...args],
@@ -76,10 +81,19 @@ function runAsync(
       },
       (error, output) => {
         const failure = error ?? inputError;
+        if (classifySubmission && error && !spawned) {
+          reject(
+            new PreDispatchSubmissionError(error.message, { cause: error }),
+          );
+          return;
+        }
         if (failure) reject(failure);
         else resolve(output);
       },
     );
+    child?.on?.("spawn", () => {
+      spawned = true;
+    });
     if (input !== undefined) {
       // A failed write must not escape as an unhandled stream error. Wait
       // for CLI settlement before closing a pane it may have reached.
@@ -242,7 +256,22 @@ export class WezTermMultiplexer implements Multiplexer {
     assertCurrent();
     await runAsync(args, server!, text);
     assertCurrent();
-    await runAsync(args, server!, "\r");
+    try {
+      await runAsync(args, server!, "\r", true);
+    } catch (error) {
+      if (error instanceof PreDispatchSubmissionError) {
+        throw error.cause instanceof Error
+          ? error.cause
+          : new Error(error.message);
+      }
+      // Once the CLI process exists, any failure (including a positive exit
+      // after a lost RPC reply) leaves the Enter outcome unconfirmed. Enter may
+      // already have reached the pane, so callers must not fall back.
+      throw new UnconfirmedLaunchSubmissionError(
+        "WezTerm launch submission outcome unconfirmed",
+        { cause: error },
+      );
+    }
   }
 
   async closeLaunchPane(

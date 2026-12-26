@@ -353,9 +353,11 @@ await agent(prompt, { label: "verify:claim-x" });
 
 Ambiguous or unverifiable current-mux ownership rejects the agent attempt. A
 cmux allocation that cannot be confirmed also rejects the attempt: cmux may
-already have created a terminal. Neither case triggers automatic in-process
-fallback. Other process-isolation availability failures retain the existing
-fallback, including when no native mux is installed.
+already have created a terminal. A WezTerm launch command whose final Enter
+outcome cannot be confirmed also rejects the attempt: the remote pane may
+already be running the child. None of these cases triggers automatic
+in-process fallback. Other process-isolation availability failures retain the
+existing fallback, including when no native mux is installed.
 
 Use `isolation: "in-process"` only when the workflow explicitly wants the older
 in-process behavior:

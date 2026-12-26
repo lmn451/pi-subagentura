@@ -148,3 +148,89 @@ describe("WezTermMultiplexer", () => {
     expect(calls).toEqual([]);
   });
 });
+
+it("classifies a failed wezterm spawn before Enter as a definite rejection", async () => {
+  vi.resetModules();
+  let calls = 0;
+  vi.doMock("node:child_process", () => ({
+    execFileSync: () => "",
+    execFile: (
+      _file: string,
+      _args: string[],
+      _options: Record<string, unknown>,
+      callback: (error: unknown, output: string) => void,
+    ) => {
+      calls++;
+      const child = {
+        on: () => child,
+        stdin: { end: () => {}, on: () => {} },
+      };
+      if (calls === 2)
+        callback(
+          Object.assign(new Error("spawn wezterm ENOENT"), {
+            code: "ENOENT",
+            syscall: "spawn wezterm",
+          }),
+          "",
+        );
+      else callback(null, "");
+      return child;
+    },
+  }));
+  const { WezTermMultiplexer } = await importFresh<
+    typeof import("../src/multiplexer-wezterm")
+  >("../src/multiplexer-wezterm");
+  const mux = new WezTermMultiplexer();
+  await expect(
+    mux.sendLaunchCommand(childPane, "echo hi", socket, () => {}),
+  ).rejects.toMatchObject({
+    code: "ENOENT",
+    syscall: "spawn wezterm",
+  });
+  await expect(
+    mux.closeLaunchPane({ paneId: childPane, server: socket }),
+  ).resolves.toBeUndefined();
+  expect(calls).toBe(3);
+});
+
+it("classifies a positive Enter exit after spawn as an unconfirmed submission", async () => {
+  vi.resetModules();
+  let calls = 0;
+  vi.doMock("node:child_process", () => ({
+    execFileSync: () => "",
+    execFile: (
+      _file: string,
+      _args: string[],
+      _options: Record<string, unknown>,
+      callback: (error: unknown, output: string) => void,
+    ) => {
+      calls++;
+      const child = {
+        on: (event: string, listener: () => void) => {
+          if (event === "spawn" && calls > 1) {
+            listener();
+            queueMicrotask(() =>
+              callback(
+                Object.assign(new Error("Command failed"), { code: 1 }),
+                "",
+              ),
+            );
+          }
+          return child;
+        },
+        stdin: { end: () => {}, on: () => {} },
+      };
+      if (calls === 1) callback(null, "");
+      return child;
+    },
+  }));
+  const { WezTermMultiplexer } = await importFresh<
+    typeof import("../src/multiplexer-wezterm")
+  >("../src/multiplexer-wezterm");
+  const { UnconfirmedLaunchSubmissionError } =
+    await import("../src/multiplexer-contracts");
+  const mux = new WezTermMultiplexer();
+  await expect(
+    mux.sendLaunchCommand(childPane, "echo hi", socket, () => {}),
+  ).rejects.toBeInstanceOf(UnconfirmedLaunchSubmissionError);
+});
