@@ -55,7 +55,7 @@ Automatic detection reads a bounded process snapshot on macOS and Linux, then
 queries candidate backends without creating panes or starting servers.
 Current-pane activity and interactive launch discovery use asynchronous process
 inspection and bounded backend queries, so slow inherited backends do not block
-Pi's event loop. tmux's pane PID and TTY, Herdr's shell PID, and a local Rex
+Pi's event loop. tmux's pane PID and TTY, Herdr's shell PID, kitty's listed window PID, and a local Rex
 block's child/foreground PID are compared with this process's ancestry. Rex
 endpoints that do not identify a local Unix socket cannot supply comparable
 local PIDs for automatic detection.

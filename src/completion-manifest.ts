@@ -15,7 +15,12 @@ function retrievalCall(record: CompletionRecord): string {
     return `read_subagent_artifact(id: ${JSON.stringify(record.sourceId)}${turn})`;
   }
   if (record.source === "workflow") {
-    return `get_workflow_result(workflowId: ${JSON.stringify(record.sourceId)})`;
+    const id =
+      record.references.find(
+        (ref) =>
+          ref.label === "checkpoint" && ref.value.startsWith("checkpoint:"),
+      )?.value ?? record.sourceId;
+    return `get_workflow_result(workflowId: ${JSON.stringify(id)})`;
   }
   return `get_subagent_result(jobId: ${JSON.stringify(record.sourceId)})`;
 }

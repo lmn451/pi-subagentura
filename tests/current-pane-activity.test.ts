@@ -4,20 +4,10 @@ import type * as InteractiveTmux from "../src/interactive-tmux";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { importFresh } from "./test-utils";
 import type { LiveMuxTarget } from "../src/multiplexer-live-probes";
+import { muxEnvironmentKeys } from "./helpers/mux-environment";
 
 const PANE_ENVIRONMENT_KEYS = [
-  "TMUX",
-  "TMUX_PANE",
-  "ZELLIJ",
-  "ZELLIJ_SESSION_NAME",
-  "ZELLIJ_PANE_ID",
-  "HERDR_ENV",
-  "HERDR_SOCKET_PATH",
-  "HERDR_PANE_ID",
-  "REX_SESSION",
-  "REX_BLOCK",
-  "REX_SERVER",
-  "TERM_PROGRAM",
+  ...muxEnvironmentKeys,
   "PI_SUBAGENTURA_CHILD",
 ] as const;
 const originalPaneEnvironment = new Map(
@@ -206,6 +196,63 @@ describe("current pane activity", () => {
     vi.doUnmock("../src/multiplexer-current-context");
     restorePaneEnvironment();
   });
+
+  it.each([
+    [true, "active"],
+    [false, "inactive"],
+  ] as const)(
+    "reports kitty focus %s from its own window listing as %s",
+    async (focused, status) => {
+      const server = "unix:/tmp/kitty sockets #1/main";
+      mockResolvedPane({ mux: "kitty", paneId: "7", server });
+      const calls: { file: string; args: string[] }[] = [];
+      vi.resetModules();
+      vi.doMock("node:child_process", () => ({
+        execFileSync: () => {
+          throw new Error("blocking activity check");
+        },
+        execFile: (
+          file: string,
+          args: string[],
+          _options: object,
+          callback: (
+            error: Error | null,
+            stdout: string,
+            stderr: string,
+          ) => void,
+        ) => {
+          calls.push({ file, args });
+          const windows = [{ id: 7, pid: 9, is_focused: focused }];
+          const tabs = [{ id: 2, is_focused: true, is_active: true, windows }];
+          setImmediate(() =>
+            callback(
+              null,
+              JSON.stringify([{ id: 1, is_focused: true, tabs }]),
+              "",
+            ),
+          );
+          return { stdin: { on: vi.fn(), end: vi.fn() } };
+        },
+        spawn: vi.fn(),
+      }));
+
+      const { getCurrentPaneActivity } = await importFresh<
+        typeof import("../src/interactive-tmux")
+      >("../src/interactive-tmux");
+
+      await expect(getCurrentPaneActivity()).resolves.toEqual({
+        status,
+        mux: "kitty",
+        paneId: "7",
+      });
+      expect(calls).toEqual([
+        {
+          file: "kitty",
+          args: ["@", `--to=${server}`, "--use-password=never", "ls"],
+        },
+      ]);
+    },
+  );
 
   it("reports an active tmux pane when the user's window has focus", async () => {
     mockResolvedPane({ mux: "tmux", paneId: "%42" });

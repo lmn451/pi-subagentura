@@ -83,6 +83,35 @@ describe("parent multiplexer environment observation", () => {
       },
       "unknown",
     ],
+    [{ KITTY_WINDOW_ID: "1", KITTY_LISTEN_ON: "unix:/tmp/kitty" }, "kitty"],
+    [{ KITTY_WINDOW_ID: "1" }, "unknown"],
+    [{ KITTY_LISTEN_ON: "unix:/tmp/kitty" }, "unknown"],
+    [{ KITTY_WINDOW_ID: " ", KITTY_LISTEN_ON: "unix:/tmp/kitty" }, "unknown"],
+    [{ KITTY_WINDOW_ID: "1", KITTY_LISTEN_ON: "unix:/tmp/a\nb" }, "unknown"],
+    [{ KITTY_WINDOW_ID: "1", KITTY_LISTEN_ON: "unix:@kitty" }, "kitty"],
+    [
+      { KITTY_WINDOW_ID: "1", KITTY_LISTEN_ON: "tcp:localhost:12345" },
+      "unknown",
+    ],
+    [{ KITTY_WINDOW_ID: "1", KITTY_LISTEN_ON: "fd:3" }, "unknown"],
+    [{ KITTY_WINDOW_ID: "1", KITTY_LISTEN_ON: "unix:relative" }, "unknown"],
+    [{ TERM_PROGRAM: "kitty" }, "unknown"],
+    [
+      {
+        TMUX: "/tmp/tmux.sock,1,0",
+        KITTY_WINDOW_ID: "1",
+        KITTY_LISTEN_ON: "unix:/tmp/kitty",
+      },
+      "unknown",
+    ],
+    [
+      {
+        ZELLIJ_SESSION_NAME: "name",
+        KITTY_WINDOW_ID: "1",
+        KITTY_LISTEN_ON: "unix:/tmp/kitty",
+      },
+      "unknown",
+    ],
   ] as const)("classifies case %# as %s", (env, expected) => {
     const input = Object.freeze({ ...env });
     expect(detectEnvironment(input).parentMux).toBe(expected);
@@ -101,6 +130,22 @@ describe("parent multiplexer environment observation", () => {
       detectEnvironment({ ...cmuxMarkers, TERM_PROGRAM: "cmux" })
         .terminalProgram,
     ).toBe("unknown");
+  });
+  it("keeps the kitty parent_mux label separate from terminal_program", () => {
+    const markers = {
+      KITTY_WINDOW_ID: "1",
+      KITTY_LISTEN_ON: "unix:/tmp/kitty",
+    };
+    expect(
+      detectEnvironment({ ...markers, TERM_PROGRAM: "ghostty" }),
+    ).toMatchObject({ parentMux: "kitty", terminalProgram: "ghostty" });
+    expect(detectEnvironment({ TERM_PROGRAM: "kitty" })).toMatchObject({
+      parentMux: "unknown",
+      terminalProgram: "kitty",
+    });
+    expect(JSON.stringify(detectEnvironment(markers))).not.toContain(
+      "/tmp/kitty",
+    );
   });
   it("only emits closed labels on root starts", () => {
     const session = createTelemetrySession(true);

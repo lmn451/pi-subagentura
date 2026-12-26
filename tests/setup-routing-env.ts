@@ -8,6 +8,7 @@ for (const key of Object.keys(process.env)) {
     key === "REX_SESSION" ||
     key === "REX_BLOCK" ||
     key === "REX_SERVER" ||
+    key.startsWith("KITTY_") ||
     (key === "TERM_PROGRAM" &&
       process.env.TERM_PROGRAM?.trim().toLowerCase() === "rex")
   ) {

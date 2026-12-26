@@ -2,6 +2,19 @@
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+// Only the identity uses sorted keys. The child sees the original JSON order.
+/** @param {string} name @param {unknown} args */
+export function nestedRequestIdentity(name, args) {
+  return JSON.stringify([name, args === undefined, args], (_key, value) =>
+    record(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value,
+  );
+}
 /** @param {unknown} value */
 function id(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -17,14 +30,14 @@ export function isWorkflowAgentIsolation(value) {
 /** @param {unknown} value */
 function options(value) {
   if (value === undefined) return true;
-  if (!record(value)) return false;
+  if (!record(value) || "flowProfile" in value) return false;
   if (
     value.isolation !== undefined &&
     !isWorkflowAgentIsolation(value.isolation)
   ) {
     return false;
   }
-  const strings = ["label", "phase", "model", "persona", "agentType"];
+  const strings = ["label", "phase", "model", "persona", "agentType", "agent"];
   if (
     !strings.every(
       (key) => value[key] === undefined || typeof value[key] === "string",
@@ -65,12 +78,24 @@ export function isWorkerParentMessage(value) {
       );
     default:
       if (!id(value.id)) return false;
-      if (value.method === "loadWorkflow")
+      if (value.method === "flow")
+        return (
+          typeof value.payload === "string" && value.payload.length <= 65536
+        );
+      if (value.method === "nestedReturn")
         return typeof value.payload === "string";
+      if (value.method === "loadWorkflow")
+        return (
+          typeof value.payload === "string" &&
+          (value.invocation === undefined ||
+            typeof value.invocation === "string")
+        );
       return (
         value.method === "agent" &&
         record(value.payload) &&
         typeof value.payload.prompt === "string" &&
+        (value.payload.scope === undefined ||
+          typeof value.payload.scope === "string") &&
         options(value.payload.opts)
       );
   }

@@ -2,6 +2,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ExtensionUIContext,
+  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { JobState } from "./helpers";
 import type { InteractiveSubagentState } from "./interactive-tmux";
@@ -13,6 +14,18 @@ const SESSION_SCOPE_REGISTRY_KEY = "__piSubagenturaSessionScopes";
 const SESSION_SCOPE_ID_COUNTER_KEY = "__piSubagenturaSessionScopeIdCounter";
 
 export type SessionScopeLifecycle = "registered" | "started" | "shutdown";
+
+export function parentBranchEntries(
+  ctx: Pick<ExtensionContext, "sessionManager">,
+): readonly SessionEntry[] {
+  try {
+    const branch = ctx?.sessionManager?.getBranch?.();
+    return Array.isArray(branch) ? branch : [];
+  } catch {
+    // A retired or partial host cannot supply routing authority.
+    return [];
+  }
+}
 
 export interface SessionScopeManager extends Partial<
   Pick<

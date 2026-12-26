@@ -107,8 +107,11 @@ async function setup(
   }
   const tool = (name: string) =>
     pi.registerTool.mock.calls.find(([entry]) => entry.name === name)?.[0];
-  const call = (name: string, params: Record<string, unknown>) =>
-    tool(name).execute(name, params, undefined, undefined, ctx);
+  const call = (
+    name: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => tool(name).execute(name, params, signal, undefined, ctx);
   return {
     prompt: prompt.replace(/\s+/g, " "),
     modelRegistry,
@@ -224,6 +227,289 @@ describe("composed native split and privacy guidance", () => {
       expect(prompt).not.toContain("send the original task");
     },
   );
+});
+
+describe("parent split planning before native dispatch", () => {
+  const spawn = "subagent_interactive";
+  const follow = "send_interactive_subagent_message";
+  const assignment = { task: apiMaterial, routingDescription: apiWork };
+  const blocked = { isError: true, details: { status: "split_plan_required" } };
+  const split = () => classifierResult("split", { split: 0.99, none: 0.01 });
+
+  it.each(["optional", "forced"] as const)(
+    "blocks the first unassessed %s spawn even with an empty registry",
+    async (mode) => {
+      const s = await setup(mode, true, true);
+      const list = await s.call("list_orchestrator_agents", {});
+      expect(list.details.total).toBe(0);
+      const result = await s.call(spawn, {
+        ...assignment,
+        routingDescription: whole,
+      });
+      expect(result).toMatchObject(blocked);
+      expect(result.content[0].text).toContain(advisor);
+      expect(launch).not.toHaveBeenCalled();
+      expect(s.modelRegistry.classify).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requires two distinct assessed leaves and rejects the whole handoff", async () => {
+    const s = await setup("forced");
+    const assess = (routingDescription: string) =>
+      s.call(advisor, { routingDescription, part: true });
+    await assess(apiWork);
+    expect(await s.call(spawn, assignment)).toMatchObject(blocked);
+    s.modelRegistry.classify.mockResolvedValueOnce(split());
+    await s.call(advisor, { routingDescription: whole });
+    await assess(apiWork);
+    await assess(apiWork);
+    await assess(whole);
+    expect(await s.call(spawn, assignment)).toMatchObject(blocked);
+    await assess(releaseWork);
+    expect(
+      await s.call(spawn, { ...assignment, routingDescription: whole }),
+    ).toMatchObject(blocked);
+    expect(launch).not.toHaveBeenCalled();
+    launch.mockRejectedValueOnce(new Error("stub allocation stopped"));
+    await s.call(spawn, assignment);
+    expect(launch).toHaveBeenCalledOnce();
+    expect(launch.mock.calls[0][0].task).toBe(apiMaterial);
+    const recheck = launch.mock.calls[0][0].assertSplitPlanCurrent;
+    expect(recheck).not.toThrow();
+    s.branch.push({
+      type: "message",
+      id: "steer",
+      message: { role: "user", content: "Stop" },
+    });
+    expect(recheck).toThrow(/Split plan changed/);
+    expect(s.modelRegistry.classify).toHaveBeenCalledOnce();
+  });
+
+  it.each(["valid", "oversized", "whole as part"])(
+    "retires all ready parts on %s cancellation until the parent replans",
+    async (kind) => {
+      const s = await setup("forced");
+      addOwner(s, apiId, apiWork);
+      s.modelRegistry.classify
+        .mockResolvedValueOnce(
+          classifierResult("split", { split: 1, none: 0, candidate_0: 0 }),
+        )
+        .mockResolvedValue(
+          classifierResult("candidate_0", { candidate_0: 1, none: 0 }),
+        );
+      await s.call(advisor, { routingDescription: whole });
+      for (const routingDescription of [apiWork, releaseWork])
+        await s.call(advisor, { routingDescription, part: true });
+      const cancelled = await s.call(
+        advisor,
+        {
+          routingDescription:
+            kind === "oversized"
+              ? "x".repeat(4097)
+              : kind === "whole as part"
+                ? whole
+                : "Third responsibility",
+          part: true,
+        },
+        AbortSignal.abort(),
+      );
+      expect(cancelled.details.decision.kind).toBe("cancelled");
+      const handoff = {
+        id: apiId,
+        routingDescription: apiWork,
+        message: apiMaterial,
+      };
+      expect(await s.call(follow, handoff)).toMatchObject(blocked);
+      const rejected = await s.call(advisor, {
+        routingDescription: "x".repeat(4097),
+      });
+      expect(rejected.details.decision.reason).toBe("invalid_input");
+      expect(
+        await s.call(follow, { ...handoff, explicitTarget: apiWork }),
+      ).toMatchObject(blocked);
+      expect(send).not.toHaveBeenCalled();
+      s.modelRegistry.classify.mockResolvedValueOnce(
+        classifierResult("candidate_0", { candidate_0: 1, split: 0, none: 0 }),
+      );
+      await s.call(advisor, { routingDescription: apiWork });
+      expect((await s.call(follow, handoff)).details.status).toBe("sent");
+    },
+  );
+
+  it("retains ordinary part 33 and reports the capacity limit instead of dropping advice", async () => {
+    const s = await setup("forced");
+    s.modelRegistry.classify.mockResolvedValueOnce(split());
+    await s.call(advisor, { routingDescription: whole });
+    const assess = (n: number) =>
+      s.call(advisor, { part: true, routingDescription: `Review part ${n}` });
+    for (let i = 1; i <= 128; i++)
+      expect((await assess(i)).details.decision.reason).toBe(
+        "new_child_recommended",
+      );
+    launch.mockRejectedValueOnce(new Error("stub allocation stopped"));
+    await s.call(spawn, {
+      ...assignment,
+      routingDescription: "Review part 33",
+    });
+    expect(launch).toHaveBeenCalledOnce();
+    expect((await assess(129)).details.decision).toEqual({
+      kind: "error",
+      reason: "planning_limit",
+    });
+    expect((await assess(33)).details.decision.reason).toBe(
+      "new_child_recommended",
+    );
+  });
+
+  it("checks the spawn byte limit before classifying a split handoff", async () => {
+    const s = await setup("forced");
+    s.modelRegistry.classify.mockResolvedValue(
+      classifierResult("none", { none: 1, split: 0 }),
+    );
+    const routingDescription = "é".repeat(2048);
+    const invalid = await s.call(advisor, {
+      routingDescription: routingDescription + "é",
+    });
+    expect(invalid.details.decision).toEqual({
+      kind: "error",
+      reason: "invalid_input",
+    });
+    expect(s.modelRegistry.classify).not.toHaveBeenCalled();
+    await s.call(advisor, { routingDescription });
+    launch.mockRejectedValueOnce(new Error("stub allocation stopped"));
+    await s.call(spawn, { ...assignment, routingDescription });
+    expect(launch).toHaveBeenCalledOnce();
+  });
+
+  it("rejects skipped planning, wrong recipients and stale sends", async () => {
+    const s = await setup("optional");
+    addOwner(s, apiId, apiWork);
+    addOwner(s, releaseId, releaseWork);
+    const followUp = {
+      id: apiId,
+      message: apiMaterial,
+      routingDescription: apiWork,
+    };
+    expect(await s.call(follow, followUp)).toMatchObject(blocked);
+    s.modelRegistry.classify.mockResolvedValue(
+      classifierResult("candidate_0", {
+        candidate_0: 1,
+        candidate_1: 0,
+        split: 0,
+        none: 0,
+      }),
+    );
+    await s.call(advisor, { routingDescription: apiWork });
+    expect(await s.call(follow, { ...followUp, id: releaseId })).toMatchObject(
+      blocked,
+    );
+    expect((await s.call(follow, followUp)).details.status).toBe("sent");
+    s.branch.push({
+      type: "message",
+      id: "next",
+      message: { role: "user", content: whole },
+    });
+    expect(await s.call(follow, followUp)).toMatchObject(blocked);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("does not let a failed reassessment reuse earlier advice or let a scope check substitute for it", async () => {
+    const s = await setup("forced");
+    addOwner(s, apiId, apiWork);
+    const handoff = {
+      id: apiId,
+      message: apiMaterial,
+      routingDescription: apiWork,
+    };
+    s.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("candidate_0", { candidate_0: 1, none: 0 }),
+    );
+    await s.call(advisor, {
+      routingDescription: apiWork,
+      scopeCheckChildId: apiId,
+    });
+    expect(await s.call(follow, handoff)).toMatchObject(blocked);
+    s.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("candidate_0", { candidate_0: 1, split: 0, none: 0 }),
+    );
+    expect(
+      (await s.call(advisor, { routingDescription: apiWork })).details.decision
+        .kind,
+    ).toBe("match");
+    s.modelRegistry.classify.mockRejectedValueOnce(new Error("unavailable"));
+    await s.call(advisor, { routingDescription: apiWork });
+    expect(await s.call(follow, handoff)).toMatchObject(blocked);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("does not accept a local plan instead of an uncertain advisor result", async () => {
+    const s = await setup("forced");
+    s.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("split", { split: 0.51, none: 0.49 }),
+    );
+    expect(
+      (await s.call(advisor, { routingDescription: whole })).details.decision
+        .kind,
+    ).toBe("split_uncertain");
+    expect(
+      await s.call(spawn, { ...assignment, splitPlan: [apiWork, releaseWork] }),
+    ).toMatchObject(blocked);
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse an assessment across a new session generation", async () => {
+    const s = await setup("forced");
+    s.modelRegistry.classify.mockResolvedValueOnce(
+      classifierResult("none", { split: 0, none: 1 }),
+    );
+    expect(
+      (await s.call(advisor, { routingDescription: apiWork })).details.decision
+        .kind,
+    ).toBe("no_match");
+    s.scope.generation++;
+    expect(await s.call(spawn, assignment)).toMatchObject(blocked);
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("requires a parent plan without a classifier and accepts a focused task", async () => {
+    const s = await setup("plain");
+    addOwner(s, apiId, apiWork);
+    const params = {
+      id: apiId,
+      message: apiMaterial,
+      routingDescription: apiWork,
+    };
+    expect(await s.call(follow, params)).toMatchObject(blocked);
+    expect(
+      await s.call(follow, { ...params, splitPlan: [apiWork, apiWork] }),
+    ).toMatchObject(blocked);
+    expect(
+      (await s.call(follow, { ...params, splitPlan: [apiWork] })).details
+        .status,
+    ).toBe("sent");
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("keeps explicit requests local and does not accept invented target quotes", async () => {
+    const s = await setup("forced");
+    addOwner(s, apiId, apiWork);
+    const params = {
+      id: apiId,
+      message: apiMaterial,
+      explicitTarget: "Send this to the API reviewer",
+    };
+    expect(await s.call(follow, params)).toMatchObject(blocked);
+    s.branch.push({
+      type: "message",
+      id: "explicit",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: params.explicitTarget }],
+      },
+    });
+    expect((await s.call(follow, params)).details.status).toBe("sent");
+    expect(s.modelRegistry.classify).not.toHaveBeenCalled();
+  });
 });
 
 describe("registered split advisor with a stub classifier", () => {
@@ -383,18 +669,11 @@ describe("registered split advisor with a stub classifier", () => {
       ]);
       expectSafePayload(scenario, 0, whole);
 
-      // Script the parent's choices. Neither advisor nor dispatch checks model adherence.
-      for (const [
-        index,
-        description,
-        owner,
-        material,
-        other,
-        otherMaterial,
-      ] of [
+      const parts = [
         [1, apiWork, apiId, apiMaterial, releaseWork, releaseMaterial],
         [2, releaseWork, releaseId, releaseMaterial, apiWork, apiMaterial],
-      ] as const) {
+      ] as const;
+      for (const [index, description, owner, , other] of parts) {
         const {
           details: { decision },
         } = await call(advisor, {
@@ -411,9 +690,19 @@ describe("registered split advisor with a stub classifier", () => {
         expect(expectSafePayload(scenario, index, description)).not.toContain(
           other,
         );
-        expect(send).toHaveBeenCalledTimes(index - 1);
+      }
+      expect(send).not.toHaveBeenCalled();
+      for (const [
+        index,
+        description,
+        owner,
+        material,
+        other,
+        otherMaterial,
+      ] of parts) {
         const handoff = await call("send_interactive_subagent_message", {
-          id: decision.childId,
+          id: owner,
+          routingDescription: description,
           message: `${description}\n${material}`,
         });
         expect(handoff.details.status).toBe("sent");

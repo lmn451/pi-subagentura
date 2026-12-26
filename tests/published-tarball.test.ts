@@ -205,6 +205,10 @@ describe("published tarball", () => {
     ).toBeGreaterThan(0);
   });
 
+  it("ships the flow guide linked from the README", () => {
+    expect(entries).toContain("FLOWS.md");
+  });
+
   it("package.json `files` array matches the tarball contents", () => {
     const missing = PKG.files.filter(
       (file) => !packageFileDeclarationMatches(file, entries),
@@ -280,12 +284,14 @@ describe("published tarball", () => {
 
   it("publishes workflow declarations through the workflow subpath", () => {
     expect(entries).toContain("types/workflow.d.ts");
+    expect(entries).toContain("src/flow-host.ts");
     const packedPackage = JSON.parse(
       readFileSync(join(pkgDir, "package.json"), "utf8"),
     );
     expect(packedPackage.exports).toEqual({
       ".": "./src/subagent.ts",
       "./workflow": { types: "./types/workflow.d.ts" },
+      "./flow-host": "./src/flow-host.ts",
     });
   });
 
@@ -294,6 +300,10 @@ describe("published tarball", () => {
       expect.arrayContaining([
         "docs/workflows.md",
         "examples/workflows/README.md",
+        "examples/workflows/deliver.mjs",
+        "examples/workflows/delivery/verify.mjs",
+        "examples/workflows/delivery/extension.mjs",
+        "examples/workflows/delivery/driver.mjs",
         "examples/workflows/package-to-skill.mjs",
         "examples/workflows/ralplan-consensus.mjs",
         "examples/workflows/ralplan-from-skill.mjs",

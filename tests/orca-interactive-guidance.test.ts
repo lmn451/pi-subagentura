@@ -53,6 +53,8 @@ const hostEnvironmentVariables = [
   "CMUX_SOCKET_PATH",
   "CMUX_WORKSPACE_ID",
   "CMUX_SURFACE_ID",
+  "KITTY_WINDOW_ID",
+  "KITTY_LISTEN_ON",
 ] as const;
 type PromptHostEnvironment = Partial<
   Record<(typeof hostEnvironmentVariables)[number], string>
@@ -195,6 +197,18 @@ describe("interactive prompt assembly contract", () => {
         CMUX_SOCKET_PATH: "/tmp/cmux.sock",
         CMUX_WORKSPACE_ID: "01234567-89ab-cdef-0123-456789abcdef",
         CMUX_SURFACE_ID: "fedcba98-7654-3210-fedc-ba9876543210",
+      },
+      hostAssets: [],
+    },
+    {
+      name: "kitty V2 parent with no host-specific preflight",
+      child: false,
+      flag: "orchestratorv2",
+      modeAssets: [v2PromptAsset],
+      hostEnv: {
+        TERM_PROGRAM: "kitty",
+        KITTY_WINDOW_ID: "1",
+        KITTY_LISTEN_ON: "unix:/tmp/kitty-test.sock",
       },
       hostAssets: [],
     },

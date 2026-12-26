@@ -30,10 +30,10 @@ published injector.
 | [Two Pi sessions in one checkout][two-pi-sessions]                                      | Compare parent modes and collect child results from the correct session             |
 | [Host-aware interactive delegation](../README.md#host-aware-interactive-agent-spawning) | Conditional parent-only Orca/Agterm/Rex guidance and native mux boundary            |
 | [architecture.md](../architecture.md)                                                   | Runtime boundaries, ownership, completion, and persistence contracts                |
-| [CONTRIBUTING.md](../CONTRIBUTING.md)                                                   | Development checks, CI, and release procedure                                       |
+| [CONTRIBUTING.md](../CONTRIBUTING.md)                                                   | Development checks, CI, and contribution guidelines                                 |
 | [testing.md](./testing.md)                                                              | Testing checklist for ambient host state                                            |
 | [bun.md](./bun.md)                                                                      | JavaScript runtime and package manager conventions                                  |
-| [publish.md](./publish.md)                                                              | OIDC publishing and the authoritative release procedure                             |
+| [publish.md](./publish.md)                                                              | Release PR, tagging, OIDC publishing, verification, and recovery                    |
 | [terminal-e2e.md](./terminal-e2e.md)                                                    | Terminal E2E harness, determinism rules, and recording tools                        |
 | [telemetry.md](./telemetry.md)                                                          | Telemetry contract, privacy, and PostHog report definitions                         |
 | [rex-multiplexer.md](./rex-multiplexer.md)                                              | Rex backend selection, capabilities, and CLI contract                               |
