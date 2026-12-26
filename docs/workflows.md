@@ -186,6 +186,12 @@ The named profile supplies the prompt, tools, model and thinking settings.
 Pinned owner assignments are not supported. A launch failure stops the run;
 the host does not retry in process.
 
+For a profile with both `write` and `bash` (or no tool list), write the exact
+Flow response JSON to `output.md` in the child artifact directory. Run
+`node <artifactDir>/cli.mjs done 0` as directed by the child prompt. A chat
+reply alone does not supply the result. If the profile omits either tool from
+its explicit tool list, put the JSON in the final reply for automatic capture.
+
 In tmux, use `Ctrl-b w` to select the child window, or use
 `tmux attach-session -t SESSION:WINDOW` from another terminal. Type a message
 and press Enter while the child is working to steer it. Use `Ctrl-b l` to
