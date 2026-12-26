@@ -1,3 +1,4 @@
+import * as ssh from "./ssh";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   registerCommandWithTelemetry,
@@ -271,6 +272,16 @@ function stateForNode(
   pendingLaunch = hasPendingLaunchFence(node.manifest.artifactDir),
 ): InteractiveSubagentState | undefined {
   const manifest = node.manifest;
+  // A lineage-only SSH node has no local authority to send or stop.
+  if (manifest.pane.backend === "ssh") {
+    const owned = interactiveStates.get(manifest.agentId);
+    return owned?.paneId === manifest.pane.paneId &&
+      owned.artifactDir === manifest.artifactDir &&
+      owned.parentSessionId === manifest.ownerSessionId &&
+      ssh.remote(owned)
+      ? owned
+      : undefined;
+  }
   const mux = muxNameForManifest(manifest);
   if (!mux) return undefined;
   const existing = interactiveStates.get(manifest.agentId);
@@ -391,6 +402,11 @@ async function loadSupervisorProjection(
       }
       paneLivenessById.set(manifest.agentId, "unknown");
       return false;
+    }
+    if (manifest.pane.backend === "ssh") {
+      const liveness = ssh.lineageLiveness(manifest);
+      paneLivenessById.set(manifest.agentId, liveness);
+      return liveness === "dead";
     }
     if (
       manifest.pane.backend !== "tmux" &&
@@ -617,6 +633,7 @@ async function cancelProjectedState(
     }
   };
   assertCurrent();
+  if (direct && ssh.remote(state)) return ssh.stop(state);
   if (direct)
     return cancelInteractiveSubagent(
       state.id,
@@ -800,7 +817,9 @@ export function registerInteractiveSupervisor(
             projectionTruncated: snapshotTruncated,
             isStale: async (node) =>
               node.state !== "actionable" ||
-              muxNameForManifest(node.manifest) === undefined,
+              (node.manifest.pane.backend === "ssh"
+                ? !stateForNode(node, directAtConfirm)
+                : muxNameForManifest(node.manifest) === undefined),
             isTerminal: async (node) => {
               const direct = supervisorInteractiveStates(activeOwner).get(
                 node.manifest.agentId,

@@ -1292,8 +1292,14 @@ async function runPollArtifactChanges(
       if (!processExited) {
         projection.retirementLivenessCurrent = livenessDiagnostic.isCurrent;
       }
+      // SSH needs the recovery row to poll after Pi exits, including after
+      // reload. Retire only when the wrapper is also confirmed gone.
+      const canRetire = current.paneId?.startsWith("ssh:")
+        ? paneLiveness === "dead" &&
+          (processExited || !!lifecycle.parentCancelled)
+        : paneLiveness === "dead" || processExited;
       projection.retirementCandidate =
-        (paneLiveness === "dead" || processExited) &&
+        canRetire &&
         !queueBlocked &&
         !batch.moreAvailable &&
         !batch.issues.some((issue) => issue.kind === "artifact_unreadable");

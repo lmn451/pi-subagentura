@@ -581,6 +581,7 @@ describe("InteractiveParams", () => {
         "context",
         "cwd",
         "explicitTarget",
+        "host",
         "includeContext",
         "model",
         "mux",

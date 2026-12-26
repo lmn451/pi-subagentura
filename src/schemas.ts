@@ -160,6 +160,12 @@ export const SplitHandoffFields = {
 };
 
 const InteractiveSpawnFields = Type.Object({
+  host: Type.Optional(
+    Type.String({
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      description: "SSH alias; set absolute remote cwd.",
+    }),
+  ),
   ...SplitHandoffFields,
   agent: agentProfile,
   name: Type.Optional(

@@ -818,6 +818,7 @@ export async function projectManifests(
     }
     if (
       manifest.pane.backend !== "tmux" &&
+      manifest.pane.backend !== "ssh" &&
       manifest.pane.backend !== "zellij" &&
       manifest.pane.backend !== "herdr" &&
       manifest.pane.backend !== "rex" &&

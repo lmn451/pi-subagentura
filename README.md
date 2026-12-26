@@ -837,6 +837,8 @@ artifacts are the source of truth.
 
 #### `subagent_interactive`
 
+`host`: OpenSSH alias with noninteractive access, Node, tmux, Pi, this extension and absolute remote `cwd`. Resume the same parent. Model delivery is at least once.
+
 Starts a separate interactive `pi` process in the selected multiplexer and returns immediately with:
 
 - sub-agent id

@@ -1,3 +1,4 @@
+import * as ssh from "../ssh";
 import {
   CAPTURE_RESPONSE_FILE,
   resolveAgentLaunch,
@@ -891,10 +892,12 @@ export function registerInteractiveSubagentTools(
         params.name ??
         params.agent ??
         `Subagent: ${taskPreview || "interactive"}`;
-      const targetCwd = params.cwd ?? ctx.cwd;
+      const { host } = params;
+      const targetCwd = params.cwd ?? (host === undefined ? ctx.cwd : "");
 
       try {
         const state = await launchInteractiveSubagent({
+          host,
           signal,
           name,
           task: params.task,
@@ -981,7 +984,7 @@ export function registerInteractiveSubagentTools(
           ? "background (new window/tab)"
           : "visible split";
         const locationLines = [`Artifact: ${state.artifactDir}`];
-        if (!(state.mux === "tmux" && process.env.TMUX)) {
+        if (host || !(state.mux === "tmux" && process.env.TMUX)) {
           locationLines.push(`Attach: ${state.attachCommand}`);
         }
         locationLines.push(`Focus: ${state.selectPaneCommand}`);
@@ -1126,6 +1129,11 @@ export function registerInteractiveSubagentTools(
         };
       }
 
+      const targets = states.filter(ssh.remote);
+      if (targets.length) {
+        await Promise.all(targets.map(ssh.poll));
+        pruneDeadInteractiveSubagents(targets);
+      }
       const sections = states.map((state) => {
         return formatInteractiveState(state);
       });
@@ -1187,8 +1195,12 @@ export function registerInteractiveSubagentTools(
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const registration = resolveInteractiveToolStates(toolToken);
       const ownedState = registration?.states.get(params.jobId);
+      const performCancellation =
+        ownedState && ssh.remote(ownedState)
+          ? () => ssh.stop(ownedState)
+          : cancelInteractiveSubagent;
       const state = ownedState
-        ? cancelInteractiveSubagent(
+        ? await performCancellation(
             params.jobId,
             "cancel_interactive_subagent",
             ownedState,
@@ -1427,7 +1439,8 @@ export function registerInteractiveSubagentTools(
           existsSync(join(state.artifactDir, CAPTURE_RESPONSE_FILE))
             ? ""
             : FOLLOWUP_COMPLETION_REMINDER;
-        sendCommandToPane(state, params.message + reminder);
+        if (ssh.remote(state)) await ssh.send(state, params.message + reminder);
+        else sendCommandToPane(state, params.message + reminder);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return {

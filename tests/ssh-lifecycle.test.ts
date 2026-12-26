@@ -1,0 +1,368 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { pollArtifactChanges } from "../src/artifact-poller";
+import {
+  loadInteractiveStates,
+  readPendingCancellationWriteId,
+} from "../src/artifact";
+import {
+  clearCompletionCoordinator,
+  flushCompletionManifests,
+  registerCompletionCoordinator,
+  settleCompletionParentTurn,
+} from "../src/completion-coordinator";
+import { registerInteractiveSupervisor } from "../src/interactive-supervisor-registration";
+import { showInteractiveSupervisor } from "../src/interactive-supervisor-ui";
+import { commandExists } from "../src/multiplexer-contracts";
+import { rehydrateInteractiveSubagents } from "../src/rehydrate";
+import { clearSessionScopes, sessionOwner } from "../src/session-scope";
+import {
+  createRootSpawnTreeContext,
+  parseSpawnTreeContext,
+} from "../src/spawn-tree-context";
+import { poll } from "../src/ssh";
+import { registerInteractiveSubagentTools } from "../src/tools/interactive";
+import { createTestSessionScope } from "./session-scope-fixture";
+
+vi.mock("../src/interactive-supervisor-ui", async (original) => ({
+  ...(await original<typeof import("../src/interactive-supervisor-ui")>()),
+  showInteractiveSupervisor: vi.fn(),
+}));
+
+const online = 'test "$3" = dev || exit 255; exec sh -c "$4"';
+const offline = "exit 255";
+const lostReply = 'sh -c "$4"; exit 255';
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+  clearSessionScopes();
+  vi.unstubAllEnvs();
+  vi.clearAllMocks();
+});
+
+function fixture(maxNodes = 8) {
+  // Keep the socket path below the Unix limit, even on macOS.
+  const home = fs.mkdtempSync("/tmp/pi-ssh-");
+  const cwd = join(home, "parent");
+  const remote = join(home, "remote 'workspace");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(remote);
+  for (const key of Object.keys(process.env)) {
+    if (/^(TMUX|HERDR_|HC_|WEZTERM_|KITTY_|ZELLIJ|CMUX_|REX_|SSH_)/.test(key))
+      vi.stubEnv(key, undefined);
+  }
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("TMUX_TMPDIR", home);
+  vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", cwd);
+  vi.stubEnv("PATH", `${home}:${process.env.PATH}`);
+  const executable = (name: string, body: string) =>
+    fs.writeFileSync(join(home, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+  const ssh = (script: string) => executable("ssh", script);
+  ssh(online);
+  executable(
+    "pi",
+    `test "$1" = --session || exit 1
+printf '%s' "$2" > "$ARTIFACT_DIR/actual-session"
+echo ok > "$ARTIFACT_DIR/output.md"
+"$ARTIFACT_DIR/cli.mjs" done 0
+sleep 60`,
+  );
+  const entries: Array<{
+    type: "custom";
+    id: string;
+    parentId: null;
+    timestamp: string;
+    customType: string;
+    data: unknown;
+  }> = [];
+  const scope = createTestSessionScope({
+    sessionManager: {
+      getSessionId: () => "parent",
+      getSessionDir: () => cwd,
+      getEntries: () => entries,
+    },
+    spawnTreeContext: parseSpawnTreeContext({
+      ...createRootSpawnTreeContext("parent", cwd),
+      maxNodes,
+    }),
+  });
+  const owner = sessionOwner(scope);
+  cleanups.push(() => {
+    clearCompletionCoordinator(owner);
+    // Only the disposable server(s) created under this test's private HOME.
+    const root = join(home, ".pi/ssh");
+    if (fs.existsSync(root)) {
+      for (const id of fs.readdirSync(root)) {
+        if (/^[a-f0-9]{16}$/.test(id))
+          spawnSync("tmux", ["-L", `pi-${id}`, "kill-server"]);
+      }
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const tools = new Map();
+  const sendMessage = vi.fn();
+  const pi = scope.pi;
+  Object.assign(pi, {
+    on: vi.fn(),
+    appendEntry: (customType: string, data: unknown) => {
+      entries.push({
+        type: "custom",
+        id: String(entries.length),
+        parentId: null,
+        timestamp: new Date().toISOString(),
+        customType,
+        data,
+      });
+    },
+    registerEntryRenderer: vi.fn(),
+    sendMessage,
+  });
+  pi.registerTool = (t) => tools.set(t.name, t);
+  registerCompletionCoordinator(pi, scope);
+  registerInteractiveSubagentTools(pi, scope);
+  const run = (name: string, args: object) =>
+    tools
+      .get(name)
+      .execute(name, args, undefined, undefined, { ...scope, cwd, ui: {} });
+  const launch = (options: object = {}) =>
+    run("subagent_interactive", {
+      host: "dev",
+      cwd: remote,
+      task: "count",
+      ...options,
+    });
+  const start = async (options: object = {}) => {
+    const result = await launch(options);
+    expect(result.isError, result.content[0].text).not.toBe(true);
+    return scope.interactiveStates.get(result.details.id)!;
+  };
+  const reload = (id: string) => {
+    scope.interactiveStates.clear();
+    rehydrateInteractiveSubagents(cwd, "parent", entries, scope);
+    return scope.interactiveStates.get(id)!;
+  };
+  const cancel = (jobId: string) =>
+    run("cancel_interactive_subagent", { jobId });
+  const tick = () => pollArtifactChanges(pi, owner);
+  const dir = (id: string) => join(home, ".pi/ssh", id);
+  return {
+    scope,
+    owner,
+    run,
+    start,
+    launch,
+    cancel,
+    reload,
+    tick,
+    ssh,
+    dir,
+    sendMessage,
+    executable,
+    cwd,
+  };
+}
+
+describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
+  it.each(["missing cwd", "offline"])(
+    "does not block a peer after a failed group launch: %s",
+    async (failure) => {
+      const f = fixture();
+      const group = { completionPolicy: "group", completionGroupId: "team" };
+      const peer = await f.start(group);
+      if (failure === "offline") f.ssh(offline);
+      const failed = await f.launch({ ...group, cwd: join(f.cwd, "missing") });
+      expect(failed.isError).toBe(true);
+      f.ssh(online);
+      settleCompletionParentTurn(f.owner);
+      await vi.waitFor(
+        async () => {
+          await f.tick();
+          flushCompletionManifests(f.owner);
+          expect(
+            f.sendMessage.mock.calls.filter(
+              ([m]) => m.customType === "subagent-manifest",
+            ),
+          ).toHaveLength(1);
+        },
+        { timeout: 4000 },
+      );
+      const states = Object.values(loadInteractiveStates(f.cwd)!.states);
+      expect(states.find((s) => s.id === peer.id)?.completionGroupId).toBe(
+        "team",
+      );
+      expect(
+        states.filter((s) => s.id !== peer.id && s.completionGroupId),
+      ).toHaveLength(0);
+      if (failure === "missing cwd") expect(states).toHaveLength(1);
+    },
+  );
+
+  it.each([false, true])(
+    "can retry a stop that never arrived (reload: %s)",
+    async (reload) => {
+      const f = fixture();
+      let s = await f.start();
+      f.ssh(offline);
+      await expect(f.cancel(s.id)).rejects.toThrow(/SSH/);
+      const attempt = readPendingCancellationWriteId(s.artifactDir);
+      expect(attempt).toBeTruthy();
+      if (reload) s = f.reload(s.id);
+      f.ssh(online);
+      expect(await poll(s)).toBe("alive");
+      expect((await f.cancel(s.id)).isError).not.toBe(true);
+      expect(await poll(s)).toBe("dead");
+      expect(fs.readFileSync(join(f.dir(s.id), "confirmed"), "utf8")).toBe(
+        attempt,
+      );
+    },
+  );
+
+  it("reconciles a lost stop reply without issuing a second kill", async () => {
+    const f = fixture();
+    const s = await f.start();
+    f.ssh(lostReply);
+    await expect(f.cancel(s.id)).rejects.toThrow(/SSH/);
+    f.reload(s.id);
+    f.ssh(online);
+    expect((await f.cancel(s.id)).isError).not.toBe(true);
+    const events = fs
+      .readFileSync(join(f.dir(s.id), "events.ndjson"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(events.filter((e) => e.source === "parent")).toHaveLength(1);
+  });
+
+  it.each(["cancelObserved", "cancelSubtree"] as const)(
+    "cancels the registered remote pane through the supervisor: %s",
+    async (action) => {
+      const f = fixture();
+      const s = await f.start();
+      const { pi, sessionManager } = f.scope;
+      let open!: () => Promise<void>;
+      pi.registerCommand = (_, command) => {
+        open = () =>
+          command.handler("", {
+            ui: { confirm: vi.fn(async () => true), notify: vi.fn() },
+            sessionManager,
+          } as unknown as Parameters<typeof command.handler>[1]);
+      };
+      pi.registerShortcut = vi.fn();
+      registerInteractiveSupervisor(pi, f.scope);
+      await open();
+      const actions = vi.mocked(showInteractiveSupervisor).mock.calls[0][1]!;
+      expect(
+        actions.items!().some(
+          (item) =>
+            item.kind === "interactive" && item.state === s && item.actionable,
+        ),
+      ).toBe(true);
+      await actions[action]!(s);
+      expect(await poll(s)).toBe("dead");
+    },
+  );
+
+  it("reports the Pi --session path at launch and after reload", async () => {
+    const f = fixture();
+    const result = await f.launch();
+    const { id, sessionFile } = result.details;
+    const file = join(f.dir(id), "actual-session");
+    await vi.waitFor(() => expect(fs.existsSync(file)).toBe(true));
+    const actual = fs.readFileSync(file, "utf8");
+    expect.soft(sessionFile).toBe(actual);
+    f.reload(id);
+    const status = await f.run("get_interactive_subagent_status", {
+      jobId: id,
+    });
+    expect(status.structuredContent.subagents[0].sessionFile).toBe(actual);
+  });
+
+  it("does not retire a live wrapper on a failed tmux query", async () => {
+    const f = fixture(1);
+    const s = await f.start();
+    f.executable("tmux", "exit 1");
+    try {
+      expect(await poll(s)).toBe("unknown");
+      expect((await f.launch()).details.error).toMatch(/max nodes/);
+    } finally {
+      fs.unlinkSync(join(f.cwd, "..", "tmux"));
+    }
+    expect(await poll(s)).toBe("alive");
+  });
+
+  it("keeps the recovery row until the wrapper exits after recording process exit", async () => {
+    const realTmux = execFileSync("sh", ["-c", "command -v tmux"], {
+      encoding: "utf8",
+    }).trim();
+    const f = fixture(1);
+    f.executable("pi", "exit 0");
+    fs.symlinkSync(realTmux, join(f.cwd, "..", "real-tmux"));
+    f.executable(
+      "tmux",
+      `if [ "$1" = set-option ]; then
+  touch "$ARTIFACT_DIR/waiting"
+  while [ ! -e "$ARTIFACT_DIR/release" ]; do sleep 0.05; done
+fi
+exec real-tmux "$@"`,
+    );
+    const s = await f.start();
+    const dir = f.dir(s.id);
+    await vi.waitFor(
+      () => expect(fs.existsSync(join(dir, "waiting"))).toBe(true),
+      { timeout: 4000 },
+    );
+    settleCompletionParentTurn(f.owner);
+    await vi.waitFor(
+      async () => {
+        await f.tick();
+        flushCompletionManifests(f.owner);
+        expect(s.lifecycle?.processStatus).toBeDefined();
+        expect(s.pendingDeliveries).toHaveLength(0);
+        expect(f.sendMessage).toHaveBeenCalled();
+      },
+      { timeout: 4000 },
+    );
+    expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeDefined();
+    f.reload(s.id);
+    f.ssh(offline);
+    await f.tick();
+    expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeDefined();
+    fs.writeFileSync(join(dir, "release"), "");
+    f.ssh(online);
+    await vi.waitFor(
+      async () => {
+        await f.tick();
+        expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeUndefined();
+      },
+      { timeout: 4000 },
+    );
+    expect(f.sendMessage).toHaveBeenCalledTimes(1);
+    expect((await f.start()).id).not.toBe(s.id);
+  });
+
+  it("keeps unknown agents at the cap but frees capacity after exit", async () => {
+    const f = fixture(1);
+    f.executable(
+      "pi",
+      'while [ ! -e "$ARTIFACT_DIR/finish" ]; do sleep 0.05; done',
+    );
+    const s = await f.start();
+    f.ssh(offline);
+    expect(await poll(s)).toBe("unknown");
+    expect((await f.launch()).details.error).toMatch(/max nodes/);
+    f.ssh(online);
+    fs.writeFileSync(join(f.dir(s.id), "finish"), "");
+    await vi.waitFor(
+      async () => {
+        await f.tick();
+        expect(s.status).toBe("exited");
+        expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeUndefined();
+      },
+      { timeout: 4000 },
+    );
+    expect((await f.start()).id).not.toBe(s.id);
+  });
+});
