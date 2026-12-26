@@ -145,6 +145,31 @@ are also cleaned up with their owning workflow.
 See the [workflow guide](./docs/workflows.md) and
 [bundled examples](./examples/workflows/README.md).
 
+## Sub-agent usage in Pi session totals
+
+On Pi versions with `pi.appendUsage()` (Pi 1.8.0 and later),
+pi-subagentura automatically records finalized child assistant usage in the
+owning parent's session totals. This covers synchronous and asynchronous
+in-process jobs, interactive turns, and workflow agents in either execution
+mode. Older Pi versions keep the existing result and workflow usage reports,
+but do not add this usage to the parent session totals.
+
+Each record uses the provider, model, tokens, cache usage, and costs from the
+original assistant message. It does not add context or change workflow budgets.
+A workflow's aggregate and any usage records for a child's descendants are
+not added again. Interactive accounting is asynchronous; it uses settled child
+checkpoints or a bounded transcript read after confirmed process exit. Replaying
+a checkpoint does not append it again when its record is already in the parent
+session.
+
+Cancellation and errors include finalized usage that Pi recorded before the
+stop. Missing or invalid usage, unidentifiable model calls (for example, a
+compaction with no model identity), and records unavailable after a hard kill
+are omitted, not estimated. Closed or replaced parents do not receive late
+records. Recovery needs the original parent session and its surviving usage
+entries; it cannot guarantee recovery after storage failure, loss of the
+transcript, or a crash that prevents either process from saving a record.
+
 ## Why use it?
 
 - Route work to attachable interactive specialists with `--orchestratorv2`

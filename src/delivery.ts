@@ -72,6 +72,7 @@ function copyDeliveryState(
   entry: InteractiveSubagentPersistedStateV2,
 ): void {
   entry.eventByteCursor = state.eventByteCursor ?? 0;
+  entry.usageRetry = state.usageRetry;
   entry.activeTurnId = state.activeTurnId;
   entry.pendingDeliveries = state.pendingDeliveries ?? [];
   entry.deliveryReceipts = state.deliveryReceipts ?? [];

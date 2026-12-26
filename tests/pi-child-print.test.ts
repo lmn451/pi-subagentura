@@ -77,6 +77,15 @@ it("exits cleanly after a fast print-mode child records its persisted turn", () 
     expect(readEvents(art)).toMatchObject([
       { type: "turn_started", turnId: userEntry?.id },
       {
+        type: "usage_settled",
+        turnId: userEntry?.id,
+        sample: {
+          provider: "subagentura-e2e",
+          model: "mock",
+          usage: { input: 7, output: 3 },
+        },
+      },
+      {
         type: "completion",
         turnId: userEntry?.id,
         outcome: "done",

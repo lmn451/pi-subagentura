@@ -1,4 +1,8 @@
-import type { OutputSnapshotError, SubagentEvent } from "./artifact";
+import type {
+  LifecycleArtifactEvent,
+  OutputSnapshotError,
+  SubagentEvent,
+} from "./artifact";
 import type { TelemetryResultReadOutcome } from "./telemetry";
 import { assertNever } from "./assert-never";
 
@@ -10,8 +14,8 @@ export interface SelectedCompletion {
 
 export interface ReadCompletionSelection {
   completion: SelectedCompletion | undefined;
-  lifecycleEvent: SubagentEvent | null;
-  processExitEvent: SubagentEvent | null;
+  lifecycleEvent: LifecycleArtifactEvent | null;
+  processExitEvent: LifecycleArtifactEvent | null;
   artifactClosed: boolean;
 }
 
@@ -37,7 +41,7 @@ export type ArtifactReadSource =
 
 interface ArtifactReadPlanContext {
   readonly selection: ReadCompletionSelection;
-  readonly terminalEvent: SubagentEvent | null;
+  readonly terminalEvent: LifecycleArtifactEvent | null;
 }
 
 export type MetadataReadPlan = ArtifactReadPlanContext & {
@@ -110,6 +114,7 @@ function isSettled(event: SubagentEvent): boolean {
       return true;
     case "turn_started":
     case "tool_activity":
+    case "usage_settled":
       return false;
     default:
       return assertNever(event);
@@ -134,6 +139,7 @@ export function completionForRead(
           break;
         case "turn_started":
         case "tool_activity":
+        case "usage_settled":
           break;
         default:
           return assertNever(event);
@@ -151,12 +157,12 @@ export function completionForRead(
   let activeCompletion:
     | Extract<SubagentEvent, { type: "completion" }>
     | undefined;
-  let activeLifecycle: SubagentEvent | null = null;
+  let activeLifecycle: LifecycleArtifactEvent | null = null;
   let unscopedCompletion:
     | Extract<SubagentEvent, { type: "completion" }>
     | undefined;
-  let unscopedLifecycle: SubagentEvent | null = null;
-  let processExitEvent: SubagentEvent | null = null;
+  let unscopedLifecycle: LifecycleArtifactEvent | null = null;
+  let processExitEvent: LifecycleArtifactEvent | null = null;
   let artifactClosed = false;
   for (const event of allEvents) {
     switch (event.type) {
@@ -185,6 +191,8 @@ export function completionForRead(
           activeCompletion === undefined
         )
           activeLifecycle = event;
+        break;
+      case "usage_settled":
         break;
       default:
         return assertNever(event);

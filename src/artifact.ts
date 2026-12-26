@@ -4,7 +4,7 @@
  * Each interactive sub-agent owns a directory under the parent's artifacts root.
  * The directory holds three kinds of files:
  *
- *   events.ndjson    — append-only log of lifecycle and tool_activity events
+ *   events.ndjson    — append-only log of lifecycle, activity, and settled usage
  *   output.md        — mutable staging file for the active child turn; reset at turn start
  *   outputs/<id>.md  — immutable protocol-v2 snapshots, atomically captured
  *                      before their completion event is appended
@@ -56,6 +56,10 @@ import {
 } from "./telemetry";
 import { parseJsonRecord, parseJsonValue } from "./json-input";
 import { assertNever } from "./assert-never";
+import {
+  parseModelUsageSample,
+  type IdentifiedUsageSample,
+} from "./parent-usage";
 export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
@@ -213,6 +217,14 @@ export type SubagentEventV2 =
       eventId: string;
       turnId: string;
       ts: number;
+      type: "usage_settled";
+      sample: IdentifiedUsageSample;
+    }
+  | {
+      version: 2;
+      eventId: string;
+      turnId: string;
+      ts: number;
       type: "process_exited";
       status: "done" | "error" | "cancelled";
       exitCode: number;
@@ -227,6 +239,10 @@ export type CompletionEventV2 = Extract<
   { type: "completion" }
 >;
 export type SubagentEvent = SubagentEventV2;
+export type LifecycleArtifactEvent = Exclude<
+  SubagentEvent,
+  { type: "usage_settled" }
+>;
 export type TurnTerminalEvent = Extract<SubagentEvent, { type: "completion" }>;
 export type CompletionEvent = TurnTerminalEvent;
 
@@ -242,6 +258,7 @@ export function isTurnTerminal(
     case "turn_started":
     case "tool_activity":
     case "process_exited":
+    case "usage_settled":
       return false;
     default:
       return assertNever(event);
@@ -256,6 +273,7 @@ export function isArtifactOutputSettled(event: SubagentEvent): boolean {
       return true;
     case "turn_started":
     case "tool_activity":
+    case "usage_settled":
       return false;
     default:
       return assertNever(event);
@@ -272,6 +290,7 @@ export function isCompletionEvent(
     case "turn_started":
     case "tool_activity":
     case "process_exited":
+    case "usage_settled":
       return false;
     default:
       return assertNever(event);
@@ -821,6 +840,14 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
       message,
     };
   }
+  if (obj.type === "usage_settled") {
+    const raw = obj.sample as Record<string, unknown> | undefined;
+    const callId = normalizeId(raw?.callId, MAX_TURN_ID_LENGTH * 2 + 1);
+    const sample = parseModelUsageSample(raw);
+    return callId && sample
+      ? { ...base, type: "usage_settled", sample: { ...sample, callId } }
+      : null;
+  }
   if (
     obj.type === "completion" &&
     (obj.outcome === "done" ||
@@ -1261,10 +1288,13 @@ export function listArtifacts(rootDir: string): SubagentArtifact[] {
   return out;
 }
 
-/** Most recent event, or null if no events yet. */
-export function lastEvent(art: SubagentArtifact): SubagentEvent | null {
-  const events = readEvents(art);
-  return events.length > 0 ? events[events.length - 1] : null;
+/** Most recent lifecycle or activity event, or null if none. */
+export function lastEvent(
+  art: SubagentArtifact,
+): LifecycleArtifactEvent | null {
+  return (
+    readEvents(art).findLast((event) => event.type !== "usage_settled") ?? null
+  );
 }
 
 // ── Cleanup / TTL ───────────────────────────────────────────────────
@@ -1532,6 +1562,7 @@ export interface InteractiveSubagentPersistedStateV2 {
   /** Closed analytics dimensions only; never task, prompt, output, or identity. */
   telemetry?: PersistedInteractiveTelemetry;
   eventByteCursor?: number;
+  usageRetry?: { offset: number; turnId: string };
   activeTurnId?: string;
   pendingDeliveries?: PersistedDeliveryIntent[];
   deliveryReceipts?: string[];
@@ -2328,6 +2359,21 @@ function normalizeV2StatePayload(
           ? { parentSessionId: entry.parentSessionId }
           : {}),
         eventByteCursor: cursor(entry.eventByteCursor, 0),
+        ...(entry.usageRetry &&
+        typeof entry.usageRetry === "object" &&
+        "offset" in entry.usageRetry &&
+        "turnId" in entry.usageRetry &&
+        typeof entry.usageRetry.turnId === "string" &&
+        entry.usageRetry.turnId.length <= MAX_TURN_ID_LENGTH &&
+        cursor(entry.usageRetry.offset, -1) >= 0 &&
+        cursor(entry.usageRetry.offset, -1) < cursor(entry.eventByteCursor, 0)
+          ? {
+              usageRetry: {
+                offset: cursor(entry.usageRetry.offset, 0),
+                turnId: entry.usageRetry.turnId,
+              },
+            }
+          : {}),
         ...(typeof entry.activeTurnId === "string"
           ? { activeTurnId: entry.activeTurnId }
           : {}),
@@ -2604,6 +2650,7 @@ export function appendInteractiveState(
     current.states[entry.id] = {
       ...entry,
       eventByteCursor: "eventByteCursor" in entry ? entry.eventByteCursor : 0,
+      usageRetry: "usageRetry" in entry ? entry.usageRetry : undefined,
       pendingDeliveries:
         "pendingDeliveries" in entry ? entry.pendingDeliveries : [],
       deliveryReceipts:
