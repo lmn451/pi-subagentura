@@ -776,7 +776,13 @@ export function registerWorkflowTool(
 
       let named: ReturnType<typeof resolveAgentLaunch> | undefined;
       try {
-        if (agent !== undefined)
+        if (tryProcess && flowProfile) {
+          if (!childScope || childScope.workflowAdmissionClosed || flowInstance)
+            throw new Error(
+              "Interactive Flow requires a live parent and an unpinned profile.",
+            );
+          named = resolveAgentLaunch(pi, ctx, { agent: flowProfile });
+        } else if (agent !== undefined)
           named = resolveAgentLaunch(pi, ctx, {
             agent,
             persona,
@@ -849,6 +855,7 @@ export function registerWorkflowTool(
             };
           }
           if (
+            flowProfile !== undefined ||
             err instanceof MultiplexerContextUnavailableError ||
             err instanceof UnconfirmedPaneAllocationError ||
             err instanceof UnconfirmedLaunchSubmissionError ||
@@ -1275,6 +1282,12 @@ export function registerWorkflowTool(
           "Resume only an interrupted checkpoint at this runEpoch. Requires checkpointId and the original inputs.",
       }),
     ),
+    interactive: Type.Optional(
+      Type.Boolean({
+        description:
+          "Run unpinned Flow roles in isolated interactive panes. Requires checkpointId and a multiplexer. No in-process fallback.",
+      }),
+    ),
     checkpointId: Type.Optional(
       Type.String({
         pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
@@ -1409,6 +1422,18 @@ export function registerWorkflowTool(
       let completion: ResolvedCompletionPolicy;
       let plan: WorkflowPlan | undefined;
       try {
+        if (
+          params.interactive !== undefined &&
+          typeof params.interactive !== "boolean"
+        )
+          throw new Error("interactive must be a boolean.");
+        if (
+          params.interactive &&
+          (!params.checkpointId || params.plan !== undefined)
+        )
+          throw new Error(
+            "Interactive Flow requires a checkpointed script, not a plan.",
+          );
         if (params.plan !== undefined) {
           if (
             !params.checkpointId ||
@@ -1492,6 +1517,7 @@ export function registerWorkflowTool(
           : {
               runId: params.checkpointId,
               expectedEpoch: params.resumeEpoch,
+              interactive: params.interactive,
               savedName: !params.script?.trim() ? params.name : undefined,
               expectedRevision: params.planRevision,
               resumeOnReload:
@@ -2921,6 +2947,7 @@ export function registerWorkflowTool(
                 checkpointId: runId,
                 resumeEpoch: epoch,
                 script: snapshot.script,
+                ...(snapshot.interactive ? { interactive: true } : {}),
                 args,
                 budget: snapshot.budget,
                 async: true,

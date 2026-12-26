@@ -72,6 +72,14 @@ export const scenarios = {
     child: "[E2E:CHILD_WORKFLOW_PROCESS]",
     expected: 'Workflow "e2e-workflow" complete',
   },
+  "flow-workflow": {
+    name: "flow-workflow",
+    marker: "[E2E:WORKFLOW_FLOW]",
+    gate: "release-workflow-process",
+    prompt: "[E2E:WORKFLOW_FLOW] PARENT_CONTEXT_SENTINEL Run the Flow fixture.",
+    child: "[E2E:CHILD_WORKFLOW_PROCESS]",
+    expected: 'Workflow "e2e-workflow" complete',
+  },
   "workflow-partial": {
     name: "workflow-partial",
     marker: "[E2E:WORKFLOW_PARTIAL]",

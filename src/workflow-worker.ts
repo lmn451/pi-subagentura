@@ -1088,6 +1088,9 @@ async function handleWorkerRpc(
     const journal = engine.checkpoint;
     if (!journal) throw new Error("Flow requires a checkpoint.");
     const run = journal.startFlow(parseJsonValue(msg.payload));
+    const isolation: "process" | "in-process" = journal.interactive
+      ? "process"
+      : "in-process";
     // Rebuild the script-visible sequence by consuming each original start in
     // order. The journal supplies committed responses without a model call.
     while (run.gate || run.next()) {
@@ -1104,7 +1107,7 @@ async function handleWorkerRpc(
           flowProfile: step.profile,
           ...(run.instance ? { flowInstance: run.instance } : {}),
           label: step.role,
-          isolation: "in-process" as const,
+          isolation,
         };
         return { step, prompt, opts };
       });

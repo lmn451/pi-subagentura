@@ -246,6 +246,7 @@ const operationId = Type.Union([
 ]);
 const rootDefinition = Type.Object(
   {
+    interactive: Type.Optional(Type.Literal(true)),
     script: Type.String(),
     budget: Type.Union([count, Type.Null()]),
     name: Type.Optional(Type.String({ pattern: "^[a-z0-9][a-z0-9-]{0,63}$" })),
@@ -495,6 +496,7 @@ export interface CheckpointOptions {
   root?: string;
   expectedEpoch?: number;
   savedName?: string;
+  interactive?: boolean;
   expectedRevision?: number;
   /** Host policy, never supplied by workflow scripts. */
   resumeOnReload?: boolean;
@@ -667,6 +669,7 @@ function openWriter(
     args,
     budget,
     model,
+    ...(options.interactive ? ["interactive"] : []),
   ]);
   const journal = readJournal(
     options,
@@ -697,6 +700,7 @@ function openWriter(
       : {
           script,
           budget,
+          ...(options.interactive ? { interactive: true as const } : {}),
           ...(options.savedName ? { name: options.savedName } : {}),
         },
   );
@@ -2218,13 +2222,21 @@ function readJournal(
         throw new Error(
           "No saved root script. Supply the original workflow inputs.",
         );
-      const { script, budget, name } = rootSnapshot;
+      const { script, budget, name, interactive } = rootSnapshot;
       if (
         !model ||
-        digest([1, script, args === undefined, args, budget, model]) !== seed
+        digest([
+          1,
+          script,
+          args === undefined,
+          args,
+          budget,
+          model,
+          ...(interactive ? ["interactive"] : []),
+        ]) !== seed
       )
         throw invalid();
-      return { script, budget, name };
+      return { script, budget, name, ...(interactive ? { interactive } : {}) };
     },
     notice: () => {
       if (terminal?.notice)
@@ -2390,6 +2402,7 @@ function readJournal(
     }
     return {
       runEpoch,
+      interactive: rootInput?.interactive === true,
       isSkipped: (taskId: string) => skipped.has(taskId),
       definition(path: string, load: () => string | null) {
         if (closed) throw invalid();
@@ -2436,6 +2449,10 @@ function readJournal(
         )
           throw invalid();
         const task = requireFlowProvider().validateFlowTask(value);
+        if (rootInput?.interactive && task.owner.assignment)
+          throw new Error(
+            "Interactive Flow cannot use a pinned owner assignment.",
+          );
         if (task.gate && member)
           throw new Error("Grouped completion cannot wait for a human gate.");
         if (flow) {

@@ -173,6 +173,31 @@ after the first 32, only the user command can create more. Appending phases
 requires the direct command with the full phase. Checkpoints created without
 a saved budget cannot increase it.
 
+## Interactive Flow roles
+
+With the Flow extension installed, set `interactive: true` on the **workflow tool**
+call with a `checkpointId` and a script that calls `flow(task)`. This is not a
+Flow task field. Check that `workflow.parameters.properties.interactive.type` is
+`"boolean"` before opting in on older hosts. Omit the flag for in-process roles.
+Ordinary `agent()` calls keep their own isolation settings.
+
+Each role turn starts a separate Pi process without the parent transcript.
+The named profile supplies the prompt, tools, model and thinking settings.
+Pinned owner assignments are not supported. A launch failure stops the run;
+the host does not retry in process.
+
+In tmux, use `Ctrl-b w` to select the child window, or use
+`tmux attach-session -t SESSION:WINDOW` from another terminal. Type a message
+and press Enter while the child is working to steer it. Use `Ctrl-b l` to
+return to the previous window. Later turns do not change a committed result.
+Cancel the workflow with `cancel_workflow` to stop active children.
+
+The checkpoint stores this mode. Use the same flag for tool replay;
+`/workflow-plan resume ID EPOCH JSON_ARGS` restores it automatically.
+Committed steps replay without new panes. If an interrupted Flow attempt has
+no recorded result, inspect the work before starting another task. The host
+will not launch a duplicate.
+
 ## Manual recovery for text workflows (experimental)
 
 Set `checkpointId` on the `workflow` tool call, for example `review-42`.
