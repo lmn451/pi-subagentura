@@ -285,41 +285,56 @@ describe("parent split planning before native dispatch", () => {
     expect(s.modelRegistry.classify).toHaveBeenCalledOnce();
   });
 
-  it("retires all ready parts on cancellation until the parent replans", async () => {
-    const s = await setup("forced");
-    addOwner(s, apiId, apiWork);
-    s.modelRegistry.classify
-      .mockResolvedValueOnce(
-        classifierResult("split", { split: 1, none: 0, candidate_0: 0 }),
-      )
-      .mockResolvedValue(
-        classifierResult("candidate_0", { candidate_0: 1, none: 0 }),
+  it.each(["valid", "oversized", "whole as part"])(
+    "retires all ready parts on %s cancellation until the parent replans",
+    async (kind) => {
+      const s = await setup("forced");
+      addOwner(s, apiId, apiWork);
+      s.modelRegistry.classify
+        .mockResolvedValueOnce(
+          classifierResult("split", { split: 1, none: 0, candidate_0: 0 }),
+        )
+        .mockResolvedValue(
+          classifierResult("candidate_0", { candidate_0: 1, none: 0 }),
+        );
+      await s.call(advisor, { routingDescription: whole });
+      for (const routingDescription of [apiWork, releaseWork])
+        await s.call(advisor, { routingDescription, part: true });
+      const cancelled = await s.call(
+        advisor,
+        {
+          routingDescription:
+            kind === "oversized"
+              ? "x".repeat(4097)
+              : kind === "whole as part"
+                ? whole
+                : "Third responsibility",
+          part: true,
+        },
+        AbortSignal.abort(),
       );
-    await s.call(advisor, { routingDescription: whole });
-    for (const routingDescription of [apiWork, releaseWork])
-      await s.call(advisor, { routingDescription, part: true });
-    const cancelled = await s.call(
-      advisor,
-      { routingDescription: "Third responsibility", part: true },
-      AbortSignal.abort(),
-    );
-    expect(cancelled.details.decision.kind).toBe("cancelled");
-    const handoff = {
-      id: apiId,
-      routingDescription: apiWork,
-      message: apiMaterial,
-    };
-    expect(await s.call(follow, handoff)).toMatchObject(blocked);
-    expect(
-      await s.call(follow, { ...handoff, explicitTarget: apiWork }),
-    ).toMatchObject(blocked);
-    expect(send).not.toHaveBeenCalled();
-    s.modelRegistry.classify.mockResolvedValueOnce(
-      classifierResult("candidate_0", { candidate_0: 1, split: 0, none: 0 }),
-    );
-    await s.call(advisor, { routingDescription: apiWork });
-    expect((await s.call(follow, handoff)).details.status).toBe("sent");
-  });
+      expect(cancelled.details.decision.kind).toBe("cancelled");
+      const handoff = {
+        id: apiId,
+        routingDescription: apiWork,
+        message: apiMaterial,
+      };
+      expect(await s.call(follow, handoff)).toMatchObject(blocked);
+      const rejected = await s.call(advisor, {
+        routingDescription: "x".repeat(4097),
+      });
+      expect(rejected.details.decision.reason).toBe("invalid_input");
+      expect(
+        await s.call(follow, { ...handoff, explicitTarget: apiWork }),
+      ).toMatchObject(blocked);
+      expect(send).not.toHaveBeenCalled();
+      s.modelRegistry.classify.mockResolvedValueOnce(
+        classifierResult("candidate_0", { candidate_0: 1, split: 0, none: 0 }),
+      );
+      await s.call(advisor, { routingDescription: apiWork });
+      expect((await s.call(follow, handoff)).details.status).toBe("sent");
+    },
+  );
 
   it("retains ordinary part 33 and reports the capacity limit instead of dropping advice", async () => {
     const s = await setup("forced");

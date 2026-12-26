@@ -223,8 +223,10 @@ new child's responsibility. Ordinary split plans can track up to 128 distinct
 parts. The next distinct part returns `planning_limit` instead of a recommendation.
 Reassessing a part replaces it in place. Recursive mode keeps its smaller
 assessment budget. Cancellation retires the current plan, including siblings.
-Stop routing on cancellation. If the user asks to resume, assess the whole
-request again before dispatch.
+Stop routing on cancellation, even when the cancelled input was invalid.
+Before the first whole assessment, no implicit handoff is ready. A rejected
+retry must not restore earlier advice or reopen the explicit-target exception.
+If the user asks to resume, assess the whole request again before dispatch.
 
 A missing plan returns `split_plan_required` before dispatch. A named-child
 scope check does not count. Reassess after a new user request, session change,

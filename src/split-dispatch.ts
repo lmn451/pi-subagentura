@@ -47,58 +47,64 @@ function currentPlan(scope: SessionScope, requestId: string) {
     : undefined;
 }
 
-// Replace the slot before awaiting the classifier. An older reply cannot unlock
-// a newer plan, even if two calls for the same description finish out of order.
+function retirePlan(plan: Plan): void {
+  // Detach the pending whole assessment as well as all its parts. Late
+  // completions must not reopen a cancelled plan.
+  plan.assessment = { decision: { kind: "cancelled" } };
+  plan.parts.clear();
+}
+
+// Start a replacement before validation. Rejected retries must leave a blocked
+// plan, not look like a fresh explicit request.
 export function beginSplitAssessment(
   scope: SessionScope,
   requestId: string | undefined,
   description: string | undefined,
   part: boolean,
+  signal?: AbortSignal,
 ):
   | ((decision: RoutingDecision) => void)
   | "planning_limit"
   | "invalid_input"
+  | "cancelled"
   | undefined {
-  if (!part) plans.delete(scope);
-  if (
-    !requestId ||
-    typeof description !== "string" ||
-    !description.trim() ||
-    Buffer.byteLength(description) > MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES
-  )
+  if (!requestId) {
+    const previous = plans.get(scope);
+    if (previous) retirePlan(previous);
     return;
-  const key = description.trim();
-  const assessment: Assessment = {};
-  if (part) {
-    const plan = currentPlan(scope, requestId);
-    if (plan?.assessment.decision?.kind !== "split_needed") return;
+  }
+  const key =
+    typeof description === "string" &&
+    Buffer.byteLength(description) <= MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES
+      ? description.trim()
+      : "";
+  const plan: Plan = (part && currentPlan(scope, requestId)) || {
+    generation: scope.generation,
+    requestId,
+    whole: part ? "" : key,
+    assessment: {},
+    parts: new Map(),
+  };
+  plans.set(scope, plan);
+  if (signal?.aborted) {
+    retirePlan(plan);
+    return "cancelled";
+  }
+  if (!key) return "invalid_input";
+  const slot: Assessment = {};
+  if (!part) plan.assessment = slot;
+  else if (plan.assessment.decision?.kind === "split_needed") {
     if (key === plan.whole) return "invalid_input";
     if (
       !plan.parts.has(key) &&
       plan.parts.size >= MAX_ORCHESTRATOR_ROUTING_RECORDS
     )
       return "planning_limit";
-    plan.parts.set(key, assessment);
-    return (decision) => {
-      if (plan.parts.get(key) !== assessment) return;
-      if (decision.kind === "cancelled") {
-        // Retire all siblings, not an unrelated replacement plan.
-        plan.assessment.decision = decision;
-        plan.parts.clear();
-        return;
-      }
-      assessment.decision = decision;
-    };
+    plan.parts.set(key, slot);
   }
-  plans.set(scope, {
-    generation: scope.generation,
-    requestId,
-    whole: key,
-    assessment,
-    parts: new Map(),
-  });
   return (decision) => {
-    assessment.decision = decision;
+    if (decision.kind === "cancelled") retirePlan(plan);
+    else slot.decision = decision;
   };
 }
 

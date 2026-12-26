@@ -219,8 +219,11 @@ export function registerOrchestratorRouterTool(
               latestUserRequestIdentity(ctx)?.id,
               params?.routingDescription,
               params?.part === true,
+              signal,
             )
           : undefined;
+      if (record === "cancelled")
+        return routingAdviceResult({ kind: "cancelled" });
       if (typeof record === "string")
         return routingAdviceResult(errorDecision(record));
       const result = await resolveOrchestratorRoute({
