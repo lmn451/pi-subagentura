@@ -132,7 +132,7 @@ async function resolveAutomaticMuxForLaunch(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ): Promise<ResolvedMux> {
-  const current = await resolveCurrentMuxContextAsync(env, signal);
+  const current = await resolveCurrentMuxContextAsync(env, signal, "launch");
   const attached = attachedLaunch(current);
   if (attached) return attached;
   const tmux = getMux({ preference: "tmux" });
