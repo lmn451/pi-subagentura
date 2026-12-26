@@ -8,6 +8,8 @@ import {
   type MuxTarget,
   isZellijSessionName,
   isHerdrCoreTerminalId,
+  isKittyListenAddress,
+  isKittyWindowId,
 } from "./multiplexer-contracts";
 import {
   CMUX_DISCOVERY_TIMEOUT_MS,
@@ -47,6 +49,7 @@ const MUX_LABELS: Record<MuxName, string> = {
   "herdr-core": "Herdr Core",
   wezterm: "WezTerm",
   cmux: "cmux",
+  kitty: "kitty",
 };
 
 function safeSelector(value: string | undefined): value is string {
@@ -157,6 +160,16 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
       });
     }
   }
+  if (isKittyListenAddress(env.KITTY_LISTEN_ON)) {
+    names.push("kitty");
+    if (isKittyWindowId(env.KITTY_WINDOW_ID)) {
+      targets.push({
+        mux: "kitty",
+        paneId: env.KITTY_WINDOW_ID,
+        server: env.KITTY_LISTEN_ON,
+      });
+    }
+  }
   if (
     env.CMUX_SOCKET_PATH !== undefined ||
     env.CMUX_WORKSPACE_ID !== undefined ||
@@ -239,6 +252,7 @@ export function resolveCurrentMuxContext(
 export async function resolveCurrentMuxContextAsync(
   env: NodeJS.ProcessEnv = process.env,
   signal?: AbortSignal,
+  purpose: "advisory" | "launch" = "advisory",
 ): Promise<CurrentMuxContext> {
   signal?.throwIfAborted();
   const observation = { ...env };
@@ -253,6 +267,7 @@ export async function resolveCurrentMuxContextAsync(
     inspectionScope(targets),
     signal,
     recordFailure,
+    purpose,
   );
   signal?.throwIfAborted();
   if (!context)

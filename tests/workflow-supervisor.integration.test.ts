@@ -136,7 +136,13 @@ import {
   workflowJobRegistry,
   type WorkflowJobState,
 } from "../src/workflow-jobs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { registerWorkflowTool } from "../src/workflow-tool";
+import {
+  registerNamedAgents,
+  RUNTIME_AGENT_REGISTER_EVENT,
+} from "../src/named-agents";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { createTelemetrySession } from "../src/telemetry";
 import {
   clearCompletionCoordinator,
@@ -362,6 +368,139 @@ afterEach(() => {
 });
 
 describe("workflow supervisor integration", () => {
+  it.each(["process", "in-process"] as const)(
+    "resolves named workflow agents on the host for %s",
+    async (isolation) => {
+      const cwd = tempDir();
+      vi.stubEnv("PI_CODING_AGENT_DIR", cwd);
+      mkdirSync(join(cwd, "agents"));
+      writeFileSync(
+        join(cwd, "agents/reviewer.md"),
+        "---\nname: reviewer\ndescription: Review\nmodel: test/model\nthinkingLevel: high\ntools: []\n---\nReview carefully.",
+      );
+      const { context } = liveSessionContext({
+        id: 51,
+        sessionId: "named-workflow",
+      });
+      const { pi, findTool } = makePi();
+      registerWorkflowTool(pi as never, context);
+      const model = { provider: "test", id: "override" };
+      const script = `export const meta = { name: "named", description: "d" };
+      return await agent("inspect", { agent: "reviewer", isolation: "${isolation}",
+        persona: "Check changes.", model: "test/override", thinkingLevel: "low" });`;
+      mockStartSubagentJob.mockResolvedValueOnce({
+        jobId: "named-child",
+        jobPromise: Promise.resolve(subagentResult("done")),
+        liveStatus: { turn: 0, output: "", usage: {} },
+        session: { abort: vi.fn() },
+        modelLabel: "test/override",
+        thinkingLevel: "low",
+        start: vi.fn(() => true),
+      });
+      try {
+        const execution = findTool().execute(
+          "call-named",
+          { script, async: false },
+          undefined,
+          vi.fn(),
+          { cwd, modelRegistry: { getAll: () => [model] } },
+        );
+        if (isolation === "process") {
+          await vi.waitFor(() => expect(mockLaunch).toHaveBeenCalledOnce(), {
+            timeout: 10_000,
+          });
+          expect(mockLaunch).toHaveBeenCalledWith(
+            expect.objectContaining({
+              model: "test/override",
+              modelProvider: "test",
+              tools: [],
+              thinkingLevel: "low",
+              persona: "Review carefully.\n\nCheck changes.",
+            }),
+          );
+          releaseAgent(subagentResult("done"));
+        } else {
+          await vi.waitFor(
+            () => expect(mockStartSubagentJob).toHaveBeenCalledOnce(),
+            { timeout: 10_000 },
+          );
+          expect(mockStartSubagentJob).toHaveBeenCalledWith(
+            expect.objectContaining({
+              resolvedModel: model,
+              modelOverride: undefined,
+              tools: [],
+              thinkingLevel: "low",
+              systemPrompt: "Review carefully.\n\nCheck changes.",
+            }),
+          );
+        }
+        await execution;
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    { agent: "missing", message: "Named agent not found", model: undefined },
+    { agent: "reviewer", message: "Unknown model", model: "unavailable" },
+    { agent: "reviewer", message: "Ambiguous model", model: "shared" },
+    { agent: "reviewer", message: "Ambiguous named agent", model: undefined },
+  ])(
+    "rejects invalid named launch $message without either backend",
+    async ({ agent, model, message }) => {
+      const cwd = tempDir();
+      vi.stubEnv("PI_CODING_AGENT_DIR", cwd);
+      mkdirSync(join(cwd, "agents"));
+      writeFileSync(
+        join(cwd, "agents/reviewer.md"),
+        "---\nname: reviewer\ndescription: Review\ntools: []\n---\nReview.",
+      );
+      const { context } = liveSessionContext({
+        id: 52,
+        sessionId: "unknown-workflow",
+      });
+      const { pi, findTool } = makePi();
+      if (message === "Ambiguous named agent") {
+        const events = createEventBus();
+        Object.assign(pi, { events });
+        registerNamedAgents(pi as never);
+        events.emit(RUNTIME_AGENT_REGISTER_EVENT, {
+          version: 1,
+          name: "reviewer",
+          definition: { description: "Review", systemPrompt: "runtime" },
+        });
+      }
+      registerWorkflowTool(pi as never, context);
+      try {
+        const response = await findTool().execute(
+          "call-unknown",
+          {
+            script: `export const meta = { name: "unknown", description: "d" };
+          return await agent("inspect", ${JSON.stringify({ agent, model })});`,
+            async: false,
+          },
+          undefined,
+          vi.fn(),
+          {
+            cwd,
+            modelRegistry: {
+              getAll: () => [
+                { provider: "a", id: "shared" },
+                { provider: "b", id: "shared" },
+              ],
+            },
+          },
+        );
+        expect(JSON.stringify(response)).toContain(message);
+        expect(mockLaunch).not.toHaveBeenCalled();
+        expect(mockStartSubagentJob).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("isolates every concrete backend construction and pane creation path", async () => {
     const backends = [
       (await import("../src/multiplexer-tmux")).TmuxMultiplexer,

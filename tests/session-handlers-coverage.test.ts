@@ -1,5 +1,18 @@
+import { registerWorkflowTool } from "../src/workflow-tool";
+import {
+  inspectCheckpoint,
+  openCheckpoint,
+  recentCheckpointIds,
+  workflowRecoveryNote,
+} from "../src/workflow-checkpoint";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readdirSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -250,6 +263,220 @@ describe("session handler lifecycle callbacks", () => {
     }
     delete process.env[LINEAGE_BOOTSTRAP_ENV];
     rmSync(root, { recursive: true, force: true });
+  });
+
+  it("injects one bounded recovery note only on interactive input and rechecks status", () => {
+    vi.stubEnv("HOME", root);
+    try {
+      const registration = registerHandlers();
+      const { handlers } = registration;
+      const location = { sessionId: "session-a", runId: "work", model: "test" };
+      const job = openCheckpoint(
+        location,
+        root,
+        "PRIVATE SCRIPT",
+        undefined,
+        20,
+      );
+      job.close();
+      const ctx = {
+        cwd: root,
+        ui: { notify: vi.fn(), setStatus: vi.fn(), setWidget: vi.fn() },
+        sessionManager: {
+          getSessionId: () => location.sessionId,
+          getEntries: () => [],
+          getBranch: () => [
+            {
+              type: "message",
+              message: {
+                role: "toolResult",
+                toolName: "workflow",
+                details: {
+                  durableId: "checkpoint:work",
+                  result: "PRIVATE RESULT",
+                },
+              },
+            },
+          ],
+        },
+      };
+      const start = (reason: string) =>
+        handlers.get("session_start")![0]({ reason }, ctx);
+      const input = (source: string) => handlers.get("input")![0]({ source });
+      const messages = [
+        { role: "system", content: "rules" },
+        { role: "user", content: "hello" },
+      ];
+      const inject = () =>
+        handlers.get("context_with_system")![0]({ messages });
+      start("resume");
+      input("extension");
+      expect(inject()).toBeUndefined();
+      input("interactive");
+      const result = inject();
+      expect(result.messages[0]).toBe(messages[0]);
+      expect(result.messages.at(-1)).toBe(messages[1]);
+      expect(result.messages[1]).toMatchObject({
+        customType: "subagentura-workflow-recovery",
+        display: false,
+      });
+      expect(result.messages[1].content).toContain("checkpoint:work");
+      expect(result.messages[1].content).not.toContain("PRIVATE");
+      input("interactive");
+      expect(inject()).toBeUndefined();
+      start("reload");
+      input("interactive");
+      handlers.get("context_with_system")![0]({
+        messages: [{ role: "assistant", content: "other" }],
+      });
+      expect(inject()).toBeUndefined();
+      start("fork");
+      input("interactive");
+      expect(inject()).toBeUndefined();
+      start("reload");
+      inspectCheckpoint(location, root, 1);
+      input("interactive");
+      expect(inject()).toBeUndefined();
+      expect(workflowJobRegistry.size).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it.each(["startup", "reload", "resume"])(
+    "reconciles a missed terminal notification on %s without a live job",
+    async (reason) => {
+      vi.useRealTimers();
+      vi.stubEnv("HOME", root);
+      const registration = registerHandlers();
+      try {
+        const checkpoint = {
+          sessionId: "delivery",
+          runId: "orphan",
+          model: "m",
+          noticeJobId: "wf_0123456789",
+        };
+        openCheckpoint(checkpoint, root, "original", undefined, 5).finish(
+          "private result",
+        );
+        startSession(registration, root, "delivery", undefined, reason);
+        await vi.waitFor(() =>
+          expect(registration.pi.sendMessage).toHaveBeenCalledWith(
+            expect.objectContaining({
+              customType: "subagent-manifest",
+              content: expect.stringContaining("checkpoint:orphan"),
+            }),
+            expect.anything(),
+          ),
+        );
+        expect(workflowJobRegistry.size).toBe(0);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+  it("skips a large but valid journal without losing explicit status", async () => {
+    vi.stubEnv("HOME", root);
+    try {
+      const location = { sessionId: "owner", runId: "big", model: "test" };
+      const job = openCheckpoint(location, root, "private", undefined, 20);
+      await job.begin("one", { id: "t", isolation: "in-process" });
+      job.dispatch("t");
+      job.commit("t", "x".repeat(256 * 1024), {
+        input: 0,
+        output: 0,
+        turns: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        costUsd: 0,
+        totalTokens: 0,
+      });
+      job.close();
+      expect(workflowRecoveryNote(root, "owner", ["big"])).toBeUndefined();
+      expect(inspectCheckpoint(location, root)?.status).toBe("interrupted");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("limits recovery hints by history, count, size and session", () => {
+    const row = (id: string) => ({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolName: "workflow",
+        details: { durableId: "checkpoint:" + id },
+      },
+    });
+    expect(recentCheckpointIds([row("old"), ...Array(128).fill({})])).toEqual(
+      [],
+    );
+    expect(
+      recentCheckpointIds(["x", "y", "z", "z", "w", "../bad"].map(row)),
+    ).toEqual(["w", "z", "y"]);
+    vi.stubEnv("HOME", root);
+    try {
+      const location = { sessionId: "owner", runId: "large", model: "test" };
+      const job = openCheckpoint(location, root, "private", undefined, 20);
+      job.close();
+      expect(workflowRecoveryNote(root, "peer", ["large"])).toBeUndefined();
+      expect(workflowRecoveryNote(root, "owner", ["large"])).toContain(
+        "checkpoint:large",
+      );
+      const base = join(root, ".pi-subagentura", "workflow-checkpoints");
+      const dir = join(base, readdirSync(base)[0]);
+      for (let i = 0; i < 128; i++) writeFileSync(join(dir, i + ".tmp"), "");
+      expect(workflowRecoveryNote(root, "owner", ["large"])).toBeUndefined();
+      expect(inspectCheckpoint(location, root)?.status).toBe("interrupted");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("hands off a workflow across shutdown and a replacement registration on reload", async () => {
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("PI_SUBAGENTURA_WORKFLOW_RESUME", "reload");
+    try {
+      function install() {
+        const host = registerHandlers();
+        const tools = new Map<string, any>();
+        host.pi.registerTool = (tool: any) => tools.set(tool.name, tool);
+        host.pi.registerMessageRenderer = vi.fn();
+        registerWorkflowTool(host.pi, host.sessionScope);
+        return { ...host, tools };
+      }
+      const old = install();
+      const ctx = {
+        ...startSession(old, root, "reload-session"),
+        model: { provider: "test", id: "model" },
+      };
+      const started = await old.tools.get("workflow").execute(
+        "test",
+        {
+          checkpointId: "reload-test",
+          script:
+            'export const meta={name:"test",description:"reload"};return 123;',
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(started.details.status).toBe("started");
+      old.handlers.get("session_shutdown")![0]({ reason: "reload" }, ctx);
+      const next = install();
+      next.handlers.get("session_start")![0]({ reason: "reload" }, ctx);
+      await vi.waitFor(
+        () =>
+          expect(
+            inspectCheckpoint(
+              { sessionId: "reload-session", runId: "reload-test" },
+              root,
+            ),
+          ).toMatchObject({ runEpoch: 2, status: "done", result: "123" }),
+        { timeout: 4000 },
+      );
+      next.handlers.get("session_shutdown")![0]({ reason: "quit" }, ctx);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("creates root lineage context from session_start without ambient lineage", () => {

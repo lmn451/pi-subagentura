@@ -62,6 +62,43 @@ describe("read-only live mux ownership probes", () => {
     );
     expect(probeLiveMuxTarget(target, context(), {}).kind).toBe("mismatch");
   });
+  it("proves kitty ownership from its listed window PID over the exact socket", () => {
+    const target = {
+      mux: "kitty",
+      paneId: "7",
+      server: "unix:/tmp/kitty sockets #1/main",
+    } as const;
+    const listing = (pid: number) =>
+      JSON.stringify([{ id: 1, tabs: [{ id: 2, windows: [{ id: 7, pid }] }] }]);
+    exec.mockReturnValue(listing(80));
+    expect(
+      probeLiveMuxTarget(target, context(), { KITTY_RC_PASSWORD: "secret" }),
+    ).toEqual({ kind: "match", target, distance: 1 });
+    expect(exec).toHaveBeenCalledWith(
+      "kitty",
+      [
+        "@",
+        "--to=unix:/tmp/kitty sockets #1/main",
+        "--use-password=never",
+        "ls",
+        "--match=id:7",
+      ],
+      expect.objectContaining({
+        timeout: 1500,
+        maxBuffer: 65536,
+        stdio: ["ignore", "pipe", "ignore"],
+        shell: false,
+        env: {},
+      }),
+    );
+    exec.mockReturnValue(listing(999));
+    expect(probeLiveMuxTarget(target, context(), {}).kind).toBe("mismatch");
+    exec.mockImplementation(() => {
+      throw new Error("No matching windows");
+    });
+    expect(probeLiveMuxTarget(target, context(), {}).kind).toBe("unknown");
+    expect(spawn).not.toHaveBeenCalled();
+  });
   it("requires exact tmux pane identity and process ownership", () => {
     exec.mockReturnValue("%4\t90\t/dev/pts/1\n");
     expect(probeLiveMuxTarget(tmux, context(), env)).toEqual({

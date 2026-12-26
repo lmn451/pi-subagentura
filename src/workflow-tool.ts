@@ -1,4 +1,28 @@
-import { Type } from "typebox";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
+import {
+  type FlowInstances,
+  missingInstanceMessage,
+  type GateDecision,
+  type FlowMetricRow,
+  requireFlowProvider,
+} from "./flow-host";
+import { resolveAgentLaunch } from "./named-agent-launch";
+import { registerWorkflowEager } from "./workflow-eager";
+import { realpathSync } from "node:fs";
+import { Value } from "typebox/value";
+import {
+  WorkflowPlanSchema,
+  validateWorkflowPlan,
+  planMeta,
+  type WorkflowPlan,
+} from "./workflow-plan";
+import {
+  bindWorkflowReload,
+  reloadEnabled,
+  trackWorkflowReload,
+} from "./workflow-reload";
+import { Type, type Static } from "typebox";
 import { abortableWait } from "./abortable-wait";
 import {
   debugLog,
@@ -16,6 +40,7 @@ import {
 } from "./interactive-tmux";
 import {
   MultiplexerContextUnavailableError,
+  UnconfirmedLaunchSubmissionError,
   UnconfirmedPaneAllocationError,
 } from "./multiplexer";
 import {
@@ -30,7 +55,9 @@ import {
   saveWorkflowScript,
   deleteWorkflowScript,
   type WorkflowAgentRunner,
+  FlowSuspended,
   WorkflowExecutionError,
+  WorkflowAgentRejection,
   type WorkflowMeta,
   type WorkflowProgress,
   type WorkflowRunResult,
@@ -48,6 +75,7 @@ import {
   startWorkflowJob,
   workflowJobsForOwner,
   type WorkflowJobState,
+  type WorkflowJobStatus,
 } from "./workflow-jobs";
 import { renderProgress } from "./workflow-ui";
 import { awaitInteractiveResult, stringify } from "./workflow-worker";
@@ -61,6 +89,7 @@ import {
 import type {
   AgentToolResult,
   ExtensionAPI,
+  ToolDefinition,
   ExtensionCommandContext,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -102,7 +131,122 @@ import {
   type TelemetrySpawnFailureStage,
 } from "./telemetry";
 import { createLaunchResolutionReporter } from "./telemetry-launch";
+import {
+  inspectCheckpoint,
+  readRootSnapshot,
+  PlanChangeSchema,
+  approvalJournal,
+  ApprovalProposal,
+} from "./workflow-checkpoint";
 import { parseJsonValue } from "./json-input";
+
+// A read-only pager, not an editor or a notification in the transcript.
+// ASCII JSON preserves every code unit without terminal or bidi interpretation.
+function reviewFlowProposal(
+  ui: ExtensionContext["ui"],
+  proposal: string,
+  authorized: () => boolean,
+) {
+  const text = JSON.stringify(proposal).replace(
+    /[^ -~]/g,
+    (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  return ui.custom<boolean>((tui, _theme, _keys, done) => {
+    let page = 0;
+    let capacity = 0;
+    let rendered = false;
+    return {
+      invalidate() {},
+      render(width) {
+        rendered = false;
+        if (!authorized()) return [];
+        const rows = tui.terminal.rows - 6;
+        if (width < 40 || rows < 1)
+          return ["Enlarge terminal or Esc to cancel".slice(0, width)];
+        const columns = width - 4;
+        if (capacity !== rows * columns) page = 0;
+        capacity = rows * columns;
+        const start = page * capacity;
+        const lines = [
+          "UNTRUSTED PROPOSAL (JSON string)",
+          "Page " + (page + 1) + "/" + Math.ceil(text.length / capacity),
+        ];
+        for (
+          let i = start;
+          i < Math.min(start + capacity, text.length);
+          i += columns
+        )
+          lines.push("| " + text.slice(i, i + columns) + " |");
+        lines.push(
+          "End of untrusted page",
+          start + capacity < text.length
+            ? "n: next   p: back   Esc: cancel"
+            : "Enter: continue   p: back   Esc: cancel",
+        );
+        rendered = true;
+        return lines;
+      },
+      handleInput(key) {
+        if (matchesKey(key, "escape") || !authorized()) return done(false);
+        if (!rendered) return;
+        const last = (page + 1) * capacity >= text.length;
+        if (matchesKey(key, "enter") && last) return done(true);
+        if (matchesKey(key, "n") && !last) page++;
+        else if (matchesKey(key, "p") && page > 0) page--;
+        else return;
+        rendered = false;
+        tui.requestRender();
+      },
+    };
+  });
+}
+
+function terminalSafeGateText(value: string): string {
+  return value
+    .replace(
+      /[\u0000-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g,
+      " ",
+    )
+    .slice(0, 512);
+}
+
+// RPC clients can supply UI responses too. Only the original parent TUI
+// may review or decide a gate, including after each asynchronous prompt.
+function flowParent(ctx: ExtensionContext, owner: SessionOwnerToken) {
+  try {
+    const ui = ctx.ui;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const cwd = realpathSync(ctx.cwd);
+    const authorized = () => {
+      try {
+        const scope = resolveLiveSessionScope(owner);
+        return (
+          !!sessionId &&
+          !!scope &&
+          scope.lineageMode === "root" &&
+          scope.pi.getActiveTools().includes("workflow") &&
+          !scope.workflowAdmissionClosed &&
+          !getOrchestrationContext() &&
+          ctx.mode === "tui" &&
+          ctx.hasUI === true &&
+          ctx.ui === ui &&
+          (!scope.ui || scope.ui === ui) &&
+          sessionId === ctx.sessionManager.getSessionId() &&
+          sessionId === scope.sessionManager?.getSessionId?.() &&
+          !!scope.cwd &&
+          cwd === realpathSync(scope.cwd) &&
+          cwd === realpathSync(ctx.cwd)
+        );
+      } catch {
+        return false;
+      }
+    };
+    if (authorized()) return { sessionId, cwd, authorized, ui };
+  } catch {
+    /* No live UI or directory. */
+  }
+  return undefined;
+}
 
 const WORKFLOW_SESSION_SCOPE_MESSAGE =
   "Workflow jobs are scoped to the current parent session and do not survive reload/resume/new/quit.";
@@ -124,7 +268,55 @@ const WorkflowUsageOutputSchema = Type.Object({
     ]),
   ),
 });
+const CheckpointOutput = Type.Object({
+  status: Type.Union([
+    Type.Literal("running"),
+    Type.Literal("interrupted"),
+    Type.Literal("done"),
+    Type.Literal("cancelled"),
+  ]),
+  workflowId: Type.String(),
+  runEpoch: Type.Integer(),
+  resumeOnReload: Type.Optional(Type.Boolean()),
+  budgetTotal: Type.Optional(Type.Number()),
+  approvals: Type.Optional(
+    Type.Array(
+      Type.Object({
+        requestId: Type.String(),
+        version: Type.Integer(),
+        action: Type.String(),
+        status: Type.String(),
+      }),
+    ),
+  ),
+  plan: Type.Optional(
+    Type.Object({
+      name: Type.String(),
+      revision: Type.Integer(),
+      tasks: Type.Array(
+        Type.Object({
+          id: Type.String(),
+          phase: Type.Integer(),
+          status: Type.String(),
+          attempts: Type.Integer(),
+        }),
+      ),
+    }),
+  ),
+  processes: Type.Optional(
+    Type.Array(
+      Type.Object({
+        id: Type.String(),
+        attempt: Type.Integer(),
+        stage: Type.String(),
+      }),
+    ),
+  ),
+  usage: WorkflowUsageOutputSchema,
+  result: Type.Optional(Type.String()),
+});
 const WorkflowStatusOutputSchema = Type.Union([
+  CheckpointOutput,
   Type.Object({
     status: Type.Union([
       Type.Literal("running"),
@@ -151,26 +343,29 @@ const WorkflowStatusOutputSchema = Type.Union([
     workflowId: Type.String(),
   }),
 ]);
-const WorkflowResultOutputSchema = Type.Object({
-  status: Type.Union([
-    Type.Literal("not_found"),
-    Type.Literal("wait_cancelled"),
-    Type.Literal("running"),
-    Type.Literal("done"),
-    Type.Literal("error"),
-    Type.Literal("cancelled"),
-  ]),
-  workflowId: Type.String(),
-  name: Type.Optional(Type.String()),
-  presentationStatus: Type.Optional(Type.String()),
-  result: Type.Optional(Type.String()),
-  agentsSpawned: Type.Optional(Type.Number()),
-  errorCount: Type.Optional(Type.Number()),
-  cancelledCount: Type.Optional(Type.Number()),
-  usage: Type.Optional(WorkflowUsageOutputSchema),
-  budgetTotal: Type.Optional(Type.Number()),
-  error: Type.Optional(Type.String()),
-});
+const WorkflowResultOutputSchema = Type.Union([
+  CheckpointOutput,
+  Type.Object({
+    status: Type.Union([
+      Type.Literal("not_found"),
+      Type.Literal("wait_cancelled"),
+      Type.Literal("running"),
+      Type.Literal("done"),
+      Type.Literal("error"),
+      Type.Literal("cancelled"),
+    ]),
+    workflowId: Type.String(),
+    name: Type.Optional(Type.String()),
+    presentationStatus: Type.Optional(Type.String()),
+    result: Type.Optional(Type.String()),
+    agentsSpawned: Type.Optional(Type.Number()),
+    errorCount: Type.Optional(Type.Number()),
+    cancelledCount: Type.Optional(Type.Number()),
+    usage: Type.Optional(WorkflowUsageOutputSchema),
+    budgetTotal: Type.Optional(Type.Number()),
+    error: Type.Optional(Type.String()),
+  }),
+]);
 const WorkflowListOutputSchema = Type.Object({
   status: Type.Literal("ok"),
   workflows: Type.Array(
@@ -180,6 +375,118 @@ const WorkflowListOutputSchema = Type.Object({
     }),
   ),
 });
+
+type StructuredResult<Details, Output = Details> = AgentToolResult<Details> & {
+  structuredContent: Output;
+};
+
+type WorkflowError = { status: "error"; error: string };
+type WorkflowNotFound = { status: "not_found"; workflowId: string };
+type DurableDetails =
+  | WorkflowNotFound
+  | (Static<typeof CheckpointOutput> & { usage: WorkflowUsage });
+
+type WorkflowProgressDetails = Pick<
+  WorkflowProgress,
+  "agentsSpawned" | "runningCount" | "errorCount" | "tokensSpent"
+> & {
+  status: "running";
+  usage: WorkflowProgress["usage"];
+  budgetTotal: WorkflowProgress["budgetTotal"];
+};
+
+// A settled job retains its own status, even when the caller catches an error.
+type WorkflowSummary = Pick<
+  WorkflowRunResult,
+  "agentsSpawned" | "errorCount" | "tokensSpent" | "phases"
+> & {
+  status: WorkflowJobStatus;
+  presentationStatus: string;
+  name: string;
+  cancelledCount: number;
+  usage: WorkflowRunResult["usage"];
+  budgetTotal: WorkflowJobState["snapshot"]["budgetTotal"];
+};
+
+export type WorkflowDetails =
+  | WorkflowError
+  | { status: "session_unavailable"; error: string }
+  | {
+      status: "interrupted";
+      runEpoch: FlowSuspended["epoch"];
+      deadline: FlowSuspended["deadline"];
+      gateId: FlowSuspended["gateId"];
+      durableId?: string;
+      command: string;
+    }
+  | { status: "started"; workflowId: string; name: string; durableId?: string }
+  | (WorkflowSummary & { usage: WorkflowUsage; durableId?: string })
+  | {
+      status: WorkflowJobStatus;
+      error: string;
+      cancelledCount: number;
+      budgetTotal: number;
+      usage?: WorkflowUsage;
+      durableId?: string;
+    };
+
+type WorkflowStatusDetails =
+  | DurableDetails
+  | (WorkflowJobState["snapshot"] & {
+      status: WorkflowJobStatus;
+      presentationStatus: string;
+      workflowId: string;
+      name: string;
+      elapsedMs: number;
+      cancelledCount: number;
+    });
+
+type WorkflowResultDetails =
+  | DurableDetails
+  | { status: "wait_cancelled"; workflowId: string }
+  | (WorkflowSummary & { workflowId: string })
+  | {
+      status: WorkflowJobStatus;
+      workflowId: string;
+      error: string;
+      errorCount: number;
+      cancelledCount: number;
+      budgetTotal?: number;
+      usage?: WorkflowUsage;
+    };
+
+type WorkflowStatusResponse = StructuredResult<
+  WorkflowStatusDetails,
+  Static<typeof WorkflowStatusOutputSchema>
+>;
+export type WorkflowResultResponse = StructuredResult<
+  WorkflowResultDetails,
+  Static<typeof WorkflowResultOutputSchema>
+>;
+type WorkflowListResponse = StructuredResult<
+  Static<typeof WorkflowListOutputSchema>
+>;
+
+export type WorkflowCancelDetails =
+  | DurableDetails
+  | { status: "done" | "error"; workflowId: string; cancelled: false }
+  | {
+      status: "cancelled";
+      workflowId: string;
+      cancelled: true;
+      snapshots: NonNullable<WorkflowJobState["cancellationSnapshots"]>;
+    };
+
+type WorkflowApprovalDetails =
+  | WorkflowError
+  | { status: "pending"; requestId: string; version: number };
+type WorkflowSaveDetails =
+  | WorkflowError
+  | { status: "saved"; name: string; file: string };
+type WorkflowDeleteDetails =
+  | WorkflowError
+  | { status: "deleted" | "not_found"; name: string };
+
 /**
  * One derivation of the reported completion-policy dimension for every workflow
  * entry point. Each caller already knows the coordination settings it is about
@@ -321,9 +628,62 @@ export function registerWorkflowTool(
   debugLog("info", "workflow_registered", {});
   const owner = (): SessionOwnerToken | undefined =>
     sessionScope ? sessionOwner(sessionScope) : undefined;
+  const instances = new WeakMap<SessionScope, FlowInstances<SessionManager>>();
+  function durableQuery(
+    workflowId: string,
+    ctx: ExtensionContext,
+    action: "status" | "result" | "cancel",
+    epoch?: number,
+  ): StructuredResult<DurableDetails> | undefined {
+    if (!workflowId.startsWith("checkpoint:")) return;
+    const current = owner();
+    const sessionId = ctx?.sessionManager?.getSessionId?.();
+    if (
+      !sessionId ||
+      !current ||
+      !isSessionOwnerLive(current) ||
+      getOrchestrationContext()
+    )
+      throw new Error("Checkpoint requires the current parent session.");
+    if (action === "cancel" && (!Number.isSafeInteger(epoch) || !epoch))
+      throw new Error("Read checkpoint status and supply runEpoch to cancel.");
+    const data = inspectCheckpoint(
+      { sessionId, runId: workflowId.slice("checkpoint:".length) },
+      ctx.cwd,
+      action === "cancel" ? epoch : undefined,
+      current,
+    );
+    if (!data) {
+      const details: WorkflowNotFound = { status: "not_found", workflowId };
+      return {
+        content: [
+          {
+            type: "text",
+            text: "Checkpoint not found in this session and directory.",
+          },
+        ],
+        details,
+        structuredContent: details,
+        isError: true,
+      };
+    }
+    const { result, ...summary } = data;
+    const details = {
+      workflowId,
+      ...summary,
+      ...(action === "result" && result !== undefined ? { result } : {}),
+    };
+    return {
+      content: [{ type: "text", text: JSON.stringify(details) }],
+      details,
+      structuredContent: details,
+    };
+  }
   // Build the real spawn function from the tool ctx. Switches backend on `isolation`.
   function makeRunAgent(
-    ctx: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry">,
+    ctx: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry"> & {
+      isProjectTrusted?: () => boolean;
+    },
     ownedWorkflowId: string,
     supervisorOwner: SessionOwnerToken | undefined,
     workflowAsync: boolean,
@@ -337,6 +697,7 @@ export function registerWorkflowTool(
   ): WorkflowAgentRunner {
     return async ({
       prompt,
+      agent,
       persona,
       model,
       signal,
@@ -346,6 +707,10 @@ export function registerWorkflowTool(
       thinkingLevel,
       onProgress,
       onCancellationSnapshot,
+      processJournal,
+      flowProfile,
+      flowInstance,
+      onFlowStart,
     }) => {
       const launchRequestedAt = Date.now();
       const tryProcess = isolation !== "in-process";
@@ -405,6 +770,19 @@ export function registerWorkflowTool(
         );
       }
 
+      let named: ReturnType<typeof resolveAgentLaunch> | undefined;
+      try {
+        if (agent !== undefined)
+          named = resolveAgentLaunch(pi, ctx, {
+            agent,
+            persona,
+            model,
+            thinkingLevel,
+          });
+      } catch (error) {
+        resolveFailedLaunch("rejected");
+        throw error;
+      }
       let lastUpdateTs = 0;
       const THROTTLE_MS = 2000;
 
@@ -420,15 +798,18 @@ export function registerWorkflowTool(
         let state: InteractiveSubagentState | undefined;
         try {
           state = await launchInteractiveSubagent({
+            processJournal,
             signal,
             name: (label || "wf-agent").slice(0, 40),
             task: prompt,
-            persona,
-            model,
+            persona: named?.systemPrompt ?? persona,
+            model: named?.model ?? model,
+            modelProvider: named?.resolvedModel?.provider,
+            tools: named?.tools,
             cwd: ctx.cwd,
             contextText: null,
             background: true,
-            thinkingLevel,
+            thinkingLevel: named?.thinkingLevel ?? thinkingLevel,
             supervisorOwner,
             sessionScope: childScope,
             spawnTreeContext: childScope?.spawnTreeContext,
@@ -456,12 +837,14 @@ export function registerWorkflowTool(
           }
           if (
             err instanceof MultiplexerContextUnavailableError ||
-            err instanceof UnconfirmedPaneAllocationError
+            err instanceof UnconfirmedPaneAllocationError ||
+            err instanceof UnconfirmedLaunchSubmissionError
           ) {
             resolveFailedLaunch("rejected");
             throw err;
           }
           const msg = err instanceof Error ? err.message : String(err);
+          processJournal?.fallback();
           debugLog("warn", "isolation_process_fallback", { reason: msg });
           onProgress?.({
             kind: "log",
@@ -518,169 +901,235 @@ export function registerWorkflowTool(
         );
       };
 
-      // Own the child session so its parent abort cascades to it and exact-scope
-      // shutdown can drain it from the authoritative job map.
-      const abort = new AbortController();
-      const forwardAbort = () => abort.abort(signal?.reason);
-      signal?.addEventListener("abort", forwardAbort, { once: true });
-      const spawnRequestedAt = Date.now();
-      let prepared: StartSubagentJobResult;
-      try {
-        prepared = await startSubagentJob({
-          task: prompt,
-          persona,
-          modelOverride: model,
-          cwd: ctx.cwd,
-          contextText: null,
-          signal: abort.signal,
-          onUpdate: (partial) => {
-            const liveUsage = workflowUsageFromUsage(
-              partial.details?.subagentStatus?.usage,
-            );
-            const status = partial.details?.subagentStatus;
-            if (status?.activeTool) {
-              maybeEmitUpdate(`⚙ ${status.activeTool.name}`, liveUsage);
-            } else if (status?.output) {
-              const preview = (status.output || "")
-                .slice(0, 60)
-                .replace(/\s+/g, " ")
-                .trim();
-              if (preview) maybeEmitUpdate(`💭 ${preview}`, liveUsage);
-            } else if (liveUsage) maybeEmitUpdate("↻ usage", liveUsage);
-          },
-          defaultModel: ctx.model,
-          parentModelRegistry: ctx.modelRegistry,
-          onCancellationSnapshot,
-          cancellationSource: "workflow",
-          thinkingLevel,
-          // The child binds this depth into its own orchestration context, so a
-          // sub-agent it spawns counts from here. Left unset, the child bound
-          // depth 0 and its own children reported depth 1 — the same value as
-          // their parent — so the dimension was non-monotone within one spawn
-          // tree and the depth cap never saw a workflow grandchild.
-          depth: spawn.childDepth,
-          rootSessionId: spawn.rootSessionId,
-          owner: childOwner,
-          telemetry: childTelemetry
-            ? {
-                session: childTelemetry,
-                invocationSource: "workflow",
-                async: workflowAsync,
-                depth: spawn.childDepth,
-                completionPolicy: telemetryCompletionPolicy,
-              }
-            : undefined,
-          ...(isolation === "in-process" && schema !== undefined
-            ? { workflowStructuredOutputSchema: schema }
-            : {}),
-          spawnRequestedAt,
-        });
-      } catch (error) {
-        const failureStage = spawnFailureStage(error) ?? "unknown";
-        captureSpawnFailure(failureStage, spawnRequestedAt);
-        signal?.removeEventListener("abort", forwardAbort);
-        resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
-        throw error;
-      }
-      if (signal?.aborted) {
-        signal.removeEventListener("abort", forwardAbort);
-        discardWorkflowChildSpawn(abort, prepared);
-        resolveFailedLaunch("cancelled");
-        throw new Error(
-          "Workflow agent cancelled before the child was registered.",
-        );
-      }
-      // The parent session can shut down while startSubagentJob is awaited above.
-      // session_shutdown drains the SessionScope registry, so registering now would re-insert
-      // into an already-drained registry and start a model turn that no abort path
-      // can reach (the PR #59 shutdown-escape hole).
-      if (childOwner && !isSessionOwnerLive(childOwner)) {
-        signal?.removeEventListener("abort", forwardAbort);
-        captureSpawnFailure("parent_shutdown", spawnRequestedAt);
-        discardWorkflowChildSpawn(abort, prepared);
-        resolveFailedLaunch("cancelled");
-        throw new Error(
-          "Workflow agent cancelled: parent session shut down before the child was registered.",
-        );
-      }
-
-      const childJob: JobState = {
-        id: prepared.jobId,
-        status: "running",
-        liveStatus: prepared.liveStatus,
-        session: prepared.session,
-        startedAt: Date.now(),
-        cwd: ctx.cwd,
-        promise: prepared.jobPromise,
-        modelLabel: prepared.modelLabel,
-        thinkingLevel: prepared.thinkingLevel,
-        abort,
-        workflowId: ownedWorkflowId,
-        completionOwner: "workflow",
-        deliveryOwner: {
-          pi,
-          sessionScopeId: childOwner?.id,
-          sessionScopeGeneration: childOwner?.generation,
-        },
-      };
-      if (childOwner) {
-        let registered: boolean;
+      const resolveLaunch = () =>
+        flowProfile
+          ? resolveAgentLaunch(pi, ctx, { agent: flowProfile })
+          : named;
+      const binding = (launch: ReturnType<typeof resolveLaunch>) =>
+        JSON.stringify([
+          supervisorOwner?.generation,
+          realpathSync(ctx.cwd),
+          flowProfile,
+          launch?.systemPrompt,
+          launch?.tools,
+          launch?.model ?? ctx.model?.provider,
+          ctx.model?.id,
+          launch?.thinkingLevel,
+        ]);
+      if (flowInstance) {
+        if (!childScope || !flowProfile || tryProcess)
+          throw new Error(
+            "Pinned Flow requires a live parent and an in-process profile.",
+          );
+        let pool = instances.get(childScope);
+        if (!pool) {
+          pool = new (requireFlowProvider().FlowInstances)(() =>
+            SessionManager.inMemory(),
+          );
+          instances.set(childScope, pool);
+        }
+        const key = binding(resolveLaunch());
+        let failed: Awaited<ReturnType<WorkflowAgentRunner>> | undefined;
         try {
-          registered = registerInProcessJob(childJob, childOwner);
+          return await pool.turn(flowInstance, key, signal, async (session) => {
+            if (
+              resolveLiveSessionScope(supervisorOwner) !== childScope ||
+              childScope.workflowAdmissionClosed
+            )
+              throw new Error("Flow parent closed.");
+            // A pinned turn starts only once its instance queue has drained.
+            onFlowStart?.();
+            const result = await executeTurn(session, key);
+            if (result.isError || result.cancelled) {
+              failed = result;
+              throw new Error("Failed Flow turn.");
+            }
+            return result;
+          });
         } catch (error) {
-          signal?.removeEventListener("abort", forwardAbort);
-          captureSpawnFailure("registration", spawnRequestedAt);
-          discardWorkflowChildSpawn(abort, prepared);
-          resolveFailedLaunch("rejected");
+          if (failed) return failed;
+          if (error instanceof requireFlowProvider().MissingInstance)
+            throw new WorkflowAgentRejection(missingInstanceMessage);
           throw error;
         }
-        if (!registered) {
-          const failureStage = isSessionOwnerLive(childOwner)
-            ? "registration"
-            : "parent_shutdown";
-          signal?.removeEventListener("abort", forwardAbort);
+      }
+      return executeTurn();
+      async function executeTurn(flowSession?: SessionManager, key?: string) {
+        // Own the child session so its parent abort cascades to it and exact-scope
+        // shutdown can drain it from the authoritative job map.
+        const abort = new AbortController();
+        const forwardAbort = () => abort.abort(signal?.reason);
+        signal?.addEventListener("abort", forwardAbort, { once: true });
+        const spawnRequestedAt = Date.now();
+        let prepared: StartSubagentJobResult;
+        try {
+          const launch = resolveLaunch();
+          if (flowSession && key !== binding(launch))
+            throw new Error("Flow profile changed while queued.");
+          prepared = await startSubagentJob({
+            ...(flowSession ? { flowSession } : {}),
+            task: prompt,
+            persona: named ? named.persona : persona,
+            modelOverride: launch?.resolvedModel ? undefined : model,
+            ...(launch
+              ? {
+                  resolvedModel: launch.resolvedModel,
+                  systemPrompt: launch.systemPrompt,
+                  tools: launch.tools,
+                }
+              : {}),
+            cwd: ctx.cwd,
+            contextText: null,
+            signal: abort.signal,
+            onUpdate: (partial) => {
+              const liveUsage = workflowUsageFromUsage(
+                partial.details?.subagentStatus?.usage,
+              );
+              const status = partial.details?.subagentStatus;
+              if (status?.activeTool) {
+                maybeEmitUpdate(`⚙ ${status.activeTool.name}`, liveUsage);
+              } else if (status?.output) {
+                const preview = (status.output || "")
+                  .slice(0, 60)
+                  .replace(/\s+/g, " ")
+                  .trim();
+                if (preview) maybeEmitUpdate(`💭 ${preview}`, liveUsage);
+              } else if (liveUsage) maybeEmitUpdate("↻ usage", liveUsage);
+            },
+            defaultModel: ctx.model,
+            parentModelRegistry: ctx.modelRegistry,
+            onCancellationSnapshot,
+            cancellationSource: "workflow",
+            thinkingLevel: launch?.thinkingLevel ?? thinkingLevel,
+            // The child binds this depth into its own orchestration context, so a
+            // sub-agent it spawns counts from here. Left unset, the child bound
+            // depth 0 and its own children reported depth 1 — the same value as
+            // their parent — so the dimension was non-monotone within one spawn
+            // tree and the depth cap never saw a workflow grandchild.
+            depth: spawn.childDepth,
+            rootSessionId: spawn.rootSessionId,
+            owner: childOwner,
+            telemetry: childTelemetry
+              ? {
+                  session: childTelemetry,
+                  invocationSource: "workflow",
+                  async: workflowAsync,
+                  depth: spawn.childDepth,
+                  completionPolicy: telemetryCompletionPolicy,
+                }
+              : undefined,
+            ...(isolation === "in-process" && schema !== undefined
+              ? { workflowStructuredOutputSchema: schema }
+              : {}),
+            spawnRequestedAt,
+          });
+        } catch (error) {
+          const failureStage = spawnFailureStage(error) ?? "unknown";
           captureSpawnFailure(failureStage, spawnRequestedAt);
+          signal?.removeEventListener("abort", forwardAbort);
+          resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
+          throw error;
+        }
+        if (signal?.aborted) {
+          signal.removeEventListener("abort", forwardAbort);
           discardWorkflowChildSpawn(abort, prepared);
-          resolveFailedLaunch(
-            failureStage === "parent_shutdown" ? "cancelled" : "rejected",
-          );
+          resolveFailedLaunch("cancelled");
           throw new Error(
-            `Workflow agent could not start: ${MAX_REGISTRY_SIZE} in-process sub-agent jobs are retained or running.`,
+            "Workflow agent cancelled before the child was registered.",
           );
         }
-        // Without settlement the row would stay "running" forever: cancellable in
-        // the supervisor after it finished, double-counted against its own
-        // workflow in the footer, and given a false cancellation record on quit.
-        attachAsyncJobSettlement(childJob.id, childJob);
-      } else {
-        debugLog("warn", "workflow_child_unregistered", {
-          jobId: childJob.id,
+        // The parent session can shut down while startSubagentJob is awaited above.
+        // session_shutdown drains the SessionScope registry, so registering now would re-insert
+        // into an already-drained registry and start a model turn that no abort path
+        // can reach (the PR #59 shutdown-escape hole).
+        if (childOwner && !isSessionOwnerLive(childOwner)) {
+          signal?.removeEventListener("abort", forwardAbort);
+          captureSpawnFailure("parent_shutdown", spawnRequestedAt);
+          discardWorkflowChildSpawn(abort, prepared);
+          resolveFailedLaunch("cancelled");
+          throw new Error(
+            "Workflow agent cancelled: parent session shut down before the child was registered.",
+          );
+        }
+
+        const childJob: JobState = {
+          id: prepared.jobId,
+          status: "running",
+          liveStatus: prepared.liveStatus,
+          session: prepared.session,
+          startedAt: Date.now(),
+          cwd: ctx.cwd,
+          promise: prepared.jobPromise,
+          modelLabel: prepared.modelLabel,
+          thinkingLevel: prepared.thinkingLevel,
+          abort,
           workflowId: ownedWorkflowId,
-          reason: "no live session scope to own the child",
+          completionOwner: "workflow",
+          deliveryOwner: {
+            pi,
+            sessionScopeId: childOwner?.id,
+            sessionScopeGeneration: childOwner?.generation,
+          },
+        };
+        if (childOwner) {
+          let registered: boolean;
+          try {
+            registered = registerInProcessJob(childJob, childOwner);
+          } catch (error) {
+            signal?.removeEventListener("abort", forwardAbort);
+            captureSpawnFailure("registration", spawnRequestedAt);
+            discardWorkflowChildSpawn(abort, prepared);
+            resolveFailedLaunch("rejected");
+            throw error;
+          }
+          if (!registered) {
+            const failureStage = isSessionOwnerLive(childOwner)
+              ? "registration"
+              : "parent_shutdown";
+            signal?.removeEventListener("abort", forwardAbort);
+            captureSpawnFailure(failureStage, spawnRequestedAt);
+            discardWorkflowChildSpawn(abort, prepared);
+            resolveFailedLaunch(
+              failureStage === "parent_shutdown" ? "cancelled" : "rejected",
+            );
+            throw new Error(
+              `Workflow agent could not start: ${MAX_REGISTRY_SIZE} in-process sub-agent jobs are retained or running.`,
+            );
+          }
+          // Without settlement the row would stay "running" forever: cancellable in
+          // the supervisor after it finished, double-counted against its own
+          // workflow in the footer, and given a false cancellation record on quit.
+          attachAsyncJobSettlement(childJob.id, childJob);
+        } else {
+          debugLog("warn", "workflow_child_unregistered", {
+            jobId: childJob.id,
+            workflowId: ownedWorkflowId,
+            reason: "no live session scope to own the child",
+          });
+        }
+        const started = prepared.start?.() ?? false;
+        launchResolution({
+          outcome: started
+            ? fallbackAttempted
+              ? "recovered"
+              : "started"
+            : "cancelled",
+          ...(started ? { execution: "in-process" as const } : {}),
+          mux: started ? "none" : (initialFailure?.mux ?? "unknown"),
+          fallback_attempted: fallbackAttempted,
+          ...(initialFailure
+            ? {
+                initial_failure_stage: initialFailure.stage,
+                initial_failure_operation: initialFailure.operation,
+              }
+            : {}),
         });
-      }
-      const started = prepared.start?.() ?? false;
-      launchResolution({
-        outcome: started
-          ? fallbackAttempted
-            ? "recovered"
-            : "started"
-          : "cancelled",
-        ...(started ? { execution: "in-process" as const } : {}),
-        mux: started ? "none" : (initialFailure?.mux ?? "unknown"),
-        fallback_attempted: fallbackAttempted,
-        ...(initialFailure
-          ? {
-              initial_failure_stage: initialFailure.stage,
-              initial_failure_operation: initialFailure.operation,
-            }
-          : {}),
-      });
-      try {
-        return await prepared.jobPromise;
-      } finally {
-        signal?.removeEventListener("abort", forwardAbort);
-        if (childOwner) removeInProcessJob(childJob.id, childOwner);
+        try {
+          return await prepared.jobPromise;
+        } finally {
+          signal?.removeEventListener("abort", forwardAbort);
+          if (childOwner) removeInProcessJob(childJob.id, childOwner);
+        }
       }
     };
   }
@@ -709,7 +1158,10 @@ export function registerWorkflowTool(
     return completionDisplayLabel(job.name, "workflow");
   }
 
-  function notifyWorkflowCompletion(job: WorkflowJobState): void {
+  function notifyWorkflowCompletion(
+    job: WorkflowJobState,
+    durableId?: string,
+  ): void {
     const errorCount = job.result?.errorCount ?? job.snapshot.errorCount;
     const cancelledCount =
       job.result?.cancelledCount ?? job.snapshot.cancelledCount ?? 0;
@@ -745,6 +1197,9 @@ export function registerWorkflowTool(
         policy: job.completionPolicy,
         ...(job.completionGroupId ? { groupId: job.completionGroupId } : {}),
         references: [
+          ...(durableId && job.status !== "error"
+            ? [{ label: "checkpoint", value: durableId }]
+            : []),
           ...(job.status === "cancelled"
             ? [{ label: "status", value: "cancelled; no result retained" }]
             : errorCount > 0 || cancelledCount > 0
@@ -771,12 +1226,82 @@ export function registerWorkflowTool(
     );
   }
 
-  registerToolWithDefaultGuidance(pi, {
+  const workflowParameters = Type.Object({
+    plan: Type.Optional(WorkflowPlanSchema),
+    script: Type.Optional(
+      Type.String({
+        description:
+          "The workflow script (export const meta + top-level body). Omit if using `name`.",
+      }),
+    ),
+    name: Type.Optional(
+      Type.String({
+        description: "Name of a saved workflow to run (instead of `script`).",
+      }),
+    ),
+    args: Type.Optional(
+      Type.Unknown({
+        description: "JSON value exposed to the script as `args`.",
+      }),
+    ),
+    planRevision: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description:
+          "Current revision from plan status. Required with resumeEpoch after a plan edit.",
+      }),
+    ),
+    resumeEpoch: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description:
+          "Resume only an interrupted checkpoint at this runEpoch. Requires checkpointId and the original inputs.",
+      }),
+    ),
+    checkpointId: Type.Optional(
+      Type.String({
+        pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
+        description:
+          'Opt in to manual replay. Reuse this ID with the same script and args in this Pi session to recover. Text calls need a stable id and explicit isolation: "in-process" or "process". In-process retries can repeat effects. Unconfirmed process launches are never resent.',
+      }),
+    ),
+    budget: Type.Optional(
+      Type.Number({
+        minimum: 0,
+        description:
+          "Optional soft completed-output-token target; in-flight calls may overshoot it, especially in parallel.",
+      }),
+    ),
+    async: Type.Optional(
+      Type.Boolean({
+        description:
+          "Run in the background and return a workflowId immediately.",
+      }),
+    ),
+    completionPolicy: Type.Optional(
+      Type.Union([Type.Literal("each"), Type.Literal("group")], {
+        description:
+          'Completion coordination policy for this background workflow. Defaults to "each"; "group" waits with other workflows/jobs sharing completionGroupId until parent settlement seals the group and every member is terminal.',
+      }),
+    ),
+    completionGroupId: Type.Optional(
+      Type.String({
+        maxLength: 128,
+        pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        description:
+          'Required with completionPolicy="group". Safe 1–128 character identifier shared by related background work; at most 32 members per group and 512 groups per parent session.',
+      }),
+    ),
+  });
+  const workflowTool = {
     name: "workflow",
     label: "Workflow",
     description: [
       "Only use this tool when the user explicitly requests a workflow or the active CLI mode explicitly selects it.",
       "Without either, do not choose it automatically based on task suitability.",
+      "For a declarative workflow, pass plan and checkpointId instead of script, name or args. Phases run in order. Use mode sequence or parallel and explicit task IDs and isolation. Results follow declaration order.",
       "Run an agent-authored JavaScript workflow that deterministically orchestrates ISOLATED",
       "sub-agents. Intermediate results live in script variables, not your context window — fan out",
       "dozens of sub-agents (review pipelines, research sweeps, migrations) without context pressure.",
@@ -794,7 +1319,7 @@ export function registerWorkflowTool(
       "",
       "Injected helpers/globals:",
       "  agent(prompt, opts?)   -> spawn one isolated sub-agent. opts: { schema?, label?, phase?,",
-      "                            model?, persona?, isolation?, agentType? (compatibility no-op), thinkingLevel? (off|minimal|low|medium|high|xhigh|max) }. Without schema returns the final text;",
+      "                            agent? (named profile), model?, persona?, isolation?, agentType? (compatibility no-op), thinkingLevel? (off|minimal|low|medium|high|xhigh|max) }. Without schema returns the final text;",
       "                            with schema returns a value validated against the supported JSON Schema",
       "                            subset (type, enum, required/properties, additionalProperties, items,",
       "                            minItems, maxItems), or null after retries. Returns null on error",
@@ -834,53 +1359,15 @@ export function registerWorkflowTool(
       "Use only the documented plain JSON Schema subset for schema outputs; in-process agents use native structured output while process agents use validated textual JSON fallback.",
       "Filter or handle null results, then use a final synthesis agent when the workflow needs one coherent answer.",
     ],
-    parameters: Type.Object({
-      script: Type.Optional(
-        Type.String({
-          description:
-            "The workflow script (export const meta + top-level body). Omit if using `name`.",
-        }),
-      ),
-      name: Type.Optional(
-        Type.String({
-          description: "Name of a saved workflow to run (instead of `script`).",
-        }),
-      ),
-      args: Type.Optional(
-        Type.Unknown({
-          description: "JSON value exposed to the script as `args`.",
-        }),
-      ),
-      budget: Type.Optional(
-        Type.Number({
-          minimum: 0,
-          description:
-            "Optional soft completed-output-token target; in-flight calls may overshoot it, especially in parallel.",
-        }),
-      ),
-      async: Type.Optional(
-        Type.Boolean({
-          description:
-            "Run in the background and return a workflowId immediately.",
-        }),
-      ),
-      completionPolicy: Type.Optional(
-        Type.Union([Type.Literal("each"), Type.Literal("group")], {
-          description:
-            'Completion coordination policy for this background workflow. Defaults to "each"; "group" waits with other workflows/jobs sharing completionGroupId until parent settlement seals the group and every member is terminal.',
-        }),
-      ),
-      completionGroupId: Type.Optional(
-        Type.String({
-          maxLength: 128,
-          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
-          description:
-            'Required with completionPolicy="group". Safe 1–128 character identifier shared by related background work; at most 32 members per group and 512 groups per parent session.',
-        }),
-      ),
-    }),
+    parameters: workflowParameters,
 
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(
+      _toolCallId,
+      params,
+      signal,
+      onUpdate,
+      ctx: ExtensionContext,
+    ): Promise<AgentToolResult<WorkflowDetails>> {
       const orchestrationContext = getOrchestrationContext();
       if (orchestrationContext) {
         const error =
@@ -905,7 +1392,33 @@ export function registerWorkflowTool(
       }
 
       let completion: ResolvedCompletionPolicy;
+      let plan: WorkflowPlan | undefined;
       try {
+        if (params.plan !== undefined) {
+          if (
+            !params.checkpointId ||
+            params.script !== undefined ||
+            params.name !== undefined ||
+            params.args !== undefined
+          )
+            throw new Error(
+              "A plan requires checkpointId and cannot be combined with script, name or args.",
+            );
+          plan = validateWorkflowPlan(params.plan);
+        }
+        eager?.checkProposal(
+          params.checkpointId,
+          plan,
+          params.async !== false,
+          ctx,
+        );
+        if (
+          params.planRevision !== undefined &&
+          (!plan || params.resumeEpoch === undefined)
+        )
+          throw new Error("planRevision requires plan and resumeEpoch.");
+        if (params.resumeEpoch !== undefined && !params.checkpointId)
+          throw new Error("resumeEpoch requires checkpointId.");
         if (params.budget !== undefined) assertWorkflowBudget(params.budget);
         completion =
           params.async === false
@@ -933,8 +1446,9 @@ export function registerWorkflowTool(
           isError: true,
         };
       }
-      const script: string | null =
-        typeof params.script === "string" && params.script.trim()
+      const script: string | null = plan
+        ? "workflow-plan:v1"
+        : typeof params.script === "string" && params.script.trim()
           ? params.script
           : params.name
             ? loadWorkflowScript(params.name)
@@ -957,7 +1471,56 @@ export function registerWorkflowTool(
       // always comes from the fallback; resolving both properly keeps the
       // values correct if that restriction is ever lifted.
       const spawn = resolveWorkflowSpawn(ctx);
+      const checkpoint =
+        params.checkpointId === undefined
+          ? undefined
+          : {
+              runId: params.checkpointId,
+              expectedEpoch: params.resumeEpoch,
+              savedName: !params.script?.trim() ? params.name : undefined,
+              expectedRevision: params.planRevision,
+              resumeOnReload:
+                sessionScope?.lineageMode !== "child" &&
+                params.async !== false &&
+                completion.policy === "each" &&
+                reloadEnabled(),
+              sessionId: ctx.sessionManager?.getSessionId?.() ?? "",
+              model: ctx.model
+                ? JSON.stringify([ctx.model.provider, ctx.model.id])
+                : "",
+            };
+      if (checkpoint && (!checkpoint.sessionId || !checkpoint.model)) {
+        const error = "Workflow checkpoints require a Pi session and model.";
+        return {
+          content: [{ type: "text", text: error }],
+          details: { status: "error", error },
+          isError: true,
+        };
+      }
+      const durableId = checkpoint
+        ? `checkpoint:${checkpoint.runId}`
+        : undefined;
+      const parent = checkpoint && flowParent(ctx, workflowOwner);
+      function suspension(error: FlowSuspended) {
+        const command = `/workflow-plan ${params.checkpointId} ${error.epoch} gate ${error.gateId}`;
+        const text = `Workflow ${durableId} suspended at gate ${error.gateId}. Parent user review required: ${command}`;
+        try {
+          if (parent?.authorized()) parent.ui.notify(text, "info");
+        } catch {
+          /* Notification failure must not change the durable outcome. */
+        }
+        return { command, text };
+      }
       const baseOpts = (workflowId: string) => ({
+        checkpoint:
+          checkpoint && params.async !== false
+            ? {
+                ...checkpoint,
+                noticeJobId: workflowId,
+                noticeGroupId: completion.groupId,
+              }
+            : checkpoint,
+        ...(plan ? { plan } : {}),
         args: params.args,
         cwd: ctx.cwd,
         budgetTotal: params.budget ?? DEFAULT_WORKFLOW_OUTPUT_BUDGET,
@@ -976,7 +1539,7 @@ export function registerWorkflowTool(
       if (params.async !== false) {
         let meta: WorkflowMeta;
         try {
-          meta = parseWorkflow(script).meta;
+          meta = plan ? planMeta(plan) : parseWorkflow(script).meta;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           return {
@@ -1008,7 +1571,7 @@ export function registerWorkflowTool(
             script,
             baseOpts,
             jobStartedAt,
-            notifyWorkflowCompletion,
+            (job) => notifyWorkflowCompletion(job, durableId),
             workflowOwner,
             "async",
             {
@@ -1046,23 +1609,48 @@ export function registerWorkflowTool(
             isError: true,
           };
         }
+        if (checkpoint?.resumeOnReload)
+          trackWorkflowReload(
+            job,
+            checkpoint,
+            ctx.cwd,
+            script,
+            params.args,
+            params.budget,
+            plan,
+          );
+        if (plan && checkpoint) eager?.observe(checkpoint.runId, plan, ctx);
+        void job.promise.catch((error) => {
+          if (
+            checkpoint &&
+            error instanceof FlowSuspended &&
+            job.status !== "cancelled"
+          )
+            suspension(error);
+        });
         return {
           content: [
             {
               type: "text",
               text:
                 `Workflow "${meta.name}" started in background as ${job.id}. ` +
-                `Completion coordination will notify the user and resume the parent with a compact result reference; use get_workflow_status / get_workflow_result only for explicit inspection. ${WORKFLOW_SESSION_SCOPE_MESSAGE}`,
+                `Completion coordination will notify the user and resume the parent with a compact result reference; use get_workflow_status / get_workflow_result only for explicit inspection. ${WORKFLOW_SESSION_SCOPE_MESSAGE}` +
+                (durableId ? ` After restart, query ${durableId}.` : ""),
             },
           ],
-          details: { status: "started", workflowId: job.id, name: meta.name },
+          details: {
+            status: "started",
+            workflowId: job.id,
+            name: meta.name,
+            ...(durableId ? { durableId } : {}),
+          },
         };
       }
 
       // ── Synchronous (block-and-stream) path ──
       let job: WorkflowJobState | undefined;
       try {
-        const meta = parseWorkflow(script).meta;
+        const meta = plan ? planMeta(plan) : parseWorkflow(script).meta;
         const syncProgress = (p: WorkflowProgress) => {
           try {
             onUpdate?.({
@@ -1152,9 +1740,28 @@ export function registerWorkflowTool(
             usage: run.usage,
             budgetTotal: job.snapshot.budgetTotal,
             phases: run.phases,
+            ...(durableId ? { durableId } : {}),
           },
         };
       } catch (err) {
+        if (
+          checkpoint &&
+          err instanceof FlowSuspended &&
+          job?.status !== "cancelled"
+        ) {
+          const { command, text } = suspension(err);
+          return {
+            content: [{ type: "text", text }],
+            details: {
+              runEpoch: err.epoch,
+              deadline: err.deadline,
+              status: "interrupted",
+              gateId: err.gateId,
+              ...(durableId ? { durableId } : {}),
+              command,
+            },
+          };
+        }
         const msg = err instanceof Error ? err.message : String(err);
         emitWorkflowResultReadTelemetry(
           job,
@@ -1190,12 +1797,45 @@ export function registerWorkflowTool(
             cancelledCount,
             budgetTotal,
             ...usageDetails,
+            ...(durableId ? { durableId } : {}),
           },
           isError: true,
         };
       }
     },
-  });
+  } satisfies ToolDefinition<
+    typeof workflowParameters,
+    WorkflowDetails | WorkflowProgressDetails,
+    unknown
+  >;
+
+  registerToolWithDefaultGuidance(pi, workflowTool);
+  const eager = sessionScope
+    ? registerWorkflowEager(
+        pi,
+        sessionScope,
+        (input, ctx) =>
+          workflowTool.execute(
+            "workflow-eager",
+            input,
+            undefined,
+            undefined,
+            ctx,
+          ),
+        () => !!getOrchestrationContext(),
+      )
+    : undefined;
+  if (sessionScope)
+    bindWorkflowReload(sessionScope, async (inputs, ctx) => {
+      const result = await workflowTool.execute(
+        "workflow-reload",
+        inputs,
+        undefined,
+        undefined,
+        ctx,
+      );
+      return !result.isError;
+    });
 
   // ── get_workflow_status ──
   registerToolWithDefaultGuidance(pi, {
@@ -1205,11 +1845,20 @@ export function registerWorkflowTool(
       "Poll a background workflow's live progress (agents, errors, canonical usage, output budget, and current phase). Usage icons: ↑ input, ↓ output, R/W cache, $ cost.",
     parameters: Type.Object({
       workflowId: Type.String({
-        description: "Workflow ID returned by an async `workflow` spawn.",
+        description:
+          "Live workflow ID or checkpoint:<checkpointId> for durable status.",
       }),
     }),
     outputSchema: WorkflowStatusOutputSchema,
-    async execute(_id, params): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _id,
+      params,
+      _signal,
+      _update,
+      ctx,
+    ): Promise<WorkflowStatusResponse> {
+      const durable = durableQuery(params.workflowId, ctx, "status");
+      if (durable) return durable;
       const st = getWorkflowJobForOwner(params.workflowId, owner());
       if (!st) {
         return {
@@ -1302,11 +1951,20 @@ export function registerWorkflowTool(
       "Block until a background workflow finishes and return its final result. Successful terminal collection consumes the matching pending coordinated delivery so it is not sent again automatically.",
     parameters: Type.Object({
       workflowId: Type.String({
-        description: "Workflow ID returned by an async `workflow` spawn.",
+        description:
+          "Live workflow ID or checkpoint:<checkpointId> for durable result.",
       }),
     }),
     outputSchema: WorkflowResultOutputSchema,
-    async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _id,
+      params,
+      signal,
+      _update,
+      ctx,
+    ): Promise<WorkflowResultResponse> {
+      const durable = durableQuery(params.workflowId, ctx, "result");
+      if (durable) return durable;
       const workflowOwner = owner();
       const st = getWorkflowJobForOwner(params.workflowId, workflowOwner);
       if (!st) {
@@ -1516,6 +2174,84 @@ export function registerWorkflowTool(
     },
   });
 
+  // The model can request a change, never consume or decide an approval.
+  registerToolWithDefaultGuidance(pi, {
+    name: "request_workflow_approval",
+    label: "Request Workflow Approval",
+    description:
+      "Propose a task change or higher total output token budget for an interrupted plan. Use checkpointId, runEpoch and planRevision from status. Only the parent user can decide. This does not resume the plan.",
+    parameters: Type.Object(
+      {
+        checkpointId: Type.String(),
+        runEpoch: Type.Integer({ minimum: 1 }),
+        planRevision: Type.Integer({ minimum: 1 }),
+        proposal: ApprovalProposal,
+      },
+      { additionalProperties: false },
+    ),
+    async execute(
+      _id,
+      params,
+      _signal,
+      _update,
+      ctx,
+    ): Promise<AgentToolResult<WorkflowApprovalDetails>> {
+      try {
+        const current = owner();
+        if (
+          !current ||
+          !sessionScope ||
+          sessionScope.lineageMode === "child" ||
+          getOrchestrationContext() ||
+          !Value.Check(ApprovalProposal, params.proposal)
+        )
+          throw new Error("Invalid approval request or parent session.");
+        const sessionId = ctx.sessionManager.getSessionId();
+        const cwd = realpathSync(ctx.cwd);
+        const authorized = () =>
+          isSessionOwnerLive(current) &&
+          !sessionScope.workflowAdmissionClosed &&
+          sessionId === sessionScope.sessionManager?.getSessionId?.() &&
+          sessionId === ctx.sessionManager.getSessionId() &&
+          sessionScope.cwd !== undefined &&
+          realpathSync(sessionScope.cwd) === cwd &&
+          realpathSync(ctx.cwd) === cwd;
+        const request = approvalJournal(
+          { sessionId, runId: params.checkpointId },
+          cwd,
+          current,
+          authorized,
+        ).request(
+          params.runEpoch,
+          params.planRevision,
+          params.proposal,
+          "tool",
+        );
+        const command = `/workflow-plan ${params.checkpointId} ${request.runEpoch} ${request.baseRevision} review ${request.requestId}`;
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "Pending human approval. Review in Pi: " + command,
+            },
+          ],
+          details: {
+            status: "pending",
+            requestId: request.requestId,
+            version: request.version,
+          },
+        };
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : "Approval request failed.";
+        return {
+          content: [{ type: "text" as const, text: message }],
+          details: { status: "error", error: message },
+          isError: true,
+        };
+      }
+    },
+  });
   // ── cancel_workflow ──
   registerToolWithDefaultGuidance(pi, {
     name: "cancel_workflow",
@@ -1523,11 +2259,32 @@ export function registerWorkflowTool(
     description:
       "Abort a running background workflow (stops scheduling new agents; in-flight agents are signalled).",
     parameters: Type.Object({
+      runEpoch: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          description:
+            "Required for interrupted checkpoints. Read from get_workflow_status.",
+        }),
+      ),
       workflowId: Type.String({
-        description: "Workflow ID returned by an async `workflow` spawn.",
+        description:
+          "Live workflow ID or checkpoint:<checkpointId> for durable cancel.",
       }),
     }),
-    async execute(_id, params): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _id,
+      params,
+      _signal,
+      _update,
+      ctx,
+    ): Promise<AgentToolResult<WorkflowCancelDetails>> {
+      const durable = durableQuery(
+        params.workflowId,
+        ctx,
+        "cancel",
+        params.runEpoch,
+      );
+      if (durable) return durable;
       const st = getWorkflowJobForOwner(params.workflowId, owner());
       if (!st) {
         return {
@@ -1601,7 +2358,7 @@ export function registerWorkflowTool(
         description: "The workflow script to save (validated before writing).",
       }),
     }),
-    async execute(_id, params): Promise<AgentToolResult<unknown>> {
+    async execute(_id, params): Promise<AgentToolResult<WorkflowSaveDetails>> {
       try {
         const file = saveWorkflowScript(params.name, params.script);
         return {
@@ -1631,7 +2388,7 @@ export function registerWorkflowTool(
     description: "List saved workflows (name + description).",
     parameters: Type.Object({}),
     outputSchema: WorkflowListOutputSchema,
-    async execute() {
+    async execute(): Promise<WorkflowListResponse> {
       const items = listSavedWorkflows();
       const text = items.length
         ? items.map((w) => `- ${w.name}: ${w.description}`).join("\n")
@@ -1660,7 +2417,10 @@ export function registerWorkflowTool(
         description: "Name of the saved workflow to delete.",
       }),
     }),
-    async execute(_id, params): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _id,
+      params,
+    ): Promise<AgentToolResult<WorkflowDeleteDetails>> {
       try {
         const existed = deleteWorkflowScript(params.name);
         return {
@@ -1891,6 +2651,357 @@ export function registerWorkflowTool(
       }
     }
 
+    registerCommandWithTelemetry(pi, "workflow-plan", {
+      description:
+        "Start with create <task>, resume <checkpointId> <epoch> [JSON args], decide a waiting gate with <checkpointId> <epoch> gate <64hex>, summarize Flow metrics with metrics <checkpointId>..., or edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+      handler: async (raw: string, ctx: ExtensionCommandContext) => {
+        const current = owner();
+        if (
+          !current ||
+          !isSessionOwnerLive(current) ||
+          !sessionScope ||
+          sessionScope.lineageMode === "child" ||
+          !ctx.hasUI ||
+          getOrchestrationContext()
+        )
+          return;
+        try {
+          const metrics = /^metrics(?:\s+([\s\S]+))?$/.exec(raw.trim());
+          const gateMatch =
+            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+gate\s+([a-f0-9]{64})$/.exec(
+              raw.trim(),
+            );
+          const match =
+            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+([1-9]\d*)\s+(block|unblock|skip|append|budget|review)\s+([\s\S]+)$/.exec(
+              raw.trim(),
+            );
+          if (gateMatch || (metrics && !match)) {
+            const parent = flowParent(ctx, current);
+            if (!parent) return;
+            const { sessionId, cwd, authorized, ui } = parent;
+            try {
+              if (metrics && !gateMatch) {
+                const ids = (metrics[1] ?? "").split(/\s+/).filter(Boolean);
+                if (
+                  ids.length < 1 ||
+                  ids.length > 32 ||
+                  ids.some(
+                    (id) => !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(id),
+                  )
+                )
+                  throw new Error(
+                    "Use /workflow-plan metrics <checkpointId> ... with 1 to 32 checkpoint IDs.",
+                  );
+
+                const rows: FlowMetricRow[] = [];
+                for (const id of ids) {
+                  const data = inspectCheckpoint({ sessionId, runId: id }, cwd);
+                  if (!data)
+                    throw new Error(
+                      "Checkpoint " +
+                        id +
+                        " not found in this session and directory.",
+                    );
+                  if (!data.flow)
+                    throw new Error("Checkpoint " + id + " has no Flow state.");
+                  rows.push({ id, flow: data.flow });
+                }
+                if (authorized())
+                  ui.notify(
+                    JSON.stringify(
+                      requireFlowProvider().summarizeFlows(rows),
+                      null,
+                      2,
+                    ),
+                  );
+                return;
+              }
+              if (gateMatch) {
+                const [, runId, epochText, gateId] = gateMatch;
+                const epoch = Number(epochText);
+                if (!Number.isSafeInteger(epoch) || epoch < 1)
+                  throw new Error("Invalid checkpoint epoch.");
+
+                const location = { sessionId, runId };
+                const saved = inspectCheckpoint(location, cwd);
+                if (
+                  saved?.status !== "interrupted" ||
+                  saved.runEpoch !== epoch ||
+                  saved.flow?.state !== "waiting" ||
+                  saved.flow.gate?.id !== gateId
+                )
+                  throw new Error(
+                    "Read current status before deciding a waiting Flow gate.",
+                  );
+                const journal = approvalJournal(
+                  location,
+                  cwd,
+                  current,
+                  authorized,
+                );
+                const gate = journal.reviewGate(epoch, gateId);
+                const stillWaiting = () => {
+                  if (!authorized()) return false;
+                  if (Date.now() >= gate.deadline)
+                    throw new Error("Gate expired.");
+                  return true;
+                };
+                if (!stillWaiting()) return;
+                const reviewed = await reviewFlowProposal(
+                  ui,
+                  gate.proposal,
+                  authorized,
+                );
+                if (reviewed !== true || !stillWaiting()) return;
+                const answers: number[] = [];
+                for (const question of gate.policy.questions) {
+                  const labels = question.options.map(
+                    (option, index) =>
+                      `${index + 1}. ${terminalSafeGateText(option)}`,
+                  );
+                  const selected = await ui.select(
+                    `Checkpoint ${runId}, ${gate.owner}, revision ${gate.revision}. Question: ${terminalSafeGateText(question.question)}`,
+                    labels,
+                  );
+                  if (!stillWaiting()) return;
+                  if (selected == null) return;
+                  const answer = labels.indexOf(selected);
+                  if (answer < 0) return;
+                  answers.push(answer);
+                }
+                const actionLabels: GateDecision["action"][] = [
+                  "approve",
+                  "reject",
+                  "changes",
+                ];
+                if (gate.policy.transfer) actionLabels.push("transfer");
+                const selectedAction = await ui.select(
+                  "Select gate action for " +
+                    runId +
+                    " (" +
+                    gate.revision +
+                    "):",
+                  actionLabels,
+                );
+                if (!stillWaiting()) return;
+                if (selectedAction == null) return;
+                const action = actionLabels.find(
+                  (candidate) => candidate === selectedAction,
+                );
+                if (!action) return;
+                const decision: GateDecision = { action, answers };
+                const summary = [
+                  "Checkpoint: " + runId + " (epoch " + epoch + ")",
+                  "Deadline: " + new Date(gate.deadline).toISOString(),
+                  "Action: " + action,
+                  "Owner: " + terminalSafeGateText(gate.owner),
+                  "Revision: " + terminalSafeGateText(gate.revision),
+                  ...gate.policy.questions.map(
+                    (question, index) =>
+                      `${terminalSafeGateText(question.question)}: ${terminalSafeGateText(question.options[answers[index]!]!)}`,
+                  ),
+                ];
+                if (action === "transfer" && gate.policy.transfer) {
+                  summary.push(
+                    "Transfer recipient: " +
+                      terminalSafeGateText(gate.policy.transfer.role) +
+                      "/" +
+                      terminalSafeGateText(gate.policy.transfer.profile),
+                  );
+                  summary.push(
+                    "Transfer reason: " +
+                      terminalSafeGateText(gate.policy.transfer.reason),
+                  );
+                }
+                summary.push(
+                  "This does not resume the workflow. Resume separately with the existing /workflow-plan resume command.",
+                );
+                const confirmed = await ui.confirm(
+                  "Decide Flow gate " + gateId + "?",
+                  summary.join("\n"),
+                );
+                if (confirmed !== true || !stillWaiting()) return;
+                journal.decideGate(epoch, gateId, decision);
+                if (!authorized()) return;
+                ui.notify(
+                  "Gate decision recorded. Resume separately with /workflow-plan resume " +
+                    runId +
+                    " " +
+                    epoch +
+                    " [JSON args].",
+                );
+                return;
+              }
+            } catch (error) {
+              if (authorized())
+                ui.notify(
+                  gateMatch && error instanceof Error
+                    ? error.message
+                    : "Use /workflow-plan metrics with 1 to 32 valid Flow checkpoint IDs in this session and directory.",
+                  "error",
+                );
+            }
+            return;
+          }
+          const create = /^create(?:\s+([\s\S]*))?$/.exec(raw.trim());
+          if (create && eager) {
+            await eager.start(create[1] ?? "", ctx);
+            return;
+          }
+          const resume =
+            /^resume\s+([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)(?:\s+([\s\S]+))?$/.exec(
+              raw.trim(),
+            );
+          if (resume) {
+            const [, runId, epochText, json] = resume;
+            const epoch = Number(epochText);
+            const sessionId = ctx.sessionManager.getSessionId();
+            const cwd = realpathSync(ctx.cwd);
+            const model = ctx.model
+              ? JSON.stringify([ctx.model.provider, ctx.model.id])
+              : "";
+            const authorized = () =>
+              isSessionOwnerLive(current) &&
+              !sessionScope.workflowAdmissionClosed &&
+              sessionScope.lineageMode !== "child" &&
+              !getOrchestrationContext() &&
+              !!model &&
+              !!ctx.model &&
+              JSON.stringify([ctx.model.provider, ctx.model.id]) === model &&
+              sessionId === ctx.sessionManager.getSessionId() &&
+              sessionId === sessionScope.sessionManager?.getSessionId?.() &&
+              cwd === realpathSync(ctx.cwd) &&
+              !!sessionScope.cwd &&
+              cwd === realpathSync(sessionScope.cwd) &&
+              pi.getActiveTools?.().includes("workflow");
+            if (!authorized())
+              throw new Error(
+                "An active parent session, model and workflow tool are required.",
+              );
+            const args = json === undefined ? undefined : parseJsonValue(json);
+            const snapshot = readRootSnapshot(
+              { runId, sessionId, model },
+              cwd,
+              epoch,
+              args,
+            );
+            const ok = await ctx.ui.confirm(
+              "Resume checkpoint " + runId + "?",
+              "Run the stored " +
+                (snapshot.name
+                  ? "workflow " + snapshot.name
+                  : "inline script") +
+                " from epoch " +
+                epoch +
+                " in " +
+                cwd +
+                "?\nBudget: " +
+                snapshot.budget +
+                " output tokens. Interrupted calls may repeat external actions. Only continue if you trust the local checkpoint.",
+            );
+            if (!ok || !authorized()) return;
+            const result = await workflowTool.execute(
+              "workflow-root-resume",
+              {
+                checkpointId: runId,
+                resumeEpoch: epoch,
+                script: snapshot.script,
+                args,
+                budget: snapshot.budget,
+                async: true,
+              },
+              undefined,
+              undefined,
+              ctx,
+            );
+            if (authorized())
+              ctx.ui.notify(
+                result.content
+                  .filter((item) => item.type === "text")
+                  .map((item) => item.text)
+                  .join("\n"),
+                result.isError ? "error" : "info",
+              );
+            return;
+          }
+          if (!match)
+            throw new Error(
+              "Use /workflow-plan <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total>, review <requestId>, <checkpointId> <epoch> gate <64hex> or metrics <checkpointId>....",
+            );
+          const [, runId, epochText, revisionText, action, target] = match;
+          const epoch = Number(epochText),
+            revision = Number(revisionText);
+          const sessionId = ctx.sessionManager.getSessionId();
+          const cwd = realpathSync(ctx.cwd);
+          const authorized = () =>
+            isSessionOwnerLive(current) &&
+            !sessionScope.workflowAdmissionClosed &&
+            sessionId === ctx.sessionManager.getSessionId() &&
+            sessionId === sessionScope.sessionManager?.getSessionId?.() &&
+            cwd === realpathSync(ctx.cwd) &&
+            sessionScope.cwd !== undefined &&
+            cwd === realpathSync(sessionScope.cwd);
+          if (!authorized()) throw new Error("The plan owner changed.");
+          const location = { sessionId, runId };
+          const saved = inspectCheckpoint(location, cwd);
+          if (
+            saved?.status !== "interrupted" ||
+            saved.runEpoch !== epoch ||
+            saved.plan?.revision !== revision
+          )
+            throw new Error(
+              "Read current status before editing an interrupted plan.",
+            );
+          const journal = approvalJournal(location, cwd, current, authorized);
+          const change =
+            action === "append"
+              ? { action, phase: parseJsonValue(target) }
+              : action === "budget"
+                ? { action, budget: Number(target) }
+                : { action, taskId: target };
+          const request =
+            action === "review"
+              ? journal.review(epoch, revision, target)
+              : Value.Check(PlanChangeSchema, change) ||
+                  Value.Check(ApprovalProposal, change)
+                ? journal.request(epoch, revision, change)
+                : undefined;
+          if (!request) throw new Error("Invalid plan change.");
+          if (action === "review" && request.change.action === "append")
+            throw new Error(
+              "Submit the complete phase again to review an append.",
+            );
+          const display = action === "review" ? request.change : change;
+          const approved = await ctx.ui.confirm(
+            "Change workflow plan " + runId + "?",
+            "Epoch " +
+              epoch +
+              ", revision " +
+              revision +
+              ", request " +
+              request.requestId +
+              "\nCurrent output budget: " +
+              (saved.budgetTotal ?? "unknown") +
+              "\n" +
+              JSON.stringify(display),
+          );
+          if (!authorized()) return;
+          const updated = journal.decide(request, approved === true);
+          ctx.ui.notify(
+            approved
+              ? "Plan " + runId + " updated to revision " + updated + "."
+              : "Request denied. The plan did not change.",
+            "info",
+          );
+        } catch (error) {
+          if (isSessionOwnerLive(current))
+            ctx.ui.notify(
+              error instanceof Error ? error.message : "Plan edit failed.",
+              "error",
+            );
+        }
+      },
+    });
     registerCommandWithTelemetry(pi, "workflow", {
       description:
         "Create a reusable workflow from a task, save it, and run it immediately.",

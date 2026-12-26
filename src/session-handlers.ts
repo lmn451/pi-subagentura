@@ -1,3 +1,9 @@
+import { recoverWorkflowNotices } from "./workflow-delivery";
+import {
+  recentCheckpointIds,
+  workflowRecoveryNote,
+} from "./workflow-checkpoint";
+import { resumeWorkflows } from "./workflow-reload";
 /** Session lifecycle handlers and interactive poller setup.
 
  * Extracted from src/subagent.ts so the extension entrypoint can stay focused
@@ -99,7 +105,11 @@ import {
 import { hasPendingStopFence } from "./pending-stop-fence";
 import { getMux } from "./multiplexer";
 
-function getGlobalState() {
+type PollerState = typeof globalThis & {
+  __piSubagenturaInteractivePollerHandle?: ReturnType<typeof setInterval>;
+};
+
+function getGlobalState(): PollerState {
   return typeof global !== "undefined" ? global : globalThis;
 }
 
@@ -156,7 +166,7 @@ function isInMemoryWorkflowPane(state: InteractiveSubagentState): boolean {
   );
 }
 
-function ensureInteractivePoller(globalState: any): void {
+function ensureInteractivePoller(globalState: PollerState): void {
   if (globalState.__piSubagenturaInteractivePollerHandle) return;
   const handle = setInterval(() => {
     for (const scope of getStartedSessionScopes()) {
@@ -377,6 +387,7 @@ function cleanupScopeGeneration(
     event?.reason === "new" || event?.reason === "fork"
       ? "fresh_session"
       : "session_shutdown",
+    event?.reason,
   );
 
   const destroysStandalonePanes =
@@ -535,8 +546,17 @@ export function registerSessionHandlers(
     allowRootLineage ? "root" : "child",
     environment,
   );
-  const globalState = getGlobalState() as any;
+  const globalState = getGlobalState();
   let startupMux: StartupMuxObservation | undefined;
+  let recoveryHint:
+    | {
+        ids: string[];
+        sessionId: string;
+        owner: SessionOwnerToken;
+        cwd: string;
+        armed: boolean;
+      }
+    | undefined;
   registerSessionScope(scope);
   registerCompletionCoordinator(pi, scope);
   const flushAfterUiPrompt = (): void => {
@@ -557,6 +577,7 @@ export function registerSessionHandlers(
     flushAfterUiPrompt();
   });
   pi.on("input", (event) => {
+    if (recoveryHint) recoveryHint.armed = event.source === "interactive";
     if (scope.lifecycle === "started" && event.source !== "extension") {
       markCompletionHumanInput(sessionOwner(scope));
     }
@@ -566,6 +587,7 @@ export function registerSessionHandlers(
     if (scope.lifecycle !== "started") return;
     const owner = sessionOwner(scope);
     if (event.messageType === "custom") {
+      if (recoveryHint) recoveryHint.armed = false;
       markCompletionTurnWakeStarted(pi, event.message);
     }
     markCompletionTurnStarting(owner);
@@ -575,7 +597,24 @@ export function registerSessionHandlers(
   });
   pi.on("context_with_system", (event) => {
     const note = startupMux?.text;
-    if (scope.lifecycle !== "started" || !note) return;
+    if (scope.lifecycle !== "started") return;
+    let restored: string | undefined;
+    if (recoveryHint?.armed) {
+      const hint = recoveryHint;
+      recoveryHint = undefined;
+      try {
+        if (
+          event.messages.at(-1)?.role === "user" &&
+          resolveLiveSessionScope(hint.owner) === scope &&
+          hint.cwd === scope.cwd &&
+          hint.sessionId === scope.sessionManager?.getSessionId?.()
+        )
+          restored = workflowRecoveryNote(hint.cwd, hint.sessionId, hint.ids);
+      } catch {
+        /* A retired manager must not interrupt a new user turn. */
+      }
+    }
+    if (!note && !restored) return;
     const conversation = event.messages.findIndex(
       ({ role }) => role !== "system",
     );
@@ -585,13 +624,28 @@ export function registerSessionHandlers(
     return {
       messages: [
         ...event.messages.slice(0, conversation),
-        {
-          role: "custom",
-          customType: "subagentura-startup-mux",
-          content: note,
-          display: false,
-          timestamp: Date.now(),
-        },
+        ...(note
+          ? [
+              {
+                role: "custom" as const,
+                customType: "subagentura-startup-mux",
+                content: note,
+                display: false,
+                timestamp: Date.now(),
+              },
+            ]
+          : []),
+        ...(restored
+          ? [
+              {
+                role: "custom" as const,
+                customType: "subagentura-workflow-recovery",
+                content: restored,
+                display: false,
+                timestamp: Date.now(),
+              },
+            ]
+          : []),
         ...event.messages.slice(conversation),
       ],
     };
@@ -601,6 +655,7 @@ export function registerSessionHandlers(
     scope.parentStreaming = true;
   });
   pi.on("agent_settled", (_event, ctx) => {
+    if (recoveryHint?.armed) recoveryHint = undefined;
     if (scope.lifecycle !== "started") return;
     settleCompletionTurnWake(pi);
     scope.parentStreaming = false;
@@ -610,6 +665,7 @@ export function registerSessionHandlers(
   });
 
   pi.on("session_start", (event, ctx) => {
+    recoveryHint = undefined;
     startupMux?.retire();
     startupMux = undefined;
     scope.workflowAdmissionClosed = true;
@@ -825,7 +881,19 @@ export function registerSessionHandlers(
       });
       sealCompletionGroups(sessionOwner(scope));
       try {
-        recoverCompletionTurnWakes(pi, ctx.sessionManager?.getBranch?.() ?? []);
+        const branch = ctx.sessionManager?.getBranch?.() ?? [];
+        recoverCompletionTurnWakes(pi, branch);
+        if (allowRootLineage && sessionId) {
+          const ids = recentCheckpointIds(branch);
+          if (ids.length)
+            recoveryHint = {
+              ids,
+              sessionId,
+              owner: sessionOwner(scope),
+              cwd: ctx.cwd,
+              armed: false,
+            };
+        }
       } catch (error) {
         captureTelemetry(scope.telemetry, {
           event: "session_setup_failed",
@@ -836,10 +904,17 @@ export function registerSessionHandlers(
     }
     ensureInteractivePoller(globalState);
     scope.workflowAdmissionClosed = false;
+    if (allowRootLineage && recoveryReason) {
+      void recoverWorkflowNotices(sessionOwner(scope)).catch((error) =>
+        logSessionError("workflow_notification_recovery_failed", error),
+      );
+    }
+    if (allowRootLineage) resumeWorkflows(scope, ctx, event.reason);
     if (ctx.mode === "tui" && ctx.hasUI) startupMux = observeStartupMux();
   });
 
   pi.on("session_shutdown", (event, ctx) => {
+    recoveryHint = undefined;
     if (scope.lifecycle !== "started") return;
     startupMux?.retire();
     startupMux = undefined;

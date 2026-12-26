@@ -21,6 +21,7 @@ import type {
   ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 
+import { excludeImplicitMcp } from "./named-agent-launch";
 import * as CodingAgent from "@earendil-works/pi-coding-agent";
 import {
   createAgentSession,
@@ -145,28 +146,30 @@ export const ACTIVE_TOOL_DEBOUNCE_MS = 150;
 // ── Types ───────────────────────────────────────────────────────────
 
 /** Use Pi's aggregate session accounting when the SDK exposes it. */
-function usageFromSessionStats(session: unknown, fallback: Usage): Usage {
+type SessionTotals = Partial<Omit<Usage, "turns" | "costSource">>;
+
+function sessionTotals(session: unknown): SessionTotals | undefined {
   const getSessionStats = (
     session as {
       getSessionStats?: () => unknown;
     }
   ).getSessionStats;
-  if (typeof getSessionStats !== "function") return { ...fallback };
+  if (typeof getSessionStats !== "function") return undefined;
 
   let stats: unknown;
   try {
     stats = getSessionStats.call(session);
   } catch {
     // Stats are an optional compatibility enhancement, not a spawn failure.
-    return { ...fallback };
+    return undefined;
   }
   if (!stats || typeof stats !== "object" || Array.isArray(stats)) {
-    return { ...fallback };
+    return undefined;
   }
   const rawStats = stats as Record<string, unknown>;
   const rawTokens = rawStats.tokens;
   if (!rawTokens || typeof rawTokens !== "object" || Array.isArray(rawTokens)) {
-    return { ...fallback };
+    return undefined;
   }
   const tokens = rawTokens as Record<string, unknown>;
   const input = nonNegativeFiniteNumber(tokens.input);
@@ -174,6 +177,13 @@ function usageFromSessionStats(session: unknown, fallback: Usage): Usage {
   const cacheRead = nonNegativeFiniteNumber(tokens.cacheRead);
   const cacheWrite = nonNegativeFiniteNumber(tokens.cacheWrite);
   const cost = nonNegativeFiniteNumber(rawStats.cost);
+  return { input, output, cacheRead, cacheWrite, cost };
+}
+
+function usageFromSessionStats(session: unknown, fallback: Usage): Usage {
+  const totals = sessionTotals(session);
+  if (!totals) return { ...fallback };
+  const { input, output, cacheRead, cacheWrite, cost } = totals;
   if (
     input === undefined ||
     output === undefined ||
@@ -210,6 +220,7 @@ export type SubagentResult =
       isError: false;
       output: string;
       usage: Usage;
+      usagePartial?: boolean;
       model?: string;
       thinkingLevel?: ThinkingLevel;
       /** Set when the sub-agent was aborted before producing a final answer. */
@@ -220,6 +231,7 @@ export type SubagentResult =
       isError: true;
       output: string;
       usage: Usage;
+      usagePartial?: boolean;
       model?: undefined;
       thinkingLevel?: ThinkingLevel;
       /** Never set on the error branch; present so the union can be probed. */
@@ -744,30 +756,29 @@ export function resolveModel(
 
   // Only exact matching — no fuzzy/substring guessing.
   // The AI should call list_available_models and pick from the list.
-  if (parentModelRegistry) {
-    if (modelId.includes("/")) {
-      const [provider, id] = modelId.split("/", 2);
-      const exact = parentModelRegistry.find(provider, id);
-      if (exact) return exact;
-    } else {
-      // Bare id — search all models in parent registry
-      for (const m of parentModelRegistry.getAll()) {
-        if (m.id === modelId) return m;
-      }
-    }
-  }
-
-  // Fall back to the generated built-in catalog (built-in models only)
-  if (modelId.includes("/")) {
-    const [provider, id] = modelId.split("/", 2);
+  const lookup = getBuiltinModel as (
+    provider: BuiltinProvider,
+    id: string,
+  ) => Model<Api> | undefined;
+  const separator = modelId.indexOf("/");
+  if (separator !== -1) {
+    const provider = modelId.slice(0, separator);
+    const id = modelId.split("/", 2)[1];
     return (
-      getBuiltinModel(provider as BuiltinProvider, id as never) ?? defaultModel
+      parentModelRegistry?.find(provider, id) ??
+      lookup(provider as BuiltinProvider, id) ??
+      defaultModel
     );
   }
 
+  const registered = parentModelRegistry
+    ?.getAll()
+    .find((model) => model.id === modelId);
+  if (registered) return registered;
+
   // Bare id — exact match across all providers
   for (const provider of getBuiltinProviders()) {
-    const found = getBuiltinModel(provider, modelId as never);
+    const found = lookup(provider, modelId);
     if (found) return found;
   }
 
@@ -827,6 +838,10 @@ export function buildLiveUpdate(
 // ── startSubagentJob ────────────────────────────────────────────────
 
 export interface StartSubagentJobParams {
+  flowSession?: SessionManager;
+  resolvedModel?: Model<Api>;
+  systemPrompt?: string;
+  tools?: string[];
   task: string;
   persona: string | undefined;
   modelOverride: string | undefined;
@@ -938,15 +953,11 @@ export async function startSubagentJob(
     );
   }
 
-  // Resolve model: exact match only, fallback to default
-  // Uses parent's modelRegistry to find extension-added models (e.g. minimax)
   let targetModel: Model<Api> | undefined;
   try {
-    targetModel = resolveModel(
-      modelOverride,
-      defaultModel,
-      parentModelRegistry,
-    );
+    targetModel =
+      params.resolvedModel ??
+      resolveModel(modelOverride, defaultModel, parentModelRegistry);
     if (targetModel) {
       copyProviderConfig(
         sessionRuntime,
@@ -1041,9 +1052,29 @@ export async function startSubagentJob(
 
   let session: AgentSession;
   try {
+    const { systemPrompt } = params;
+    // The schema capture tool is internal and must be available even when a
+    // named profile allows no other tools. Do not relax the profile allowlist.
+    const tools =
+      params.tools && workflowStructuredOutputTool
+        ? [...new Set([...params.tools, workflowStructuredOutputTool.name])]
+        : params.tools;
+    const resourceLoader = systemPrompt
+      ? new CodingAgent.DefaultResourceLoader({
+          cwd,
+          agentDir: CodingAgent.getAgentDir(),
+          appendSystemPromptOverride: (base) => [...base, systemPrompt],
+        })
+      : undefined;
+    if (resourceLoader) await resourceLoader.reload();
     session = (
       await createAgentSession({
-        sessionManager: SessionManager.inMemory(),
+        ...(resourceLoader ? { resourceLoader } : {}),
+        ...(tools ? { tools } : {}),
+        ...(tools && excludeImplicitMcp(tools)
+          ? { excludeTools: ["mcp__*"] }
+          : {}),
+        sessionManager: params.flowSession ?? SessionManager.inMemory(),
         model: targetModel,
         cwd,
         modelRuntime: sessionRuntime,
@@ -1285,14 +1316,51 @@ export async function startSubagentJob(
     thinkingLevel: effectiveThinkingLevel,
     errorMessage: "No subagent result captured.",
   };
-  const currentSessionUsage = (): Usage => {
+  const priorMessages = params.flowSession
+    ? session.agent.state.messages.length
+    : 0;
+  let baseline: SessionTotals | undefined;
+  const currentSessionUsage = (): Pick<
+    SubagentResult,
+    "usage" | "usagePartial"
+  > => {
     const fallback = observedUsageEvent
       ? { ...liveStatus.usage }
       : usageFromAssistantMessages(
-          session.agent.state.messages as readonly unknown[],
+          session.agent.state.messages.slice(priorMessages),
           liveStatus.usage,
         );
-    return usageFromSessionStats(session, fallback);
+    if (!params.flowSession)
+      return { usage: usageFromSessionStats(session, fallback) };
+
+    // A pinned session includes earlier operations. Only the delta captures
+    // this prompt's compaction and tool charges without billing history again.
+    const terminal = sessionTotals(session);
+    if (!baseline || !terminal) return { usage: fallback, usagePartial: true };
+    const usage = { ...fallback };
+    let usagePartial = false;
+    for (const key of [
+      "input",
+      "output",
+      "cacheRead",
+      "cacheWrite",
+      "cost",
+    ] as const) {
+      // A stale or malformed counter must not erase other valid deltas.
+      const before = baseline[key];
+      const after = terminal[key];
+      if (
+        before === undefined ||
+        after === undefined ||
+        after - before < fallback[key]
+      ) {
+        usagePartial = true;
+        continue;
+      }
+      usage[key] = after - before;
+    }
+    if (usage.cost > fallback.cost) usage.costSource = "estimated";
+    return usagePartial ? { usage, usagePartial } : { usage };
   };
   const jobPromise = (async (): Promise<SubagentResult> => {
     try {
@@ -1321,6 +1389,7 @@ export async function startSubagentJob(
         };
         return result;
       }
+      if (params.flowSession) baseline = sessionTotals(session);
       debugLog("info", "prompt_start", { jobId });
       // Bind ownership + depth so any nested sub-agent spawned during this
       // prompt can discover its owner (for cascade) and its depth (for the cap).
@@ -1342,7 +1411,7 @@ export async function startSubagentJob(
           isError: false,
           cancelled: true,
           output: `Sub-agent cancelled before completion${info.reason ? `: ${info.reason}` : ""}.`,
-          usage: currentSessionUsage(),
+          ...currentSessionUsage(),
           model: session.model
             ? `${session.model.provider}/${session.model.id}`
             : undefined,
@@ -1352,27 +1421,27 @@ export async function startSubagentJob(
       }
 
       // Extract final assistant output
-      const messages = session.agent.state.messages;
+      const messages = session.agent.state.messages.slice(priorMessages);
+      const last = messages.at(-1);
+      const lastContent = last && "content" in last ? last.content : undefined;
       debugLog("info", "messages_extracted", {
         jobId,
         messageCount: messages.length,
         messageRoles: messages.map((m) => m.role),
-        lastMessageContentType: typeof (messages[messages.length - 1] as any)
-          ?.content,
-        lastMessageContentIsArray: Array.isArray(
-          (messages[messages.length - 1] as any)?.content,
-        ),
+        lastMessageContentType: typeof lastContent,
+        lastMessageContentIsArray: Array.isArray(lastContent),
       });
 
       let finalOutput = liveStatus.output;
       for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
+        const content = "content" in msg ? msg.content : undefined;
         debugLog("info", "message_check", {
           jobId,
           index: i,
           role: msg.role,
-          contentType: typeof (msg as any).content,
-          contentIsArray: Array.isArray((msg as any).content),
+          contentType: typeof content,
+          contentIsArray: Array.isArray(content),
         });
         if (msg.role === "assistant") {
           const textParts = extractTextFromContent(msg.content);
@@ -1383,13 +1452,13 @@ export async function startSubagentJob(
         }
       }
 
-      const usage = currentSessionUsage();
+      const accounting = currentSessionUsage();
 
       if (session.agent.state.errorMessage) {
         result = attachWorkflowStructuredOutput({
           isError: true,
           output: finalOutput,
-          usage,
+          ...accounting,
           model: undefined,
           thinkingLevel: effectiveThinkingLevel,
           errorMessage: session.agent.state.errorMessage,
@@ -1398,7 +1467,7 @@ export async function startSubagentJob(
         result = attachWorkflowStructuredOutput({
           isError: false,
           output: finalOutput,
-          usage,
+          ...accounting,
           model: session.model
             ? `${session.model.provider}/${session.model.id}`
             : undefined,
@@ -1421,7 +1490,7 @@ export async function startSubagentJob(
         );
         result = attachWorkflowStructuredOutput({
           output: `Sub-agent cancelled before completion${info.reason ? `: ${info.reason}` : ""}.`,
-          usage: currentSessionUsage(),
+          ...currentSessionUsage(),
           model: session.model
             ? `${session.model.provider}/${session.model.id}`
             : undefined,
@@ -1432,7 +1501,7 @@ export async function startSubagentJob(
       } else {
         result = attachWorkflowStructuredOutput({
           output: `Sub-agent crashed: ${msg}`,
-          usage: currentSessionUsage(),
+          ...currentSessionUsage(),
           model: undefined,
           thinkingLevel: effectiveThinkingLevel,
           isError: true,

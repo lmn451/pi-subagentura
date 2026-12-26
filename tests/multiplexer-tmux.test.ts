@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { importFresh } from "./test-utils";
+import { isCommandProbe } from "./helpers/mux-cli";
 
 /** Standard tmux pane id returned by mocks when creating a new pane. */
 const MOCK_PANE_ID = "%42";
@@ -15,18 +16,6 @@ function installMockExec(scenario: (args: string[]) => string) {
   vi.doMock("node:child_process", () => ({
     execFileSync: (_file: string, args: string[]) => scenario(args as string[]),
   }));
-}
-
-/**
- * True for the `commandExists` availability probe.
- *
- * Pins the argv shape: `/bin/sh -c "command -v 'tmux'"`. Notably `-c`, NOT
- * `-lc` — the probe must not source the user's login profile on every call.
- * Matching the `command -v` payload rather than a bare `-c` matters because
- * tmux's own argv uses `-c <cwd>` for the working directory.
- */
-function isCommandProbe(args: readonly string[]): boolean {
-  return args[0] === "-c" && (args[1] ?? "").startsWith("command -v");
 }
 
 describe("multiplexer-tmux", () => {

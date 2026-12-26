@@ -19,6 +19,9 @@ import {
   isMuxSocketPath,
   isRexSessionId,
   isHerdrCoreTerminalId,
+  isKittyListenAddress,
+  isKittyNonce,
+  isKittyWindowId,
 } from "./multiplexer-contracts";
 import { parseJsonValue } from "./json-input";
 
@@ -792,7 +795,8 @@ export async function projectManifests(
       manifest.pane.backend !== "rex" &&
       manifest.pane.backend !== "wezterm" &&
       manifest.pane.backend !== "herdr-core" &&
-      manifest.pane.backend !== "cmux"
+      manifest.pane.backend !== "cmux" &&
+      manifest.pane.backend !== "kitty"
     ) {
       issues.push({
         kind: "malformed",
@@ -1372,6 +1376,14 @@ function validatePaneRef(
       !isMuxSocketPath(muxServer.muxServer))
   ) {
     throw new Error("cmux surface identity is incomplete or malformed");
+  }
+  if (
+    backend === "kitty" &&
+    (!isKittyWindowId(paneId) ||
+      !isKittyNonce(muxSession.muxSession) ||
+      !isKittyListenAddress(muxServer.muxServer))
+  ) {
+    throw new Error("kitty window identity is incomplete or malformed");
   }
   if (
     backend === "rex" &&

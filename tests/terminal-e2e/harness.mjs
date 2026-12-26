@@ -282,11 +282,20 @@ export class TerminalHarness {
     ])
       mkdirSync(directory, { recursive: true, mode: 0o700 });
     writeFileSync(
+      join(this.agentDir, "settings.json"),
+      JSON.stringify({ radiusIntroShown: true }),
+    );
+    writeFileSync(
       join(this.agentDir, "auth.json"),
       JSON.stringify({
         "subagentura-e2e": { type: "api_key", key: "subagentura-e2e-test-key" },
       }),
       { mode: 0o600 },
+    );
+    mkdirSync(join(this.agentDir, "agents"), { recursive: true });
+    writeFileSync(
+      join(this.agentDir, "agents/workflow-reviewer.md"),
+      "---\nname: workflow-reviewer\ndescription: Named workflow fixture\nmodel: subagentura-e2e/mock\nthinkingLevel: low\ntools: [read]\n---\nNAMED_WORKFLOW_PROFILE_SENTINEL",
     );
     const wrapper = join(this.wrapperBin, "pi");
     cpSync(join(HERE, "fixtures/pi-child-wrapper.sh"), wrapper);

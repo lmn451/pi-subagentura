@@ -150,6 +150,7 @@ describe("subagent_interactive tool lifecycle", () => {
 
   function setupExtension() {
     const _api = {
+      events: { on: vi.fn() },
       registerTool: vi.fn(),
       registerMessageRenderer: vi.fn(),
       registerFlag: vi.fn(),
@@ -207,6 +208,112 @@ describe("subagent_interactive tool lifecycle", () => {
     );
     mockLaunchInteractiveSubagent.mockReturnValue(mockInteractiveState());
   });
+
+  it.each([undefined, "Custom label"])(
+    "applies the profile separately from label %s",
+    async (name) => {
+      const register = api.events.on.mock.calls.find(
+        ([event]) => event === "pi-subagentura:runtime-agent-register:v1",
+      )![1];
+      register({
+        version: 1,
+        name: "reviewer",
+        definition: {
+          description: "Review",
+          systemPrompt: "Review changes.",
+          model: "default",
+          thinkingLevel: "low",
+          tools: [],
+        },
+      });
+      const overrides = name
+        ? { model: "vendor/org/override-v2.1:free", thinkingLevel: "high" }
+        : {};
+      await getInteractiveToolDef(api).execute(
+        "id",
+        {
+          agent: "reviewer",
+          name,
+          task: "test",
+          persona: "Be concise.",
+          ...overrides,
+        },
+        undefined,
+        undefined,
+        {
+          ...mockCtx(),
+          model: { provider: "parent" },
+          modelRegistry: {
+            getAll: () => [
+              {
+                provider: "vendor",
+                id: name ? "org/override-v2.1:free" : "default",
+              },
+            ],
+          },
+        },
+      );
+      expect(mockLaunchInteractiveSubagent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: name ?? "reviewer",
+          model: "vendor/default",
+          modelProvider: "vendor",
+          thinkingLevel: "low",
+          ...overrides,
+          persona: "Review changes.\n\nBe concise.",
+          tools: [],
+        }),
+      );
+    },
+  );
+
+  it.each([undefined, "", "missing", "vendor/default:high", "foo*", "vendor/"])(
+    "rejects invalid named models before pane creation: %s",
+    async (model) => {
+      const register = api.events.on.mock.calls.find(
+        ([event]) => event === "pi-subagentura:runtime-agent-register:v1",
+      )![1];
+      register({
+        version: 1,
+        name: "reader",
+        definition: {
+          description: "Read",
+          systemPrompt: "Read.",
+          model: "default",
+        },
+      });
+      const ctx = {
+        ...mockCtx(),
+        model: { provider: "vendor" },
+        modelRegistry: {
+          getAll: () => [
+            { provider: "vendor", id: "default" },
+            { provider: "other", id: "default" },
+            { provider: "unrelated", id: "private" },
+          ],
+        },
+      };
+      const result = await getInteractiveToolDef(api).execute(
+        "id",
+        { agent: "reader", task: "read", model },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(result.isError).toBe(true);
+      const text = result.content[0].text;
+      expect(text).not.toContain("unrelated");
+      if (model === undefined) {
+        expect(text).toMatch(/ambiguous/i);
+        expect(text).toContain("vendor/default");
+        expect(text).toContain("other/default");
+      } else {
+        expect(text).toMatch(/unknown model|cannot be empty/i);
+        expect(text).not.toContain("other/default");
+      }
+      expect(mockLaunchInteractiveSubagent).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     "renders launch failures from the host error context (expanded=%s)",
