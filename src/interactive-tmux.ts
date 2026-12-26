@@ -2034,9 +2034,12 @@ function cancelInteractivePane(
   const serverArgs = muxServerArgs(muxServer);
   const guarded = assertCurrent !== undefined;
   let dispatchStarted = false;
+  let unverifiedSurface = false;
   const stop = () => {
     const liveness = mux.getPaneLiveness(paneId, muxSession, ...serverArgs);
     if (mux.name === "cmux" && liveness !== "alive") {
+      // A moved surface must retain its recovery identity even before dispatch.
+      unverifiedSurface = true;
       throw new Error(
         "cmux child surface is not verified in its saved workspace",
       );
@@ -2090,7 +2093,8 @@ function cancelInteractivePane(
       stop();
     } catch (error) {
       const refused =
-        !dispatchStarted || error instanceof PaneStopRejectedError;
+        (!dispatchStarted && !unverifiedSurface) ||
+        error instanceof PaneStopRejectedError;
       try {
         if (correlationOwned)
           runPendingStopProtocol(
