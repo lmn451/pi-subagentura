@@ -839,6 +839,12 @@ async function executeScript(
           error instanceof Error ? error : new Error(String(error));
         throw planFailure;
       }
+      // Abort before releasing the process slot. Otherwise a queued Flow role
+      // can start while the failed wave waits for its active siblings.
+      if (agentOpts.flowProfile && isProcess && !engine.signal.aborted) {
+        const message = error instanceof Error ? error.message : String(error);
+        engine.abort.abort(new WorkerTerminalFailure(message, error));
+      }
       throw new WorkerRpcFailure(error, tokensDelta, runnerFailure);
     } finally {
       sem.release();
@@ -982,7 +988,12 @@ function runWorkflowWorker(
       terminateWorker();
       resolve(value);
     };
-    const onAbort = () => fail(new Error("Workflow aborted."));
+    const onAbort = () =>
+      fail(
+        engine.signal.reason instanceof WorkerTerminalFailure
+          ? engine.signal.reason
+          : new Error("Workflow aborted."),
+      );
     const timeout = setTimeout(() => {
       const err = new WorkflowWallTimeoutError(engine.workflowTimeoutMs);
       fail(err);

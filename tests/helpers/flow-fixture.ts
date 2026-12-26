@@ -6,7 +6,7 @@ import {
 } from "../../src/flow-host";
 import type { FlowTask, FlowEvent, FlowResult } from "pi-subagentura/workflow";
 
-// One deterministic owner turn. No external Flow extension or model required.
+// One deterministic wave. No external Flow extension or model required.
 export function registerFixtureFlow() {
   return registerFlowProvider({
     validateFlowTask(value) {
@@ -24,18 +24,19 @@ export function registerFixtureFlow() {
         return this.task.owner;
       }
       pendingSteps(): FlowEvent[] {
-        return this.visibleHistory.length
-          ? []
-          : [
-              {
-                ...this.currentOwner,
-                operation: "work",
-                revision: "1",
-                attempt: 1,
-                kind: "work",
-                outcome: "pending",
-              },
-            ];
+        return [this.currentOwner, ...(this.task.checks ?? [])]
+          .filter(
+            ({ role }) =>
+              !this.visibleHistory.some((step) => step.role === role),
+          )
+          .map((role) => ({
+            ...role,
+            operation: role.role,
+            revision: "1",
+            attempt: 1,
+            kind: "work",
+            outcome: "pending",
+          }));
       }
       next() {
         return this.pendingSteps()[0];
@@ -44,9 +45,10 @@ export function registerFixtureFlow() {
         return this.task.goal;
       }
       accept(operation: string, raw: string | null) {
-        const step = this.next();
-        if (!step || operation !== step.operation)
-          throw new Error("Unexpected operation");
+        const step = this.pendingSteps().find(
+          (item) => item.operation === operation,
+        );
+        if (!step) throw new Error("Unexpected operation");
         this.visibleHistory.push({
           ...step,
           outcome: raw ? "ready" : "failed",

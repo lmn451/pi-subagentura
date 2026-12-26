@@ -3,9 +3,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, it, vi } from "vitest";
 import { registerFixtureFlow } from "./helpers/flow-fixture";
+import type { WorkflowAgentRunner } from "../src/workflow-core";
 import { runWorkflow } from "../src/workflow-worker";
-import { readRootSnapshot } from "../src/workflow-checkpoint";
-import { openCheckpoint } from "../src/workflow-checkpoint";
+import { readRootSnapshot, openCheckpoint } from "../src/workflow-checkpoint";
 it("supports ordinary checkpoints without installing Flow and refuses a Flow task", () => {
   const root = mkdtempSync(join(tmpdir(), "no-flow-"));
   try {
@@ -107,6 +107,56 @@ it("restores interactive mode before dispatch and refuses pinned owners", () => 
     expect(readRootSnapshot(checkpoint, process.cwd(), 1, args)).toMatchObject({
       interactive: true,
     });
+  } finally {
+    unregister();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("stops active and queued interactive roles on the first launch error", async () => {
+  const unregister = registerFixtureFlow();
+  const root = mkdtempSync(join(tmpdir(), "flow-wave-"));
+  const launched: string[] = [];
+  let stopped = false;
+  const runAgent: WorkflowAgentRunner = async ({ label, signal }) => {
+    launched.push(label!);
+    if (label === "failed") throw new Error("No multiplexer available");
+    await new Promise<void>((resolve) =>
+      signal!.addEventListener(
+        "abort",
+        () => {
+          stopped = true;
+          resolve();
+        },
+        { once: true },
+      ),
+    );
+    throw new Error("role stopped");
+  };
+  try {
+    await expect(
+      runWorkflow(script, {
+        args: {
+          ...args,
+          checks: ["failed", "queued"].map((role) => ({
+            role,
+            profile: "reviewer",
+          })),
+        },
+        checkpoint: {
+          root,
+          interactive: true,
+          runId: "task",
+          sessionId: "s",
+          model: "test",
+        },
+        processConcurrency: 2,
+        workflowTimeoutMs: 1500,
+        runAgent,
+      }),
+    ).rejects.toThrow("No multiplexer available");
+    expect(launched).toEqual(["reviewer", "failed"]);
+    expect(stopped).toBe(true);
   } finally {
     unregister();
     rmSync(root, { recursive: true, force: true });
