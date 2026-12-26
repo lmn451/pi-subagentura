@@ -113,6 +113,7 @@ const proofEvent = (bytes) => {
   if (value.type === "tool_activity" && ["start", "end"].includes(value.phase)) return { ...base, type: "tool_activity", phase: value.phase };
   if (value.type === "completion" && ["done", "error", "cancelled"].includes(value.outcome) && ["explicit", "parent", "process_exit", "agent_end", "agent_settled"].includes(value.source))
     return { ...base, type: "completion", outcome: value.outcome, source: value.source,
+      cancellationOrigin: boundedOptionalEventText(value.cancellationOrigin), cancellationLifecycleReason: boundedOptionalEventText(value.cancellationLifecycleReason),
       hasStopAttemptId: Object.hasOwn(value, "stopAttemptId"), hasStopOutcome: Object.hasOwn(value, "stopOutcome"),
       stopAttemptId: isAttemptId(value.stopAttemptId) ? value.stopAttemptId : undefined, stopOutcome: ["confirmed", "rejected", "uncertain"].includes(value.stopOutcome) ? value.stopOutcome : undefined };
   if (value.type !== "process_exited" || !["done", "error", "cancelled"].includes(value.status) || !Number.isSafeInteger(value.exitCode) ||
@@ -409,7 +410,7 @@ const completion = (outcome, source, extra = {}, observation, ordinary = false) 
 
 const pendingStopFile = join(dir, ".pending-launch-stop");
 const isAttemptId = (value) => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
-const protocolRead = (path) => {
+const protocolRead = (path, raw = false) => {
   let fd;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -422,6 +423,7 @@ const protocolRead = (path) => {
       if (count <= 0) throw new Error("incomplete pending-stop record");
       offset += count;
     }
+    if (raw) return bytes.toString("utf8");
     try { return JSON.parse(bytes.toString("utf8")); } catch { return null; }
   } catch (error) {
     if (error?.code === "ENOENT") return null;
@@ -480,7 +482,12 @@ const currentStop = () => {
   }
   if (value.version !== 1 || !isAttemptId(value.attemptId) || !["pending", "confirmed", "rejected", "uncertain"].includes(value.outcome))
     throw new Error("invalid pending-stop correlation");
-  return { version: 1, attemptId: value.attemptId, outcome: value.outcome, ...stopContext(value.cancellationOrigin, value.cancellationLifecycleReason), ...(value.observationStarted === true ? { observationStarted: true } : {}), ...(value.observationIdentity ? { observationIdentity: value.observationIdentity } : {}) };
+  return { version: 1, attemptId: value.attemptId, outcome: value.outcome,
+    ...(value.resolved === true ? { resolved: true, resolvedTerminal: value.resolvedTerminal } : {}),
+    ...(value.nativeClaim === true ? { nativeClaim: true } : {}), ...(value.priorTask ? { priorTask: value.priorTask } : {}),
+    ...stopContext(value.cancellationOrigin, value.cancellationLifecycleReason),
+    ...(value.observationStarted === true ? { observationStarted: true } : {}),
+    ...(value.observationIdentity ? { observationIdentity: value.observationIdentity } : {}) };
 };
 const observationPath = (attemptId) => join(dir, ".process-exit-" + attemptId + ".json");
 const resolutionPath = (attemptId) => join(dir, ".stop-resolution-" + attemptId + ".json");
@@ -584,9 +591,49 @@ const finalizeObservation = (observation, outcome, context) => {
 };
 // Confirmed is an administrative close outcome, not attribution of the exit cause.
 // Until a confirmed/refused verdict, the exit and immutable output remain observations.
-const terminalReference = (event) => ({ eventId: event.eventId, turnId: event.turnId, outcome: event.outcome, source: event.source });
-const readableTerminal = (reference) => reference && findEvent((event) => event.type === "completion" &&
-  event.eventId === reference.eventId && event.turnId === reference.turnId && event.outcome === reference.outcome && event.source === reference.source);
+// Preserve whether the proven terminal carried a raw stop binding. Older
+// references have no such field; canonical metadata-free records remain valid.
+const validBinding = (reference) => reference.stopBound === undefined || typeof reference.stopBound === "boolean";
+const binding = (event) => event.stopBound ?? (event.hasStopAttemptId && event.hasStopOutcome);
+const terminalReference = (event) => ({ eventId: event.eventId, turnId: event.turnId, outcome: event.outcome, source: event.source,
+  stopBound: binding(event) });
+const sameTerminal = (event, reference) => event && reference && validBinding(event) && validBinding(reference) &&
+  event.eventId === reference.eventId && event.turnId === reference.turnId && event.outcome === reference.outcome && event.source === reference.source &&
+  (reference.stopBound === undefined || binding(event) === undefined || reference.stopBound === binding(event));
+const matchesReference = (event, reference) => event.type === "completion" && sameTerminal(event, reference);
+const readableTerminal = (reference) => reference && findEvent((event) => matchesReference(event, reference));
+const claimPath = join(dir, ".cancellation-write-pending");
+const administrativeTurn = (attemptId) => "process-cancel-" + attemptId;
+// A prior task is not publication of the administrative result. Keep the stop
+// lock and the exact claims through proof on a separate, retry-stable turn.
+const distinctCancellation = (attemptId, context, publish) => {
+  const selectedTurn = administrativeTurn(attemptId);
+  const task = context?.priorTask;
+  if (!task || task.eventId === attemptId || task.turnId === selectedTurn || context.attemptId !== attemptId || context.outcome !== "confirmed")
+    throw new Error("invalid administrative cancellation recovery identity");
+  return withCompletionLock(() => {
+    let previous;
+    let foundTask = false;
+    scanEvents((event) => {
+      if (matchesReference(event, task)) foundTask = true;
+      if (event.eventId !== attemptId && event.turnId !== selectedTurn) return false;
+      if (previous && event.eventId !== attemptId && event.type === "process_exited" && !event.completionDeferred && event.status === "cancelled") return false;
+      if (previous || !matchesExpectedTerminal(event, attemptId, selectedTurn, attemptId, "confirmed", "parent") ||
+          event.cancellationOrigin !== context.cancellationOrigin || event.cancellationLifecycleReason !== context.cancellationLifecycleReason)
+        throw incompleteProof("conflicting or ambiguous administrative cancellation identity");
+      previous = event;
+      return false;
+    });
+    if (!foundTask) throw new Error("original task terminal is not readable; recovery remains fenced");
+    if (previous || !publish) return previous;
+    reserveTerminalReadback();
+    return writeVerifiedTerminal({
+      version: 2, eventId: attemptId, turnId: selectedTurn, ts: Date.now(), type: "completion",
+      status: "cancelled", outcome: "cancelled", source: "parent", stopAttemptId: attemptId, stopOutcome: "confirmed",
+      ...stopContext(context.cancellationOrigin, context.cancellationLifecycleReason),
+    });
+  }, selectedTurn);
+};
 const resolvedExitIdentity = (prior, marker, attemptId) => {
   const journal = exitIdentity(marker?.observationIdentity ?? prior.recovery?.observationIdentity, attemptId);
   if (journal) {
@@ -602,19 +649,54 @@ const resolvedExitIdentity = (prior, marker, attemptId) => {
   if (!observation) throw new Error("resolved legacy exit lacks original identity");
   return observation;
 };
+const validTaskReference = (task, attemptId) => task && task.eventId !== attemptId && task.turnId !== administrativeTurn(attemptId) &&
+  boundedMetadataIdentifier(task.eventId, ${MAX_EVENT_ID_LENGTH}) && boundedMetadataIdentifier(task.turnId, MAX_TURN_ID_LENGTH) &&
+  ["done", "error", "cancelled"].includes(task.outcome) && ["explicit", "parent", "process_exit", "agent_end", "agent_settled"].includes(task.source);
+const resolvedContext = (prior, attemptId, outcome) => {
+  const context = prior?.recovery;
+  const terminal = prior?.terminal;
+  if (prior?.version !== 1 || prior.attemptId !== attemptId || prior.outcome !== outcome || prior.ownsResult !== true ||
+      context?.version !== 1 || context.attemptId !== attemptId || context.outcome !== outcome ||
+      terminal?.eventId !== attemptId || !validBinding(terminal) || !boundedMetadataIdentifier(terminal.turnId, MAX_TURN_ID_LENGTH) ||
+      !(outcome === "confirmed" && terminal.outcome === "cancelled" && terminal.source === "parent" ||
+        outcome === "rejected" && terminal.outcome === "error" && terminal.source === "process_exit")) return null;
+  const distinct = terminal.turnId === administrativeTurn(attemptId);
+  if (distinct ? outcome !== "confirmed" || !validTaskReference(context.priorTask, attemptId) : context.priorTask !== undefined) return null;
+  return { ...(context.nativeClaim === true ? { nativeClaim: true } : {}),
+    ...(distinct ? { priorTask: terminalReference(context.priorTask) } : {}),
+    ...stopContext(context.cancellationOrigin, context.cancellationLifecycleReason) };
+};
+const matchesRestoredContext = (marker, prior) =>
+  (!marker.resolvedTerminal || sameTerminal(marker.resolvedTerminal, prior?.terminal)) &&
+  (!marker.priorTask || sameTerminal(marker.priorTask, prior?.recovery?.priorTask)) &&
+  (!marker.nativeClaim || prior?.recovery?.nativeClaim === true);
+// Only a matching restored reference may supply an older receipt's missing
+// provenance. Neither raw absence nor an optional field can undo known proof.
+const withRestoredBinding = (marker, prior) => {
+  const reference = marker?.resolvedTerminal;
+  if (!reference || !prior?.terminal || !sameTerminal(reference, prior.terminal) ||
+      reference.stopBound === undefined || prior.terminal.stopBound !== undefined) return prior;
+  return { ...prior, terminal: { ...prior.terminal, stopBound: reference.stopBound } };
+};
 const restoreResolvedFence = (prior, marker, attemptId, outcome, observed) => {
   if (marker) return;
+  const context = resolvedContext(prior, attemptId, outcome);
   const identity = exitIdentity(prior.recovery?.observationIdentity, attemptId);
-  protocolWrite(pendingStopFile, { version: 1, attemptId, outcome, ...(observed || identity ? { observationStarted: true } : {}), ...stopContext(prior.recovery?.cancellationOrigin, prior.recovery?.cancellationLifecycleReason), ...(identity ? { observationIdentity: identity } : {}) });
+  protocolWrite(pendingStopFile, { version: 1, attemptId, outcome, resolved: true, ...context,
+    ...(context ? { resolvedTerminal: terminalReference(prior.terminal) } : {}),
+    ...(observed || identity ? { observationStarted: true } : {}), ...(identity ? { observationIdentity: identity } : {}) });
 };
 const settleStop = (attemptId, outcome) => withStopLock(() => {
   if (!isAttemptId(attemptId) || !["confirmed", "rejected", "uncertain"].includes(outcome))
     throw new Error("invalid pending-stop resolution");
-  const prior = protocolRead(resolutionPath(attemptId));
-  if (prior && (prior.version !== 1 || prior.attemptId !== attemptId || !["confirmed", "rejected", "uncertain"].includes(prior.outcome) || typeof prior.ownsResult !== "boolean"))
+  const saved = protocolRead(resolutionPath(attemptId));
+  if (saved && (saved.version !== 1 || saved.attemptId !== attemptId || !["confirmed", "rejected", "uncertain"].includes(saved.outcome) || typeof saved.ownsResult !== "boolean"))
     throw new Error("invalid pending-stop resolution receipt");
   const marker = currentStop();
+  const prior = withRestoredBinding(marker, saved);
   if (marker && marker.attemptId !== attemptId) throw new Error("pending-stop ownership changed");
+  if (marker?.resolved && (!prior || prior.outcome === "uncertain" || !matchesRestoredContext(marker, prior)))
+    throw new Error("resolved stop requires its original receipt and identity");
   // The first verdict is binding even when proof failed before writing the receipt.
   if (marker && ["confirmed", "rejected"].includes(marker.outcome) && marker.outcome !== outcome)
     throw new Error("pending-stop resolution is immutable");
@@ -624,6 +706,8 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
     // The earliest receipts omitted captureState even for an observed exit.
     let observed = prior.captureState !== undefined || marker?.observationStarted === true || prior.recovery?.observationStarted === true || existsSync(observationPath(attemptId));
     try {
+      if (prior.ownsResult && (prior.recovery !== undefined || prior.terminal?.stopBound !== undefined) && !resolvedContext(prior, attemptId, outcome))
+        throw new Error("resolved terminal conflicts with the definitive attempt identity or verdict");
       if (prior.ownsResult && !observed && !prior.recovery)
         observed = !!uniqueAttemptFact(attemptId);
       let reference = prior.terminal;
@@ -634,15 +718,20 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
       }
       if (!reference && prior.ownsResult) { const event = findEvent((value) => value.type === "completion" && value.eventId === attemptId); if (event) reference = terminalReference(event); }
       if (prior.ownsResult && reference?.eventId !== attemptId) throw new Error("native completion identity must equal the exact stop attempt");
-      if (identity && (reference?.eventId !== identity.eventId || reference?.turnId !== identity.turnId))
+      const distinct = prior.recovery?.priorTask;
+      if (identity && (reference?.eventId !== identity.eventId || (distinct ?? reference)?.turnId !== identity.turnId))
         throw new Error("resolved terminal conflicts with independently proven original identity");
-      const readable = readableTerminal(reference);
-      if ((prior.ownsResult || reference) && !readable)
+      const readable = distinct || reference?.turnId === administrativeTurn(attemptId)
+        ? distinctCancellation(attemptId, prior.recovery, false)
+        : readableTerminal(reference);
+      if ((prior.ownsResult || reference) && (!readable || !matchesReference(readable, reference)))
         throw new Error("resolved terminal event is not readable; explicit recovery required");
       const expectedSource = observed ? (outcome === "confirmed" ? "parent" : "process_exit") : "parent";
       if (prior.ownsResult && !matchesExpectedTerminal(readable, reference?.eventId, reference?.turnId, attemptId, outcome, expectedSource, expectedSource === "parent" && reference?.eventId === attemptId))
         throw new Error("resolved terminal conflicts with the expected correlated verdict and attempt");
       if (!prior.ownsResult && outcome === "confirmed") assertLedgerBoundary();
+      // Preserve the last known binding before removing its only durable copy.
+      if (prior !== saved) protocolWrite(resolutionPath(attemptId), prior);
     } catch (error) {
       restoreResolvedFence(prior, marker, attemptId, outcome, observed);
       throw error;
@@ -668,7 +757,10 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
       throw new Error("close verdict is known but the original exit identity is unrecoverable: " + error.message + "; refusing to retarget or resnapshot", { cause: error });
     }
     captureState = observation?.captureState;
-    if (observation) ({ ownsResult, terminal, verified: terminalVerified } = finalizeObservation(observation, outcome, marker));
+    if (marker.priorTask) {
+      if (observation && marker.priorTask.turnId !== observation.turnId) throw new Error("administrative cancellation conflicts with the observed exit");
+      terminal = marker.priorTask;
+    } else if (observation) ({ ownsResult, terminal, verified: terminalVerified } = finalizeObservation(observation, outcome, marker));
     else if (outcome === "confirmed") {
       const result = completion("cancelled", "parent", { eventId: attemptId, stopAttemptId: attemptId, stopOutcome: "confirmed", ...stopContext(marker.cancellationOrigin, marker.cancellationLifecycleReason) });
       ownsResult = result.event.eventId === attemptId;
@@ -676,6 +768,17 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
         throw new Error("reserved terminal conflicts with the expected correlated verdict and attempt");
       terminal = terminalReference(result.event);
       terminalVerified = result.verified;
+    }
+    if (outcome === "confirmed" && !ownsResult && terminal) {
+      const claim = protocolRead(claimPath, true);
+      if (claim !== null || marker.nativeClaim || marker.priorTask) {
+        if (claim !== attemptId) throw new Error("native administrative cancellation claim changed");
+        marker.priorTask = terminal;
+        const context = { ...marker, outcome };
+        protocolWrite(pendingStopFile, context);
+        terminal = terminalReference(distinctCancellation(attemptId, context, true));
+        ownsResult = terminalVerified = true;
+      }
     }
   }
   if (outcome !== "uncertain" && !ownsResult) assertLedgerBoundary();
@@ -685,9 +788,49 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
   if (outcome !== "uncertain") rmSync(pendingStopFile);
   return resolution;
 });
+// Active metadata can advance before its turn start is durable. Require the
+// latest committed start, not an earlier turn with a reused active pointer.
+const requireLaterTurn = (marker, prior) => {
+  let latest;
+  scanEvents((event) => {
+    if (event.eventId === marker.attemptId) {
+      if (!prior || !matchesReference(event, prior.terminal) ||
+          !matchesExpectedTerminal(event, marker.attemptId, prior.terminal.turnId, marker.attemptId, marker.outcome, prior.terminal.source, !marker.priorTask && marker.outcome === "confirmed"))
+        throw incompleteProof("later exit conflicts with the original stop identity");
+    }
+    if (event.type === "turn_started") latest = event.turnId;
+    if (event.type === "completion" && (event.turnId === marker.priorTask?.turnId || (!marker.priorTask && event.turnId === prior?.terminal.turnId))) latest = undefined;
+    return false;
+  });
+  if (!activeState || latest !== turnId) throw incompleteProof("later exit has no committed matching turn start");
+};
+// An unresolved proof retry must not reopen an already settled attempt. Only
+// the original readable terminal permits a diagnostic on that same turn.
+const resolvedExitRoute = (marker) => {
+  const path = resolutionPath(marker.attemptId);
+  const prior = withRestoredBinding(marker, protocolRead(path));
+  if (!marker.resolved && (prior?.outcome === "uncertain" || (!prior && !existsSync(path)))) {
+    if (marker.priorTask && marker.priorTask.turnId !== turnId) requireLaterTurn(marker);
+    return false;
+  }
+  const context = resolvedContext(prior, marker.attemptId, marker.outcome);
+  if (!context || !activeState || !matchesRestoredContext(marker, prior))
+    throw new Error("resolved stop lacks an independently identified exit turn; recovery remains fenced");
+  if (turnId !== prior.terminal.turnId && turnId !== context.priorTask?.turnId) {
+    requireLaterTurn(marker, prior);
+    return true;
+  }
+  const event = context.priorTask ? distinctCancellation(marker.attemptId, prior.recovery, false) : readableTerminal(prior.terminal);
+  if (!matchesExpectedTerminal(event, marker.attemptId, prior.terminal.turnId, marker.attemptId, marker.outcome, prior.terminal.source, !context.priorTask && marker.outcome === "confirmed"))
+    throw new Error("resolved terminal event is not readable; explicit recovery required");
+  return true;
+};
 const recordProcessExit = (exitCode) => withStopLock(() => {
   const marker = currentStop();
-  if (marker) {
+  // Once a prior task is selected, only the administrative publication owns
+  // the attempt UUID. A later exit follows ordinary rules for its own turn.
+  const independent = marker && (resolvedExitRoute(marker) || !!marker.priorTask);
+  if (marker && !independent) {
     const previous = readObservation(marker.attemptId);
     if (previous) {
       writeObservedExit(previous);
@@ -717,10 +860,12 @@ const recordProcessExit = (exitCode) => withStopLock(() => {
       return;
     }
   }
-  const previousExit = findEvent((event) => event.type === "process_exited", !marker);
+  const ordinary = !marker;
+  const previousExit = findEvent((event) => event.type === "process_exited" && (!independent || event.turnId === turnId), ordinary);
   const observedTurnId = previousExit?.turnId ?? turnId;
   const result = completion("error", "process_exit", { exitCode, message: "sub-agent process exited before turn completion" },
-    previousExit ? { turnId: observedTurnId, requireTerminal: true } : undefined, !marker);
+    previousExit || marker?.resolvedTerminal?.turnId === turnId || marker?.priorTask?.turnId === turnId
+      ? { turnId: observedTurnId, requireTerminal: true } : undefined, ordinary);
   const cancelled = result.event.outcome === "cancelled";
   write({ version: 2, eventId: randomUUID(), turnId: observedTurnId, ts: Date.now(), type: "process_exited",
     status: cancelled ? "cancelled" : exitCode === 0 ? "done" : "error", exitCode,
@@ -754,7 +899,7 @@ switch (cmd) {
       if (!isAttemptId(arg)) throw new Error("invalid pending-stop identity");
       currentStop(); // Validate existing ownership; begin is exclusive, never a retry permit.
       if (existsSync(resolutionPath(arg))) throw new Error("pending-stop attempt was already resolved");
-      writeFileSync(pendingStopFile, JSON.stringify({ version: 1, attemptId: arg, outcome: "pending", ...stopContext(runtime.stopContext?.origin, runtime.stopContext?.lifecycleReason) }), { mode: 0o600, flag: "wx" });
+      writeFileSync(pendingStopFile, JSON.stringify({ version: 1, attemptId: arg, outcome: "pending", ...(existsSync(claimPath) ? { nativeClaim: true } : {}), ...stopContext(runtime.stopContext?.origin, runtime.stopContext?.lifecycleReason) }), { mode: 0o600, flag: "wx" });
       return { version: 1, attemptId: arg, outcome: "pending", ownsResult: false };
     });
     return result;
