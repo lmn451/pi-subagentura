@@ -839,6 +839,11 @@ artifacts are the source of truth.
 
 `host`: OpenSSH alias with noninteractive access, Node, tmux, Pi, this extension and absolute remote `cwd`. Resume the same parent. Model delivery is at least once.
 
+- **Destination approval:** Pi asks before the first launch on each SSH alias in an interactive session. Approval covers tasks and launch instructions for that alias until the session changes. Pi does not save approvals to disk.
+- **Context approval:** Pi asks separately for each launch that includes conversation history or explicit context. It asks before it reads the conversation. Approving the destination does not approve context sharing.
+
+If you decline either prompt or no interactive UI is available, Pi cancels the remote launch. It does not run the task locally. Local launches need neither approval.
+
 Starts a separate interactive `pi` process in the selected multiplexer and returns immediately with:
 
 - sub-agent id

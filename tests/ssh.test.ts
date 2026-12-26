@@ -18,7 +18,12 @@ it.skipIf(!commandExists("tmux"))("recovers SSH", async () => {
   scope.pi.registerTool = (t) => tools.set(t.name, t);
   registerInteractiveSubagentTools(scope.pi, scope);
   const run = (t: string, p: object) =>
-    tools.get(t).execute(t, p, null, null, { ...scope, cwd, ui: {} });
+    tools.get(t).execute(t, p, null, null, {
+      ...scope,
+      cwd,
+      hasUI: true,
+      ui: { confirm: async () => true },
+    });
   const launch = (host: string) =>
     run("subagent_interactive", { host, cwd, task: "' $(false)" });
   try {

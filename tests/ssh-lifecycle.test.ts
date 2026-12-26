@@ -123,10 +123,12 @@ sleep 60`,
   pi.registerTool = (t) => tools.set(t.name, t);
   registerCompletionCoordinator(pi, scope);
   registerInteractiveSubagentTools(pi, scope);
+  const confirm = vi.fn(async (_title: string, _message: string) => true);
+  const ui = { hasUI: true, ui: { confirm } };
   const run = (name: string, args: object) =>
     tools
       .get(name)
-      .execute(name, args, undefined, undefined, { ...scope, cwd, ui: {} });
+      .execute(name, args, undefined, undefined, { ...scope, cwd, ...ui });
   const launch = (options: object = {}) =>
     run("subagent_interactive", {
       host: "dev",
@@ -149,6 +151,8 @@ sleep 60`,
   const tick = () => pollArtifactChanges(pi, owner);
   const dir = (id: string) => join(home, ".pi/ssh", id);
   return {
+    confirm,
+    ui,
     scope,
     owner,
     run,
@@ -166,6 +170,55 @@ sleep 60`,
 }
 
 describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
+  it("requires a user for each new destination before starting SSH", async () => {
+    const f = fixture();
+    f.ui.hasUI = false;
+    expect((await f.launch()).isError).toBe(true);
+    expect(f.confirm).not.toHaveBeenCalled();
+    f.ui.hasUI = true;
+    f.confirm.mockResolvedValueOnce(false);
+    expect((await f.launch()).isError).toBe(true);
+    expect(f.scope.interactiveStates.size).toBe(0);
+    await f.start();
+    await f.start();
+    f.confirm.mockResolvedValueOnce(false);
+    expect((await f.launch({ host: "other" })).isError).toBe(true);
+    expect(
+      f.confirm.mock.calls.map(
+        ([, message]) => message.split("destination ")[1]?.split(" ")[0],
+      ),
+    ).toEqual(["dev", "dev", "other"]);
+  });
+
+  it("discards a destination approval if the session changes during the prompt", async () => {
+    const f = fixture();
+    f.confirm.mockImplementationOnce(async () => {
+      f.scope.generation++;
+      return true;
+    });
+    expect((await f.launch()).isError).toBe(true);
+    expect(f.scope.interactiveStates.size).toBe(0);
+  });
+
+  it("asks separately before reading history or sending context on each launch", async () => {
+    const f = fixture();
+    const project = vi.fn(() => ({ messages: [] }));
+    Object.assign(f.scope.sessionManager!, { buildSessionProjection: project });
+    f.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect((await f.launch({ includeContext: true })).isError).toBe(true);
+    expect(project).not.toHaveBeenCalled();
+    await f.start({ includeContext: true });
+    expect(project).toHaveBeenCalledOnce();
+    f.confirm.mockResolvedValueOnce(false);
+    expect(
+      (await f.launch({ includeContext: false, context: "private note" }))
+        .isError,
+    ).toBe(true);
+    expect(f.confirm).toHaveBeenCalledTimes(4);
+    expect(JSON.stringify(f.confirm.mock.calls)).not.toContain("private note");
+    expect(f.scope.interactiveStates.size).toBe(1);
+  });
+
   it.each(["missing cwd", "offline"])(
     "does not block a peer after a failed group launch: %s",
     async (failure) => {

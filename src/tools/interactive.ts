@@ -549,6 +549,10 @@ export function registerInteractiveSubagentTools(
   registrationScope?: SessionScope,
   isChild = false,
 ): void {
+  const sshApprovals = new WeakMap<
+    SessionScope,
+    { generation: number; hosts: Set<string> }
+  >();
   const toolToken: SessionToolToken | undefined = registrationScope
     ? { id: registrationScope.id }
     : undefined;
@@ -823,6 +827,79 @@ export function registerInteractiveSubagentTools(
         };
       }
       const launchOwner = sessionOwner(registration.scope!);
+      const { host } = params;
+      const targetCwd = params.cwd ?? (host === undefined ? ctx.cwd : "");
+      const { includeContext, context } = contextParams;
+      if (host !== undefined) {
+        try {
+          ssh.validate(host, {
+            cwd: targetCwd,
+            parentCwd: ctx.cwd,
+            muxPreference: params.mux,
+          });
+          const scope = registration.scope;
+          const check = () => {
+            if (
+              !ctx.hasUI ||
+              signal?.aborted ||
+              resolveLiveSessionScope(launchOwner) !== scope
+            )
+              throw new Error(
+                "SSH requires approval in the active interactive session.",
+              );
+          };
+          check();
+          let approvals = sshApprovals.get(scope);
+          if (approvals?.generation !== launchOwner.generation) {
+            approvals = {
+              generation: launchOwner.generation,
+              hosts: new Set(),
+            };
+            sshApprovals.set(scope, approvals);
+          }
+          if (!approvals.hosts.has(host)) {
+            const allow = await ctx.ui.confirm(
+              "Allow SSH launches?",
+              "Allow remote agents on SSH destination " +
+                host +
+                " for this session? Tasks and launch instructions will be sent there. This does not approve sharing conversation history.",
+            );
+            check();
+            if (allow !== true)
+              throw new Error("SSH destination not approved.");
+            approvals.hosts.add(host);
+          }
+          if (
+            includeContext === true ||
+            (includeContext === false && context !== undefined)
+          ) {
+            const share = await ctx.ui.confirm(
+              "Share context for this launch?",
+              "Send " +
+                (includeContext
+                  ? "the parent conversation"
+                  : "the supplied context") +
+                " to " +
+                host +
+                "? It may contain private information. Declining cancels this launch.",
+            );
+            check();
+            if (share !== true)
+              throw new Error("SSH context sharing not approved.");
+          }
+        } catch (error) {
+          reportSpawnFailure("context");
+          const message =
+            error instanceof Error ? error.message : "SSH approval failed.";
+          return {
+            content: [
+              { type: "text", text: "Sub-agent not started: " + message },
+            ],
+            details: { status: "error", error: message },
+            isError: true,
+          };
+        }
+      }
       let completionReservation: CompletionGroupReservation | undefined;
       try {
         completionReservation = reserveCompletionGroup(
@@ -849,18 +926,16 @@ export function registerInteractiveSubagentTools(
         taskLength: params.task?.length ?? 0,
         model: params.model ?? null,
         cwd: params.cwd ?? ctx.cwd,
-        includeContext: contextParams.includeContext ?? false,
+        includeContext: includeContext ?? false,
         completionPolicy: completion.policy,
         completionGroupId: completion.groupId ?? null,
       });
 
       let contextText: string | null =
-        contextParams.includeContext === false
-          ? (contextParams.context ?? null)
-          : null;
+        includeContext === false ? (context ?? null) : null;
       let authorityEntries: readonly unknown[] | undefined;
       try {
-        if (contextParams.includeContext === true) {
+        if (includeContext === true) {
           const routingAuthorityEntries =
             params.routingDescription !== undefined
               ? ctx.sessionManager.getBranch()
@@ -892,8 +967,6 @@ export function registerInteractiveSubagentTools(
         params.name ??
         params.agent ??
         `Subagent: ${taskPreview || "interactive"}`;
-      const { host } = params;
-      const targetCwd = params.cwd ?? (host === undefined ? ctx.cwd : "");
 
       try {
         const state = await launchInteractiveSubagent({
