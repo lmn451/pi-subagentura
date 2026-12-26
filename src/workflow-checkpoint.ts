@@ -716,6 +716,14 @@ export function readRootSnapshot(
     throw new Error("Checkpoint not found in this session and directory.");
   return journal.rootForResume(epoch, args, options.model);
 }
+// Read both projections from one replay, without adding reports to ordinary inspection.
+export function inspectCheckpointMessages(location: Location, cwd: string) {
+  const journal = readJournal(location, cwd);
+  const data = journal?.inspect();
+  if (!journal || !data) return;
+  return { data, reports: journal.visibleReports() };
+}
+
 export function inspectCheckpoint(
   location: Location,
   cwd: string,
@@ -2249,6 +2257,7 @@ function readJournal(
       };
     },
     inspect,
+    visibleReports: () => flow?.visibleReports?.(),
     claim,
     requestApproval,
     reviewApproval,
