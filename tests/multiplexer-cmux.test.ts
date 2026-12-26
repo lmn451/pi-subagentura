@@ -1,4 +1,9 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import {
+  execFileSync,
+  spawn,
+  type ChildProcess,
+  spawnSync,
+} from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -23,6 +28,7 @@ import { resolveMux } from "../src/multiplexer";
 import { resolveCurrentMuxContextAsync } from "../src/multiplexer-current-context";
 import type { ProcessIdentity } from "../src/multiplexer-process-context";
 import { createTestSessionScope } from "./session-scope-fixture";
+import { PENDING_CANCELLATION_WRITE_FILE } from "../src/artifact";
 import { muxEnvironmentKeys } from "./helpers/mux-environment";
 
 const controllingTTY = vi.hoisted(() => ({ value: "ttys172" }));
@@ -133,13 +139,7 @@ function baseFixture(methods = SOCKET_METHODS) {
 
 async function startSocketServer(
   methods = SOCKET_METHODS,
-  options: {
-    rejectClose?: boolean;
-    surfaceListDelayMs?: number;
-    hideChildForLists?: number;
-    createdSurfaceListDelayMs?: number;
-    createdSurfaceListFault?: "type" | "workspace" | "malformed" | "rpc";
-  } = {},
+  options?: CmuxFixtureOptions,
 ): Promise<void> {
   rootDir = mkdtempSync(join(tmpdir(), "pi-cmux-'"));
   socketPath = join(rootDir, "cmux.sock");
@@ -545,8 +545,10 @@ describe("cmux local-socket backend", () => {
     mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
     expect(
       mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
-    ).toBe("dead");
-    mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+    ).toBe("unknown");
+    expect(() =>
+      mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
+    ).toThrow(/unavailable/);
 
     const mutations = requests().filter((request) =>
       [
@@ -700,3 +702,793 @@ describe("cmux local-socket backend", () => {
     );
   });
 });
+async function rejectedCloseCanRetry() {
+  await startSocketServer(SOCKET_METHODS, { rejectCloseOnce: true });
+  const mux = new CmuxMultiplexer();
+  await mux.createPane({
+    context: cmuxLaunchContext(),
+    name: "child",
+    cwd: rootDir,
+    background: true,
+  });
+  const state: InteractiveSubagentState = {
+    id: "0123456789abcdef",
+    name: "child",
+    task: "test",
+    mux: "cmux",
+    paneId: CHILD_SURFACE_ID,
+    muxSession: WORKSPACE_ID,
+    muxServer: socketPath,
+    cwd: rootDir,
+    sessionFile: join(rootDir, "child.jsonl"),
+    artifactDir: rootDir,
+    launchScriptFile: "",
+    attachCommand: "",
+    selectPaneCommand: "",
+    status: "running",
+    startedAt: Date.now(),
+  };
+  const cancel = () =>
+    cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state);
+  expect(cancel).toThrow(/surface.close failed/);
+  expect(state.status).toBe("running");
+  expect(cancel).not.toThrow();
+  expect(state.status).toBe("cancelled");
+  expect(mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath)).toBe(
+    "unknown",
+  );
+  expect(
+    requests().filter((request) => request.method === "surface.close"),
+  ).toHaveLength(2);
+}
+it(
+  "permits a legitimate retry after a rejected cmux close",
+  rejectedCloseCanRetry,
+);
+function makeCancellableCmuxState(): InteractiveSubagentState {
+  return {
+    id: "0123456789abcdef",
+    name: "child",
+    task: "test",
+    mux: "cmux",
+    paneId: CHILD_SURFACE_ID,
+    muxSession: WORKSPACE_ID,
+    muxServer: socketPath,
+    cwd: rootDir,
+    sessionFile: join(rootDir, "child.jsonl"),
+    artifactDir: rootDir,
+    launchScriptFile: "",
+    attachCommand: "",
+    selectPaneCommand: "",
+    status: "running",
+    startedAt: Date.now(),
+  };
+}
+it.each(["before", "between", "refused", "malformed", "wrong-ack"] as const)(
+  "preserves recovery when cmux moves the child: %s",
+  async (phase) => {
+    const { mkdirSync } = await import("node:fs");
+    const {
+      appendInteractiveState,
+      artifactPath,
+      loadInteractiveStates,
+      readEvents,
+    } = await import("../src/artifact");
+    const { registerInteractiveSubagentState } =
+      await import("../src/interactive-tmux");
+    const { registerSessionHandlers } = await import("../src/session-handlers");
+    const { clearSessionScopes, sessionOwner } =
+      await import("../src/session-scope");
+    const { pollArtifactChanges } = await import("../src/artifact-poller");
+    const otherWorkspaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const during = phase !== "before" && phase !== "between";
+    await startSocketServer(SOCKET_METHODS, {
+      movement: during ? "during" : phase,
+      otherWorkspaceId,
+      rejectClose: phase === "refused",
+      closeReply:
+        phase === "malformed"
+          ? { ok: false, error: {} }
+          : phase === "wrong-ack"
+            ? {
+                ok: true,
+                result: {
+                  workspace_id: otherWorkspaceId,
+                  surface_id: CHILD_SURFACE_ID,
+                },
+              }
+            : undefined,
+    });
+    const mux = new CmuxMultiplexer();
+    const state = makeCancellableCmuxState();
+    const art = artifactPath(rootDir, state.id);
+    state.artifactDir = art.dir;
+    state.parentSessionId = "fixture-owner";
+    state.recoveryStatePersisted = true;
+    mkdirSync(state.artifactDir);
+    writeFileSync(art.outputFile, "original");
+    const handlers = new Map<string, Function>();
+    const pi = {
+      on: (name: string, fn: Function) => handlers.set(name, fn),
+      sendMessage: vi.fn(),
+    };
+    const ctx = {
+      cwd: rootDir,
+      sessionManager: {
+        getSessionId: () => state.parentSessionId,
+        getEntries: () => [],
+      },
+    };
+    clearSessionScopes();
+    try {
+      const scope = registerSessionHandlers(pi as never);
+      await handlers.get("session_start")!({ reason: "new" }, ctx);
+      appendInteractiveState(rootDir, state);
+      registerInteractiveSubagentState(state, scope);
+      const cancel = () =>
+        cancelInteractiveSubagent(
+          state.id,
+          "cancel_interactive_subagent",
+          state,
+        );
+      expect(cancel).toThrow();
+      const claim = join(art.dir, PENDING_CANCELLATION_WRITE_FILE);
+      const attempt = readFileSync(claim, "utf8");
+      const assertRecovery = () => {
+        expect(readFileSync(claim, "utf8")).toBe(attempt);
+        expect(
+          JSON.parse(
+            readFileSync(join(art.dir, ".pending-launch-stop"), "utf8"),
+          ),
+        ).toMatchObject({ attemptId: attempt, outcome: "uncertain" });
+        expect(existsSync(join(art.dir, ".cancelled"))).toBe(false);
+        expect(readEvents(art)).toEqual([]);
+        expect(readFileSync(art.outputFile, "utf8")).toBe("original");
+        expect(loadInteractiveStates(rootDir)?.states[state.id]).toMatchObject({
+          paneId: CHILD_SURFACE_ID,
+          muxSession: WORKSPACE_ID,
+          muxServer: socketPath,
+          parentSessionId: state.parentSessionId,
+        });
+      };
+      assertRecovery();
+      expect(cancel).toThrow(/fenced/);
+      expect(
+        mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
+      ).toBe("unknown");
+      expect(
+        await mux.getPaneLivenessAsync(
+          CHILD_SURFACE_ID,
+          WORKSPACE_ID,
+          socketPath,
+        ),
+      ).toBe("unknown");
+      await pollArtifactChanges(pi as never, sessionOwner(scope));
+      assertRecovery();
+      await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
+      assertRecovery();
+      expect(
+        mux.getPaneLiveness(CHILD_SURFACE_ID, otherWorkspaceId, socketPath),
+      ).toBe("alive");
+      const closes = requests().filter((r) => r.method === "surface.close");
+      expect(closes).toHaveLength(during ? 1 : 0);
+      if (during)
+        expect(closes[0]?.params).toMatchObject({
+          surface_id: CHILD_SURFACE_ID,
+          workspace_id: WORKSPACE_ID,
+        });
+    } finally {
+      clearSessionScopes();
+    }
+  },
+);
+async function malformedCloseKeepsFence({
+  reply,
+}: {
+  reply: Record<string, unknown>;
+}) {
+  await startSocketServer(SOCKET_METHODS, { closeReply: reply });
+  const mux = new CmuxMultiplexer();
+  await mux.createPane({
+    context: cmuxLaunchContext(),
+    name: "child",
+    cwd: rootDir,
+    background: true,
+  });
+  const state = makeCancellableCmuxState();
+  const liveness = () =>
+    mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+  expect(liveness()).toBe("alive");
+  const cancel = () =>
+    cancelInteractiveSubagent(state.id, "cancel_interactive_subagent", state);
+  expect(cancel).toThrow(/surface.close failed/);
+  expect(state.status).toBe("running");
+  const marker = join(rootDir, PENDING_CANCELLATION_WRITE_FILE);
+  const attempt = readFileSync(marker, "utf8");
+  expect(cancel).toThrow(/attempt-specific durable cancellation marker/);
+  expect(readFileSync(marker, "utf8")).toBe(attempt);
+  expect(
+    requests().filter((request) => request.method === "surface.close"),
+  ).toHaveLength(1);
+  expect(liveness()).toBe("alive");
+}
+it.each([
+  { name: "missing message", reply: { ok: false, error: {} } },
+  { name: "numeric message", reply: { ok: false, error: { message: 42 } } },
+  { name: "missing error", reply: { ok: false } },
+  { name: "null error", reply: { ok: false, error: null } },
+  { name: "array error", reply: { ok: false, error: [] } },
+  {
+    name: "wrong response identity",
+    reply: { id: "another-request", ok: false, error: { message: "rejected" } },
+  },
+  {
+    name: "wrong success discriminator",
+    reply: { ok: "false", error: { message: "rejected" } },
+  },
+])(
+  "keeps the retry fence for a malformed cmux negative reply: $name",
+  malformedCloseKeepsFence,
+);
+async function lifecycleCloseRecovery(
+  {
+    reason,
+    outcome,
+    wrapperExitBeforeAck = false,
+  }: {
+    wrapperExitBeforeAck?: boolean;
+    reason: "new" | "fork";
+    outcome: "accepted" | "rejected" | "uncertain" | "retry-accepted";
+  },
+  wrapperExitAfterAck?: boolean,
+  legacyHelper?: boolean,
+) {
+  const { registerSessionHandlers } = await import("../src/session-handlers");
+  const { registerInteractiveSubagentState, writeLaunchScript } =
+    await import("../src/interactive-tmux");
+  const {
+    appendInteractiveState,
+    loadInteractiveStates,
+    artifactPath,
+    readEvents,
+  } = await import("../src/artifact");
+  const { clearSessionScopes, sessionOwner } =
+    await import("../src/session-scope");
+  const { pollArtifactChanges } = await import("../src/artifact-poller");
+  const { mkdirSync } = await import("node:fs");
+  const { upsertOrchestratorRoutingEntry, loadOrchestratorRoutingMetadata } =
+    await import("../src/orchestrator-routing");
+  await startSocketServer(
+    SOCKET_METHODS,
+    outcome === "rejected"
+      ? { rejectClose: true }
+      : outcome === "retry-accepted"
+        ? { rejectCloseOnce: true }
+        : outcome === "uncertain"
+          ? { closeReply: { ok: false, error: {} } }
+          : { wrapperExitBeforeAck, wrapperExitAfterAck },
+  );
+  const mux = new CmuxMultiplexer();
+  await mux.createPane({
+    context: cmuxLaunchContext(),
+    name: "child",
+    cwd: rootDir,
+    background: true,
+  });
+  const state = makeCancellableCmuxState();
+  state.parentSessionId = "owned-lifecycle";
+  state.artifactDir = join(rootDir, state.id);
+  state.recoveryStatePersisted = true;
+  mkdirSync(state.artifactDir);
+  const peer = {
+    ...state,
+    id: "fedcba9876543210",
+    paneId: PARENT_SURFACE_ID,
+    parentSessionId: "unrelated-owner",
+    artifactDir: join(rootDir, "fedcba9876543210"),
+    sessionFile: join(rootDir, "peer.jsonl"),
+  };
+  mkdirSync(peer.artifactDir);
+  const handlers = new Map<string, Function>();
+  const peerHandlers = new Map<string, Function>();
+  const pi = { on: (name: string, fn: Function) => handlers.set(name, fn) };
+  const peerPi = {
+    on: (name: string, fn: Function) => peerHandlers.set(name, fn),
+  };
+  const ctx = {
+    cwd: rootDir,
+    sessionManager: {
+      getSessionId: () => "owned-lifecycle",
+      getEntries: () => [],
+    },
+  };
+  const peerCtx = {
+    ...ctx,
+    sessionManager: {
+      ...ctx.sessionManager,
+      getSessionId: () => "unrelated-owner",
+    },
+  };
+  const art = artifactPath(rootDir, state.id);
+  const marker = join(state.artifactDir, PENDING_CANCELLATION_WRITE_FILE);
+  let wrapper: ChildProcess | undefined;
+  let wrapperExit: Promise<number | null> | undefined;
+  clearSessionScopes();
+  try {
+    const scope = registerSessionHandlers(pi as never);
+    const peerScope = registerSessionHandlers(peerPi as never);
+    await handlers.get("session_start")!({ reason: "new" }, ctx);
+    await peerHandlers.get("session_start")!({ reason: "new" }, peerCtx);
+    for (const child of [state, peer]) {
+      const {
+        id,
+        paneId,
+        mux: muxName,
+        muxSession,
+        muxServer,
+        artifactDir,
+        sessionFile,
+        parentSessionId,
+      } = child;
+      appendInteractiveState(rootDir, {
+        id,
+        paneId,
+        mux: muxName,
+        muxSession,
+        muxServer,
+        artifactDir,
+        sessionFile,
+        parentSessionId,
+        lifecycle: {},
+      });
+      upsertOrchestratorRoutingEntry(rootDir, {
+        childId: id,
+        description: "Keep exact owner recovery",
+        provenance: "user",
+      });
+    }
+    const before = loadInteractiveStates(rootDir)!;
+    const routingBefore = loadOrchestratorRoutingMetadata(rootDir).entries;
+    registerInteractiveSubagentState(state, scope);
+    registerInteractiveSubagentState(peer, peerScope);
+    if (wrapperExitBeforeAck || wrapperExitAfterAck) {
+      writeFileSync(
+        join(state.artifactDir, "active-turn.json"),
+        JSON.stringify({ turnId: "cmux-close-order" }),
+      );
+      writeFileSync(
+        join(state.artifactDir, "output.md"),
+        "original running wrapper output",
+      );
+      const launch = join(state.artifactDir, "probe-launch.sh");
+      const childBody =
+        'printf ready > "$ARTIFACT_DIR/worker-ready"; while [[ ! -e "$ARTIFACT_DIR/release-worker" ]]; do if (( SECONDS > 8 )); then exit 52; fi; /bin/sleep .01; done; exit 129';
+      writeLaunchScript(launch, childBody, state.artifactDir, {
+        PI_SUBAGENTURA_MUX: "cmux",
+      });
+      wrapper = spawn("/bin/bash", [launch], { stdio: "ignore" });
+      wrapperExit = new Promise<number | null>((resolve, reject) => {
+        wrapper!.once("error", reject);
+        wrapper!.once("close", resolve);
+      });
+      for (
+        let iteration = 0;
+        iteration < 200 && !existsSync(join(state.artifactDir, "worker-ready"));
+        iteration++
+      ) {
+        await delay(5);
+      }
+      expect(existsSync(join(state.artifactDir, "worker-ready"))).toBe(true);
+    }
+    if (legacyHelper)
+      writeFileSync(
+        join(state.artifactDir, "cli.mjs"),
+        readFileSync(
+          join(import.meta.dirname, "helpers/legacy-98d280-cli.mjs"),
+          "utf8",
+        ),
+      );
+    await handlers.get("session_shutdown")!({ reason }, ctx);
+    if (legacyHelper)
+      expect(readFileSync(join(state.artifactDir, "cli.mjs"), "utf8")).toBe(
+        (await import("../src/subagent-artifact-cli")).CLI_SOURCE,
+      );
+    let expected = outcome === "accepted" ? undefined : before.states[state.id];
+    const assertRows = () => {
+      expect(loadInteractiveStates(rootDir)?.states[state.id]).toEqual(
+        expected,
+      );
+      expect(loadInteractiveStates(rootDir)?.states[peer.id]).toEqual(
+        before.states[peer.id],
+      );
+      expect(
+        mux.getPaneLiveness(peer.paneId, peer.muxSession, peer.muxServer),
+      ).toBe("alive");
+      expect(loadOrchestratorRoutingMetadata(rootDir).entries).toEqual(
+        routingBefore,
+      );
+    };
+    assertRows();
+    expect(
+      mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
+    ).toBe(outcome === "accepted" ? "unknown" : "alive");
+    expect(existsSync(join(state.artifactDir, ".cancelled"))).toBe(
+      outcome === "accepted",
+    );
+    if (wrapperExitBeforeAck || wrapperExitAfterAck) {
+      if (wrapperExitAfterAck) {
+        expect(
+          readEvents(art).filter((event) => event.type === "completion"),
+        ).toEqual([
+          expect.objectContaining({
+            turnId: "cmux-close-order",
+            outcome: "cancelled",
+          }),
+        ]);
+        writeFileSync(
+          join(state.artifactDir, "release-worker"),
+          "acknowledgement already committed",
+        );
+      }
+      const wrapperCode = await wrapperExit;
+      const journal = readFileSync(join(rootDir, "ordering.ndjson"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const events = readEvents(art);
+      const completions = events.filter((event) => event.type === "completion");
+      const exits = events.filter((event) => event.type === "process_exited");
+      const original = completions.find(
+        (event) => event.turnId === "cmux-close-order",
+      );
+      writeFileSync(
+        join(state.artifactDir, "output.md"),
+        "later staging mutation",
+      );
+      const originalOutput =
+        original?.output && readFileSync(original.output.path, "utf8");
+      const receipt = {
+        journal,
+        completions,
+        exits,
+        originalOutput,
+        wrapperCode,
+        rowRemoved: !loadInteractiveStates(rootDir)?.states[state.id],
+        peerRetained: Boolean(loadInteractiveStates(rootDir)?.states[peer.id]),
+      };
+      writeFileSync(
+        join(
+          process.env.PI_ORDER_RECEIPTS ?? rootDir,
+          `${reason}-${legacyHelper ? "legacy-" : ""}${wrapperExitBeforeAck ? "exit-before-ack" : "ack-before-exit"}.json`,
+        ),
+        JSON.stringify(receipt, null, 2),
+      );
+      expect(journal).toEqual(
+        (wrapperExitBeforeAck
+          ? ["dispatched", "wrapper_exit_observed", "accepted_ack"]
+          : ["dispatched", "accepted_ack"]
+        ).map((step) => ({
+          step,
+          id: CHILD_SURFACE_ID,
+        })),
+      );
+      expect(wrapperCode).toBe(129);
+      expect(originalOutput).toBe("original running wrapper output");
+      expect(completions).toEqual([
+        expect.objectContaining({
+          turnId: "cmux-close-order",
+          outcome: "cancelled",
+        }),
+      ]);
+    }
+    expect(
+      readEvents(art).filter((event) => event.type === "completion"),
+    ).toHaveLength(outcome === "accepted" ? 1 : 0);
+    const attempt =
+      outcome === "uncertain" ? readFileSync(marker, "utf8") : undefined;
+    if (!attempt) expect(existsSync(marker)).toBe(false);
+    // First preserve unrelated fresh generations, then restore the ORIGINAL saved ID.
+    for (const nextReason of ["new", "fork"] as const) {
+      const nextCtx = {
+        ...ctx,
+        sessionManager: {
+          ...ctx.sessionManager,
+          getSessionId: () => `other-${nextReason}`,
+        },
+      };
+      await handlers.get("session_start")!({ reason: nextReason }, nextCtx);
+      await handlers.get("session_shutdown")!({ reason: nextReason }, nextCtx);
+      assertRows();
+      await handlers.get("session_start")!({ reason: "resume" }, ctx);
+      await pollArtifactChanges(pi as never, sessionOwner(scope));
+      if (expected) {
+        expect(scope.interactiveStates.get(state.id)).toBeDefined();
+
+        expect(scope.interactiveStates.get(state.id)?.status).toBe("running");
+        expect(
+          readEvents(art).filter((event) => event.type === "completion"),
+        ).toHaveLength(0);
+      } else {
+        expect(scope.interactiveStates.has(state.id)).toBe(false);
+      }
+      await handlers.get("session_shutdown")!({ reason: nextReason }, ctx);
+      if (outcome === "retry-accepted") expected = undefined;
+      assertRows();
+      if (attempt) expect(readFileSync(marker, "utf8")).toBe(attempt);
+      else expect(existsSync(marker)).toBe(false);
+      expect(
+        mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
+      ).toBe(expected ? "alive" : "unknown");
+    }
+    expect(
+      requests().filter((request) => request.method === "surface.close"),
+    ).toHaveLength(
+      outcome === "rejected" ? 3 : outcome === "retry-accepted" ? 2 : 1,
+    );
+    expect(
+      readEvents(art).filter((event) => event.type === "completion"),
+    ).toHaveLength(expected ? 0 : 1);
+  } finally {
+    if (wrapper && wrapper.exitCode === null && wrapper.signalCode === null)
+      wrapper.kill();
+    clearSessionScopes();
+  }
+}
+
+it.each([
+  { reason: "new", outcome: "accepted" },
+  { reason: "fork", outcome: "accepted" },
+  { reason: "new", outcome: "rejected" },
+  { reason: "fork", outcome: "rejected" },
+  { reason: "new", outcome: "uncertain" },
+  { reason: "fork", outcome: "uncertain" },
+  { reason: "new", outcome: "retry-accepted" },
+  { reason: "fork", outcome: "retry-accepted" },
+] as const)(
+  "retains exact owned recovery across $reason after $outcome lifecycle close",
+  (params) => lifecycleCloseRecovery(params),
+);
+
+it.each(["new", "fork"] as const)(
+  "genuinely dispatched cmux close exits before acknowledgement: %s",
+  (reason) =>
+    lifecycleCloseRecovery({
+      reason,
+      outcome: "accepted",
+      wrapperExitBeforeAck: true,
+    }),
+);
+
+it.each(["new", "fork"] as const)(
+  "genuinely dispatched cmux close acknowledges before wrapper exit: %s",
+  (reason) => lifecycleCloseRecovery({ reason, outcome: "accepted" }, true),
+);
+type CmuxFixtureOptions = {
+  movement?: "before" | "between" | "during";
+  otherWorkspaceId?: string;
+  rejectClose?: boolean;
+  rejectCloseOnce?: boolean;
+  wrapperExitBeforeAck?: boolean;
+  wrapperExitAfterAck?: boolean;
+  closeReply?: Record<string, unknown>;
+  surfaceListDelayMs?: number;
+  hideChildForLists?: number;
+  createdSurfaceListDelayMs?: number;
+  createdSurfaceListFault?: "type" | "workspace" | "malformed" | "rpc";
+};
+async function exitedTaskStillRetainsLivePane({
+  reason,
+  outcome,
+}: {
+  reason: "new" | "fork";
+  outcome: "rejected" | "uncertain" | "retry-accepted";
+}) {
+  const { registerSessionHandlers } = await import("../src/session-handlers");
+  const { registerInteractiveSubagentState, writeLaunchScript } =
+    await import("../src/interactive-tmux");
+  const {
+    appendInteractiveState,
+    loadInteractiveStates,
+    artifactPath,
+    readEvents,
+  } = await import("../src/artifact");
+  const { clearSessionScopes, sessionOwner } =
+    await import("../src/session-scope");
+  const { pollArtifactChanges } = await import("../src/artifact-poller");
+  const { mkdirSync } = await import("node:fs");
+  const { upsertOrchestratorRoutingEntry, loadOrchestratorRoutingMetadata } =
+    await import("../src/orchestrator-routing");
+  await startSocketServer(
+    SOCKET_METHODS,
+    outcome === "rejected"
+      ? { rejectClose: true }
+      : outcome === "retry-accepted"
+        ? { rejectCloseOnce: true }
+        : { closeReply: { ok: false, error: {} } },
+  );
+  const mux = new CmuxMultiplexer();
+  await mux.createPane({
+    context: cmuxLaunchContext(),
+    name: "child",
+    cwd: rootDir,
+    background: true,
+  });
+  const state = makeCancellableCmuxState();
+  state.parentSessionId = "exited-owned-session";
+  state.artifactDir = join(rootDir, state.id);
+  state.recoveryStatePersisted = true;
+  mkdirSync(state.artifactDir);
+  const peer = {
+    ...state,
+    id: "fedcba9876543210",
+    paneId: PARENT_SURFACE_ID,
+    parentSessionId: "unrelated-owner",
+    artifactDir: join(rootDir, "fedcba9876543210"),
+    sessionFile: join(rootDir, "peer.jsonl"),
+  };
+  mkdirSync(peer.artifactDir);
+  const handlers = new Map<string, Function>(),
+    peerHandlers = new Map<string, Function>();
+  const pi = {
+    on: (name: string, fn: Function) => handlers.set(name, fn),
+    sendMessage: vi.fn(),
+  };
+  const peerPi = {
+    on: (name: string, fn: Function) => peerHandlers.set(name, fn),
+  };
+  const ctx = {
+    cwd: rootDir,
+    sessionManager: {
+      getSessionId: () => "exited-owned-session",
+      getEntries: () => [],
+    },
+  };
+  const peerCtx = {
+    ...ctx,
+    sessionManager: {
+      ...ctx.sessionManager,
+      getSessionId: () => "unrelated-owner",
+    },
+  };
+  const art = artifactPath(rootDir, state.id),
+    claim = join(state.artifactDir, PENDING_CANCELLATION_WRITE_FILE);
+  clearSessionScopes();
+  try {
+    const scope = registerSessionHandlers(pi as never),
+      peerScope = registerSessionHandlers(peerPi as never);
+    await handlers.get("session_start")!({ reason: "new" }, ctx);
+    await peerHandlers.get("session_start")!({ reason: "new" }, peerCtx);
+    for (const child of [state, peer]) {
+      appendInteractiveState(rootDir, {
+        id: child.id,
+        paneId: child.paneId,
+        mux: child.mux,
+        muxSession: child.muxSession,
+        muxServer: child.muxServer,
+        artifactDir: child.artifactDir,
+        sessionFile: child.sessionFile,
+        parentSessionId: child.parentSessionId,
+        lifecycle: {},
+      });
+      upsertOrchestratorRoutingEntry(rootDir, {
+        childId: child.id,
+        description: "Keep exact recovery",
+        provenance: "user",
+      });
+    }
+    const before = loadInteractiveStates(rootDir)!,
+      routing = loadOrchestratorRoutingMetadata(rootDir).entries;
+    const ownedIdentity = Object.fromEntries(
+      Object.entries(before.states[state.id]!).filter(
+        ([key]) =>
+          ![
+            "eventByteCursor",
+            "pendingDeliveries",
+            "deliveryReceipts",
+            "lifecycle",
+            "activeTurnId",
+          ].includes(key),
+      ),
+    );
+    registerInteractiveSubagentState(state, scope);
+    registerInteractiveSubagentState(peer, peerScope);
+    writeFileSync(
+      join(state.artifactDir, "active-turn.json"),
+      JSON.stringify({ turnId: "failed-before-close-request" }),
+    );
+    writeFileSync(
+      join(state.artifactDir, "output.md"),
+      "original independent failure output",
+    );
+    const launch = join(state.artifactDir, "failed-worker.sh");
+    writeLaunchScript(launch, "exit 23", state.artifactDir, {
+      PI_SUBAGENTURA_MUX: "cmux",
+    });
+    expect(spawnSync("/bin/bash", [launch], { stdio: "ignore" }).status).toBe(
+      23,
+    );
+    const original = readEvents(art).find(
+      (event) => event.type === "completion",
+    );
+    expect(original).toMatchObject({
+      turnId: "failed-before-close-request",
+      outcome: "error",
+    });
+    await handlers.get("session_shutdown")!({ reason }, ctx);
+    expect(
+      mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
+    ).toBe("alive");
+    expect(loadInteractiveStates(rootDir)?.states[state.id]).toMatchObject(
+      ownedIdentity,
+    );
+    const unknownClaim =
+      outcome === "uncertain" ? readFileSync(claim, "utf8") : undefined;
+    if (!unknownClaim) expect(existsSync(claim)).toBe(false);
+    let removed = false;
+    for (const nextReason of ["new", "fork"] as const) {
+      await handlers.get("session_start")!({ reason: "resume" }, ctx);
+      await pollArtifactChanges(pi as never, sessionOwner(scope));
+      if (!removed) {
+        expect(scope.interactiveStates.get(state.id)?.status).toBe("exited");
+        expect(loadInteractiveStates(rootDir)?.states[state.id]).toMatchObject(
+          ownedIdentity,
+        );
+      } else expect(scope.interactiveStates.has(state.id)).toBe(false);
+      await handlers.get("session_shutdown")!({ reason: nextReason }, ctx);
+      if (outcome === "retry-accepted") removed = true;
+      if (removed)
+        expect(
+          loadInteractiveStates(rootDir)?.states[state.id],
+        ).toBeUndefined();
+      else
+        expect(loadInteractiveStates(rootDir)?.states[state.id]).toMatchObject(
+          ownedIdentity,
+        );
+      expect(loadInteractiveStates(rootDir)?.states[peer.id]).toEqual(
+        before.states[peer.id],
+      );
+      expect(
+        mux.getPaneLiveness(peer.paneId, peer.muxSession, peer.muxServer),
+      ).toBe("alive");
+      expect(loadOrchestratorRoutingMetadata(rootDir).entries).toEqual(routing);
+      if (unknownClaim) expect(readFileSync(claim, "utf8")).toBe(unknownClaim);
+      else expect(existsSync(claim)).toBe(false);
+      expect(
+        readEvents(art).filter(
+          (event) =>
+            event.type === "completion" &&
+            event.turnId === "failed-before-close-request",
+        ),
+      ).toEqual([original]);
+    }
+    expect(
+      requests().filter((request) => request.method === "surface.close"),
+    ).toHaveLength(
+      outcome === "uncertain" ? 1 : outcome === "retry-accepted" ? 2 : 3,
+    );
+  } finally {
+    clearSessionScopes();
+  }
+}
+
+it.each([
+  { reason: "new", outcome: "rejected" },
+  { reason: "fork", outcome: "rejected" },
+  { reason: "new", outcome: "uncertain" },
+  { reason: "fork", outcome: "uncertain" },
+  { reason: "new", outcome: "retry-accepted" },
+  { reason: "fork", outcome: "retry-accepted" },
+] as const)(
+  "retains a live pane after its task exited: $reason / $outcome",
+  exitedTaskStillRetainsLivePane,
+);
+
+it.each(["new", "fork"] as const)(
+  "atomically upgrades the prior shipped exit helper before native close: %s",
+  (reason) =>
+    lifecycleCloseRecovery(
+      { reason, outcome: "accepted", wrapperExitBeforeAck: true },
+      false,
+      true,
+    ),
+);

@@ -688,7 +688,7 @@ it("fails closed with the existing diagnostic if the Core socket disappears befo
   expect(pending).toEqual([]);
 });
 
-it.each(["manual", "descendant", "shutdown"])(
+it.each(["manual", "guarded", "descendant", "shutdown"])(
   "Zellij %s cancellation records intent before async teardown and leaves timers live",
   async (origin) => {
     const state: InteractiveSubagentState = {
@@ -718,7 +718,11 @@ it.each(["manual", "descendant", "shutdown"])(
         expect(existsSync(join(cwd, "events.ndjson"))).toBe(true);
         return original(...args);
       });
-    if (origin === "manual")
+    if (origin === "guarded")
+      cancelInteractiveSubagent(state.id, "supervisor", state, () => {
+        if (state.status !== "running") throw new Error("No longer actionable");
+      });
+    else if (origin === "manual")
       cancelInteractiveSubagent(state.id, "supervisor", state);
     else if (origin === "shutdown") cancelInteractiveSubagentByState(state);
     else cancelInteractiveDescendantByState(state);

@@ -192,6 +192,13 @@ describe("bounded artifact output reads", () => {
       expect(
         kind === "staging" ? readOutput(art) : readOutputForTurnId(art, "turn"),
       ).toBeNull();
+      expect(fs.openSync).toHaveBeenCalledWith(
+        target,
+        fs.constants.O_RDONLY |
+          fs.constants.O_NOFOLLOW |
+          fs.constants.O_NONBLOCK,
+      );
+      expect(fs.fstatSync).toHaveBeenCalledWith(987);
       const reads = vi
         .mocked(fs.readSync)
         .mock.calls.filter(([fd]) => fd === 987);

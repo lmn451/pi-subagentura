@@ -79,16 +79,12 @@ describe("high-concurrency input latency regressions", () => {
       }
       return "alive" as const;
     });
-    const asynchronousProbe = vi.fn(async () => "alive" as const);
-    __setTmuxMultiplexer({
-      getPaneLiveness: synchronousProbe,
-      getPaneLivenessAsync: asynchronousProbe,
-    } as never);
-
     const startedAt = performance.now();
-    let inputDelayMs = Number.POSITIVE_INFINITY;
-    setTimeout(() => {
-      inputDelayMs = performance.now() - startedAt;
+    const heartbeat = new Promise<number>((resolve) =>
+      setTimeout(() => resolve(performance.now() - startedAt), 0),
+    );
+    const asynchronousProbe = vi.fn(async () => {
+      await heartbeat;
       appendFileSync(
         eventsFile,
         `${JSON.stringify({
@@ -103,11 +99,16 @@ describe("high-concurrency input latency regressions", () => {
           exitCode: 0,
         })}\n`,
       );
-    }, 0);
+      return "alive" as const;
+    });
+    __setTmuxMultiplexer({
+      getPaneLiveness: synchronousProbe,
+      getPaneLivenessAsync: asynchronousProbe,
+    } as never);
 
     await awaitInteractiveResult(state, undefined, 1);
 
-    expect(inputDelayMs).toBeLessThan(125);
+    expect(await heartbeat).toBeLessThan(125);
     expect(synchronousProbe).not.toHaveBeenCalled();
     expect(asynchronousProbe).toHaveBeenCalled();
   });

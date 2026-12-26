@@ -106,8 +106,9 @@ export type ArtifactReadResult = MetadataReadResult | OutputReadResult;
 function isSettled(event: SubagentEvent): boolean {
   switch (event.type) {
     case "completion":
-    case "process_exited":
       return true;
+    case "process_exited":
+      return event.completionDeferred !== true;
     case "turn_started":
     case "tool_activity":
       return false;
@@ -116,89 +117,119 @@ function isSettled(event: SubagentEvent): boolean {
   }
 }
 
-export function completionForRead(
-  allEvents: readonly SubagentEvent[],
-  selector: { turnId?: string },
-): ReadCompletionSelection {
-  if (selector.turnId !== undefined) {
-    let selected: Extract<SubagentEvent, { type: "completion" }> | undefined;
-    let artifactClosed = false;
-    for (const event of allEvents) {
-      switch (event.type) {
-        case "process_exited":
-          artifactClosed = true;
-          break;
-        case "completion":
-          if (selected === undefined && event.turnId === selector.turnId)
-            selected = event;
-          break;
-        case "turn_started":
-        case "tool_activity":
-          break;
-        default:
-          return assertNever(event);
-      }
-    }
-    return {
-      completion: selected ? selectedCompletion(selected) : undefined,
-      lifecycleEvent: selected ?? null,
-      processExitEvent: null,
-      artifactClosed,
-    };
-  }
-
+export function createCompletionSelection(selector: { turnId?: string }) {
   let activeTurnId: string | undefined;
-  let activeCompletion:
+  let completionEvent:
     | Extract<SubagentEvent, { type: "completion" }>
     | undefined;
-  let activeLifecycle: SubagentEvent | null = null;
-  let unscopedCompletion:
+  let lastCompletion:
     | Extract<SubagentEvent, { type: "completion" }>
     | undefined;
-  let unscopedLifecycle: SubagentEvent | null = null;
-  let processExitEvent: SubagentEvent | null = null;
+  let lifecycleEvent: SubagentEvent | null = null;
+  let processExitEvent: Extract<
+    SubagentEvent,
+    { type: "process_exited" }
+  > | null = null;
   let artifactClosed = false;
-  for (const event of allEvents) {
+  const deferredTurns = new Set<string>();
+  const resolveExit = (
+    event: Extract<SubagentEvent, { type: "process_exited" }>,
+    completion: Extract<SubagentEvent, { type: "completion" }>,
+  ) => ({
+    ...event,
+    completionDeferred: undefined,
+    status:
+      completion.outcome === "cancelled"
+        ? ("cancelled" as const)
+        : event.status,
+  });
+  function observe(event: SubagentEvent): void {
+    if (event.type === "process_exited") {
+      const resolved =
+        event.completionDeferred && lastCompletion?.turnId === event.turnId
+          ? lastCompletion
+          : undefined;
+      if (event.completionDeferred && !resolved)
+        deferredTurns.add(event.turnId);
+      artifactClosed ||= !event.completionDeferred || resolved !== undefined;
+      if (selector.turnId === undefined) {
+        processExitEvent = resolved ? resolveExit(event, resolved) : event;
+        if (event.completionDeferred && activeTurnId !== event.turnId) {
+          activeTurnId = event.turnId;
+          completionEvent = resolved;
+          lifecycleEvent = resolved ?? event;
+        }
+      }
+      return;
+    }
+    if (event.type === "completion") {
+      lastCompletion = event;
+      if (deferredTurns.delete(event.turnId)) artifactClosed = true;
+      if (
+        processExitEvent?.completionDeferred &&
+        processExitEvent.turnId === event.turnId
+      )
+        processExitEvent = resolveExit(processExitEvent, event);
+    }
+    if (selector.turnId !== undefined) {
+      if (
+        event.type === "completion" &&
+        event.turnId === selector.turnId &&
+        !completionEvent
+      ) {
+        completionEvent = event;
+        lifecycleEvent = event;
+      }
+      return;
+    }
     switch (event.type) {
       case "turn_started":
         activeTurnId = event.turnId;
-        activeCompletion = undefined;
-        activeLifecycle = event;
-        break;
-      case "process_exited":
-        processExitEvent = event;
-        artifactClosed = true;
+        completionEvent = undefined;
+        lifecycleEvent = event;
         break;
       case "completion":
-        if (activeTurnId === undefined) {
-          unscopedCompletion = event;
-          unscopedLifecycle = event;
-        } else if (event.turnId === activeTurnId) {
-          activeCompletion = event;
-          activeLifecycle = event;
+        if (activeTurnId === undefined || event.turnId === activeTurnId) {
+          completionEvent = event;
+          lifecycleEvent = event;
         }
         break;
       case "tool_activity":
-        if (activeTurnId === undefined) unscopedLifecycle = event;
-        else if (
-          event.turnId === activeTurnId &&
-          activeCompletion === undefined
+        if (
+          activeTurnId === undefined ||
+          (event.turnId === activeTurnId && !completionEvent)
         )
-          activeLifecycle = event;
+          lifecycleEvent = event;
         break;
       default:
         return assertNever(event);
     }
   }
-  const selected =
-    activeTurnId === undefined ? unscopedCompletion : activeCompletion;
   return {
-    completion: selected ? selectedCompletion(selected) : undefined,
-    lifecycleEvent:
-      activeTurnId === undefined ? unscopedLifecycle : activeLifecycle,
-    processExitEvent,
-    artifactClosed,
+    observe,
+    get snapshotEvent() {
+      return completionEvent;
+    },
+    get selection(): ReadCompletionSelection {
+      return {
+        completion: completionEvent
+          ? selectedCompletion(completionEvent)
+          : undefined,
+        lifecycleEvent,
+        processExitEvent,
+        artifactClosed,
+      };
+    },
   };
+}
+
+export function completionForRead(
+  events: readonly SubagentEvent[],
+  selector: { turnId?: string },
+): ReadCompletionSelection {
+  const reader = createCompletionSelection(selector);
+  for (const event of events) reader.observe(event);
+  return reader.selection;
 }
 
 function selectedCompletion(
@@ -254,14 +285,21 @@ export function planArtifactRead(
   events: readonly SubagentEvent[],
   request: ArtifactReadRequest,
 ): ArtifactReadPlan {
-  const selection = completionForRead(
-    events,
-    request.kind === "turn" ? { turnId: request.turnId } : {},
+  return planSelectedArtifactRead(
+    completionForRead(events, request.kind === "turn" ? request : {}),
+    request,
   );
+}
+
+export function planSelectedArtifactRead(
+  selection: ReadCompletionSelection,
+  request: ArtifactReadRequest,
+): ArtifactReadPlan {
   const lifecycle = selection.lifecycleEvent;
   const terminalEvent =
-    selection.processExitEvent ??
-    (lifecycle && isSettled(lifecycle) ? lifecycle : null);
+    (selection.processExitEvent && isSettled(selection.processExitEvent)
+      ? selection.processExitEvent
+      : null) ?? (lifecycle && isSettled(lifecycle) ? lifecycle : null);
   const context = { selection, terminalEvent };
   switch (request.kind) {
     case "metadata":

@@ -892,6 +892,15 @@ describe("kitty input, capture, focus, and kill", () => {
         status: "running",
         startedAt: Date.now(),
       };
+      // Losing ownership before dispatch must leave the next stop possible.
+      let checks = 0;
+      expect(() =>
+        cancelInteractiveSubagent(state.id, "supervisor", state, () => {
+          if (++checks === 2) throw new Error("Ownership changed");
+        }),
+      ).toThrow("Ownership changed");
+      expect(state.status).toBe("running");
+      expect(window(7)).toBeDefined();
       if (reason === "socket unavailable") {
         rmSync(socket);
       } else {
@@ -913,7 +922,12 @@ describe("kitty input, capture, focus, and kill", () => {
           state,
         ),
       ).toThrow(failure);
-      expect(() => cancelInteractiveSubagentByState(state)).toThrow(failure);
+      // The first close was not confirmed. A second caller must not retry it.
+      const beforeRetry = commands();
+      expect(() => cancelInteractiveSubagentByState(state)).toThrow(
+        "a correlated pane close remains fenced",
+      );
+      expect(commands()).toEqual(beforeRetry);
       expect(state.status).toBe("running");
       expect(existsSync(join(artifactDir, ".cancelled"))).toBe(false);
       expect(existsSync(join(artifactDir, "events.ndjson"))).toBe(false);

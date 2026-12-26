@@ -7,7 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { appendEvent, artifactPath, readEvents } from "../src/artifact";
+import {
+  appendEvent,
+  appendInteractiveState,
+  artifactPath,
+  readEvents,
+} from "../src/artifact";
 import type { InteractiveSubagentState } from "../src/interactive-tmux";
 import { importFresh } from "./test-utils";
 import {
@@ -100,6 +105,14 @@ describe("protocol-v2 interactive completion", () => {
       },
     });
     state.parentSessionId = "parent-session";
+    appendInteractiveState(root, {
+      id,
+      paneId: state.paneId,
+      mux: state.mux,
+      artifactDir,
+      sessionFile: state.sessionFile,
+      parentSessionId: state.parentSessionId,
+    });
     scope.interactiveStates.set(id, state);
     const owner = sessionOwner(scope);
     await mod.pollArtifactChanges(api, owner);

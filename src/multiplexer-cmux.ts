@@ -19,6 +19,7 @@ import {
   type PaneActivity,
   type PaneLiveness,
   type PaneRef,
+  PaneStopRejectedError,
 } from "./multiplexer-contracts";
 import { parseJsonRecord } from "./json-input";
 
@@ -149,7 +150,17 @@ function parseResponse(
       record(response?.error) && typeof response.error.message === "string"
         ? response.error.message
         : "malformed response";
-    throw new Error(`cmux ${method} failed: ${message}`);
+    const errorMessage = `cmux ${method} failed: ${message}`;
+    if (
+      method === "surface.close" &&
+      response?.id === id &&
+      response.ok === false &&
+      record(response.error) &&
+      typeof response.error.message === "string"
+    ) {
+      throw new PaneStopRejectedError(errorMessage);
+    }
+    throw new Error(errorMessage);
   }
   return response.result;
 }
@@ -417,7 +428,8 @@ export class CmuxMultiplexer implements Multiplexer {
     if (!isCmuxId(paneId) || !isCmuxId(session)) return "unknown";
     try {
       const surfaces = listSurfaces(cmuxSocketPath(server), session);
-      return terminalSurface(surfaces, paneId) ? "alive" : "dead";
+      // A workspace-local list cannot distinguish a move from a closed surface.
+      return terminalSurface(surfaces, paneId) ? "alive" : "unknown";
     } catch {
       return "unknown";
     }
@@ -437,7 +449,7 @@ export class CmuxMultiplexer implements Multiplexer {
       });
       return terminalSurface(listedSurfaces(result, session), paneId)
         ? "alive"
-        : "dead";
+        : "unknown";
     } catch {
       return "unknown";
     }
@@ -477,7 +489,11 @@ export class CmuxMultiplexer implements Multiplexer {
       throw new Error("Invalid cmux surface identity");
     }
     const path = cmuxSocketPath(server);
-    if (!terminalSurface(listSurfaces(path, session), paneId)) return;
+    if (!terminalSurface(listSurfaces(path, session), paneId)) {
+      throw new Error(
+        "cmux child surface is unavailable in its saved workspace",
+      );
+    }
     try {
       const result = cmuxRequest(path, "surface.close", {
         workspace_id: session,
@@ -491,9 +507,18 @@ export class CmuxMultiplexer implements Multiplexer {
         throw new Error("cmux did not confirm the closed child surface");
       }
     } catch (error) {
-      // Tolerate races with an independently closed surface, not a close
-      // rejection that leaves the target live (or its status unproven).
-      if (this.getPaneLiveness(paneId, session, server) !== "dead") throw error;
+      // A rejection can release the request only while the saved target is
+      // still verified. Disappearance cannot turn a failed RPC into success.
+      if (
+        error instanceof PaneStopRejectedError &&
+        this.getPaneLiveness(paneId, session, server) !== "alive"
+      ) {
+        throw new Error(
+          "cmux refused close but could not verify the child surface",
+          { cause: error },
+        );
+      }
+      throw error;
     }
   }
 
