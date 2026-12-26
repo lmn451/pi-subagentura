@@ -104,7 +104,11 @@ import {
   TELEMETRY_ORIGIN_ENV,
 } from "./telemetry";
 
-function getGlobalState() {
+type PollerState = typeof globalThis & {
+  __piSubagenturaInteractivePollerHandle?: ReturnType<typeof setInterval>;
+};
+
+function getGlobalState(): PollerState {
   return typeof global !== "undefined" ? global : globalThis;
 }
 
@@ -161,7 +165,7 @@ function isInMemoryWorkflowPane(state: InteractiveSubagentState): boolean {
   );
 }
 
-function ensureInteractivePoller(globalState: any): void {
+function ensureInteractivePoller(globalState: PollerState): void {
   if (globalState.__piSubagenturaInteractivePollerHandle) return;
   const handle = setInterval(() => {
     for (const scope of getStartedSessionScopes()) {
@@ -528,7 +532,7 @@ export function registerSessionHandlers(
     allowRootLineage ? "root" : "child",
     environment,
   );
-  const globalState = getGlobalState() as any;
+  const globalState = getGlobalState();
   let startupMux: StartupMuxObservation | undefined;
   let recoveryHint:
     | {

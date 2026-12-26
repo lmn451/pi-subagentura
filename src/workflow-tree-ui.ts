@@ -185,19 +185,12 @@ export async function showWorkflowTree(
   ui: ExtensionUIContext,
   owner?: SessionOwnerToken,
 ): Promise<WorkflowTreeAction> {
-  const custom = (ui as any).custom;
-  if (typeof custom !== "function") {
+  if (typeof ui.custom !== "function") {
     ui.notify("Workflow tree UI is not available in this Pi session.");
     return { kind: "close" };
   }
-  return custom.call(
-    ui,
-    (
-      tui: { requestRender?: () => void },
-      _theme: unknown,
-      _kb: unknown,
-      done: WorkflowTreeDone,
-    ) =>
+  return ui.custom<WorkflowTreeAction>(
+    (tui, _theme, _kb, done) =>
       new WorkflowTreeComponent({
         done,
         owner,

@@ -3,10 +3,13 @@ import {
   asStringIdentifier,
   type ConfirmationToken,
 } from "../identifier-types";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { registerToolWithDefaultGuidance } from "../tool-guidance";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import {
   MAX_ORCHESTRATOR_ROUTING_ALIASES,
   MAX_ORCHESTRATOR_ROUTING_ALIAS_BYTES,
@@ -23,6 +26,7 @@ import {
 } from "../orchestrator-routing";
 import { isOrchestratorV2Enabled } from "../completion-turn";
 import {
+  parentBranchEntries,
   resolveToolSessionScope,
   type SessionScope,
   type SessionToolToken,
@@ -41,19 +45,6 @@ interface PendingConfirmation {
   generation: number;
   issuedAfterUserEntryId?: string;
   createdAt: number;
-}
-function parentBranchEntries(ctx: unknown): readonly unknown[] {
-  if (!ctx || typeof ctx !== "object") return [];
-  const sessionManager = (ctx as { sessionManager?: unknown }).sessionManager;
-  if (!sessionManager || typeof sessionManager !== "object") return [];
-  const getBranch = (sessionManager as { getBranch?: unknown }).getBranch;
-  if (typeof getBranch !== "function") return [];
-  try {
-    const branch = getBranch.call(sessionManager);
-    return Array.isArray(branch) ? branch : [];
-  } catch {
-    return [];
-  }
 }
 
 const pendingConfirmations = new WeakMap<
@@ -142,6 +133,8 @@ const ListOrchestratorAgentsOutputSchema = Type.Union([
   }),
 ]);
 
+type AgentListOutput = Static<typeof ListOrchestratorAgentsOutputSchema>;
+
 const UpdateOrchestratorAgentDescriptionParams = Type.Object({
   childId: Type.String({
     pattern: CHILD_ID_PATTERN,
@@ -214,7 +207,9 @@ export function registerOrchestratorTools(
       signal,
       _onUpdate,
       ctx,
-    ): Promise<AgentToolResult<unknown>> {
+    ): Promise<
+      AgentToolResult<AgentListOutput> & { structuredContent: AgentListOutput }
+    > {
       const scope = resolveToolSessionScope(toolToken);
       if (!scope) {
         return {
@@ -232,14 +227,15 @@ export function registerOrchestratorTools(
           },
         );
         const agents = projection.agents.map((agent) => {
-          const structuredAgent: Record<string, string | boolean | string[]> = {
-            childId: agent.childId,
-            status: agent.status,
-            liveness: agent.liveness,
-            stale: agent.stale,
-            attachable: agent.attachable,
-            actionable: agent.actionable,
-          };
+          const structuredAgent: Static<typeof OrchestratorAgentOutputSchema> =
+            {
+              childId: agent.childId,
+              status: agent.status,
+              liveness: agent.liveness,
+              stale: agent.stale,
+              attachable: agent.attachable,
+              actionable: agent.actionable,
+            };
           if (agent.name !== undefined) structuredAgent.name = agent.name;
           if (agent.description !== undefined) {
             structuredAgent.description = agent.description;
@@ -271,10 +267,7 @@ export function registerOrchestratorTools(
           }
           return structuredAgent;
         });
-        const structuredContent: Record<
-          string,
-          string | number | Record<string, string | boolean | string[]>[]
-        > = {
+        const structuredContent: AgentListOutput = {
           status: "ok",
           routingMetadataStatus: projection.routingMetadataStatus,
           total: projection.total,
@@ -443,7 +436,7 @@ function prunePendingConfirmations(
 
 function confirmOrRequestChange(params: {
   scope: SessionScope;
-  ctx: unknown;
+  ctx: Pick<ExtensionToolContext, "sessionManager">;
   childId: string;
   payload: string;
   confirmed: boolean;
@@ -524,31 +517,14 @@ function consumePendingConfirmation(scope: SessionScope, token: string): void {
 }
 
 function latestUserMessage(
-  ctx: unknown,
+  ctx: Pick<ExtensionToolContext, "sessionManager">,
 ): { id: string; text: string } | undefined {
-  if (!ctx || typeof ctx !== "object") return undefined;
-  const sessionManager = (ctx as { sessionManager?: unknown }).sessionManager;
-  if (!sessionManager || typeof sessionManager !== "object") return undefined;
-  const getBranch = (sessionManager as { getBranch?: unknown }).getBranch;
-  if (typeof getBranch !== "function") return undefined;
-  let branch: unknown;
-  try {
-    branch = getBranch.call(sessionManager);
-  } catch {
-    return undefined;
-  }
-  if (!Array.isArray(branch)) return undefined;
+  const branch = parentBranchEntries(ctx);
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index];
-    if (!entry || typeof entry !== "object") continue;
-    const record = entry as { id?: unknown; type?: unknown; message?: unknown };
-    if (record.type !== "message" || typeof record.id !== "string") continue;
-    const message = record.message;
-    if (!message || typeof message !== "object") continue;
-    const userMessage = message as { role?: unknown; content?: unknown };
-    if (userMessage.role !== "user") continue;
-    const text = textContent(userMessage.content);
-    return { id: record.id, text };
+    if (entry?.type !== "message" || typeof entry.id !== "string") continue;
+    if (entry.message?.role !== "user") continue;
+    return { id: entry.id, text: textContent(entry.message.content) };
   }
   return undefined;
 }
@@ -612,7 +588,7 @@ function sessionUnavailableResult() {
         text: "This orchestrator tool registration is no longer attached to a live session.",
       },
     ],
-    details: { status: "session_unavailable" },
+    details: { status: "session_unavailable" as const },
     isError: true,
   };
 }
@@ -626,7 +602,7 @@ function routingErrorResult(error: unknown) {
         text: `Orchestrator routing metadata error: ${message}`,
       },
     ],
-    details: { status: "routing_metadata_error", error: message },
+    details: { status: "routing_metadata_error" as const, error: message },
     isError: true,
   };
 }

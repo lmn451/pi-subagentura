@@ -1302,7 +1302,7 @@ export async function startSubagentJob(
     const fallback = observedUsageEvent
       ? { ...liveStatus.usage }
       : usageFromAssistantMessages(
-          session.agent.state.messages as readonly unknown[],
+          session.agent.state.messages,
           liveStatus.usage,
         );
     return usageFromSessionStats(session, fallback);
@@ -1366,26 +1366,26 @@ export async function startSubagentJob(
 
       // Extract final assistant output
       const messages = session.agent.state.messages;
+      const last = messages.at(-1);
+      const lastContent = last && "content" in last ? last.content : undefined;
       debugLog("info", "messages_extracted", {
         jobId,
         messageCount: messages.length,
         messageRoles: messages.map((m) => m.role),
-        lastMessageContentType: typeof (messages[messages.length - 1] as any)
-          ?.content,
-        lastMessageContentIsArray: Array.isArray(
-          (messages[messages.length - 1] as any)?.content,
-        ),
+        lastMessageContentType: typeof lastContent,
+        lastMessageContentIsArray: Array.isArray(lastContent),
       });
 
       let finalOutput = liveStatus.output;
       for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
+        const content = "content" in msg ? msg.content : undefined;
         debugLog("info", "message_check", {
           jobId,
           index: i,
           role: msg.role,
-          contentType: typeof (msg as any).content,
-          contentIsArray: Array.isArray((msg as any).content),
+          contentType: typeof content,
+          contentIsArray: Array.isArray(content),
         });
         if (msg.role === "assistant") {
           const textParts = extractTextFromContent(msg.content);

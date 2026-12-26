@@ -463,8 +463,8 @@ export function snapshotInProcessSession(
   try {
     sessionId =
       input.session.sessionId ??
-      (typeof (input.session.sessionManager as any).getSessionId === "function"
-        ? (input.session.sessionManager as any).getSessionId()
+      (typeof input.session.sessionManager.getSessionId === "function"
+        ? input.session.sessionManager.getSessionId()
         : undefined);
   } catch {
     sessionId = undefined;

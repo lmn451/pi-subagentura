@@ -10,7 +10,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentEndEvent,
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import {
   isCurrentChildArtifactOwnership,
   type ChildArtifactOwnership,
@@ -47,7 +51,8 @@ interface ActiveTurn {
   lastTool?: string;
 }
 
-let latestAgentMessages: unknown[] = [];
+type ChildTurnContext = Pick<ExtensionContext, "sessionManager">;
+let latestAgentMessages: AgentEndEvent["messages"] = [];
 
 function getArtifact(ownership: ChildArtifactOwnership) {
   if (!isCurrentChildArtifactOwnership(ownership)) {
@@ -217,7 +222,7 @@ export function readActiveTurn(
   }
 }
 
-function latestUserEntryId(ctx: any): string | undefined {
+function latestUserEntryId(ctx: ChildTurnContext): string | undefined {
   const entries =
     ctx.sessionManager?.getEntries?.() ??
     ctx.sessionManager?.getBranch?.() ??
@@ -443,7 +448,7 @@ export function registerChildProtocol(
     return turn;
   };
   const bindPersistedTurn = (
-    ctx: any,
+    ctx: ChildTurnContext,
     timestamp: number,
   ): ActiveTurn | null => {
     const active = readActiveTurn(art);
@@ -511,13 +516,16 @@ export function registerChildProtocol(
     cancelDeferredBind();
     const active = bindPersistedTurn(ctx, Date.now());
     if (!active) return;
-    const assistant = [...latestAgentMessages]
-      .reverse()
-      .find((message: any) => message?.role === "assistant") as any;
+    const assistant = latestAgentMessages.findLast(
+      (message) => message?.role === "assistant",
+    );
     const stopReason =
       captureResponse && event.aborted ? "aborted" : assistant?.stopReason;
     const capturedOutput =
-      captureResponse && stopReason === "stop" && !assistant?.errorMessage
+      captureResponse &&
+      assistant &&
+      stopReason === "stop" &&
+      !assistant.errorMessage
         ? extractTextFromContent(assistant.content ?? [])
         : undefined;
     const errorMessage = captureResponse
