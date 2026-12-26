@@ -18,6 +18,7 @@ import {
   type WorkflowRunResult,
   type WorkflowRunResultWithUsage,
   type WorkflowUsage,
+  FlowSuspended,
   WorkflowExecutionError,
   WorkflowWallTimeoutError,
   MAX_WORKFLOW_AGENT_RECORDS,
@@ -658,6 +659,14 @@ export function startWorkflowJob(
       return r;
     })
     .catch((err) => {
+      if (err instanceof FlowSuspended && !abort.signal.aborted) {
+        state.snapshot.liveUsage = undefined;
+        liveUsageByAgent.clear();
+        if (workflowJobRegistry.get(id) === state) {
+          workflowJobRegistry.delete(id);
+        }
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const timedOut = isWorkflowWallTimeout(err);
       if (timedOut) state.telemetryTerminalReason = "timeout";

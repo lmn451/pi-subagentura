@@ -1,6 +1,6 @@
 {
   "name": "pi-subagentura",
-  "version": "4.7.0",
+  "version": "4.8.0-beta.0",
   "description": "Reusable agent workflows and observable, attachable sub-agents for the Pi coding agent",
   "author": "lmn451",
   "license": "MIT",
@@ -9,7 +9,8 @@
     ".": "./src/subagent.ts",
     "./workflow": {
       "types": "./types/workflow.d.ts"
-    }
+    },
+    "./flow-host": "./src/flow-host.ts"
   },
   "type": "module",
   "keywords": [
@@ -64,6 +65,7 @@
     "docs/protocol-v1-compatibility.md",
     "examples/workflows/README.md",
     "examples/workflows/*.mjs",
+    "examples/workflows/delivery/*.mjs",
     "skills/pi-subagentura-debug",
     "types/workflow.d.ts",
     "src/named-agent-launch.ts",
@@ -159,7 +161,8 @@
     "src/abortable-wait.ts",
     "src/cancel-all-flows.ts",
     "src/cancel-all-flows-registration.ts",
-    "src/cancellation-snapshots.ts"
+    "src/cancellation-snapshots.ts",
+    "src/flow-host.ts"
   ],
   "engines": {
     "node": ">=22.23.2"

@@ -7,6 +7,7 @@ export interface WorkerAgentOpts {
   schema?: unknown;
   label?: string;
   phase?: string;
+  agent?: string;
   model?: string;
   persona?: string;
   isolation?: WorkflowAgentOpts["isolation"];
@@ -22,6 +23,7 @@ export interface WorkerAgentOpts {
 }
 
 export type WorkerRpcRequest =
+  | { id: number; method: "flow"; payload: string }
   | {
       id: number;
       method: "agent";

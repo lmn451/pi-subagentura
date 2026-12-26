@@ -1,3 +1,12 @@
+import {
+  instanceId,
+  type FlowRun,
+  FlowTaskSchema,
+  GateDecisionSchema,
+  type FlowGate,
+  type GateDecision,
+  requireFlowProvider,
+} from "./flow-host";
 import { acquireWorkflowLease, withWorkflowLease } from "./workflow-lease";
 import {
   validateWorkflowPlan,
@@ -63,6 +72,31 @@ const attemptNumber = Type.Integer({
   minimum: 1,
   maximum: Number.MAX_SAFE_INTEGER,
 });
+const timestamp = Type.Integer({
+  minimum: 0,
+  maximum: Number.MAX_SAFE_INTEGER,
+});
+const gateId = Type.String({ pattern: "^[a-f0-9]{64}$" });
+const gateRequestEntry = Type.Object(
+  {
+    kind: Type.Literal("flow_gate_requested"),
+    runEpoch: attemptNumber,
+    id: gateId,
+    requestedAt: timestamp,
+    deadline: timestamp,
+  },
+  exact,
+);
+const gateDecisionEntry = Type.Object(
+  {
+    kind: Type.Literal("flow_gate_decided"),
+    runEpoch: attemptNumber,
+    id: gateId,
+    decidedAt: timestamp,
+    decision: GateDecisionSchema,
+  },
+  exact,
+);
 const childIntent = Type.Object(
   {
     childId: Type.String({ pattern: "^[a-f0-9]{16}$" }),
@@ -221,6 +255,16 @@ const rootDefinition = Type.Object(
 const entry = Type.Union([
   Type.Object(
     {
+      kind: Type.Literal("flow_task"),
+      task: FlowTaskSchema,
+      newId: Type.Optional(instanceId),
+    },
+    exact,
+  ),
+  gateRequestEntry,
+  gateDecisionEntry,
+  Type.Object(
+    {
       kind: Type.Literal("definition"),
       path: Type.String(),
       script: Type.String(),
@@ -342,6 +386,7 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("start"),
+      queuedAt: Type.Optional(timestamp),
       tracked: Type.Optional(Type.Literal(true)),
       structured: Type.Optional(Type.Literal(true)),
       id: operationId,
@@ -386,6 +431,8 @@ const entry = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("result"),
+      startedAt: Type.Optional(timestamp),
+      endedAt: Type.Optional(timestamp),
       agentOutcome: Type.Optional(
         Type.Union([
           Type.Literal("error"),
@@ -408,6 +455,13 @@ const entry = Type.Union([
 type Entry = Static<typeof entry>;
 type RequestRecord = Extract<Entry, { kind: "approval_request" }>;
 type DecisionRecord = Extract<Entry, { kind: "approval_decision" }>;
+type GateRequestRecord = Extract<Entry, { kind: "flow_gate_requested" }>;
+type GateDecisionRecord = Extract<Entry, { kind: "flow_gate_decided" }>;
+type GateMeta = {
+  owner: string;
+  fingerprint: string;
+  transfer?: { role: string; profile: string; reason: string };
+};
 type Result = Extract<Entry, { kind: "result" }>;
 function validAgentOutcome(
   outcome: NonNullable<Result["agentOutcome"]>,
@@ -420,6 +474,8 @@ function validAgentOutcome(
 type Reply = { result: Result; duplicate: boolean };
 type Operation = Extract<Entry, { kind: "start" }> & {
   result?: Result;
+  flowRole?: string;
+  startedAt?: number;
   retries?: number;
   feedback?: string;
   attempt?: number;
@@ -724,6 +780,15 @@ export function approvalJournal(
     decide: (request: RequestRecord, approved: boolean) =>
       withWorkflowLease(location, cwd, (assertLease) =>
         open(assertLease).decideApproval(request, approved, owner, authorized),
+      ),
+    reviewGate: (
+      epoch: number,
+      id: string,
+    ): FlowGate & { deadline: number; proposal: string } =>
+      open().reviewGate(epoch, id),
+    decideGate: (epoch: number, id: string, decision: GateDecision): void =>
+      withWorkflowLease(location, cwd, (assertLease) =>
+        open(assertLease).decideGate(epoch, id, decision, authorized),
       ),
   };
 }
@@ -1078,6 +1143,11 @@ function readJournal(
   const decisions = new Map<string, boolean>();
   const blockedIds = new Set<string>();
   const skipped = new Set<string>();
+  const gateRequests = new Map<string, GateRequestRecord>();
+  const gateDecisions = new Map<string, GateDecisionRecord>();
+  const gateOrder: string[] = [];
+  const gateMeta = new Map<string, GateMeta>();
+  let pendingGateId: string | undefined;
   let versioned = false;
   let rootSnapshot: Static<typeof rootDefinition> | undefined;
   let member: Static<typeof groupMemberSchema> | undefined;
@@ -1116,6 +1186,8 @@ function readJournal(
     op.feedback = feedback;
     op.retries = (op.retries ?? 0) + 1;
   }
+  let flow: FlowRun | undefined;
+  let gateReadyAt: number | undefined;
   const operations: Operation[] = [];
   function checkPlanStart(plan: PlanIndex | undefined, id: string) {
     if (!plan) return;
@@ -1245,6 +1317,60 @@ function readJournal(
         change: request.change,
       });
   }
+  function applyGateRequested(record: GateRequestRecord) {
+    if (!flow || terminal || !flow.gate || record.runEpoch !== runEpoch)
+      throw invalid();
+    if (record.id !== flow.gate.id) throw invalid();
+    if (
+      gateRequests.has(record.id) ||
+      gateDecisions.has(record.id) ||
+      pendingGateId !== undefined
+    )
+      throw invalid();
+    if (
+      record.requestedAt >= record.deadline ||
+      record.deadline - record.requestedAt !== flow.gate.policy.timeoutMs
+    )
+      throw invalid();
+    gateRequests.set(record.id, record);
+    gateMeta.set(record.id, {
+      owner: flow.gate.owner,
+      fingerprint: digest(flow.gate),
+      ...(flow.gate.policy.transfer
+        ? { transfer: { ...flow.gate.policy.transfer } }
+        : {}),
+    });
+    pendingGateId = record.id;
+  }
+  function applyGateDecided(record: GateDecisionRecord) {
+    if (!flow || terminal || !flow.gate || record.runEpoch !== runEpoch)
+      throw invalid();
+    const request = gateRequests.get(record.id);
+    if (
+      !request ||
+      gateDecisions.has(record.id) ||
+      pendingGateId !== record.id ||
+      flow.gate.id !== record.id
+    )
+      throw invalid();
+    if (
+      record.runEpoch < request.runEpoch ||
+      record.decidedAt < request.requestedAt ||
+      (record.decision.action === "expired"
+        ? record.decidedAt < request.deadline
+        : record.decidedAt >= request.deadline)
+    )
+      throw invalid();
+    try {
+      requireFlowProvider().validateDecision(flow.gate, record.decision);
+      flow.decide(record.id, record.decision);
+    } catch {
+      throw invalid();
+    }
+    gateDecisions.set(record.id, record);
+    gateOrder.push(record.id);
+    pendingGateId = undefined;
+  }
   const { files, temps } = journalFiles(dir, reminder);
   // Each immutable segment is published as one unit. Only the first has
   // two lines, so creation and the initial claim cannot be separated by a crash.
@@ -1346,6 +1472,12 @@ function readJournal(
       case "approval_decision":
         applyApproval(record);
         break;
+      case "flow_gate_requested":
+        applyGateRequested(record);
+        break;
+      case "flow_gate_decided":
+        applyGateDecided(record);
+        break;
       case "revision":
         applyRevision(record);
         break;
@@ -1357,6 +1489,8 @@ function readJournal(
           (member && record.notice && member.jobId !== record.notice.jobId) ||
           (record.kind === "done" &&
             (!owner ||
+              flow?.gate ||
+              flow?.next() ||
               (savedPlan &&
                 operations.length + skipped.size !== savedPlan.tasks.length) ||
               operations.some((op) => !op.result)))
@@ -1418,13 +1552,30 @@ function readJournal(
           request: record.request,
         });
         break;
-      case "start":
+      case "flow_task":
+        if (!owner || flow || savedPlan || calls.length || boundaries.size)
+          throw invalid();
+        flow = new (requireFlowProvider().FlowRun)(
+          requireFlowProvider().validateFlowTask(record.task),
+          record.newId,
+        );
+        break;
+      case "start": {
+        const operation: Operation = record;
+        if (flow) {
+          const next = flow
+            .pendingSteps()
+            .find((step) => !seen.has(step.operation));
+          if (!next || next.operation !== record.id) throw invalid();
+          operation.flowRole = next.role;
+        } else if (record.queuedAt !== undefined) throw invalid();
         if (!owner || seen.has(record.id)) throw invalid();
         checkPlanStart(savedPlan, record.id);
         operations.push(record);
         calls.push(record);
         seen.set(record.id, record);
         break;
+      }
       case "join": {
         const op = seen.get(record.id);
         if (savedPlan || !owner || !op || op.result) throw invalid();
@@ -1439,6 +1590,7 @@ function readJournal(
           op.result ||
           skipped.has(record.id) ||
           op.child ||
+          (flow && op.attempt) ||
           record.attempt !== (op.attempt ?? 0) + 1
         )
           throw invalid();
@@ -1534,6 +1686,15 @@ function readJournal(
         const operation = record.id === undefined ? last : seen.get(record.id);
         if (!owner || !operation || operation.result) throw invalid();
         if (
+          (record.endedAt !== undefined &&
+            (!flow || record.endedAt < (operation.queuedAt ?? 0))) ||
+          (record.startedAt !== undefined &&
+            (record.endedAt === undefined ||
+              record.startedAt < (operation.queuedAt ?? 0) ||
+              record.startedAt > record.endedAt))
+        )
+          throw invalid();
+        if (
           (record.agentOutcome
             ? savedPlan ||
               !record.attempt ||
@@ -1556,6 +1717,12 @@ function readJournal(
           attempts++;
           incomplete = true;
         }
+        flow?.accept(
+          operation.id,
+          record.agentOutcome ? null : record.value,
+          record.agentOutcome === "rejected" ? record.value : undefined,
+        );
+        if (flow?.gate) gateReadyAt = record.endedAt;
         operation.result = record;
         responses.push({ operation, after: calls.length + boundaries.size });
         break;
@@ -1636,6 +1803,14 @@ function readJournal(
         assertLease();
         checkDirectories();
         checkScratch();
+        if (
+          record.kind === "flow_gate_decided" &&
+          record.decision.action !== "expired"
+        ) {
+          if (!authorized?.()) throw new Error("The gate owner changed.");
+          if (Date.now() >= gateRequests.get(record.id)!.deadline)
+            throw new Error("Gate expired.");
+        }
         linkSync(temp, join(dir, filename()));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST")
@@ -1709,10 +1884,106 @@ function readJournal(
         append(terminal);
       }
     }
+    const pendingSteps = flow?.pendingSteps() ?? [];
+    const pendingStep = flow?.next();
+    const cancelled = terminal?.kind === "cancelled";
+    const gate = flow?.gate;
+    const gateRequest = gate ? gateRequests.get(gate.id) : undefined;
+    const pendingGate =
+      !cancelled && gate && gateRequest && !gateDecisions.has(gate.id)
+        ? gateRequest
+        : undefined;
+    const uncertainIds = !running
+      ? pendingSteps
+          .filter((step) => !!seen.get(step.operation)?.attempt)
+          .map((step) => step.operation)
+      : [];
+    const uncertain = uncertainIds.length > 0;
     return {
       status: terminal?.kind ?? (running ? "running" : "interrupted"),
       runEpoch,
       usage: usage(),
+      ...(flow
+        ? {
+            flow: {
+              id: flow.task.id,
+              version: flow.task.version,
+              owner: flow.currentOwner.role,
+              ownerGeneration: flow.generation,
+              ...(flow.currentId ? { instanceId: flow.currentId } : {}),
+              history: flow.visibleHistory.map((event) => ({ ...event })),
+              state: cancelled
+                ? "cancelled"
+                : pendingGate
+                  ? "waiting"
+                  : uncertain
+                    ? "uncertain"
+                    : pendingStep || gate
+                      ? running
+                        ? "running"
+                        : "interrupted"
+                      : flow.result().state,
+              ...(pendingGate
+                ? {
+                    gate: {
+                      id: gate!.id,
+                      deadline: pendingGate.deadline,
+                      revision: gate!.revision,
+                      questionCount: gate!.policy.questions.length,
+                    },
+                  }
+                : {}),
+              uncertainIds,
+              timings: operations.flatMap((op) =>
+                op.queuedAt === undefined || !op.flowRole
+                  ? []
+                  : [
+                      {
+                        operation: op.id,
+                        role: op.flowRole,
+                        queuedAt: op.queuedAt,
+                        ...(op.result?.startedAt !== undefined
+                          ? { startedAt: op.result.startedAt }
+                          : {}),
+                        ...(op.result?.endedAt !== undefined
+                          ? { endedAt: op.result.endedAt }
+                          : {}),
+                      },
+                    ],
+              ),
+              decisions: gateOrder.map((gateId) => {
+                const decision = gateDecisions.get(gateId)!;
+                const request = gateRequests.get(gateId)!;
+                const meta = gateMeta.get(gateId)!;
+                return {
+                  action: decision.decision.action,
+                  requestedAt: request.requestedAt,
+                  decidedAt: decision.decidedAt,
+                  from: meta.owner,
+                  ...(decision.decision.action === "transfer" && meta.transfer
+                    ? {
+                        to: meta.transfer.role,
+                        reason: meta.transfer.reason,
+                      }
+                    : {}),
+                };
+              }),
+              next: pendingStep && !cancelled ? { ...pendingStep } : null,
+              pending: cancelled
+                ? []
+                : pendingSteps.map((step) => ({ ...step })),
+              reason: cancelled
+                ? "cancelled"
+                : gate
+                  ? null
+                  : uncertain
+                    ? "unconfirmed_dispatch"
+                    : pendingStep
+                      ? null
+                      : flow.result().reason,
+            },
+          }
+        : {}),
       ...(planBudget !== undefined ? { budgetTotal: planBudget } : {}),
       ...(requests.size
         ? {
@@ -1889,6 +2160,55 @@ function readJournal(
     append(record, authorized);
     return revision;
   }
+  function reviewGate(epoch: number, id: string) {
+    if (!flow || terminal || running || epoch !== runEpoch)
+      throw new Error("Stale epoch or the gate is not interrupted.");
+    const gate = flow.gate;
+    const proposal = flow.proposal;
+    if (proposal == null) throw invalid();
+    const request = gateRequests.get(id);
+    if (
+      !gate ||
+      gate.id !== id ||
+      !request ||
+      pendingGateId !== id ||
+      gateDecisions.has(id)
+    )
+      throw new Error("Missing, stale or consumed gate.");
+    if (Date.now() >= request.deadline) throw new Error("Gate expired.");
+    return {
+      id: gate.id,
+      proposal,
+      policy: structuredClone(gate.policy),
+      revision: gate.revision,
+      generation: gate.generation,
+      owner: gate.owner,
+      deadline: request.deadline,
+    };
+  }
+  function decideGate(
+    epoch: number,
+    id: string,
+    decision: GateDecision,
+    authorized: () => boolean,
+  ) {
+    const gate = reviewGate(epoch, id);
+    if (decision.action === "expired")
+      throw new Error("Only the system can expire a gate.");
+    requireFlowProvider().validateDecision(gate, decision);
+    const request = gateRequests.get(id)!;
+    const decidedAt = Date.now();
+    if (decidedAt >= request.deadline) throw new Error("Gate expired.");
+    const record: GateDecisionRecord = {
+      kind: "flow_gate_decided",
+      runEpoch,
+      id,
+      decidedAt,
+      decision: { action: decision.action, answers: [...decision.answers] },
+    };
+    applyGateDecided(record);
+    append(record, authorized);
+  }
   return {
     rootForResume(epoch: number, args: unknown, model: string) {
       validateClaim(epoch);
@@ -1931,6 +2251,8 @@ function readJournal(
     requestApproval,
     reviewApproval,
     decideApproval,
+    reviewGate,
+    decideGate,
   };
   function validateClaim(expectedEpoch?: number) {
     if (expectedEpoch !== undefined) {
@@ -1941,6 +2263,12 @@ function readJournal(
     if (running) throw new Error("Workflow checkpoint already in use.");
     if (terminal?.kind === "cancelled")
       throw new Error("Workflow checkpoint cancelled.");
+    const pendingGate =
+      flow?.gate && pendingGateId === flow.gate.id
+        ? gateRequests.get(flow.gate.id)
+        : undefined;
+    if (pendingGate && Date.now() < pendingGate.deadline)
+      throw new Error("Flow gate is waiting for a decision.");
   }
   function claim(
     expectedEpoch?: number,
@@ -1972,6 +2300,8 @@ function readJournal(
     if (planBudget !== undefined && supplied?.budget !== planBudget)
       throw new Error("Use the approved workflow budget.");
     validateClaim(expectedEpoch);
+    if (flow?.task.gate && options.noticeGroupId !== undefined)
+      throw new Error("Grouped completion cannot wait for a human gate.");
     const claimId = randomUUID();
     // Linking the next immutable slot selects one winner. Every subsequent
     // record is bound to that claim by the hash chain, including release.
@@ -2026,6 +2356,7 @@ function readJournal(
       };
     }
     const historyLength = calls.length + boundaries.size;
+    let flowClaimed = false;
     let boundaryCount = 0;
     let cursor = 0;
     let responseCursor = 0;
@@ -2093,6 +2424,92 @@ function readJournal(
         queueMicrotask(advance);
       },
       usage,
+      startFlow(value: unknown) {
+        if (
+          closed ||
+          plan ||
+          flowClaimed ||
+          cursor ||
+          terminal?.kind === "cancelled"
+        )
+          throw invalid();
+        const task = requireFlowProvider().validateFlowTask(value);
+        if (task.gate && member)
+          throw new Error("Grouped completion cannot wait for a human gate.");
+        if (flow) {
+          if (digest(flow.task) !== digest(task)) throw invalid();
+        } else {
+          if (historyLength || terminal) throw invalid();
+          const mode = task.owner.assignment?.mode;
+          const newId =
+            mode === "create" || mode === "prefer" ? randomUUID() : undefined;
+          append({ kind: "flow_task", task, ...(newId ? { newId } : {}) });
+          flow = new (requireFlowProvider().FlowRun)(task, newId);
+        }
+        flowClaimed = true;
+        return new (requireFlowProvider().FlowRun)(task, flow.newId);
+      },
+      reconcileGate(
+        run: FlowRun,
+      ): { id: string; deadline: number } | undefined {
+        if (
+          closed ||
+          terminal?.kind === "cancelled" ||
+          uncertain ||
+          !flowClaimed ||
+          !flow
+        )
+          throw invalid();
+        const gate = run.gate;
+        if (!gate) return undefined;
+        assertLease?.();
+        const decided = gateDecisions.get(gate.id);
+        if (decided) {
+          if (gateMeta.get(gate.id)?.fingerprint !== digest(gate))
+            throw invalid();
+          try {
+            run.decide(gate.id, decided.decision);
+          } catch {
+            throw invalid();
+          }
+          return undefined;
+        }
+        if (terminal || !flow.gate || digest(flow.gate) !== digest(gate))
+          throw invalid();
+        let request = gateRequests.get(gate.id);
+        if (!request) {
+          // A crash after the final result must not restart the review clock.
+          const requestedAt = gateReadyAt ?? Date.now();
+          const record: GateRequestRecord = {
+            kind: "flow_gate_requested",
+            runEpoch,
+            id: gate.id,
+            requestedAt,
+            deadline: requestedAt + gate.policy.timeoutMs,
+          };
+          append(record);
+          applyGateRequested(record);
+          request = record;
+        }
+        if (Date.now() < request.deadline)
+          return { id: gate.id, deadline: request.deadline };
+        const decision: GateDecision = { action: "expired", answers: [] };
+        const record: GateDecisionRecord = {
+          kind: "flow_gate_decided",
+          runEpoch,
+          id: gate.id,
+          decidedAt: Date.now(),
+          decision,
+        };
+        append(record);
+        applyGateDecided(record);
+        try {
+          run.decide(gate.id, decision);
+        } catch {
+          throw invalid();
+        }
+        return undefined;
+      },
       cancel() {
         if (closed || terminal) return;
         append({
@@ -2133,6 +2550,20 @@ function readJournal(
       recovering(operationId: string) {
         return !!seen.get(operationId)?.child;
       },
+      markFlowStarted(operationId: string) {
+        const op = seen.get(operationId);
+        if (
+          closed ||
+          terminal ||
+          !flowClaimed ||
+          !op?.active ||
+          op.result ||
+          op.startedAt !== undefined
+        )
+          throw invalid();
+        assertLease?.();
+        op.startedAt = Math.max(op.queuedAt ?? 0, Date.now());
+      },
       dispatch(operationId: string, processMode = false) {
         const op = seen.get(operationId);
         if (closed || terminal || !op || op.result) throw invalid();
@@ -2141,6 +2572,7 @@ function readJournal(
           throw new Error(
             "Process launch is unresolved. Refusing to launch another child.",
           );
+        if (flow && op.attempt) throw invalid();
         if (!recovery && op.active) throw invalid();
         const attempt = recovery ? op.attempt! : (op.attempt ?? 0) + 1;
         if (!recovery) {
@@ -2278,7 +2710,7 @@ function readJournal(
       },
       begin(
         prompt: string,
-        opts: WorkflowAgentOpts,
+        opts: WorkflowAgentOpts & { flowProfile?: string; agent?: string },
         join?: (value: string | null, rejection?: string) => void,
         nested = false,
       ): Promise<Reply | undefined> | null {
@@ -2295,7 +2727,32 @@ function readJournal(
           throw new Error(
             "Checkpoint requires an explicit agent id and explicit isolation.",
           );
+        if (flow) {
+          if (!flowClaimed || !opts.flowProfile) throw invalid();
+          const prior = seen.get(opts.id);
+          // Reject before a parallel replay creates promises for earlier siblings.
+          if (
+            (prior?.attempt && !prior.result) ||
+            (!cursor && operations.some((op) => op.attempt && !op.result))
+          )
+            throw new Error(
+              "Uncertain Flow attempt. Inspect work before starting another task.",
+            );
+          if (!prior) {
+            const expected = flow
+              .pendingSteps()
+              .find((step) => !seen.has(step.operation));
+            if (
+              expected?.operation !== opts.id ||
+              expected.profile !== opts.flowProfile
+            )
+              throw invalid();
+          }
+        } else if (opts.flowProfile) throw invalid();
         const request = digest([
+          // Omit absent bindings to preserve legacy request hashes.
+          ...(opts.agent !== undefined ? [["agent", opts.agent]] : []),
+          ...(opts.flowProfile ? [["flow", opts.flowProfile]] : []),
           prompt,
           opts.phase,
           opts.label,
@@ -2346,6 +2803,7 @@ function readJournal(
           checkPlanStart(plan, opts.id);
           operation = {
             kind: "start",
+            ...(flow ? { queuedAt: Date.now() } : {}),
             id: opts.id,
             request,
             tracked: true,
@@ -2396,6 +2854,14 @@ function readJournal(
           throw invalid();
         const result = {
           kind: "result" as const,
+          ...(flow
+            ? {
+                ...(op.startedAt !== undefined
+                  ? { startedAt: op.startedAt }
+                  : {}),
+                endedAt: Math.max(op.startedAt ?? op.queuedAt ?? 0, Date.now()),
+              }
+            : {}),
           ...(schemaOutcome ? { schemaOutcome } : {}),
           ...(agentOutcome ? { agentOutcome } : {}),
           id: operationId,
@@ -2406,6 +2872,12 @@ function readJournal(
         };
         append(result);
         settle(op, !partial);
+        flow?.accept(
+          operationId,
+          agentOutcome ? null : value,
+          agentOutcome === "rejected" ? value : undefined,
+        );
+        if (flow?.gate) gateReadyAt = result.endedAt;
         op.result = result;
         deliver(op);
       },
@@ -2424,6 +2896,7 @@ function readJournal(
       finish(result: unknown) {
         if (closed) throw new Error("Workflow checkpoint closed.");
         if (
+          (flow && (!flowClaimed || flow.gate || flow.next())) ||
           (plan && operations.length + skipped.size !== plan.tasks.length) ||
           cursor !== calls.length + boundaryCount ||
           operations.some((op) => !op.result)
