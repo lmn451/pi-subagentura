@@ -180,7 +180,8 @@ function startAssessment(
   const input = args && typeof args === "object" ? args : {};
   if (
     "scopeCheckChildId" in input &&
-    typeof input.scopeCheckChildId === "string"
+    typeof input.scopeCheckChildId === "string" &&
+    Value.Check(splitParams, input)
   )
     return;
   return beginSplitAssessment(

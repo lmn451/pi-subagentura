@@ -313,9 +313,16 @@ describe("routing argument validation", () => {
   const handoff = { ...description, id: apiId, message: apiMaterial };
   const follow = "send_interactive_subagent_message";
 
-  it.each(["optional", "forced"] as const)(
-    "blocks a rejected %s replacement even with a null child ID",
-    async (mode) => {
+  it.each([
+    ["optional", null],
+    ["forced", null],
+    ["optional", ""],
+    ["forced", ""],
+    ["optional", apiId],
+    ["forced", apiId],
+  ] as const)(
+    "blocks a rejected %s replacement with task and child ID %j",
+    async (mode, scopeCheckChildId) => {
       const s = await setup(mode);
       addOwner(s, apiId, apiWork);
       s.modelRegistry.classify.mockResolvedValueOnce(
@@ -326,7 +333,7 @@ describe("routing argument validation", () => {
       );
       const retry = await route(s, {
         ...description,
-        scopeCheckChildId: null,
+        scopeCheckChildId,
         task: apiMaterial,
       });
       expect((await s.call(follow, handoff)).details.status).toBe(
@@ -377,28 +384,47 @@ describe("routing argument validation", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("keeps sibling advice when a rejected part is corrected", async () => {
+  it("keeps whole advice after a separate child scope check", async () => {
     const s = await setup("forced");
     addOwner(s, apiId, apiWork);
-    s.modelRegistry.classify
-      .mockResolvedValueOnce(
-        classifierResult("split", { candidate_0: 0, none: 0, split: 1 }),
-      )
-      .mockResolvedValue(
-        classifierResult("candidate_0", { candidate_0: 1, none: 0 }),
-      );
-    await route(s, { routingDescription: whole });
-    await route(s, { routingDescription: releaseWork, part: true });
-    const part = { ...description, part: true };
-    await route(s, part);
-    await route(s, { ...part, task: apiMaterial });
-    expect((await s.call(follow, handoff)).details.status).toBe(
-      "split_plan_required",
+    s.modelRegistry.classify.mockResolvedValue(
+      classifierResult("candidate_0", { candidate_0: 1, none: 0, split: 0 }),
     );
-    expect((await route(s, part)).result.details.decision.kind).toBe("match");
+    await route(s, description);
+    const check = await route(s, { ...description, scopeCheckChildId: apiId });
+    expect(check.result.details.status).toBe("scope_advice");
     expect((await s.call(follow, handoff)).details.status).toBe("sent");
     expect(send).toHaveBeenCalledOnce();
   });
+
+  it.each<Record<string, string>>([
+    { task: apiMaterial },
+    { scopeCheckChildId: apiId },
+  ])(
+    "keeps sibling advice after correcting a part mixed with %j",
+    async (extra) => {
+      const s = await setup("forced");
+      addOwner(s, apiId, apiWork);
+      s.modelRegistry.classify
+        .mockResolvedValueOnce(
+          classifierResult("split", { candidate_0: 0, none: 0, split: 1 }),
+        )
+        .mockResolvedValue(
+          classifierResult("candidate_0", { candidate_0: 1, none: 0 }),
+        );
+      await route(s, { routingDescription: whole });
+      await route(s, { routingDescription: releaseWork, part: true });
+      const part = { ...description, part: true };
+      await route(s, part);
+      expect((await route(s, { ...part, ...extra })).isError).toBe(true);
+      expect((await s.call(follow, handoff)).details.status).toBe(
+        "split_plan_required",
+      );
+      expect((await route(s, part)).result.details.decision.kind).toBe("match");
+      expect((await s.call(follow, handoff)).details.status).toBe("sent");
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
 
   it("marks invalid direct calls as errors without echoing work material", async () => {
     const s = await setup("forced");
