@@ -3,6 +3,7 @@ import { createContext, runInContext } from "node:vm";
 import {
   isParentWorkerMessage,
   isWorkerParentMessage,
+  nestedRequestIdentity,
   isWorkflowAgentIsolation,
 } from "./workflow-rpc.mjs";
 import {
@@ -30,8 +31,7 @@ function post(message) {
 let nextRpcId = 1;
 /** @type {Map<number, {resolve: (value: unknown) => void, reject: (error: Error) => void}>} */
 const pending = new Map();
-/** @type {Set<Promise<unknown>>} */
-const outstandingAgentCalls = new Set();
+
 let aborted = false;
 /** @type {Omit<WorkerInit, 'type' | 'script' | 'args'>} */
 let workerConfig = {
@@ -45,7 +45,7 @@ let tokensSpent = 0;
 /** @type {WeakMap<object, number>} */
 const rpcErrorIds = new WeakMap();
 
-/** @param {Omit<Extract<WorkerRpcRequest, {method: 'agent'}>, 'id'> | Omit<Extract<WorkerRpcRequest, {method: 'loadWorkflow'}>, 'id'>} request @returns {Promise<unknown>} */
+/** @param {Omit<Extract<WorkerRpcRequest, {method: 'agent'}>, 'id'> | Omit<Extract<WorkerRpcRequest, {method: 'loadWorkflow'}>, 'id'> | Omit<Extract<WorkerRpcRequest, {method: 'nestedReturn'}>, 'id'>} request @returns {Promise<unknown>} */
 function rpc(request) {
   if (aborted) return Promise.reject(new Error("Workflow aborted."));
   return new Promise((resolve, reject) => {
@@ -84,6 +84,7 @@ port.on("message", (/** @type {unknown} */ msg) => {
       maxWorkflowDepth: msg.maxWorkflowDepth,
       budgetTotal: msg.budgetTotal,
       cwd: msg.cwd,
+      durable: msg.durable,
     };
     executeScript(msg.script, msg.args, 0)
       .then((value) => post({ type: "result", value }))
@@ -113,18 +114,25 @@ port.on("message", (/** @type {unknown} */ msg) => {
   }
 });
 
-/** @param {string} script @param {unknown} args @param {number} depth @returns {Promise<ScriptResult>} */
-async function executeScript(script, args, depth) {
+/** @param {string} script @param {unknown} args @param {number} depth @param {string} [scope] @returns {Promise<ScriptResult>} */
+async function executeScript(script, args, depth, scope) {
   const parsed = parseWorkflow(script);
-  const result = await executeBody(parsed.meta, parsed.body, args, depth);
-  while (outstandingAgentCalls.size > 0) {
-    await Promise.all([...outstandingAgentCalls]);
-  }
+  const result = await executeBody(
+    parsed.meta,
+    parsed.body,
+    args,
+    depth,
+    scope,
+  );
   return { meta: parsed.meta, result };
 }
 
-/** @param {import('./workflow-script.mjs').ParsedWorkflowMeta} meta @param {string} body @param {unknown} args @param {number} depth @returns {Promise<unknown>} */
-async function executeBody(meta, body, args, depth) {
+/** @param {import('./workflow-script.mjs').ParsedWorkflowMeta} meta @param {string} body @param {unknown} args @param {number} depth @param {string} [scope] @returns {Promise<unknown>} */
+async function executeBody(meta, body, args, depth, scope) {
+  /** @type {Set<Promise<unknown>>} */
+  const outstandingAgentCalls = new Set();
+  /** @type {Map<string,{request:string,call:Promise<unknown>}>} */
+  const nested = new Map();
   /** @type {string | undefined} */
   let currentPhase;
 
@@ -168,6 +176,7 @@ async function executeBody(meta, body, args, depth) {
         payload: {
           prompt,
           opts: callOpts,
+          ...(scope ? { scope } : {}),
         },
       });
     })();
@@ -262,8 +271,60 @@ async function executeBody(meta, body, args, depth) {
     });
   }
 
-  /** @param {unknown} nameOrRef @param {unknown} childArgs */
-  async function workflow(nameOrRef, childArgs) {
+  /** @param {unknown} value */
+  function nestedJson(value) {
+    if (value === undefined) return value;
+    const copy = structuredClone(value);
+    JSON.stringify(copy, function (key, item) {
+      // Date.toJSON would otherwise silently alias an ordinary ISO string.
+      if (this[key] instanceof Date)
+        throw new Error("Checkpoint workflow requires JSON values.");
+      if (
+        item === undefined ||
+        typeof item === "bigint" ||
+        (typeof item === "number" && !Number.isFinite(item)) ||
+        (item &&
+          typeof item === "object" &&
+          !Array.isArray(item) &&
+          Object.getPrototypeOf(item) !== Object.prototype)
+      )
+        throw new Error("Checkpoint workflow requires JSON values.");
+      return item;
+    });
+    return copy;
+  }
+  /** @param {unknown} nameOrRef @param {unknown} childArgs @param {{id?:string}} [options] */
+  async function workflow(nameOrRef, childArgs, options) {
+    if (!workerConfig.durable) return invokeChild(nameOrRef, childArgs);
+    const id = options?.id;
+    if (
+      typeof id !== "string" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(id)
+    )
+      throw new Error(
+        "Checkpoint workflow requires an explicit invocation id.",
+      );
+    if (typeof nameOrRef !== "string")
+      throw new Error("Checkpoint workflow requires a saved name.");
+    const snapshot = nestedJson(childArgs);
+    const request = nestedRequestIdentity(nameOrRef, snapshot);
+    const prior = nested.get(id);
+    if (prior) {
+      if (prior.request !== request)
+        throw new Error("duplicate_operation_id: nested request changed");
+      return prior.call;
+    }
+    const call = invokeChild(nameOrRef, snapshot, id);
+    nested.set(id, { request, call });
+    outstandingAgentCalls.add(call);
+    void call.then(
+      () => outstandingAgentCalls.delete(call),
+      () => outstandingAgentCalls.delete(call),
+    );
+    return call;
+  }
+  /** @param {unknown} nameOrRef @param {unknown} childArgs @param {string} [invocation] */
+  async function invokeChild(nameOrRef, childArgs, invocation) {
     checkAbort();
     if (depth >= workerConfig.maxWorkflowDepth) {
       throw new Error("workflow() composition is one level deep only.");
@@ -275,10 +336,22 @@ async function executeBody(meta, body, args, depth) {
     const childScript = await rpc({
       method: "loadWorkflow",
       payload: nameOrRef,
+      ...(invocation ? { invocation, childArgs } : {}),
     });
     if (typeof childScript !== "string")
       throw new Error("Invalid workflow script response.");
-    const child = await executeScript(childScript, childArgs, depth + 1);
+    const child = await executeScript(
+      childScript,
+      childArgs,
+      depth + 1,
+      invocation,
+    );
+    if (invocation)
+      return rpc({
+        method: "nestedReturn",
+        payload: invocation,
+        value: nestedJson(child.result),
+      });
     return child.result;
   }
 
@@ -412,10 +485,17 @@ async function executeBody(meta, body, args, depth) {
       context,
       { timeout: workerConfig.syncTimeoutMs },
     );
-    return await runInContext("(async () => {\n" + body + "\n})()", context, {
-      filename: "workflow:" + meta.name + ".js",
-      timeout: workerConfig.syncTimeoutMs,
-    });
+    const value = await runInContext(
+      "(async () => {\n" + body + "\n})()",
+      context,
+      {
+        filename: "workflow:" + meta.name + ".js",
+        timeout: workerConfig.syncTimeoutMs,
+      },
+    );
+    while (outstandingAgentCalls.size)
+      await Promise.all([...outstandingAgentCalls]);
+    return value;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const wrapped = new Error(`Workflow "${meta.name}" failed: ${msg}`);

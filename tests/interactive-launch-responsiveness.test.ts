@@ -13,7 +13,14 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { loadInteractiveStates } from "../src/artifact";
-import { cancelInteractiveDescendantByState } from "../src/interactive-tmux";
+import { getMux } from "../src/multiplexer";
+import {
+  launchInteractiveSubagent,
+  cancelInteractiveSubagent,
+  cancelInteractiveSubagentByState,
+  cancelInteractiveDescendantByState,
+  type InteractiveSubagentState,
+} from "../src/interactive-tmux";
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
@@ -599,4 +606,113 @@ it("fails closed with the existing diagnostic if the Core socket disappears befo
   expect(execFile).toHaveBeenCalledTimes(1);
   expect(execFileSync).not.toHaveBeenCalled();
   expect(pending).toEqual([]);
+});
+
+it.each(["manual", "descendant", "shutdown"])(
+  "Zellij %s cancellation records intent before async teardown and leaves timers live",
+  async (origin) => {
+    const state: InteractiveSubagentState = {
+      id: "child33",
+      name: "test",
+      task: "cancel",
+      mux: "zellij",
+      muxSession: "original",
+      paneId: "terminal_7",
+      sessionFile: join(cwd, "missing.jsonl"),
+      artifactDir: cwd,
+      cwd,
+      startedAt: Date.now(),
+      status: "running",
+      attachCommand: "",
+      selectPaneCommand: "",
+      launchScriptFile: "",
+    };
+    vi.stubEnv("ZELLIJ_SESSION_NAME", "other");
+    const marker = join(cwd, ".cancelled");
+    const adapter = getMux({ preference: "zellij" });
+    const original = adapter.killPaneAsync!.bind(adapter);
+    const stop = vi
+      .spyOn(adapter, "killPaneAsync")
+      .mockImplementation((...args) => {
+        expect(existsSync(marker)).toBe(true);
+        expect(existsSync(join(cwd, "events.ndjson"))).toBe(true);
+        return original(...args);
+      });
+    if (origin === "manual")
+      cancelInteractiveSubagent(state.id, "supervisor", state);
+    else if (origin === "shutdown") cancelInteractiveSubagentByState(state);
+    else cancelInteractiveDescendantByState(state);
+    expect(state.status).toBe(origin === "shutdown" ? "running" : "cancelled");
+    const close = await takeCommand("zellij");
+    expect(close.args).toEqual([
+      "--session",
+      "original",
+      "action",
+      "close-pane",
+      "--pane-id",
+      "7",
+    ]);
+    expect(close.options.timeout).toBe(5000);
+    expect(execFileSync).not.toHaveBeenCalled();
+    const promise = stop.mock.results[0].value;
+    expect(await Promise.race([promise, delay(0, "timer")])).toBe("timer");
+    expect(adapter.killPaneAsync!("7", "original")).toBe(promise);
+    expect(pending).toEqual([]);
+    close.reply(new Error("already stopped"), "", "");
+    await expect(promise).resolves.toBeUndefined();
+  },
+);
+it("keeps pending Zellij closes and cached liveness separate by session", async () => {
+  const mux = getMux({ preference: "zellij" });
+  const probe = mux.getPaneLivenessAsync("8", "first");
+  (await takeCommand("zellij")).reply(null, '[{"id":8}]', "");
+  expect(await probe).toBe("alive");
+  const first = mux.killPaneAsync!("8", "first");
+  const other = mux.killPaneAsync!("8", "other");
+  const calls = takePending("zellij");
+  expect(calls.map((c) => c.args[1])).toEqual(["first", "other"]);
+  for (const command of calls) command.reply(null, "", "");
+  await Promise.all([first, other]);
+  const after = mux.getPaneLivenessAsync("8", "first");
+  (await takeCommand("zellij")).reply(null, "[]", "");
+  expect(await after).toBe("dead");
+  expect(execFileSync).not.toHaveBeenCalled();
+});
+
+it("waits for Zellij rollback without blocking the event loop or masking the launch error", async () => {
+  const mux = getMux({ preference: "zellij" });
+  vi.spyOn(mux, "createPane").mockResolvedValue({
+    paneId: "7",
+    session: "allocated",
+  });
+  const launch = launchInteractiveSubagent({
+    name: "rollback",
+    task: "test failure",
+    cwd,
+    muxPreference: "zellij",
+    parentSessionId: parent,
+    sessionScope: createTestSessionScope(),
+  });
+  const write = await takeCommand("zellij");
+  expect(write.args).toContain("write-chars");
+  write.reply(
+    Object.assign(new Error("send failed"), { code: 1 }),
+    "",
+    "initial failure",
+  );
+  const close = await takeCommand("zellij");
+  expect(close.args).toEqual([
+    "--session",
+    "allocated",
+    "action",
+    "close-pane",
+    "--pane-id",
+    "7",
+  ]);
+  expect(await Promise.race([launch, delay(0, "timer")])).toBe("timer");
+  close.reply(new Error("teardown failed"), "", "secondary failure");
+  await expect(launch).rejects.toThrow("initial failure");
+  expect(pending).toEqual([]);
+  expect(execFileSync).not.toHaveBeenCalled();
+  expect(loadInteractiveStates(cwd)?.states ?? {}).toEqual({});
 });

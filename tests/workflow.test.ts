@@ -2832,7 +2832,7 @@ describe("registerWorkflowTool", () => {
     expect(result.details.errorCount).toBe(0);
   });
 
-  it("registers 6 tools with the Pi SDK", () => {
+  it("registers workflow tools with the Pi SDK", () => {
     const tools: Array<{ name: string }> = [];
     const pi = {
       registerTool: vi.fn((def: any) => tools.push(def)),
@@ -2841,11 +2841,12 @@ describe("registerWorkflowTool", () => {
       on: vi.fn(),
     };
     registerWorkflowTool(pi as any, workflowScope);
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(8);
     expect(tools.map((t) => t.name)).toEqual([
       "workflow",
       "get_workflow_status",
       "get_workflow_result",
+      "request_workflow_approval",
       "cancel_workflow",
       "save_workflow",
       "list_workflows",
@@ -2867,6 +2868,7 @@ describe("registerWorkflowTool", () => {
     registerWorkflowTool(pi as any, workflowScope);
 
     expect(commands.map((c) => c.name)).toEqual([
+      "workflow-plan",
       "workflow",
       "workflows",
       "list-workflows",
@@ -4142,6 +4144,33 @@ describe("workflow usage accounting", () => {
 });
 
 describe("canonical workflow usage formatting", () => {
+  it.each([false, true])(
+    "does not invent missing checkpoint attempts (expanded: %s)",
+    (expanded) => {
+      const usage: WorkflowUsage = {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        turns: 0,
+        completeness: "lower_bound",
+      };
+      const label = formatWorkflowUsage(usage, { expanded });
+      expect(label).toContain("usage: lower bound");
+      expect(label).not.toContain("attempt");
+      expect(
+        formatWorkflowUsage({ ...usage, attempts: 0 }, { expanded }),
+      ).toContain("0 attempts, usage: lower bound");
+      expect(
+        formatWorkflowUsage(
+          { ...usage, attempts: 1, completeness: "exact" },
+          { expanded },
+        ),
+      ).toContain("1 attempt, usage: exact");
+    },
+  );
   it("uses icon-first compact accounting without a duplicate total", () => {
     const usage: WorkflowUsage = {
       input: 11,

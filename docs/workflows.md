@@ -19,6 +19,431 @@ An in-process sub-agent orchestration context cannot invoke the `workflow` tool.
 This topology is unsupported until cross-registry cancellation is implemented; see
 GitHub issue [#62](https://github.com/lmn451/pi-subagentura/issues/62).
 
+## Opt-in workflow routing
+
+See the [release checks and routing measurements](workflow-release-gates.md).
+
+Use `/workflow-plan create <task>` to start a durable background plan in the
+current Pi session. This does not use the older `/workflow` script generator.
+The launch notice gives a live job ID and a checkpoint ID. Use the latter to
+check status after a restart. The plan contains one in-process task with the
+original request. It does not split dependent steps into separate prompts.
+
+For automatic routing, start Pi with `--workflow-eager preferred` or
+`--workflow-eager always`. The default is `off`. These experimental modes use
+a conservative English and Russian imperative matcher, not a language model.
+`preferred` requires multiple actions or an explicit broad scope. `always` also
+accepts a focused action. Questions, planning and wait instructions, commands,
+attachments, child sessions, busy parents and active workflows stay on the
+normal path. Only interactive text is eligible. Failed launches show the
+reason and the manual command. They do not run the task on a second path.
+
+If the host cannot list active tools, automatic routing uses model guidance
+instead of direct execution. The extension reports `routing_observed` only
+when it sees the matching plan and checkpoint accepted in that turn. This
+confirms launch, not completion. Otherwise it reports `routing_unconfirmed`.
+While this request is pending, the proposed checkpoint ID accepts the original
+background plan once. It rejects a placeholder, different task text, a script
+or a synchronous launch before creating the job. This check applies only to
+that ID. It does not force the model to use the workflow tool.
+Check status before a manual retry. The extension does not force execution or
+use the legacy script generator in this mode. Direct `/workflow-plan create`
+requires a host that can verify tool access.
+
+## Declarative workflow plans (experimental)
+
+Pass `plan` and `checkpointId` to the `workflow` tool instead of `script`,
+`name` or `args`. Task prompts are data, not JavaScript.
+
+```json
+{
+  "checkpointId": "checks-42",
+  "plan": {
+    "name": "review",
+    "phases": [
+      {
+        "title": "Inspect",
+        "mode": "parallel",
+        "tasks": [
+          {
+            "id": "api",
+            "prompt": "Review the API changes.",
+            "isolation": "in-process"
+          },
+          {
+            "id": "tests",
+            "prompt": "Check the test coverage.",
+            "isolation": "in-process"
+          }
+        ]
+      },
+      {
+        "title": "Verify",
+        "mode": "sequence",
+        "tasks": [
+          {
+            "id": "verify",
+            "prompt": "Run the project checks.",
+            "isolation": "process"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Phases run in order. A sequence runs one task at a time. Parallel tasks use
+the existing process and in-process limits. Each task needs a unique ID across
+the entire plan. Optional fields are `label` and `model`. A plan permits at most
+1,000 tasks and 1 MiB of prompts. Results are an array of `{id, output}` in
+declaration order. Tasks do not automatically receive earlier results.
+
+On failure, no new tasks start. Active siblings can finish and save results.
+To retry, supply the same plan and checkpoint ID with the current `resumeEpoch`.
+Completed tasks do not run again. Changes other than the edits below require
+a new checkpoint ID.
+
+Use `get_workflow_status` with `workflowId: "checkpoint:checks-42"` to inspect
+`plan.tasks`. Each row gives the ID, phase number (starting at 1), status and
+attempt count. The status describes the latest attempt. Tasks that have not
+started are pending. The status does not include task prompts or outputs.
+
+### Edit an interrupted plan
+
+In the original parent session and directory, get the current `runEpoch` and
+`plan.revision` with `get_workflow_status`. Use the interactive command below.
+The first argument is the checkpoint ID without the `checkpoint:` prefix.
+Confirm each edit in Pi. The command does not start any tasks.
+
+```text
+/workflow-plan checks-42 1 1 block verify
+/workflow-plan checks-42 1 2 unblock verify
+/workflow-plan checks-42 1 3 skip verify
+/workflow-plan checks-42 1 4 append {"title":"Audit","mode":"sequence","tasks":[{"id":"audit","prompt":"Review test coverage.","isolation":"in-process"}]}
+```
+
+The revision starts at 1 and increases after each edit. A stale version cannot
+change the plan. Only tasks that have never started an attempt can change.
+A blocked task prevents the plan from resuming. Skipping is permanent. The
+result array omits skipped tasks, but status retains their IDs. An appended
+phase cannot reuse any ID, including a skipped one.
+
+To resume the example, set `resumeEpoch: 1` and `planRevision: 5` on the
+`workflow` call. Supply the original plan, including skipped tasks, followed
+by the appended phase. Keep the original budget and model. The journal stores
+a digest of each appended phase, not its prompt text. An edit invalidates any
+pending automatic handoff for the old revision.
+
+### Approve plan changes and budget increases
+
+A model can call `request_workflow_approval` for an interrupted plan. This
+example requests a **new total**, not 12,000 additional output tokens:
+
+```json
+{
+  "checkpointId": "checks-42",
+  "runEpoch": 1,
+  "planRevision": 5,
+  "proposal": { "action": "budget", "budget": 12000 }
+}
+```
+
+For a task, use `{"action":"block","taskId":"verify"}` or replace `block`
+with `unblock` or `skip`. Only the parent user can decide. In the original Pi
+session, run the command returned by the tool and check the change before
+confirming. Alternatively, request and confirm a budget increase directly:
+
+```text
+/workflow-plan checks-42 1 5 review <requestId>
+/workflow-plan checks-42 1 5 budget 12000
+```
+
+These commands are alternatives. Each decision consumes its request once.
+A refusal leaves the revision unchanged. Approval increases the revision
+and invalidates other pending requests for the old revision. If a directory
+sync fails, check the saved decision before you try again. A visible approval
+or refusal already consumes the request. Neither decision
+starts work. Read `budgetTotal`, `approvals` and `plan.revision` from status.
+Resume with the approved total and current revision. Saved usage still counts.
+
+Requests cannot transfer to a new run epoch, owner generation or host policy.
+After a reload, submit a new request if needed. Each run permits 64 requests;
+after the first 32, only the user command can create more. Appending phases
+requires the direct command with the full phase. Checkpoints created without
+a saved budget cannot increase it.
+
+## Manual recovery for text workflows (experimental)
+
+Set `checkpointId` on the `workflow` tool call, for example `review-42`.
+Use a new ID for each new run. Give each text agent a stable ID:
+
+```js
+export const meta = { name: "review", description: "Review a change" };
+const notes = await agent(args.prompt, {
+  id: "review",
+  isolation: "in-process",
+});
+return await agent("Summarize: " + notes, {
+  id: "summary",
+  isolation: "in-process",
+});
+```
+
+After interruption, call the tool again with the same checkpoint ID, script,
+JSON arguments, budget and parent model in the same Pi session and working
+directory. The new job starts the script from the beginning. It reuses saved
+text and token counts in order. Interrupted or failed calls can run again,
+including their side effects.
+
+Each dispatch gets an attempt number for that operation. A retry gets the
+next number. Replay and duplicate calls do not start new attempts. The run
+reports the dispatch count in `usage.attempts`. It counts the last saved usage
+of each attempt once, including failed attempts. The output budget includes
+these tokens. Replayed responses show the budget as it was at each response.
+
+- `usage.completeness: "exact"` means all attempts have final usage reports.
+- `"lower_bound"` means the total is a minimum. An interruption can hide
+  provider work. Failed attempts, missing final reports and checkpoints from
+  earlier versions also cause this label. Cost estimates remain estimates.
+
+A changed definition or request stops replay. A different session or directory
+starts independent work. Automatic recovery is off by default.
+
+### Recovery of completion notices
+
+For a new background checkpoint with individual notifications (`completionPolicy:
+"each"`), the parent saves the job ID in the same record as the final result
+or explicit cancellation. A private index under `~/.pi-subagentura/workflow-notices/`
+locates that record even if the session did not save the launch message.
+
+At startup, reload or resume in the same session and directory, the parent
+checks for a delivery receipt. If it finds none, it queues the notice again
+through the completion coordinator. This does not run the workflow again.
+The notice references `checkpoint:<id>` and contains no result text. A crash
+after dispatch but before the receipt can produce a duplicate. Reading the
+saved result does not erase it.
+
+For `completionPolicy: "group"`, each background checkpoint records the group
+and job IDs before dispatch. Recovery rebuilds membership before it releases
+successful results. It skips members with receipts and retains the group ID.
+A running member holds its group until completion or a later recovery check.
+A stopped attempt without a terminal result is reported as interrupted, not
+successful. The run remains available for manual recovery. Errors can bypass
+the group barrier as in live delivery. Use a new group ID for a new batch.
+
+If an indexed checkpoint cannot be read, Pi defers recovered groups rather
+than send a partial success notice. Independent notices can still be sent.
+After restoring access to the checkpoint, reload the original session to retry.
+A successful check of a different group does not release a deferred group.
+
+This path does not reconstruct members without durable checkpoints, inline
+results or checkpoints created before the relevant notification records were
+introduced. Individual interrupted runs without a terminal result have no
+completion notice.
+
+### Recovery reminder
+
+After startup, reload or resume, the next interactive turn can include one
+private context note for interrupted workflows. The extension checks up to
+three recent checkpoint references from the last 128 branch entries. It reads
+only checkpoints from the current session and working directory. Each check
+skips directories with 128 or more entries or over 256 KiB of journal records.
+
+The note contains IDs, versions, usage and task counts, not task text or
+outputs. It does not start work, approve requests or consume results. Use
+`get_workflow_status` for an explicit check, including for larger journals.
+
+### Optional recovery on reload
+
+Set `PI_SUBAGENTURA_WORKFLOW_RESUME=reload` before starting Pi to allow
+same-process recovery on reload or resume. Use this only for trusted scripts
+whose interrupted calls can safely repeat. The host records this permission
+on each eligible claim. A workflow cannot enable it through a tool parameter.
+
+Only running background checkpoints with individual completion notices and
+no recorded process launches are eligible. The new owner must use the same
+Pi session, real working directory and model. The handoff expires after 30
+seconds. Recovery checks the saved epoch and waits for the old job to settle.
+An automatic handoff has one opportunity to run. If permission changes, the
+model differs or the old writer is still active, use manual recovery later.
+A later reload does not retry a rejected handoff.
+
+For automatic handoff, the root script and arguments come from the previous
+owner’s memory, not the saved file. After a quit or crash, use manual recovery. A new or forked session
+cannot resume the previous session's work.
+
+After a restart, use the returned `durableId` (for example, `checkpoint:review-42`)
+as `workflowId` in
+`get_workflow_status` or `get_workflow_result`. These calls read the saved
+state immediately. They do not start the script, wait for a live job or consume
+a completion notice. The result is text or serialized JSON.
+
+For a manual retry, set `resumeEpoch` on the `workflow` call to the `runEpoch`
+from status. Supply the same checkpoint ID and original inputs. This check
+prevents a delayed retry from starting a new run or taking over a newer
+attempt. It rejects active, missing and terminal checkpoints. Omitting
+`resumeEpoch` keeps the original create-or-replay behavior. Background jobs
+return `started` only after the writer has claimed the checkpoint or verified
+a completed run for replay.
+
+A failed or abandoned run is `interrupted`. To cancel it, pass that ID and the current
+`runEpoch` from status to `cancel_workflow`. Cancellation is permanent. To
+stop a live job, use its original workflow ID. Explicit cancellation prevents
+recovery even if a runner has not stopped yet. Shutdown or loss of a session
+alone does not cancel the saved run. Older checkpoints need a
+manual replay with their original inputs before inspection.
+
+### One writer process per session
+
+One process at a time can write checkpoints for a Pi session in a given real
+working directory. Concurrent jobs in that process share the lease. Another
+process can read status and results but cannot start, resume, cancel, change
+a plan or recover notices in that namespace until the last writer closes.
+A failed claim does not start a model call. Retry after the owner exits.
+
+The lease uses Node's built-in SQLite support for a local file lock only.
+The lock file contains no workflow data. Do not remove or replace the file.
+The operating system releases the lock on process exit. Use local storage
+with working file locks. Older extensions do not respect the new lease.
+
+Keep each checkpoint on one host in one PID namespace. Each claim increments
+`runEpoch`. Only one writer can claim the next record. On Linux and macOS,
+the writer saves a hash of its process start identity when available. A new
+process can recover a run if the old PID is gone or its start identity has
+changed. If the PID is live and either identity is missing, recovery stops.
+This includes old checkpoints that only saved a PID.
+
+If a disk write fails, restore free space and check the saved status before
+retrying. A failed directory sync can leave a visible record. The writer
+stops appending results and the next attempt reads the journal again. The
+same parent process can recover a claim that it closed after all runners
+settled, even if the release write failed. Another process must still wait
+for the original PID to exit. Uncommitted calls can repeat external actions.
+
+Concurrent calls can finish in any order. Replay releases saved responses in
+that same order, including the winner of a `Promise.race`. The script must
+issue the same requests in the same order. A missing expected dispatch can
+stop replay after five seconds. Matching calls with the same ID share one
+result and one charge. Use different IDs for independent tasks.
+
+### Recovery of process agents
+
+For a child in a separate process, specify `isolation: "process"` and a stable
+`id`. The parent records launch intent before pane creation. It saves the pane
+identity and records submission before it sends the command. The launch script
+writes a unique start marker. Status includes the latest process stage for
+each operation. A fallback to in-process execution is possible only before
+launch intent. The journal records this as `fallback`.
+
+After a parent crash, use the same session, directory and local session root.
+Resume checks the start marker and waits for the original child or reads its
+verified output. When recovery first observes the child turn, it records a
+digest of the wrapper marker. Later recovery must match that digest as well
+as the turn. Older recorded turns without a digest retain their original
+checks. Recovery does not send another command or control a saved pane.
+If ownership or submission is uncertain, recovery stops. Check the original
+child before starting a new run. Missing or ambiguous evidence never permits
+a second launch. A cancelled recovery stops waiting but does not kill a child
+through a saved pane ID. Recovered usage is a lower bound.
+
+### Resume a saved root script
+
+A new JavaScript checkpoint saves the root script once, in the first claim,
+before it starts work. If the original file changes or is deleted, check
+`get_workflow_status` for the current epoch. In the original Pi session and
+working directory, use the interactive command with the original JSON arguments:
+
+```text
+/workflow-plan resume review-42 1 {"file":"api.ts"}
+```
+
+Omit the JSON argument if the original call had no arguments. Use the original
+model. Confirm only if you trust the checkpoint directory. The command uses
+the stored script and original output budget. It starts a background job with
+individual completion notices. It does not edit or recreate the current file.
+A stale epoch, different inputs, active writer or terminal run prevents resume.
+
+The journal stores the script without encryption. It does not add a copy of
+`args` to the snapshot. Earlier checkpoints without a root snapshot still
+require the original script. For declarative plans, supply the plan itself.
+
+### Saved child workflows
+
+Call `await workflow("review", {file: "api.ts"}, {id: "review-api"})` to run
+a saved child. Give each invocation a stable ID. Repeated calls with the same
+ID and inputs share one invocation. Object key order does not affect identity,
+even inside arrays. Array order matters. The child sees the first caller’s key
+order. Use a different ID for independent work.
+Child agents still require IDs and explicit isolation. Their IDs are local to
+the invocation. Only one level of nesting is supported.
+
+The first load saves the child script in the private journal. Later calls and
+replays use that copy, even if the saved file changes. Child arguments and results must be JSON values. Replay
+checks invocation order and child results before returning to the caller.
+Script bodies run again, but completed agent calls reuse their recorded output.
+
+### Structured results and retries
+
+In a checkpointed JavaScript workflow, use `schema` with a stable agent ID
+and explicit isolation. The parent validates the value before saving it. Replay
+returns the original JSON value, not a string. A different schema requires a
+new operation ID. Object key order does not change schema identity.
+
+A failed validation uses one of three validation attempts. The journal saves
+usage and up to 4,096 characters of feedback for the next attempt. If all
+three responses fail validation, the operation returns `null` and records one
+error. Replay does not restart the retry loop. A process failure before a
+result is saved can repeat an attempt. These rules apply to JavaScript calls,
+not declarative plan tasks.
+
+If an agent returns an error or cancellation, the JavaScript call returns
+`null`. Replay restores the count and usage without calling the agent again.
+The checkpoint does not store the failed response or its error message.
+
+A custom runner can throw `WorkflowAgentRejection` to certify a final agent
+rejection. The parent saves the public message (up to 4,096 UTF-16 code units)
+before the script can catch it. Do not include secrets. Replay rejects the
+same call without dispatch or another usage charge. Without final usage,
+the checkpoint reports a lower bound. An uncaught rejection
+stops the script and rejects again on resume. The built-in runner normally
+returns errors instead.
+
+An ordinary exception is not proof of settlement. It stops the run and can
+lead to a retry. Missing process evidence or unverified output also stops
+the run. Explicit workflow cancellation stops the whole workflow.
+Declarative plan failures still stop the plan. Without a checkpoint ID, the normal
+workflow rules apply. Checkpoints store unencrypted output in private files
+under `~/.pi-subagentura/workflow-checkpoints/` (4 MiB per record, 64 MiB per
+run). Use local storage. Committed records and results are never deleted by
+the extension.
+
+### Checkpoint format
+
+New runs use numbered, immutable NDJSON segments. The first two lines are
+`run_created` and the initial claim. Read segments in number order, not by
+timestamp. The `.json` names are unchanged so older readers reject the new
+format instead of treating the directory as empty. Older checkpoints keep
+their original format. Do not edit, merge or remove segments. If a published
+segment is damaged, recovery stops rather than repeating work.
+
+### Host storage settings
+
+Use a private, trusted local directory. Do not move or replace the run
+directory while a writer is active. A change of directory identity stops
+publication even if the session lock is still valid. Restore the original
+directory and inspect the run before resuming.
+
+- `PI_SUBAGENTURA_CHECKPOINT_MAX_BYTES` sets the per-run write limit in
+  bytes (4,096 to 67,108,864). Lowering it leaves existing history readable.
+  Writers reserve space for cancellation and release. If a result does not fit,
+  the task can repeat on retry. Verify external effects before retrying.
+- Temporary file cleanup is off by default. Set
+  `PI_SUBAGENTURA_CHECKPOINT_TMP_TTL_HOURS` to a whole number of at least 24.
+  After a successful claim, the writer checks at most 32 temporary files in
+  that run. It only removes old, private, single-link files with the reserved
+  `.workflow-<UUID>.tmp` name. Reading status never runs cleanup.
+
 ## Authoring contract
 
 Submit raw JavaScript without markdown fences. Include a top-level pure-literal

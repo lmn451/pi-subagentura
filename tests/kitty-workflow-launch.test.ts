@@ -1,4 +1,10 @@
 import {
+  appendEvent,
+  appendCompletionEvent,
+  artifactPath,
+} from "../src/artifact";
+import { dirname } from "node:path";
+import {
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -115,7 +121,10 @@ function result(output: string): SubagentResult {
   };
 }
 
-async function runWorkflow(faults: Array<Record<string, unknown>>) {
+async function runWorkflow(
+  faults: Array<Record<string, unknown>>,
+  durable = false,
+) {
   const state = JSON.parse(readFileSync(statePath, "utf8"));
   writeFileSync(statePath, JSON.stringify({ ...state, faults }));
   const tools: Array<{ name: string; execute: (...args: unknown[]) => any }> =
@@ -141,10 +150,28 @@ async function runWorkflow(faults: Array<Record<string, unknown>>) {
   const tool = tools.find((entry) => entry.name === "workflow")!;
   const output = await tool.execute(
     "kitty-workflow",
-    { script: SCRIPT, async: false },
+    {
+      script: durable
+        ? SCRIPT.replace(
+            'agent("inspect")',
+            'agent("inspect",{id:"one",isolation:"process"})',
+          )
+        : SCRIPT,
+      async: false,
+      ...(durable ? { checkpointId: "kitty-test" } : {}),
+    },
     undefined,
     vi.fn(),
-    { cwd: dir, modelRegistry: {} },
+    {
+      cwd: dir,
+      modelRegistry: {},
+      ...(durable
+        ? {
+            model: { provider: "test", id: "model" },
+            sessionManager: { getSessionId: () => "kitty-workflow-parent" },
+          }
+        : {}),
+    },
   );
   return { text: String(output.content[0]?.text ?? ""), context };
 }
@@ -207,3 +234,50 @@ describe("kitty workflow launch submission", () => {
     expect(existsSync(typedMarkerDir(typed))).toBe(false);
   }, 30_000);
 });
+
+it("launches a checkpoint child once and writes the recorded nonce before Pi", async () => {
+  vi.stubEnv("HOME", dir);
+  const { text } = await runWorkflow([], true);
+  expect(text).toContain("kitty child output");
+  await waitForFakeKittyShells(dir);
+  const state = mockAwaitInteractiveResult.mock.calls[0][0];
+  const proof = readFileSync(
+    join(state.artifactDir, ".workflow-started"),
+    "utf8",
+  ).trim();
+  expect(proof).toMatch(/^[a-f0-9-]{36} [0-9]+ .+$/);
+  expect(mockStartSubagentJob).not.toHaveBeenCalled();
+}, 30000);
+
+it("recovers the fake terminal output after the first parent loses its result", async () => {
+  vi.stubEnv("HOME", dir);
+  mockAwaitInteractiveResult.mockRejectedValueOnce(
+    new Error("parent interrupted"),
+  );
+  expect((await runWorkflow([], true)).text).toContain("parent interrupted");
+  await waitForFakeKittyShells(dir);
+  const state = mockAwaitInteractiveResult.mock.calls[0][0];
+  const art = artifactPath(dirname(state.artifactDir), state.id);
+  writeFileSync(art.statusFile, "");
+  appendEvent(art, {
+    version: 2,
+    eventId: "first",
+    turnId: "original",
+    ts: 1,
+    type: "turn_started",
+    status: "running",
+  });
+  appendCompletionEvent(art, {
+    turnId: "original",
+    outcome: "done",
+    source: "agent_settled",
+    capturedOutput: "recovered output",
+  });
+  workflowJobRegistry.clear();
+  clearSessionScopes();
+  const previous = fakeKittyCalls(dir).length;
+  expect((await runWorkflow([], true)).text).toContain("recovered output");
+  expect(mockAwaitInteractiveResult).toHaveBeenCalledTimes(1);
+  expect(mockStartSubagentJob).not.toHaveBeenCalled();
+  expect(fakeKittyCalls(dir)).toHaveLength(previous);
+}, 30000);

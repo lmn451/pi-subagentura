@@ -427,9 +427,20 @@ it("keeps the captured Herdr socket and parent pane", () => {
   );
 });
 
+function mockAsyncZellij() {
+  asyncExec.mockImplementation(((
+    command: string,
+    args: string[],
+    _options: unknown,
+    callback: (err: null, stdout: string) => void,
+  ) => {
+    callback(null, exec(command, args));
+  }) as never);
+}
 it.each(["verified", " project work #1 ", "\u2003项目\u3000"])(
   "keeps literal Zellij session %j after markers change",
-  (session) => {
+  async (session) => {
+    mockAsyncZellij();
     discover.mockReturnValue({
       kind: "ready",
       target: { mux: "zellij", paneId: "1", session },
@@ -454,7 +465,7 @@ it.each(["verified", " project work #1 ", "\u2003项目\u3000"])(
       throw new Error(`unexpected boundary ${command} ${args}`);
     });
     expect(
-      resolved.adapter.createPane({
+      await resolved.adapter.createPane({
         name: "child",
         cwd: "/mock",
         background: false,
@@ -480,7 +491,8 @@ it.each(["work space", "项目", "#socket", " socket "])(
 
 it.each(["tmux", "zellij"] as const)(
   "launches detached %s despite newly inherited markers",
-  (preference) => {
+  async (preference) => {
+    mockAsyncZellij();
     vi.stubEnv("TMUX", "");
     vi.stubEnv("ZELLIJ", "");
     vi.stubEnv("PI_SUBAGENTURA_TMUX_SOCKET", "");
@@ -499,14 +511,20 @@ it.each(["tmux", "zellij"] as const)(
         if (args[0] === "attach" && args[2] === "pi-subagent-abc") return "";
         if (args[0] === "--session" && args[1] === "pi-subagent-abc") {
           if (args.includes("list-panes"))
-            return JSON.stringify(++listing === 1 ? [] : [{ id: 2 }]);
+            return JSON.stringify(
+              ++listing === 1
+                ? []
+                : listing === 2
+                  ? [{ id: 0 }]
+                  : [{ id: 0 }, { id: 2 }],
+            );
           if (args.includes("new-tab")) return "";
         }
       }
       throw new Error(`unexpected boundary ${command} ${args}`);
     });
     expect(
-      resolved.adapter.createPane({
+      await resolved.adapter.createPane({
         name: "child",
         id: "abc",
         cwd: "/mock",

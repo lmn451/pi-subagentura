@@ -1,7 +1,21 @@
+import { createHash } from "node:crypto";
+import { abortableWait } from "./abortable-wait";
+import {
+  validateWorkflowPlan,
+  planMeta,
+  schedulePlan,
+  type WorkflowPlan,
+} from "./workflow-plan";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { defaultSpawnTreeSessionRoot } from "./spawn-tree-context";
+import { constants, lstatSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { openCheckpoint, type ProcessEvidence } from "./workflow-checkpoint";
 import { Worker } from "node:worker_threads";
-import { open, type FileHandle } from "node:fs/promises";
+import { lstat, open, type FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
-import { join } from "node:path";
+import { join, dirname, basename } from "node:path";
 import {
   assertNever,
   eventLogEndOffset,
@@ -25,6 +39,9 @@ import {
   type Usage,
 } from "./usage";
 import {
+  WORKFLOWS_DIR,
+  WorkflowAgentRejection,
+  sanitizeWorkflowName,
   DEFAULT_WORKFLOW_OUTPUT_BUDGET,
   INTERACTIVE_DEAD_GRACE_TICKS,
   INTERACTIVE_POLL_MS,
@@ -63,6 +80,7 @@ import {
 import { workflowStringify } from "./workflow-script";
 import {
   isWorkerParentMessage,
+  nestedRequestIdentity,
   type WorkerRpcRequest,
   type WorkerRpcResponse,
   type ParentWorkerMessage,
@@ -84,6 +102,18 @@ import { parseJsonValue } from "./json-input";
 
 // ── Engine (shared across nested workflows) ──────────────────────────
 
+// A failed mux probe is not proof that the child finished.
+const terminalFailures = new WeakMap<SubagentResult, "error" | "cancelled">();
+interface AgentResponse {
+  agentOutcome?: "error" | "cancelled";
+  rejection?: string;
+  value: unknown;
+  tokensDelta: number;
+  checkpointUsage?: WorkflowUsage;
+  schemaOutcome?: "valid" | "exhausted";
+  partial?: boolean;
+}
+
 interface ActiveAgentRun {
   promise: Promise<SubagentResult>;
   liveUsage?: WorkflowUsage;
@@ -91,6 +121,8 @@ interface ActiveAgentRun {
 }
 
 interface Engine {
+  checkpoint?: ReturnType<typeof openCheckpoint>;
+  reportedOutput: number;
   runAgent: WorkflowAgentRunner;
   abort: AbortController;
   signal: AbortSignal;
@@ -211,14 +243,46 @@ export async function runWorkflow(
   script: string,
   opts: RunWorkflowOptions,
 ): Promise<WorkflowRunResultWithUsage> {
+  return startWorkflowExecution(script, opts);
+}
+
+// The job registry must not acknowledge a checkpoint launch before the
+// writer has atomically claimed its epoch. Direct callers use the async API.
+export function startWorkflowExecution(
+  script: string,
+  opts: RunWorkflowOptions,
+): Promise<WorkflowRunResultWithUsage> {
+  const plan =
+    opts.plan === undefined ? undefined : validateWorkflowPlan(opts.plan);
+  if (
+    plan &&
+    (!opts.checkpoint ||
+      opts.args !== undefined ||
+      script !== "workflow-plan:v1")
+  )
+    throw new Error(
+      "A declarative plan requires a checkpoint and no script or args.",
+    );
   const budgetTotal = opts.budgetTotal ?? DEFAULT_WORKFLOW_OUTPUT_BUDGET;
   assertWorkflowBudget(budgetTotal);
   const abort = new AbortController();
-  const forwardAbort = () => abort.abort(opts.signal?.reason);
+  let cancelError: unknown;
+  const forwardAbort = () => {
+    const reason = opts.signal?.reason;
+    if (
+      reason?.source === "cancel_subagent" &&
+      reason.reason === "explicit_cancel"
+    ) {
+      try {
+        engine.checkpoint?.cancel();
+      } catch (error) {
+        cancelError = error;
+      }
+    }
+    abort.abort(reason);
+  };
   if (opts.signal?.aborted) {
     abort.abort(opts.signal.reason);
-  } else {
-    opts.signal?.addEventListener("abort", forwardAbort, { once: true });
   }
   const engine: Engine = {
     runAgent: opts.runAgent,
@@ -242,43 +306,88 @@ export async function runWorkflow(
       runningCount: 0,
     },
     nextAgentAttemptId: 0,
+    reportedOutput: 0,
 
     usage: zeroWorkflowUsage(),
     activeAgentRuns: new Set(),
     workflowTimeoutMs: opts.workflowTimeoutMs ?? WORKFLOW_WALL_TIMEOUT_MS,
     phases: [],
   };
-  try {
-    const { meta, result } = await executeScript(script, engine, opts.args, 0);
-    return {
-      meta,
-      result,
-      agentsSpawned: engine.counters.agentsSpawned,
-      errorCount: engine.counters.errorCount,
-      ...(engine.counters.cancelledCount > 0
-        ? { cancelledCount: engine.counters.cancelledCount }
-        : {}),
-      ...(engine.failure ? { failure: engine.failure } : {}),
-      tokensSpent: engine.counters.tokensSpent,
-      usage: { ...engine.usage },
-      phases: [...engine.phases],
-    };
-  } catch (error) {
-    const cause = workflowFailureCause(error, opts.signal);
-    if (!abort.signal.aborted) abort.abort(error);
-    await drainActiveAgentRuns(engine);
-    if (error instanceof WorkflowExecutionError && error.usage) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new WorkflowExecutionError(
-      message,
-      usageIfPresent(engine.usage),
-      cause,
+  if (opts.checkpoint && abort.signal.aborted)
+    throw new Error("Workflow aborted.");
+  if (opts.checkpoint)
+    engine.checkpoint = openCheckpoint(
+      opts.checkpoint,
+      engine.cwd,
+      script,
+      plan ?? opts.args,
+      budgetTotal,
+      plan,
     );
-  } finally {
-    opts.signal?.removeEventListener("abort", forwardAbort);
+  opts.signal?.addEventListener("abort", forwardAbort, { once: true });
+  return executeClaimed();
+  async function executeClaimed() {
+    try {
+      if (engine.checkpoint) {
+        const prior = engine.checkpoint.usage(false);
+        engine.usage = addWorkflowUsage(
+          zeroWorkflowUsage(),
+          usageAsProjectUsage(prior),
+        );
+        engine.counters.tokensSpent = prior.output;
+        engine.nextAgentAttemptId = prior.attempts ?? 0;
+      }
+      const { meta, result } = await executeScript(
+        script,
+        engine,
+        opts.args,
+        0,
+        plan,
+      );
+      engine.checkpoint?.finish(result);
+      return {
+        meta,
+        result,
+        agentsSpawned: engine.counters.agentsSpawned,
+        errorCount: engine.counters.errorCount,
+        ...(engine.counters.cancelledCount > 0
+          ? { cancelledCount: engine.counters.cancelledCount }
+          : {}),
+        ...(engine.failure ? { failure: engine.failure } : {}),
+        tokensSpent: engine.counters.tokensSpent,
+        usage: engine.checkpoint?.usage() ?? { ...engine.usage },
+        phases: [...engine.phases],
+      };
+    } catch (error) {
+      const cause = workflowFailureCause(error, opts.signal);
+      if (!abort.signal.aborted) abort.abort(error);
+      await drainActiveAgentRuns(engine);
+      if (cancelError) throw cancelError;
+      if (error instanceof WorkflowExecutionError && error.usage) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new WorkflowExecutionError(
+        message,
+        engine.checkpoint?.usage() ?? usageIfPresent(engine.usage),
+        cause,
+      );
+    } finally {
+      opts.signal?.removeEventListener("abort", forwardAbort);
+      const checkpoint = engine.checkpoint;
+      if (checkpoint) {
+        // Cancellation is bounded, but an in-process runner can ignore abort.
+        // Retain the writer claim until it is safe to retry its effects.
+        const active = [...engine.activeAgentRuns].map((run) => run.promise);
+        if (!active.length) checkpoint.close();
+        else
+          void Promise.allSettled(active)
+            .then(() => checkpoint.close())
+            .catch(() => {
+              // The closed writer records its claim ID for a later local retry.
+            });
+      }
+    }
   }
 }
-
 class WorkerRpcFailure extends Error {
   readonly tokensDelta: number;
   readonly runnerFailure: { cause: unknown } | undefined;
@@ -312,6 +421,7 @@ async function executeScript(
   engine: Engine,
   args: unknown,
   _depth: number,
+  plan?: WorkflowPlan,
 ): Promise<{ meta: WorkflowMeta; result: unknown }> {
   const emit = (p: WorkflowProgressUpdate) => {
     if (engine.closed) return;
@@ -327,10 +437,13 @@ async function executeScript(
       ),
     );
   };
+  // Close both lanes before releasing a failed task's permit. Tasks already
+  // running can still commit successful results for the next attempt.
+  let planFailure: Error | undefined;
   const runAgentCall = async (payload: {
     prompt: unknown;
     opts?: WorkflowAgentOpts;
-  }): Promise<{ value: unknown; tokensDelta: number }> => {
+  }): Promise<AgentResponse> => {
     if (typeof payload.prompt !== "string" || payload.prompt.trim() === "") {
       throw new Error("agent(prompt): prompt must be a non-empty string.");
     }
@@ -359,11 +472,30 @@ async function executeScript(
     let tokensDelta = 0;
     let runnerFailure: { cause: unknown } | undefined;
     try {
-      let lastErr = "";
+      if (planFailure) throw planFailure;
+      const retry =
+        hasSchema && agentOpts.id
+          ? engine.checkpoint?.retryState(agentOpts.id)
+          : undefined;
+      let lastErr = retry?.feedback ?? "";
+      if (retry?.count) {
+        engine.counters.agentsSpawned += retry.count;
+        engine.failure ??= {
+          errorCategory: "schema",
+          errorStage: "schema_validation",
+        };
+      }
       const attempts = hasSchema ? SCHEMA_RETRIES : 1;
-      for (let attempt = 0; attempt < attempts; attempt++) {
+      for (let attempt = retry?.count ?? 0; attempt < attempts; attempt++) {
         if (engine.signal?.aborted) throw new Error("Workflow aborted.");
-        if (engine.counters.agentsSpawned >= MAX_TOTAL_AGENTS) {
+        // Count interrupted dispatches too. Attaching to an existing child does not launch an agent.
+        const recovering =
+          agentOpts.id && engine.checkpoint?.recovering(agentOpts.id);
+        if (
+          !recovering &&
+          (engine.checkpoint?.dispatchCount() ??
+            engine.counters.agentsSpawned) >= MAX_TOTAL_AGENTS
+        ) {
           throw new WorkflowFailureError(
             `Workflow exceeded the ${MAX_TOTAL_AGENTS}-agent lifetime cap.`,
             {
@@ -372,6 +504,13 @@ async function executeScript(
             },
           );
         }
+        if (
+          engine.checkpoint &&
+          engine.budgetTotal != null &&
+          !recovering &&
+          engine.checkpoint.usage().output >= engine.budgetTotal
+        )
+          throw new Error("Workflow token budget exhausted.");
         engine.counters.agentsSpawned++;
         let status: "done" | "error" | "cancelled" = "done";
         let agentUsage: WorkflowUsage | undefined;
@@ -402,36 +541,53 @@ async function executeScript(
             promise: undefined as unknown as Promise<SubagentResult>,
             usageAccounted: false,
           };
+          const dispatch = agentOpts.id
+            ? engine.checkpoint?.dispatch(agentOpts.id, isProcess)
+            : undefined;
           const agentRun = Promise.resolve().then(() =>
-            engine.runAgent({
-              prompt: finalPrompt,
-              persona: agentOpts.persona,
-              model: agentOpts.model,
-              signal: engine.signal,
-              isolation,
-              label: agentOpts.label,
-              ...(hasSchema && !isProcess ? { schema: agentOpts.schema } : {}),
-              onCancellationSnapshot: engine.onCancellationSnapshot,
-              thinkingLevel: agentOpts.thinkingLevel,
-              onProgress: (ev) => {
-                if (ev.liveUsage) activeRun.liveUsage = { ...ev.liveUsage };
-                if (ev.kind === "phase") {
-                  if (ev.phase) {
+            dispatch?.recovery
+              ? awaitRecordedChild(
+                  dispatch.recovery,
+                  engine.signal,
+                  dispatch.started,
+                )
+              : engine.runAgent({
+                  ...(dispatch?.launch
+                    ? { processJournal: dispatch.launch }
+                    : {}),
+                  prompt: finalPrompt,
+                  persona: agentOpts.persona,
+                  model: agentOpts.model,
+                  signal: engine.signal,
+                  isolation,
+                  label: agentOpts.label,
+                  ...(hasSchema && !isProcess
+                    ? { schema: agentOpts.schema }
+                    : {}),
+                  onCancellationSnapshot: engine.onCancellationSnapshot,
+                  thinkingLevel: agentOpts.thinkingLevel,
+                  onProgress: (ev) => {
+                    if (ev.liveUsage) {
+                      activeRun.liveUsage = { ...ev.liveUsage };
+                      dispatch?.observe(activeRun.liveUsage);
+                    }
+                    if (ev.kind === "phase") {
+                      if (ev.phase) {
+                        emit({
+                          ...ev,
+                          phase: resolvedPhase ?? ev.phase,
+                          agentId,
+                        });
+                      }
+                      return;
+                    }
                     emit({
                       ...ev,
                       phase: resolvedPhase ?? ev.phase,
                       agentId,
                     });
-                  }
-                  return;
-                }
-                emit({
-                  ...ev,
-                  phase: resolvedPhase ?? ev.phase,
-                  agentId,
-                });
-              },
-            }),
+                  },
+                }),
           );
           activeRun.promise = agentRun;
           engine.activeAgentRuns.add(activeRun);
@@ -456,6 +612,27 @@ async function executeScript(
                 terminalAgentUsage ?? workflowUsageFromUsage(partialUsage);
               tokensDelta += agentUsage?.output ?? 0;
               accountAgentUsage(engine, activeRun, partialUsage);
+              if (agentUsage) dispatch?.observe(agentUsage);
+              if (
+                error instanceof WorkflowAgentRejection &&
+                engine.checkpoint &&
+                !plan &&
+                !engine.closed &&
+                !engine.signal.aborted &&
+                agentOpts.id &&
+                !engine.checkpoint.recovering(agentOpts.id)
+              ) {
+                status = "error";
+                engine.counters.errorCount++;
+                return {
+                  value: null,
+                  rejection: error.message,
+                  tokensDelta,
+                  partial: !terminalAgentUsage,
+                  checkpointUsage: { ...engine.usage },
+                };
+              }
+              dispatch?.fail();
               const failure = workflowFailureClassification(error);
               if (failure && engine.failure === undefined)
                 engine.failure = failure;
@@ -472,72 +649,133 @@ async function executeScript(
           } finally {
             engine.activeAgentRuns.delete(activeRun);
           }
-          agentUsage = workflowUsageFromUsage(res.usage);
+          const terminalUsage = workflowUsageFromUsage(res.usage);
+          agentUsage =
+            terminalUsage ?? (dispatch ? activeRun.liveUsage : undefined);
+          agentUsage ??= dispatch?.priorUsage;
+          if (agentUsage)
+            agentUsage = dispatch?.observe(agentUsage) ?? agentUsage;
+          const terminal = terminalFailures.get(res);
+          const failed = res.cancelled || res.isError;
+          const recordFailure =
+            failed &&
+            !plan &&
+            !engine.closed &&
+            !engine.signal.aborted &&
+            engine.checkpoint &&
+            agentOpts.id &&
+            (!engine.checkpoint.recovering(agentOpts.id) || terminal);
+          if (
+            engine.closed ||
+            engine.signal.aborted ||
+            (failed && !recordFailure)
+          )
+            dispatch?.fail(
+              plan && !engine.closed && !engine.signal.aborted
+                ? terminal
+                : undefined,
+            );
           const outTokens = agentUsage?.output ?? 0;
           tokensDelta += outTokens;
-          accountAgentUsage(engine, activeRun, res.usage);
+          accountAgentUsage(
+            engine,
+            activeRun,
+            dispatch && agentUsage
+              ? usageAsProjectUsage(agentUsage)
+              : res.usage,
+          );
+          if (recordFailure && engine.checkpoint) {
+            status = terminal ?? (res.cancelled ? "cancelled" : "error");
+            if (status === "cancelled") engine.counters.cancelledCount++;
+            else engine.counters.errorCount++;
+            return {
+              value: null,
+              tokensDelta,
+              agentOutcome: status,
+              checkpointUsage: { ...engine.usage },
+              partial: !terminalUsage || !!dispatch?.recovery,
+            };
+          }
           if (res.cancelled) {
+            if (plan)
+              planFailure ??= new Error(
+                "Workflow task cancelled: " + agentOpts.id,
+              );
             status = "cancelled";
             engine.counters.cancelledCount++;
             return { value: null, tokensDelta };
           }
           if (res.isError) {
+            if (plan)
+              planFailure ??= new Error(
+                "Workflow task failed: " +
+                  agentOpts.id +
+                  ": " +
+                  (res.errorMessage ?? "agent error"),
+              );
             status = "error";
             engine.counters.errorCount++;
             return { value: null, tokensDelta };
           }
-          if (!hasSchema) return { value: res.output, tokensDelta };
-          if (!isProcess && res.workflowStructuredOutput != null) {
-            const schemaCapture = res.workflowStructuredOutput;
-            if (!schemaCapture?.called) {
-              status = "error";
-              engine.failure ??= {
-                errorCategory: "schema",
-                errorStage: "schema_validation",
-              };
-              lastErr = "No structured_output call found.";
-              continue;
-            }
-            const verrs = validateSchema(schemaCapture.value, agentOpts.schema);
-            if (verrs.length === 0)
-              return { value: schemaCapture.value, tokensDelta };
-            status = "error";
-            engine.failure ??= {
-              errorCategory: "schema",
-              errorStage: "schema_validation",
-            };
-            lastErr = verrs.slice(0, 5).join("; ");
-            continue;
+          if (plan && agentOpts.id && engine.checkpoint) {
+            engine.signal.throwIfAborted();
+            engine.checkpoint.commit(
+              agentOpts.id,
+              res.output,
+              engine.usage,
+              !terminalUsage || !!dispatch?.recovery,
+            );
           }
-          const decoded = parseWorkflowOutput(res.output);
-          if (decoded !== null) {
-            try {
-              const parsed = decoded.value;
-              const verrs = validateSchema(parsed, agentOpts.schema);
-              if (verrs.length === 0) return { value: parsed, tokensDelta };
-              status = "error";
-              engine.failure ??= {
-                errorCategory: "schema",
-                errorStage: "schema_validation",
-              };
-              lastErr = verrs.slice(0, 5).join("; ");
-            } catch (e) {
-              status = "error";
-              engine.failure ??= {
-                errorCategory: "schema",
-                errorStage: "schema_validation",
-              };
-              lastErr = `JSON parse error: ${
-                e instanceof Error ? e.message : String(e)
-              }`;
-            }
-          } else {
-            status = "error";
-            engine.failure ??= {
-              errorCategory: "schema",
-              errorStage: "schema_validation",
+          if (!hasSchema)
+            return {
+              value: res.output,
+              tokensDelta,
+              partial: !terminalUsage || !!dispatch?.recovery,
+              checkpointUsage: engine.checkpoint
+                ? { ...engine.usage }
+                : undefined,
             };
-            lastErr = "no JSON object/array found in output";
+          const validation = validateAgentOutput(
+            res,
+            agentOpts.schema,
+            isProcess,
+          );
+          const partial = !terminalUsage || !!dispatch?.recovery;
+          if (validation.ok)
+            return {
+              value: validation.value,
+              tokensDelta,
+              partial,
+              schemaOutcome: "valid",
+              checkpointUsage: engine.checkpoint
+                ? { ...engine.usage }
+                : undefined,
+            };
+          status = "error";
+          engine.failure ??= {
+            errorCategory: "schema",
+            errorStage: "schema_validation",
+          };
+          lastErr = validation.error;
+          if (engine.checkpoint && agentOpts.id) {
+            engine.signal.throwIfAborted();
+            lastErr = lastErr.slice(0, 4096);
+            if (attempt + 1 < attempts)
+              engine.checkpoint.schemaRetry(agentOpts.id, lastErr, partial);
+            else {
+              engine.counters.errorCount++;
+              emit({
+                kind: "log",
+                message: `agent(schema) failed after ${attempts} attempts: ${lastErr}`,
+              });
+              return {
+                value: null,
+                tokensDelta,
+                partial,
+                schemaOutcome: "exhausted",
+                checkpointUsage: { ...engine.usage },
+              };
+            }
           }
         } finally {
           engine.counters.runningCount--;
@@ -559,13 +797,100 @@ async function executeScript(
       });
       return { value: null, tokensDelta };
     } catch (error) {
+      if (plan) {
+        planFailure ??=
+          error instanceof Error ? error : new Error(String(error));
+        throw planFailure;
+      }
       throw new WorkerRpcFailure(error, tokensDelta, runnerFailure);
     } finally {
       sem.release();
     }
   };
 
+  if (plan && engine.checkpoint) {
+    const checkpoint = engine.checkpoint;
+    const timer = setTimeout(
+      () =>
+        engine.abort.abort(
+          new WorkflowWallTimeoutError(engine.workflowTimeoutMs),
+        ),
+      engine.workflowTimeoutMs,
+    );
+    try {
+      engine.signal.throwIfAborted();
+      const scheduled = schedulePlan(
+        {
+          ...plan,
+          phases: plan.phases
+            .map((phase) => ({
+              ...phase,
+              tasks: phase.tasks.filter(
+                (task) => !checkpoint.isSkipped(task.id),
+              ),
+            }))
+            .filter((phase) => phase.tasks.length),
+        },
+        (title) => {
+          engine.signal.throwIfAborted();
+          emit({ kind: "phase", phase: title });
+        },
+        async ({ prompt, ...task }, phase) => {
+          const opts = { ...task, label: task.label ?? task.id, phase };
+          try {
+            const saved = await checkpoint.begin(prompt, opts);
+            engine.signal.throwIfAborted();
+            if (saved) {
+              engine.counters.agentsSpawned++;
+              return saved.result.value;
+            }
+            const response = await runAgentCall({ prompt, opts });
+            if (typeof response.value !== "string")
+              throw planFailure ?? new Error("No text for task " + task.id);
+            return response.value;
+          } catch (error) {
+            planFailure ??=
+              error instanceof Error ? error : new Error(String(error));
+            throw planFailure;
+          }
+        },
+      );
+      const result = await abortableWait(scheduled, engine.signal);
+      if (result.aborted)
+        throw engine.signal.reason ?? new Error("Workflow aborted.");
+      return { meta: planMeta(plan), result: result.value };
+    } finally {
+      clearTimeout(timer);
+      engine.closed = true;
+    }
+  }
   return runWorkflowWorker(script, args, engine, emit, runAgentCall);
+}
+
+function validateAgentOutput(
+  res: SubagentResult,
+  schema: unknown,
+  isProcess: boolean,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  try {
+    const capture = !isProcess ? res.workflowStructuredOutput : undefined;
+    if (capture != null && !capture.called)
+      return { ok: false, error: "No structured_output call found." };
+    const decoded = capture ?? parseWorkflowOutput(res.output);
+    if (decoded === null)
+      return { ok: false, error: "no JSON object/array found in output" };
+    const errors = validateSchema(decoded.value, schema);
+    return errors.length
+      ? { ok: false, error: errors.slice(0, 5).join("; ") }
+      : { ok: true, value: decoded.value };
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        "JSON parse error: " +
+        (error instanceof Error ? error.message : String(error)),
+    };
+  }
 }
 
 function loadWorkflowRef(nameOrRef: unknown, engine: Engine): string | null {
@@ -585,7 +910,7 @@ function runWorkflowWorker(
   runAgentCall: (payload: {
     prompt: unknown;
     opts?: WorkflowAgentOpts;
-  }) => Promise<{ value: unknown; tokensDelta: number }>,
+  }) => Promise<AgentResponse>,
 ): Promise<{ meta: WorkflowMeta; result: unknown }> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -668,6 +993,10 @@ function runWorkflowWorker(
         }
       }
       handleWorkerRpc(msg, worker, engine, runAgentCall).catch((err) => {
+        if (engine.checkpoint) {
+          fail(err);
+          return;
+        }
         if (err instanceof WorkerRpcFailure && err.runnerFailure) {
           runnerFailures.set(msg.id, err.runnerFailure.cause);
         } else if (workflowFailureClassification(err)) {
@@ -691,6 +1020,7 @@ function runWorkflowWorker(
     });
     worker.postMessage({
       type: "init",
+      durable: !!engine.checkpoint,
       script,
       args,
       cwd: engine.cwd,
@@ -709,20 +1039,179 @@ async function handleWorkerRpc(
   runAgentCall: (payload: {
     prompt: unknown;
     opts?: WorkflowAgentOpts;
-  }) => Promise<{ value: unknown; tokensDelta: number }>,
+  }) => Promise<AgentResponse>,
 ): Promise<void> {
   if (msg.method === "agent") {
-    const response = await runAgentCall(msg.payload);
-    postWorkerResponse(worker, {
-      id: msg.id,
-      ok: true,
-      value: response.value,
-      tokensDelta: response.tokensDelta,
-    });
+    const checkpoint = engine.checkpoint;
+    if (checkpoint && msg.payload.scope) {
+      const local = msg.payload.opts?.id;
+      if (
+        typeof local !== "string" ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(local)
+      )
+        throw new Error("Checkpoint child requires a valid agent id.");
+      msg.payload.opts = {
+        ...msg.payload.opts,
+        id: "~" + nestedDigest([msg.payload.scope, local]),
+      };
+    }
+    const schema = msg.payload.opts?.schema;
+    if (checkpoint && schema != null) {
+      const errors = validateSchemaDefinition(schema);
+      if (errors.length)
+        throw new WorkflowFailureError(
+          "Invalid workflow schema: " + errors.join("; "),
+          { errorCategory: "schema", errorStage: "schema_validation" },
+        );
+    }
+    const pending = checkpoint?.begin(
+      msg.payload.prompt,
+      msg.payload.opts ?? {},
+      (value, rejection) =>
+        postWorkerResponse(
+          worker,
+          rejection !== undefined
+            ? { id: msg.id, ok: false, error: rejection, tokensDelta: 0 }
+            : {
+                id: msg.id,
+                ok: true,
+                value:
+                  schema != null && value !== null
+                    ? parseJsonValue(value)
+                    : value,
+                tokensDelta: 0,
+              },
+        ),
+      !!msg.payload.scope,
+    );
+    if (pending === null) return;
+    const saved = pending ? await pending : undefined;
+    if (checkpoint && (engine.closed || engine.signal.aborted)) return;
+    let response: AgentResponse;
+    if (saved) {
+      const { value, usage } = saved.result;
+      const decoded = saved.result.agentOutcome
+        ? null
+        : saved.result.schemaOutcome
+          ? parseJsonValue(value)
+          : value;
+      if (
+        saved.result.schemaOutcome === "valid" &&
+        validateSchema(decoded, schema).length
+      )
+        throw new Error("replay_diverged: invalid saved schema result.");
+      if (!saved.duplicate) {
+        const retries = checkpoint!.retryState(saved.result.id!).count;
+        engine.counters.agentsSpawned += 1 + retries;
+        if (retries || saved.result.schemaOutcome === "exhausted")
+          engine.failure ??= {
+            errorCategory: "schema",
+            errorStage: "schema_validation",
+          };
+        if (saved.result.agentOutcome === "cancelled")
+          engine.counters.cancelledCount++;
+        if (
+          saved.result.agentOutcome === "rejected" ||
+          saved.result.agentOutcome === "error" ||
+          saved.result.schemaOutcome === "exhausted"
+        )
+          engine.counters.errorCount++;
+      }
+      response = {
+        value: decoded,
+        rejection: saved.result.agentOutcome === "rejected" ? value : undefined,
+        tokensDelta: 0,
+        ...(!saved.duplicate ? { checkpointUsage: usage } : {}),
+      };
+    } else {
+      response = await runAgentCall(msg.payload);
+      if (checkpoint) {
+        if (engine.closed || engine.signal.aborted) return;
+        if (
+          (response.rejection === undefined &&
+            !response.agentOutcome &&
+            !response.schemaOutcome &&
+            typeof response.value !== "string") ||
+          !response.checkpointUsage ||
+          !msg.payload.opts?.id
+        )
+          throw new Error(
+            "Checkpoint agent did not return a successful text result.",
+          );
+        const stored =
+          response.rejection ??
+          (response.agentOutcome || response.schemaOutcome
+            ? JSON.stringify(response.value)
+            : response.value);
+        if (typeof stored !== "string")
+          throw new Error("Checkpoint requires a JSON-compatible value.");
+        if (response.schemaOutcome) {
+          const decoded = parseJsonValue(stored);
+          if (
+            response.schemaOutcome === "valid" &&
+            validateSchema(decoded, schema).length
+          )
+            throw new Error("Invalid serialized schema result.");
+          response.value = decoded;
+        }
+        checkpoint.commit(
+          msg.payload.opts.id,
+          stored,
+          response.checkpointUsage,
+          response.partial,
+          response.schemaOutcome,
+          response.rejection !== undefined ? "rejected" : response.agentOutcome,
+        );
+      }
+    }
+    if (response.checkpointUsage) {
+      response.tokensDelta =
+        response.checkpointUsage.output - engine.reportedOutput;
+      engine.reportedOutput = response.checkpointUsage.output;
+    }
+    postWorkerResponse(
+      worker,
+      response.rejection !== undefined
+        ? {
+            id: msg.id,
+            ok: false,
+            error: response.rejection,
+            tokensDelta: response.tokensDelta,
+          }
+        : {
+            id: msg.id,
+            ok: true,
+            value: response.value,
+            tokensDelta: response.tokensDelta,
+          },
+    );
+    if (checkpoint && msg.payload.opts?.id)
+      checkpoint.flushJoined(msg.payload.opts.id);
     return;
   }
   if (msg.method === "loadWorkflow") {
-    const script = loadWorkflowRef(msg.payload, engine);
+    let script: string | null;
+    if (engine.checkpoint) {
+      if (!msg.invocation)
+        throw new Error(
+          "Checkpoint workflow requires an explicit invocation id.",
+        );
+      const path = join(
+        WORKFLOWS_DIR,
+        sanitizeWorkflowName(msg.payload) + ".js",
+      );
+      engine.checkpoint.boundary(
+        "enter:" + msg.invocation,
+        createHash("sha256")
+          .update(nestedRequestIdentity(path, msg.childArgs))
+          .digest("hex"),
+        // Earlier journals hashed the original object insertion order.
+        nestedDigest([path, msg.childArgs === undefined, msg.childArgs]),
+      );
+      script = engine.checkpoint.definition(path, () =>
+        loadWorkflowRef(msg.payload, engine),
+      );
+    } else script = loadWorkflowRef(msg.payload, engine);
     if (script == null && typeof msg.payload === "string") {
       throw new Error(`workflow(): no saved workflow named "${msg.payload}".`);
     }
@@ -734,7 +1223,25 @@ async function handleWorkerRpc(
     });
     return;
   }
+  if (msg.method === "nestedReturn") {
+    if (!engine.checkpoint)
+      throw new Error("Unexpected nested checkpoint response.");
+    engine.checkpoint.boundary(
+      "return:" + msg.payload,
+      nestedDigest([msg.value === undefined, msg.value]),
+    );
+    postWorkerResponse(worker, {
+      id: msg.id,
+      ok: true,
+      value: msg.value,
+      tokensDelta: 0,
+    });
+    return;
+  }
   assertNever(msg);
+}
+function nestedDigest(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
 function postWorkerResponse(worker: Worker, msg: WorkerRpcResponse): void {
@@ -924,6 +1431,196 @@ export async function parseUsageFromSessionFile(
   }
 }
 
+// Recovery is read-only. Pane IDs can be recycled: never send, focus or kill
+// using a saved pane reference. The launch wrapper binds the child to a nonce.
+async function awaitRecordedChild(
+  child: ProcessEvidence,
+  signal: AbortSignal,
+  started: (turn: string, wrapperHash: string) => void,
+): Promise<SubagentResult> {
+  const root = join(defaultSpawnTreeSessionRoot(), "subagentura");
+  const parent = dirname(child.sessionFile);
+  const dir = child.artifactDir;
+  const marker = join(dir, ".workflow-started");
+  const mismatch = () =>
+    new Error(
+      "Workflow process identity unavailable or mismatched. Refusing relaunch.",
+    );
+  if (
+    !child.submitted ||
+    !child.pane ||
+    dirname(parent) !== root ||
+    dir !== join(parent, "artifacts", child.childId) ||
+    !basename(child.sessionFile).endsWith("-" + child.childId + ".jsonl")
+  )
+    throw mismatch();
+  const art = {
+    id: child.childId,
+    dir,
+    statusFile: join(dir, "events.ndjson"),
+    outputFile: join(dir, "output.md"),
+  };
+  async function readProof() {
+    const file = await open(
+      marker,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = await file.stat({ bigint: true });
+      if (!stat.isFile() || stat.size > 128n) throw mismatch();
+      const buffer = Buffer.alloc(129);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      // Reject replacement, truncation or mutation during the descriptor read.
+      const current = await lstat(marker, { bigint: true });
+      if (
+        current.dev !== stat.dev ||
+        current.ino !== stat.ino ||
+        current.ctimeNs !== stat.ctimeNs ||
+        current.size !== stat.size ||
+        bytesRead !== Number(stat.size) ||
+        !bytesRead ||
+        buffer[bytesRead - 1] !== 10
+      )
+        throw mismatch();
+      const bytes = buffer.subarray(0, bytesRead);
+      if (
+        bytes.indexOf(10) !== bytesRead - 1 ||
+        bytes.includes(0) ||
+        bytes.includes(13)
+      )
+        throw mismatch();
+      return {
+        text: bytes.toString("utf8"),
+        hash: createHash("sha256").update(bytes).digest("hex"),
+      };
+    } finally {
+      await file.close();
+    }
+  }
+  let offset = 0,
+    turn: string | undefined,
+    misses = 0,
+    wrapperPid: number | undefined,
+    wrapperStart: string | undefined;
+  for (;;) {
+    signal.throwIfAborted();
+    for (const folder of [root, parent, dirname(dir), dir])
+      if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory())
+        throw mismatch();
+    for (const path of [art.statusFile, child.sessionFile]) {
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat && !stat.isFile()) throw mismatch();
+    }
+    const proof = lstatSync(marker, { throwIfNoEntry: false });
+    if (!proof && (child.wrapperHash || wrapperPid)) throw mismatch();
+    let alive = false;
+    if (proof) {
+      if (!proof.isFile() || proof.size > 128) throw mismatch();
+      const { text, hash } = await readProof();
+      if (child.wrapperHash && child.wrapperHash !== hash) throw mismatch();
+      const [nonce, pid, ...fields] = text.trim().split(" ");
+      if (
+        nonce !== child.nonce ||
+        (wrapperStart !== undefined && fields.join(" ") !== wrapperStart) ||
+        !/^\d+$/.test(pid) ||
+        Number(pid) < 1 ||
+        Number(pid) > 2147483647 ||
+        (wrapperPid && wrapperPid !== Number(pid))
+      )
+        throw mismatch();
+      wrapperPid = Number(pid);
+      wrapperStart = fields.join(" ");
+      let completion:
+        | Extract<SubagentEvent, { type: "completion" }>
+        | undefined;
+      if (eventLogEndOffset(art) < offset) throw mismatch();
+      for (;;) {
+        const batch = readEventBatch(art, offset);
+        for (const { event } of batch.records) {
+          if (event.type === "turn_started") {
+            if (turn !== undefined)
+              throw new Error("Ambiguous process turn history.");
+            turn = event.turnId;
+            started(turn, hash);
+          } else if (event.type === "completion") {
+            if (!turn || event.turnId !== turn || completion)
+              throw new Error("Mismatched process turn.");
+            completion = event;
+          }
+        }
+        if (batch.endOffset <= offset) break;
+        offset = batch.endOffset;
+        if (offset >= eventLogEndOffset(art)) break;
+      }
+      if (completion) {
+        const usage = await parseUsageFromSessionFile(child.sessionFile);
+        if ((await readProof()).hash !== hash) throw mismatch();
+        // The parent can publish cancellation before best-effort pane teardown.
+        // Its intent alone cannot certify that the original child stopped.
+        if (completion.source === "parent")
+          throw Object.assign(
+            new Error(
+              "Process stop unconfirmed after parent cancellation. Inspect the original child.",
+            ),
+            { usage },
+          );
+        if (
+          completion.outcome === "error" ||
+          completion.outcome === "cancelled"
+        ) {
+          const result: SubagentResult = {
+            output: "",
+            usage,
+            isError: true,
+            errorMessage: completion.outcome,
+          };
+          terminalFailures.set(result, completion.outcome);
+          return result;
+        }
+        const output = completion.output
+          ? readOutputForTurnId(art, completion.turnId)
+          : null;
+        if (completion.outputError || output === null)
+          throw Object.assign(
+            new Error("Recorded process has no verified successful output."),
+            { usage },
+          );
+        return { output, usage, isError: false };
+      }
+      try {
+        if (wrapperStart?.trim()) {
+          const probe = await promisify(execFile)(
+            "/bin/ps",
+            ["-p", String(wrapperPid), "-o", "lstart="],
+            {
+              env: { TZ: "UTC0", LC_ALL: "C" },
+              timeout: 1000,
+              maxBuffer: 1024,
+              signal,
+            },
+          );
+          alive = probe.stdout.trim() === wrapperStart.trim();
+        }
+      } catch {
+        /* bounded grace for late events */
+      }
+    }
+    if (alive) misses = 0;
+    else if (++misses >= INTERACTIVE_DEAD_GRACE_TICKS) {
+      const usage = wrapperPid
+        ? await parseUsageFromSessionFile(child.sessionFile)
+        : undefined;
+      throw Object.assign(
+        new Error(
+          "Process identity or completion unconfirmed. Refusing relaunch.",
+        ),
+        { usage },
+      );
+    }
+    await sleep(INTERACTIVE_POLL_MS, undefined, { signal });
+  }
+}
+
 interface InteractiveResultEventCursor {
   byteOffset: number;
   activeTurnId?: string;
@@ -1105,8 +1802,8 @@ export async function awaitInteractiveResult(
             };
           }
           case "error":
-          case "cancelled":
-            return {
+          case "cancelled": {
+            const result: SubagentResult = {
               isError: true,
               output:
                 readOutputForTurnId(art, terminal.turnId) ?? "(no output)",
@@ -1116,6 +1813,10 @@ export async function awaitInteractiveResult(
                 terminal.message ??
                 `interactive sub-agent ${terminal.outcome}`,
             };
+            if (terminal.source !== "parent")
+              terminalFailures.set(result, terminal.outcome);
+            return result;
+          }
           default:
             return assertNever(terminal.outcome);
         }

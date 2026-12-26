@@ -673,6 +673,7 @@ export async function launchInteractiveSubagent(params: {
   sessionScope?: SessionScope;
   /** Explicit lineage authority; ambient lineage environment is never consulted. */
   spawnTreeContext?: ParsedSpawnTreeContext;
+  processJournal?: import("./workflow-checkpoint").ProcessLaunchJournal;
   /** Workflow owner for grouping and cancellation. */
   workflowId?: string;
   /** Workflow-managed completions are consumed by the workflow runner. */
@@ -1041,6 +1042,12 @@ export async function launchInteractiveSubagent(params: {
   let windowName: string | undefined;
   let muxSession: string | undefined;
   let muxServer: string | undefined;
+  // Persist the unique child binding before the mux can allocate anything.
+  const workflowNonce = params.processJournal?.intent({
+    childId: id,
+    artifactDir: paths.artifactDir,
+    sessionFile: paths.sessionFile,
+  });
   let waitedForAllocation = false;
   try {
     const allocation = mux.createPane({
@@ -1067,13 +1074,17 @@ export async function launchInteractiveSubagent(params: {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     throw new Error("multiplexer returned an invalid pane id");
   }
+  const closeAllocatedPane = () =>
+    mux.killPaneAsync
+      ? mux.killPaneAsync(paneId, muxSession, ...muxServerArgs(muxServer))
+      : mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
   if (waitedForAllocation) {
     try {
       assertLaunchCurrent(mux.name);
       ensureLineageCapacity();
     } catch (error) {
       try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+        await closeAllocatedPane();
       } catch {
         /* Best effort for a verified pane. Preserve the admission error. */
       }
@@ -1116,7 +1127,7 @@ export async function launchInteractiveSubagent(params: {
         "interactive_state_write",
       );
       try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+        await closeAllocatedPane();
       } catch {
         /* best effort — preserve the original persistence error */
       }
@@ -1164,7 +1175,7 @@ export async function launchInteractiveSubagent(params: {
         }
       }
       try {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+        await closeAllocatedPane();
       } catch {
         /* best effort — preserve the lineage error */
       }
@@ -1172,7 +1183,7 @@ export async function launchInteractiveSubagent(params: {
     }
   }
   let attach: { attachCommand: string; focusCommand: string };
-  const cleanupFailedSpawn = (): void => {
+  const cleanupFailedSpawn = async (): Promise<void> => {
     if (persistedState && params.parentSessionId) {
       try {
         removeInteractiveState(stateCwd, id);
@@ -1202,13 +1213,20 @@ export async function launchInteractiveSubagent(params: {
       }
     }
     try {
-      mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      await closeAllocatedPane();
     } catch {
       /* best effort — preserve the original spawn error */
     }
   };
   let command: string;
   try {
+    params.processJournal?.assigned({
+      mux: mux.name,
+      paneId,
+      session: muxSession,
+      server: muxServer,
+      terminalId: muxTerminalId,
+    });
     command = buildPiInteractiveCommand({
       sessionFile: paths.sessionFile,
       name: params.name,
@@ -1222,7 +1240,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "child_command_build");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   if (spawnTreeContext) {
@@ -1241,7 +1259,7 @@ export async function launchInteractiveSubagent(params: {
         mux.name,
         "lineage_bootstrap_write",
       );
-      cleanupFailedSpawn();
+      await cleanupFailedSpawn();
       throw err;
     }
   }
@@ -1249,12 +1267,22 @@ export async function launchInteractiveSubagent(params: {
     childArtifactBootstrapPath = writeChildArtifactBootstrap(paths.artifactDir);
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "artifact_write");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   const needsShellPath =
     mux.name === "herdr-core" || mux.name === "cmux" || mux.name === "kitty";
   try {
+    if (workflowNonce) {
+      // No overwrite: a second execution of the wrapper must not start Pi.
+      if (!/^[a-f0-9-]{36}$/.test(workflowNonce))
+        throw new Error("Invalid workflow launch identity.");
+      command = [
+        'wrapper_start=$(LC_ALL=C TZ=UTC0 /bin/ps -p "$$" -o lstart= 2>/dev/null || true)',
+        `(umask 077; set -C; printf '%s %s %s\\n' '${workflowNonce}' "$$" "$wrapper_start" > "$ARTIFACT_DIR/.workflow-started")`,
+        command,
+      ].join("\n");
+    }
     writeLaunchScript(paths.launchScriptFile, command, paths.artifactDir, {
       PI_SUBAGENTURA_MUX: mux.name,
       PI_SUBAGENTURA_EXPECTED_MODEL: params.modelProvider
@@ -1273,7 +1301,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "launch_script_write");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   }
   let releasePendingLaunch: (() => void) | undefined;
@@ -1282,6 +1310,7 @@ export async function launchInteractiveSubagent(params: {
     // These app terminals do not source the parent's shell startup files.
     const bash = needsShellPath ? "/bin/bash" : "bash";
     const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
+    params.processJournal?.submit();
     if (mux.sendLaunchCommand) {
       const pending = trackPendingInteractiveLaunch(id);
       releasePendingLaunch = pending.release;
@@ -1323,7 +1352,7 @@ export async function launchInteractiveSubagent(params: {
     });
   } catch (err) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
-    cleanupFailedSpawn();
+    await cleanupFailedSpawn();
     throw err;
   } finally {
     releasePendingLaunch?.();
@@ -1396,7 +1425,7 @@ export async function launchInteractiveSubagent(params: {
       }
     }
     try {
-      mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+      await closeAllocatedPane();
     } catch {
       /* best effort */
     }
@@ -1741,7 +1770,15 @@ function cancelInteractivePane(
   } finally {
     state.status = "cancelled";
     // Keep the durable intent before teardown on best-effort backends.
-    if (!mux.confirmsPaneStop) stop();
+    if (!mux.confirmsPaneStop) {
+      if (mux.killPaneAsync) {
+        // Cancellation and shutdown callers are synchronous. The durable
+        // intent is already recorded; do not hold up the parent on the CLI.
+        void mux
+          .killPaneAsync(paneId, muxSession, ...serverArgs)
+          .catch(() => {});
+      } else stop();
+    }
   }
 }
 
