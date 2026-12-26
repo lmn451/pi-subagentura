@@ -23,10 +23,15 @@ import {
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import {
   cancelInteractiveDescendantByState,
+  InteractiveLaunchCancelledError,
   launchInteractiveSubagent,
 } from "../src/interactive-tmux";
 import { hasPendingLaunchFence } from "../src/pending-launch-fence";
 import { __setTmuxMultiplexer } from "../src/multiplexer";
+import {
+  type Multiplexer,
+  UnconfirmedPaneAllocationError,
+} from "../src/multiplexer-contracts";
 import { clearSessionScopes } from "../src/session-scope";
 import { createTestSessionScope } from "./session-scope-fixture";
 
@@ -327,6 +332,97 @@ it("reclaims a prompt-only artifact when ownership aborts after fencing", async 
   utimesSync(artifactDir!, old, old);
   cleanupOldArtifacts(dirname(artifactDir!), 1_000, { now: Date.now() });
   expect(existsSync(join(artifactDir!, prompt!))).toBe(false);
+});
+
+it.each([
+  [new Error("preflight failed"), "prove no dispatch"],
+  [new InteractiveLaunchCancelledError(), "prove no dispatch"],
+  [new Error("allocation rejected"), "retain tracking"],
+  [new UnconfirmedPaneAllocationError("lost reply"), "retain tracking"],
+] as const)("preserves %s and can %s", async (reason, disposition) => {
+  const confirmed = disposition === "prove no dispatch";
+  const dispatch = vi.fn();
+  const sendLaunchCommand = vi.fn();
+  const closeLaunchPane = vi.fn();
+  let artifactDir: string | undefined;
+  type Allocation = Parameters<Multiplexer["createPane"]>[0];
+  __setTmuxMultiplexer({
+    name: "tmux",
+    isAvailable: () => true,
+    createPane: async (opts: Allocation) => {
+      await Promise.resolve();
+      if (confirmed) opts.allocationNotDispatched?.(reason);
+      else dispatch();
+      throw reason;
+    },
+    sendLaunchCommand,
+    closeLaunchPane,
+  } as never);
+  afterFenceWrite.value = (path) => {
+    artifactDir = path;
+    writeFileSync(join(path, "output.md"), "payload");
+  };
+  await expect(
+    launchInteractiveSubagent({
+      name: "pre-dispatch-rejection",
+      task: "preflight did not return a pane",
+      cwd: dir,
+      parentCwd: dir,
+      parentSessionId: OWNER_SESSION,
+      sessionScope: freshOwner(),
+      muxPreference: "tmux",
+    }),
+  ).rejects.toBe(reason);
+  expect(dispatch).toHaveBeenCalledTimes(confirmed ? 0 : 1);
+  expect(sendLaunchCommand).not.toHaveBeenCalled();
+  expect(closeLaunchPane).not.toHaveBeenCalled();
+  expect(hasPendingLaunchFence(artifactDir!)).toBe(true);
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(artifactDir!, old, old);
+  cleanupOldArtifacts(dirname(artifactDir!), 1_000, { now: Date.now() });
+  expect(existsSync(join(artifactDir!, "output.md"))).toBe(!confirmed);
+  expect(hasPendingLaunchFence(artifactDir!)).toBe(true);
+});
+
+it("keeps the fence when an adapter replays proof from another attempt", async () => {
+  type Allocation = Parameters<Multiplexer["createPane"]>[0];
+  let previousProof: Allocation["allocationNotDispatched"];
+  let artifactDir: string | undefined;
+  __setTmuxMultiplexer({
+    name: "tmux",
+    isAvailable: () => true,
+    createPane: async (opts: Allocation) => {
+      if (previousProof) previousProof(new Error("stale proof"));
+      previousProof = opts.allocationNotDispatched;
+      throw new Error("no proof for current attempt");
+    },
+    sendLaunchCommand: vi.fn(),
+  } as never);
+  afterFenceWrite.value = (path) => {
+    artifactDir = path;
+    writeFileSync(join(path, "output.md"), "payload");
+  };
+  const launch = (name: string) =>
+    launchInteractiveSubagent({
+      name,
+      task: name,
+      cwd: dir,
+      parentCwd: dir,
+      parentSessionId: OWNER_SESSION,
+      sessionScope: freshOwner(),
+      muxPreference: "tmux",
+    });
+  await expect(launch("first-attempt")).rejects.toThrow(
+    "no proof for current attempt",
+  );
+  await expect(launch("second-attempt")).rejects.toThrow(
+    "Pane allocation was not dispatched",
+  );
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(artifactDir!, old, old);
+  cleanupOldArtifacts(dirname(artifactDir!), 1_000, { now: Date.now() });
+  expect(existsSync(join(artifactDir!, "output.md"))).toBe(true);
+  expect(hasPendingLaunchFence(artifactDir!)).toBe(true);
 });
 
 it("reclaims confirmed-close artifacts but rejects stale snapshots without a second stop", async () => {

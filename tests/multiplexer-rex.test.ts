@@ -28,10 +28,24 @@ function setRexEnvironment(): void {
 }
 
 function installRexMock(
-  options: { serverStartCounter?: { value: number } } = {},
+  options: {
+    serverStartCounter?: { value: number };
+    closeError?: Error;
+    createError?: Error;
+    postCreateInventoryError?: Error;
+    postCreateInventoryPersistent?: boolean;
+    postCreateInventoryWithoutCandidate?: boolean;
+  } = {},
 ): RexCall[] {
+  const { closeError, createError, postCreateInventoryError } = options;
+  let remainingPostCreateInventoryError = postCreateInventoryError;
+  const postCreateInventoryWithoutCandidate =
+    options.postCreateInventoryWithoutCandidate;
+  const persistentPostCreateInventoryFailure =
+    options.postCreateInventoryPersistent;
   const calls: RexCall[] = [];
   let serverStarted = false;
+  let launched = false;
   const contactServer = (args: string[]): void => {
     const counter = options.serverStartCounter;
     if (!counter || args[0] === "help") return;
@@ -71,6 +85,10 @@ function installRexMock(
       callback: (error: Error | null, stdout: string, stderr?: string) => void,
     ) => {
       calls.push({ file, args: [...args], options });
+      if (file === "/bin/sh" || args[0] === "help") {
+        callback(null, file === "/bin/sh" ? "" : cliHelp, "");
+        return;
+      }
       try {
         contactServer(args);
       } catch {
@@ -80,7 +98,39 @@ function installRexMock(
       if (args.includes("capture")) {
         callback(captureError ?? null, captureError ? "" : captureOutput, "");
       } else if (args.includes("ls")) {
-        callback(null, JSON.stringify(blockListing), "");
+        if (launched && remainingPostCreateInventoryError) {
+          const error = remainingPostCreateInventoryError;
+          if (!persistentPostCreateInventoryFailure)
+            remainingPostCreateInventoryError = undefined;
+          callback(error, "", "");
+          return;
+        }
+        const listing = launched
+          ? {
+              blocks: [
+                { block_id: currentBlockId },
+                ...(postCreateInventoryWithoutCandidate
+                  ? []
+                  : [{ block_id: childBlockId }]),
+              ],
+            }
+          : blockListing;
+        callback(null, JSON.stringify(listing), "");
+      } else if (args.includes("whoami")) {
+        callback(
+          null,
+          JSON.stringify({
+            endpoint: server,
+            session_id: sessionId,
+            block_id: currentBlockId,
+          }),
+          "",
+        );
+      } else if (args.includes("run")) {
+        launched = true;
+        callback(createError ?? null, createError ? "" : createOutput, "");
+      } else if (args.includes("close")) {
+        callback(closeError ?? null, "", "");
       } else {
         callback(null, "", "");
       }
@@ -97,6 +147,26 @@ async function loadRex(): Promise<typeof import("../src/multiplexer-rex")> {
 
 beforeEach(() => {
   originalEnvironment = { ...process.env };
+  for (const key of [
+    "TMUX",
+    "TMUX_PANE",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID",
+    "HERDR_ENV",
+    "HERDR_SOCKET_PATH",
+    "HERDR_WORKSPACE_ID",
+    "HERDR_PANE_ID",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "TERM_PROGRAM",
+    "CMUX_SOCKET_PATH",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_SURFACE_ID",
+  ])
+    delete process.env[key];
   setRexEnvironment();
   blockListing = { blocks: [{ block_id: currentBlockId }] };
   createOutput = JSON.stringify({ block_ids: [childBlockId] });
@@ -111,6 +181,33 @@ afterEach(() => {
 });
 
 describe("RexMultiplexer", () => {
+  it("does not retry an unconfirmed Rex launch close", async () => {
+    const closeError = new Error("fixture close acknowledgement timeout");
+    const calls = installRexMock({ closeError });
+    const { RexMultiplexer } = await loadRex();
+    const { UnconfirmedPaneStopError } =
+      await import("../src/multiplexer-contracts");
+    const close = new RexMultiplexer().closeLaunchPane({
+      paneId: childBlockId,
+      session: sessionId,
+      server,
+    });
+    await expect(close).rejects.toBeInstanceOf(UnconfirmedPaneStopError);
+    await expect(close).rejects.toMatchObject({ cause: closeError });
+    expect(calls.map(({ args }) => args)).toEqual([
+      [
+        "--autostart=false",
+        "--server",
+        server,
+        "block",
+        "close",
+        childBlockId,
+        "--session",
+        sessionId,
+      ],
+    ]);
+  });
+
   it("requires a live Rex context and the documented CLI command set", async () => {
     const calls = installRexMock();
     const { RexMultiplexer } = await loadRex();
@@ -124,7 +221,7 @@ describe("RexMultiplexer", () => {
   it("creates a background block in the current Rex session and persists server identity", async () => {
     const calls = installRexMock();
     const { RexMultiplexer } = await loadRex();
-    const created = new RexMultiplexer().createPane({
+    const created = await new RexMultiplexer().createPane({
       name: "Review agent",
       cwd: "/workspace/project",
       background: true,
@@ -155,11 +252,137 @@ describe("RexMultiplexer", () => {
     ]);
     expect(run?.options?.timeout).toBe(10_000);
   });
+  it("reconciles a transient post-create inventory failure without rerunning create", async () => {
+    const inventoryFailure = new Error("temporary Rex inventory failure");
+    const calls = installRexMock({
+      postCreateInventoryError: inventoryFailure,
+    });
+    const { RexMultiplexer } = await loadRex();
+    await expect(
+      new RexMultiplexer().createPane({
+        name: "Review agent",
+        cwd: "/workspace/project",
+        background: true,
+      }),
+    ).resolves.toMatchObject({
+      paneId: childBlockId,
+      session: sessionId,
+      server,
+    });
+    expect(
+      calls.filter((call) => call.args.includes("--keep-open")),
+    ).toHaveLength(1);
+    expect(
+      calls.some(
+        (call) =>
+          call.args.includes("block") &&
+          call.args.includes("close") &&
+          call.args.includes(childBlockId),
+      ),
+    ).toBe(false);
+  });
+  it("classifies a lost create response as unconfirmed allocation", async () => {
+    const createError = new Error("Rex run response lost");
+    const calls = installRexMock({ createError });
+    const { RexMultiplexer } = await loadRex();
+    const failure = await new RexMultiplexer()
+      .createPane({
+        name: "Review agent",
+        cwd: "/workspace/project",
+        background: true,
+      })
+      .catch((error: unknown) => error);
+    const { UnconfirmedPaneAllocationError } =
+      await import("../src/multiplexer-contracts");
+    expect(failure).toBeInstanceOf(UnconfirmedPaneAllocationError);
+    expect(failure).toMatchObject({
+      message: "Rex create was dispatched but its response was not confirmed",
+      cause: createError,
+    });
+    expect("candidate" in (failure as object)).toBe(false);
+    expect(
+      calls.filter((call) => call.args.includes("--keep-open")),
+    ).toHaveLength(1);
+  });
+  it.each([
+    ["malformed response", "not-json"],
+    ["parent block response", JSON.stringify({ block_ids: [currentBlockId] })],
+  ])(
+    "classifies a %s after dispatch as uncertain allocation",
+    async (_, output) => {
+      createOutput = output;
+      installRexMock();
+      const { RexMultiplexer } = await loadRex();
+      const failure = await new RexMultiplexer()
+        .createPane({
+          name: "Review agent",
+          cwd: "/workspace/project",
+          background: true,
+        })
+        .catch((error: unknown) => error);
+      const { UnconfirmedPaneAllocationError } =
+        await import("../src/multiplexer-contracts");
+      expect(failure).toBeInstanceOf(UnconfirmedPaneAllocationError);
+      expect(failure).toMatchObject({
+        message: "Rex create was dispatched but its response was not confirmed",
+      });
+      expect("candidate" in (failure as object)).toBe(false);
+    },
+  );
+  it("keeps an absent create candidate unresolved during inventory lag", async () => {
+    const calls = installRexMock({
+      postCreateInventoryWithoutCandidate: true,
+    });
+    const { RexMultiplexer } = await loadRex();
+    const { UnconfirmedRexPaneAllocationError } =
+      await import("../src/multiplexer-rex");
+    const creation = new RexMultiplexer().createPane({
+      name: "Review agent",
+      cwd: "/workspace/project",
+      background: true,
+    });
+    const failure = await creation.catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(UnconfirmedRexPaneAllocationError);
+    expect(failure).toMatchObject({
+      candidate: { paneId: childBlockId, session: sessionId, server },
+    });
+    expect(failure).toMatchObject({
+      message: expect.stringContaining(childBlockId),
+    });
+    expect(
+      calls.filter((call) => call.args.includes("--keep-open")),
+    ).toHaveLength(1);
+  });
+  it("retains the Rex candidate route after persistent inventory failure", async () => {
+    const inventoryFailure = new Error("persistent Rex inventory failure");
+    const calls = installRexMock({
+      postCreateInventoryError: inventoryFailure,
+      postCreateInventoryPersistent: true,
+    });
+    const { RexMultiplexer } = await loadRex();
+    const { UnconfirmedRexPaneAllocationError } =
+      await import("../src/multiplexer-rex");
+    const failure = await new RexMultiplexer()
+      .createPane({
+        name: "Review agent",
+        cwd: "/workspace/project",
+        background: true,
+      })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(UnconfirmedRexPaneAllocationError);
+    expect(failure).toMatchObject({
+      candidate: { paneId: childBlockId, session: sessionId, server },
+      cause: inventoryFailure,
+    });
+    expect(
+      calls.filter((call) => call.args.includes("--keep-open")),
+    ).toHaveLength(1);
+  });
 
   it("anchors visible Rex splits to the exact current block", async () => {
     const calls = installRexMock();
     const { RexMultiplexer } = await loadRex();
-    new RexMultiplexer().createPane({
+    await new RexMultiplexer().createPane({
       name: "Review agent",
       cwd: "/workspace/project",
       background: false,
@@ -212,13 +435,13 @@ describe("RexMultiplexer", () => {
       mux.getPaneLivenessAsync(childBlockId, sessionId, server),
     ).resolves.toBe("unknown");
 
-    expect(() =>
+    await expect(
       mux.createPane({
         name: "Review agent",
         cwd: "/workspace/project",
         background: true,
       }),
-    ).toThrow(/could not be verified/);
+    ).rejects.toThrow(/could not be verified/);
     expect(() => mux.sendKeys(childBlockId, "text", sessionId, server)).toThrow(
       /Rex server is stopped/,
     );

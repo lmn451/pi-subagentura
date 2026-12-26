@@ -142,7 +142,11 @@ import { debugLog } from "./helpers";
 // event is the source of truth in production.
 import { TmuxMultiplexer } from "./multiplexer-tmux";
 import { parseJsonRecord } from "./json-input";
-import { UnconfirmedPaneStopError } from "./multiplexer-contracts";
+import {
+  UnconfirmedPaneAllocationError,
+  UnconfirmedPaneStopError,
+} from "./multiplexer-contracts";
+import { persistAllocationUncertainty } from "./allocation-uncertain";
 import {
   clearPendingLaunchFence,
   hasPendingLaunchFence,
@@ -1220,6 +1224,7 @@ export async function launchInteractiveSubagent(params: {
     sessionFile: paths.sessionFile,
   });
   let waitedForAllocation = false;
+  let notDispatched: Error | undefined;
   try {
     const allocation = mux.createPane({
       name: params.name,
@@ -1228,6 +1233,12 @@ export async function launchInteractiveSubagent(params: {
       context: muxContext,
       signal: params.signal,
       assertCurrent: () => assertLaunchCurrent(mux.name),
+      allocationNotDispatched: (reason) => {
+        notDispatched = new Error("Pane allocation was not dispatched", {
+          cause: reason,
+        });
+        throw notDispatched;
+      },
       windowName: safeSegment(params.name),
       id,
     });
@@ -1240,6 +1251,20 @@ export async function launchInteractiveSubagent(params: {
     muxServer = created.server;
   } catch (error) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
+    if (notDispatched && error === notDispatched) {
+      const reason = notDispatched.cause;
+      await retireFence();
+      throw reason;
+    }
+    if (mux.name === "rex" && error instanceof UnconfirmedPaneAllocationError) {
+      try {
+        await persistAllocationUncertainty(paths.artifactDir, id, error);
+      } catch (evidenceError) {
+        debugLog("warn", "allocation_uncertainty_persistence_failed", {
+          error: String(evidenceError),
+        });
+      }
+    }
     throw error;
   }
   if (typeof paneId !== "string" || paneId.length === 0) {
