@@ -1710,7 +1710,9 @@ function readJournal(
       }
     }
     return {
-      status: terminal?.kind ?? (running ? "running" : "interrupted"),
+      status:
+        terminal?.kind ??
+        (running ? ("running" as const) : ("interrupted" as const)),
       runEpoch,
       usage: usage(),
       ...(planBudget !== undefined ? { budgetTotal: planBudget } : {}),

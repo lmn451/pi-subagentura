@@ -1,5 +1,8 @@
 import type { Usage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isOrchestratorV2Enabled } from "../completion-turn";
 import {
@@ -17,6 +20,7 @@ import {
 } from "../orchestrator-routing";
 import type { InteractiveSubagentState } from "../interactive-tmux";
 import {
+  parentBranchEntries,
   resolveLiveSessionScope,
   resolveToolSessionScope,
   sessionOwner,
@@ -258,7 +262,7 @@ async function resolveOrchestratorRoute(params: {
   toolToken: SessionToolToken | undefined;
   params: RouteInput;
   signal?: AbortSignal;
-  ctx: unknown;
+  ctx: Pick<ExtensionToolContext, "cwd" | "sessionManager">;
   forceJev: boolean;
   createEngine?: () => RoutingEngine | undefined;
 }): Promise<RoutingAdviceResult> {
@@ -603,11 +607,12 @@ function routingAuthoritySnapshot(
   };
 }
 
-function contextCwd(ctx: unknown, scope: SessionScope): string | undefined {
-  if (ctx && typeof ctx === "object") {
-    const cwd = (ctx as { cwd?: unknown }).cwd;
-    if (typeof cwd === "string" && cwd.length > 0) return cwd;
-  }
+function contextCwd(
+  ctx: Pick<ExtensionToolContext, "cwd">,
+  scope: SessionScope,
+): string | undefined {
+  const cwd = ctx?.cwd;
+  if (typeof cwd === "string" && cwd.length > 0) return cwd;
   return typeof scope.cwd === "string" && scope.cwd.length > 0
     ? scope.cwd
     : undefined;
@@ -621,22 +626,8 @@ function sessionIdForScope(scope: SessionScope): string | undefined {
   }
 }
 
-function parentBranchEntries(ctx: unknown): readonly unknown[] {
-  if (!ctx || typeof ctx !== "object") return [];
-  const sessionManager = (ctx as { sessionManager?: unknown }).sessionManager;
-  if (!sessionManager || typeof sessionManager !== "object") return [];
-  const getBranch = (sessionManager as { getBranch?: unknown }).getBranch;
-  if (typeof getBranch !== "function") return [];
-  try {
-    const branch = getBranch.call(sessionManager);
-    return Array.isArray(branch) ? branch : [];
-  } catch {
-    return [];
-  }
-}
-
 function latestUserRequestIdentity(
-  ctx: unknown,
+  ctx: Pick<ExtensionToolContext, "sessionManager">,
 ): UserRequestIdentity | undefined {
   const request = latestSplitRequest(parentBranchEntries(ctx));
   return request && { id: request.id };

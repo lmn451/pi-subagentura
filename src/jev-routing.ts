@@ -1,4 +1,9 @@
-import type { Usage } from "@earendil-works/pi-ai";
+import type {
+  ClassifierApi,
+  ClassifierModel,
+  Usage,
+} from "@earendil-works/pi-ai";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import {
   buildSystemOneChoicePayload,
   parseSystemOneChoiceResponse,
@@ -6,7 +11,6 @@ import {
   readSystemOneConfig,
   runWithSystemOneDeadline,
   systemOneByteLength,
-  type NativeChoiceContext,
   type PreparedSystemOneInput,
   type SystemOneRoutingConfig,
 } from "./system-one-choice";
@@ -26,23 +30,10 @@ export const DEFAULT_JEV_MODEL = "~typesafe/jev-latest";
 const MAX_MODEL_SETTING_BYTES = 256;
 const MAX_LLAMA_CANDIDATES = 61;
 
-interface NativeClassifierModel {
-  type: "classifier";
-  provider: string;
-  id: string;
-  api: string;
-}
-
-/** Capability shim keeps optional routing loadable on pre-classifier hosts. */
-interface NativeClassifierRegistry {
-  findOfType(type: "classifier", provider: string, id: string): unknown;
-  getProviderAuthStatus(provider: string): { configured: boolean };
-  classify(
-    model: NativeClassifierModel,
-    context: NativeChoiceContext,
-    options: { signal: AbortSignal },
-  ): Promise<unknown>;
-}
+type NativeClassifierRegistry = Pick<
+  ExtensionToolContext["modelRegistry"],
+  "findOfType" | "getProviderAuthStatus" | "classify"
+>;
 
 export interface JevRoutingEngineOptions {
   env?: NodeJS.ProcessEnv;
@@ -63,12 +54,12 @@ export function createJevRoutingEngine(
 ): RoutingEngine | undefined {
   const env = options.env ?? process.env;
   const forceJev = options.forceJev === true;
-  const registry = nativeRegistry(options.modelRegistry);
-  const model = registry ? configuredModel(registry, env) : undefined;
+  const registry = options.modelRegistry;
+  if (!isNativeRegistry(registry)) return undefined;
+  const model = configuredModel(registry, env);
   const config = readSystemOneConfig(env);
   if (
     !isJevRoutingConfigured(env, forceJev) ||
-    !registry ||
     !model ||
     config.kind !== "ready"
   ) {
@@ -101,19 +92,19 @@ export function createJevRoutingEngine(
   };
 }
 
-function nativeRegistry(value: unknown): NativeClassifierRegistry | undefined {
-  if (!isRecord(value)) return undefined;
-  return typeof value.findOfType === "function" &&
+function isNativeRegistry(value: unknown): value is NativeClassifierRegistry {
+  return (
+    isRecord(value) &&
+    typeof value.findOfType === "function" &&
     typeof value.classify === "function" &&
     typeof value.getProviderAuthStatus === "function"
-    ? (value as unknown as NativeClassifierRegistry)
-    : undefined;
+  );
 }
 
 function configuredModel(
   registry: NativeClassifierRegistry,
   env: NodeJS.ProcessEnv,
-): NativeClassifierModel | undefined {
+): ClassifierModel<ClassifierApi> | undefined {
   const provider = env[JEV_PROVIDER_ENV] ?? DEFAULT_JEV_PROVIDER;
   const id = env[JEV_MODEL_ENV] ?? DEFAULT_JEV_MODEL;
   if (
@@ -138,7 +129,7 @@ function configuredModel(
       return undefined;
     }
     return registry.getProviderAuthStatus(provider)?.configured === true
-      ? (model as unknown as NativeClassifierModel)
+      ? model
       : undefined;
   } catch {
     // Catalog/auth failures disable advice; raw host errors never reach the model.
@@ -150,7 +141,7 @@ async function decideNative(
   input: RoutingInput,
   signal: AbortSignal | undefined,
   registry: NativeClassifierRegistry,
-  model: NativeClassifierModel,
+  model: ClassifierModel<ClassifierApi>,
   config: SystemOneRoutingConfig,
   onUsage: JevRoutingEngineOptions["onUsage"],
   secrets: readonly string[],

@@ -92,6 +92,7 @@ import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
   findSessionScope,
   getStartedSessionScopes,
+  parentBranchEntries,
   resolveLiveSessionScope,
   resolveToolSessionScope,
   sessionOwner,
@@ -258,20 +259,6 @@ function formatFollowupPreview(message: string): string {
 type InitialRoutingMetadataResult =
   | { status: "persisted"; entry: OrchestratorRoutingEntry }
   | { status: "warning"; error: string };
-
-function parentBranchEntries(ctx: unknown): readonly unknown[] {
-  if (!ctx || typeof ctx !== "object") return [];
-  const sessionManager = (ctx as { sessionManager?: unknown }).sessionManager;
-  if (!sessionManager || typeof sessionManager !== "object") return [];
-  const getBranch = (sessionManager as { getBranch?: unknown }).getBranch;
-  if (typeof getBranch !== "function") return [];
-  try {
-    const branch = getBranch.call(sessionManager);
-    return Array.isArray(branch) ? branch : [];
-  } catch {
-    return [];
-  }
-}
 
 function persistInitialRoutingMetadata(params: {
   cwd: string;
