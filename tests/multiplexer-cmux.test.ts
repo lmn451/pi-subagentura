@@ -564,8 +564,10 @@ describe("cmux local-socket backend", () => {
     mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
     expect(
       mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
-    ).toBe("dead");
-    mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+    ).toBe("unknown");
+    expect(() =>
+      mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
+    ).toThrow(/unavailable/);
 
     const mutations = requests().filter((request) =>
       [
@@ -752,7 +754,7 @@ async function rejectedCloseCanRetry() {
   expect(cancel).not.toThrow();
   expect(state.status).toBe("cancelled");
   expect(mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath)).toBe(
-    "dead",
+    "unknown",
   );
   expect(
     requests().filter((request) => request.method === "surface.close"),
@@ -781,6 +783,124 @@ function makeCancellableCmuxState(): InteractiveSubagentState {
     startedAt: Date.now(),
   };
 }
+it.each(["before", "between", "refused", "malformed", "wrong-ack"] as const)(
+  "preserves recovery when cmux moves the child: %s",
+  async (phase) => {
+    const { mkdirSync } = await import("node:fs");
+    const {
+      appendInteractiveState,
+      artifactPath,
+      loadInteractiveStates,
+      readEvents,
+    } = await import("../src/artifact");
+    const { registerInteractiveSubagentState } =
+      await import("../src/interactive-tmux");
+    const { registerSessionHandlers } = await import("../src/session-handlers");
+    const { clearSessionScopes, sessionOwner } =
+      await import("../src/session-scope");
+    const { pollArtifactChanges } = await import("../src/artifact-poller");
+    const otherWorkspaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const during = phase !== "before" && phase !== "between";
+    await startSocketServer(SOCKET_METHODS, {
+      movement: during ? "during" : phase,
+      otherWorkspaceId,
+      rejectClose: phase === "refused",
+      closeReply:
+        phase === "malformed"
+          ? { ok: false, error: {} }
+          : phase === "wrong-ack"
+            ? {
+                ok: true,
+                result: {
+                  workspace_id: otherWorkspaceId,
+                  surface_id: CHILD_SURFACE_ID,
+                },
+              }
+            : undefined,
+    });
+    const mux = new CmuxMultiplexer();
+    const state = makeCancellableCmuxState();
+    const art = artifactPath(rootDir, state.id);
+    state.artifactDir = art.dir;
+    state.parentSessionId = "fixture-owner";
+    state.recoveryStatePersisted = true;
+    mkdirSync(state.artifactDir);
+    writeFileSync(art.outputFile, "original");
+    const handlers = new Map<string, Function>();
+    const pi = {
+      on: (name: string, fn: Function) => handlers.set(name, fn),
+      sendMessage: vi.fn(),
+    };
+    const ctx = {
+      cwd: rootDir,
+      sessionManager: {
+        getSessionId: () => state.parentSessionId,
+        getEntries: () => [],
+      },
+    };
+    clearSessionScopes();
+    try {
+      const scope = registerSessionHandlers(pi as never);
+      await handlers.get("session_start")!({ reason: "new" }, ctx);
+      appendInteractiveState(rootDir, state);
+      registerInteractiveSubagentState(state, scope);
+      const cancel = () =>
+        cancelInteractiveSubagent(
+          state.id,
+          "cancel_interactive_subagent",
+          state,
+        );
+      expect(cancel).toThrow();
+      const claim = join(art.dir, PENDING_CANCELLATION_WRITE_FILE);
+      const attempt = readFileSync(claim, "utf8");
+      const assertRecovery = () => {
+        expect(readFileSync(claim, "utf8")).toBe(attempt);
+        expect(
+          JSON.parse(
+            readFileSync(join(art.dir, ".pending-launch-stop"), "utf8"),
+          ),
+        ).toMatchObject({ attemptId: attempt, outcome: "uncertain" });
+        expect(existsSync(join(art.dir, ".cancelled"))).toBe(false);
+        expect(readEvents(art)).toEqual([]);
+        expect(readFileSync(art.outputFile, "utf8")).toBe("original");
+        expect(loadInteractiveStates(rootDir)?.states[state.id]).toMatchObject({
+          paneId: CHILD_SURFACE_ID,
+          muxSession: WORKSPACE_ID,
+          muxServer: socketPath,
+          parentSessionId: state.parentSessionId,
+        });
+      };
+      assertRecovery();
+      expect(cancel).toThrow(/fenced/);
+      expect(
+        mux.getPaneLiveness(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath),
+      ).toBe("unknown");
+      expect(
+        await mux.getPaneLivenessAsync(
+          CHILD_SURFACE_ID,
+          WORKSPACE_ID,
+          socketPath,
+        ),
+      ).toBe("unknown");
+      await pollArtifactChanges(pi as never, sessionOwner(scope));
+      assertRecovery();
+      await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
+      assertRecovery();
+      expect(
+        mux.getPaneLiveness(CHILD_SURFACE_ID, otherWorkspaceId, socketPath),
+      ).toBe("alive");
+      const closes = requests().filter((r) => r.method === "surface.close");
+      expect(closes).toHaveLength(during ? 1 : 0);
+      if (during)
+        expect(closes[0]?.params).toMatchObject({
+          surface_id: CHILD_SURFACE_ID,
+          workspace_id: WORKSPACE_ID,
+        });
+    } finally {
+      clearSessionScopes();
+    }
+  },
+);
 async function malformedCloseKeepsFence({
   reply,
 }: {
@@ -1010,7 +1130,7 @@ async function lifecycleCloseRecovery(
     assertRows();
     expect(
       mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
-    ).toBe(outcome === "accepted" ? "dead" : "alive");
+    ).toBe(outcome === "accepted" ? "unknown" : "alive");
     expect(existsSync(join(state.artifactDir, ".cancelled"))).toBe(
       outcome === "accepted",
     );
@@ -1117,7 +1237,7 @@ async function lifecycleCloseRecovery(
       else expect(existsSync(marker)).toBe(false);
       expect(
         mux.getPaneLiveness(state.paneId, state.muxSession, state.muxServer),
-      ).toBe(expected ? "alive" : "dead");
+      ).toBe(expected ? "alive" : "unknown");
     }
     expect(
       requests().filter((request) => request.method === "surface.close"),
@@ -1163,6 +1283,8 @@ it.each(["new", "fork"] as const)(
   (reason) => lifecycleCloseRecovery({ reason, outcome: "accepted" }, true),
 );
 type CmuxFixtureOptions = {
+  movement?: "before" | "between" | "during";
+  otherWorkspaceId?: string;
   rejectClose?: boolean;
   rejectCloseOnce?: boolean;
   wrapperExitBeforeAck?: boolean;

@@ -14,6 +14,18 @@ const root = dirname(socketPath);
 const surfaces = [
   { id: fixture.surfaceId, pane_id: fixture.paneId, type: "terminal" },
 ];
+const moved = [];
+if (fixture.movement) {
+  surfaces.push({
+    id: fixture.childSurfaceId,
+    pane_id: fixture.childPaneId,
+    type: "terminal",
+  });
+}
+function moveChild() {
+  const index = surfaces.findIndex(({ id }) => id === fixture.childSurfaceId);
+  if (index >= 0) moved.push(...surfaces.splice(index, 1));
+}
 const inputBySurface = new Map();
 const terminals = new Map();
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -206,6 +218,13 @@ async function handle({ method, params }) {
     case "system.top":
       return fixture.top;
     case "surface.list":
+      if (fixture.movement && params.workspace_id === fixture.otherWorkspaceId)
+        return { workspace_id: fixture.otherWorkspaceId, surfaces: moved };
+      if (
+        fixture.movement === "before" ||
+        (fixture.movement === "between" && createdSurfaceLists === 1)
+      )
+        moveChild();
       if (params.workspace_id !== fixture.workspaceId)
         throw new Error("workspace not found");
       if (fixture.surfaceListDelayMs) await delay(fixture.surfaceListDelayMs);
@@ -281,6 +300,8 @@ const server = createServer((socket) => {
     socket.off("data", onData);
     const request = JSON.parse(buffered.slice(0, newline));
     appendFileSync(logPath, `${JSON.stringify(request)}\n`);
+    if (request.method === "surface.close" && fixture.movement === "during")
+      moveChild();
     if (request.method === "surface.close" && fixture.closeReply) {
       socket.end(
         `${JSON.stringify({ id: request.id, ...fixture.closeReply })}\n`,

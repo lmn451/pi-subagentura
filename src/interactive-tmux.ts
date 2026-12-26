@@ -1701,8 +1701,13 @@ function cancelInteractivePane(
   const { paneId, muxSession, muxServer } = state;
   const serverArgs = muxServerArgs(muxServer);
   const stop = () => {
-    if (mux.getPaneLiveness(paneId, muxSession, ...serverArgs) !== "dead")
-      mux.killPane(paneId, muxSession, ...serverArgs);
+    const liveness = mux.getPaneLiveness(paneId, muxSession, ...serverArgs);
+    if (mux.name === "cmux" && liveness !== "alive") {
+      throw new Error(
+        "cmux child surface is not verified in its saved workspace",
+      );
+    }
+    if (liveness !== "dead") mux.killPane(paneId, muxSession, ...serverArgs);
   };
   if (!claimCancellationWriteMarker(state, attemptId))
     throw new Error(
