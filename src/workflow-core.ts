@@ -281,6 +281,7 @@ export interface WorkflowAgentOpts {
   schema?: unknown;
   label?: string;
   phase?: string;
+  agent?: string;
   model?: string;
   persona?: string;
   /** Defaults to "process" (attachable multiplexer); use "in-process" to opt out. */
@@ -324,6 +325,10 @@ export class WorkflowAgentRejection extends Error {
 
 /** Injectable spawn function — wraps in-process or process-backed agents. */
 export type WorkflowAgentRunner = (req: {
+  agent?: string;
+  flowProfile?: string;
+  onFlowStart?: () => void;
+  flowInstance?: import("./flow-host").InstanceRequest;
   processJournal?: import("./workflow-checkpoint").ProcessLaunchJournal;
   prompt: string;
   persona?: string;
@@ -544,6 +549,17 @@ export class WorkflowExecutionError extends Error {
     this.usage = usage;
   }
 }
+export class FlowSuspended extends Error {
+  constructor(
+    readonly gateId: string,
+    readonly deadline: number,
+    readonly epoch: number,
+  ) {
+    super(`Flow suspended at gate ${gateId} (epoch ${epoch}).`);
+    this.name = "FlowSuspended";
+  }
+}
+
 /** Typed evidence for the workflow VM's exact wall-clock timeout branch. */
 export class WorkflowWallTimeoutError extends Error {
   readonly timeoutMs: number;

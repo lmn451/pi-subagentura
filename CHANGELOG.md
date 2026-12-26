@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Expose the optional `pi-subagentura/flow-host` API for Flow extensions. The host saves workflow checkpoints and runs agents. Standard workflows do not require the extension.
+
 ## [4.8.0] - 2026-12-26
 
 ### Added
