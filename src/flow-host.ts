@@ -198,14 +198,7 @@ export interface FlowInstances<T> {
     work: (session: T) => Promise<R>,
   ): Promise<R>;
 }
-export interface FlowReport {
-  readonly operation: string;
-  readonly output: string;
-  readonly recipients: readonly string[];
-}
 export interface FlowRun {
-  /** Only accepted, display-safe reports and confirmed recipients, never raw packets. */
-  visibleReports?(): readonly FlowReport[];
   readonly task: FlowTask;
   readonly newId?: string;
   readonly gate?: FlowGate;
