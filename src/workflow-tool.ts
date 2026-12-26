@@ -2,6 +2,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
 import {
   type FlowInstances,
+  type FlowReport,
   missingInstanceMessage,
   type GateDecision,
   type FlowMetricRow,
@@ -137,12 +138,14 @@ import {
 import { createLaunchResolutionReporter } from "./telemetry-launch";
 import {
   inspectCheckpoint,
+  inspectCheckpointMessages,
   readRootSnapshot,
   PlanChangeSchema,
   approvalJournal,
   ApprovalProposal,
 } from "./workflow-checkpoint";
 import { parseJsonValue } from "./json-input";
+import { sanitizeOutput } from "./notifications";
 
 // A read-only pager, not an editor or a notification in the transcript.
 // ASCII JSON preserves every code unit without terminal or bidi interpretation.
@@ -625,12 +628,61 @@ function emitWorkflowResultReadTelemetry(
   );
 }
 
-function answerWorkflowStatus(request: unknown, scope: SessionScope): void {
+type CheckpointFlow = NonNullable<
+  NonNullable<ReturnType<typeof inspectCheckpoint>>["flow"]
+>;
+const reportRole =
+  /^nt-(planner|architect|critic|implementer|reviewer|refuter|simplifier)$/;
+
+function acceptedReports(flow: CheckpointFlow, reports: readonly FlowReport[]) {
+  if (flow.version !== "next-tick-v1") return [];
+  const accepted = new Set(
+    flow.history
+      .filter(
+        ({ role, outcome }) =>
+          (reportRole.test(role) && outcome === "ready") ||
+          (role === "nt-critic" && outcome === "changes"),
+      )
+      .map(({ operation }) => operation),
+  );
+  const result: FlowReport[] = [];
+  for (const { operation, output, recipients } of reports) {
+    if (
+      !accepted.delete(operation) ||
+      typeof output !== "string" ||
+      !output.trim() ||
+      output.length > 16384 ||
+      !Array.isArray(recipients) ||
+      recipients.length > 8 ||
+      !recipients.every(
+        (role) =>
+          typeof role === "string" &&
+          (role === "gate" || reportRole.test(role)),
+      ) ||
+      sanitizeOutput(output) !== output ||
+      /<\/?(?:think(?:ing)?|reasoning|analysis|tool[_-]?(?:call|result))\b|(?:password|api[_-]?key|secret|token)\s*["']?\s*[:=]|bearer\s+\S/i.test(
+        output,
+      )
+    )
+      continue;
+    result.push({ operation, output, recipients: [...recipients] });
+  }
+  return result;
+}
+
+function answerWorkflowStatus(
+  request: unknown,
+  scope: SessionScope,
+  messages = false,
+): void {
   try {
     if (!request || typeof request !== "object" || Array.isArray(request))
       return;
     const query = request as Record<string, unknown>;
     const { version, sessionId, cwd, runId } = query;
+    const receive = messages ? query.receive : undefined;
+    if (messages && (query.messages !== true || typeof receive !== "function"))
+      return;
     if (
       version !== 1 ||
       query.result !== undefined ||
@@ -648,11 +700,15 @@ function answerWorkflowStatus(request: unknown, scope: SessionScope): void {
       scope.sessionManager?.getSessionId?.() !== sessionId
     )
       return;
-    const data = inspectCheckpoint({ sessionId, runId }, cwd);
+    const location = { sessionId, runId };
+    const snapshot = messages
+      ? inspectCheckpointMessages(location, cwd)
+      : undefined;
+    const data = messages ? snapshot?.data : inspectCheckpoint(location, cwd);
     if (!data) return;
     // Never forward checkpoint objects: even a decision can contain free text.
     const { status, flow } = data;
-    query.result = flow
+    const summary = flow
       ? {
           status,
           flow: {
@@ -660,16 +716,27 @@ function answerWorkflowStatus(request: unknown, scope: SessionScope): void {
             version: flow.version,
             state: flow.state,
             reason: flow.reason,
-            history: flow.history.map(({ role, outcome }) => ({
-              role,
-              outcome,
-            })),
+            history: flow.history.map(
+              ({ role, outcome, operation, revision }) => ({
+                role,
+                outcome,
+                ...(messages ? { operation, revision } : {}),
+              }),
+            ),
             next: flow.next ? { role: flow.next.role } : null,
             decisions: flow.decisions.map(({ action }) => ({ action })),
             ...(flow.gate ? { gate: { deadline: flow.gate.deadline } } : {}),
           },
         }
       : { status };
+    if (!messages) query.result = summary;
+    else if (typeof receive === "function") {
+      receive(
+        flow && snapshot?.reports
+          ? { ...summary, reports: acceptedReports(flow, snapshot.reports) }
+          : summary,
+      );
+    }
   } catch {
     // Invalid requests and unreadable checkpoints are indistinguishable from missing runs.
   }
@@ -683,6 +750,9 @@ export function registerWorkflowTool(
   if (sessionScope) {
     pi.events?.on?.("pi-subagentura:workflow-status:v1", (request) =>
       answerWorkflowStatus(request, sessionScope),
+    );
+    pi.events?.on?.("pi-subagentura:workflow-messages:v1", (request) =>
+      answerWorkflowStatus(request, sessionScope, true),
     );
   }
   const owner = (): SessionOwnerToken | undefined =>

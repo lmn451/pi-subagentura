@@ -29,6 +29,7 @@ function setup() {
     .mockReturnValue(undefined);
   return {
     scope,
+    events,
     inspect,
     emit: (request: unknown) => events.emit(event, request),
   };
@@ -101,6 +102,106 @@ it("ignores mismatched, unavailable and retired requests", () => {
     scope.lifecycle = "shutdown";
     emit({ ...query });
     expect(inspect).toHaveBeenCalledTimes(2);
+  } finally {
+    removeSessionScope(scope.id);
+  }
+});
+
+const messages = "pi-subagentura:workflow-messages:v1";
+
+it("requires explicit messages consent, a receiver and the current live parent", () => {
+  const { scope, events, inspect } = setup();
+  const receive = vi.fn();
+  const request = { ...query, messages: true, receive };
+  const read = vi
+    .spyOn(checkpoints, "inspectCheckpointMessages")
+    .mockReturnValue(undefined);
+  try {
+    for (const invalid of [
+      { ...query, receive },
+      { ...request, messages: false },
+      { ...request, receive: null },
+      { ...request, cwd: "other" },
+      { ...request, sessionId: "other" },
+      { ...request, version: 2 },
+    ])
+      events.emit(messages, invalid);
+    scope.lineageMode = "child";
+    events.emit(messages, request);
+    scope.lineageMode = "root";
+    scope.workflowAdmissionClosed = true;
+    events.emit(messages, request);
+    scope.workflowAdmissionClosed = false;
+    events.emit(event, request);
+    expect(inspect).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
+    events.emit(messages, request);
+    scope.lifecycle = "shutdown";
+    events.emit(messages, request);
+    expect(read).toHaveBeenCalledOnce();
+    expect(receive).not.toHaveBeenCalled();
+  } finally {
+    removeSessionScope(scope.id);
+  }
+});
+
+it("returns only accepted reports for the matching operation, directly to the receiver", () => {
+  const { scope, events } = setup();
+  const receive = vi.fn();
+  const request = { ...query, messages: true, receive };
+  const history = [
+    "failed",
+    "ready",
+    "changes",
+    "invalid",
+    "ready",
+    "ready",
+    "ready",
+  ].map((outcome, i) => ({
+    role: i === 2 ? "nt-critic" : "nt-planner",
+    outcome,
+    operation: "op" + i,
+    revision: "r1",
+  }));
+  const flow = {
+    id: query.runId,
+    version: "next-tick-v1",
+    history,
+    state: "blocked",
+    reason: "correction_limit",
+    next: null,
+    decisions: [],
+  };
+  const accepted = {
+    operation: "op1",
+    output: "Plan",
+    recipients: ["nt-critic"],
+  };
+  const changes = { operation: "op2", output: "Revise", recipients: [] };
+  const reports = [
+    { ...accepted, trace: "private" },
+    changes,
+    ...[0, 3, 99].map((i) => ({ ...accepted, operation: "op" + i })),
+    { ...accepted, operation: "op4", output: "<think>private</think>" },
+    { ...accepted, operation: "op5", output: "ghp_" + "a".repeat(36) },
+    { ...accepted, operation: "op6", recipients: ["not-a-role"] },
+  ];
+  try {
+    const read = vi
+      .spyOn(checkpoints, "inspectCheckpointMessages")
+      .mockReturnValue({
+        data: { status: "done", flow, result: "private" },
+        reports,
+      } as any);
+    events.emit(messages, request);
+    expect(read).toHaveBeenCalledWith(
+      { sessionId: query.sessionId, runId: query.runId },
+      query.cwd,
+    );
+    expect(receive.mock.calls).toStrictEqual([
+      [{ status: "done", flow, reports: [accepted, changes] }],
+    ]);
+    expect(request).toStrictEqual({ ...query, messages: true, receive });
   } finally {
     removeSessionScope(scope.id);
   }
