@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.0] - 2026-12-26
+
+### Added
+
+- Save workflow checkpoints locally and resume interrupted runs. Use
+  `/workflow-plan create <task>` to start a plan. Experimental automatic
+  workflow routing with `--workflow-eager` is off by default (#342).
+
+### Changed
+
+- With `--orchestratorv2 --split`, the parent now checks the plan before
+  assigning native work. After `split_needed`, assess at least two distinct
+  parts before the first handoff. Without an advisor, supply `splitPlan` on
+  each handoff. See [split planning](docs/jev-routing.md#whole-first-flow-with---split)
+  for the tool arguments and explicit target exception (#348).
+- Update the development Pi SDK to 1.12.0 and use native Pi types for
+  routing, child sessions, and workflow results. The minimum supported Pi
+  version remains 1.2.0 (#350, #351).
+
+### Fixed
+
+- For automatic launches on all supported multiplexers, allow 3 seconds for
+  process inspection. If `ps` times out, retry the inspection once with a
+  fresh 5-second budget. The retry does not repeat pane creation or skip
+  ownership checks (#345).
+
 ## [4.7.0] - 2026-12-22
 
 ### Added
@@ -697,7 +723,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Workflow `runningCount` decremented on agent failure; timeout propagates abort to in-flight work.
 - Shared workflow script parsing (`workflow-script.mjs`) used by main thread and worker thread.
 
-[Unreleased]: https://github.com/lmn451/pi-subagentura/compare/v4.6.0...HEAD
+[Unreleased]: https://github.com/lmn451/pi-subagentura/compare/v4.8.0...HEAD
+[4.8.0]: https://github.com/lmn451/pi-subagentura/compare/v4.7.0...v4.8.0
+[4.7.0]: https://github.com/lmn451/pi-subagentura/compare/v4.6.0...v4.7.0
 [4.6.0]: https://github.com/lmn451/pi-subagentura/compare/v4.5.2...v4.6.0
 [4.4.0]: https://github.com/lmn451/pi-subagentura/compare/v4.3.0...v4.4.0
 [4.3.0]: https://github.com/lmn451/pi-subagentura/compare/v4.2.1...v4.3.0
