@@ -14,7 +14,7 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanupOldArtifacts, loadInteractiveStates } from "../src/artifact";
 import { clearSessionScopes } from "../src/session-scope";
-import { registerInteractiveSubagentTools } from "../src/tools/interactive";
+import { importFresh } from "./test-utils";
 import { createTestSessionScope } from "./session-scope-fixture";
 
 const session = "session:01234567-89ab-cdef-0123-456789abcdef";
@@ -153,6 +153,10 @@ async function launch(
     registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
   } as unknown as ExtensionAPI;
   const scope = createTestSessionScope({ pi });
+  // Each launch needs a fresh Rex CLI contract cache; production keeps its cache.
+  const { registerInteractiveSubagentTools } = await importFresh<
+    typeof import("../src/tools/interactive")
+  >("../src/tools/interactive");
   registerInteractiveSubagentTools(pi, scope);
   const tool = tools.find(({ name }) => name === "subagent_interactive")!;
   const controller = new AbortController();
