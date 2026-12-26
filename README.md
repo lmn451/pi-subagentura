@@ -333,6 +333,14 @@ for separate parts. In ordinary `--split`, each part gets an **owner decision**,
 not another split decision. A complete registry with no eligible owners for
 that part needs no classifier request.
 
+The native parent checks the plan before `subagent_interactive` and
+`send_interactive_subagent_message`. After `split_needed`, assess at least
+two distinct parts before dispatching either. Repeat the exact assessed
+`routingDescription` on each handoff. Without an advisor, include a `splitPlan`
+array of 1–32 distinct responsibility descriptions, with one entry only for
+indivisible work. The parent assigns the independent parts, keeps dependent
+steps together, and combines the reports. See the [planning checks](docs/jev-routing.md#whole-first-flow-with---split).
+
 To consider **whether each part should itself split**, start Pi with:
 
 ```bash
@@ -598,8 +606,8 @@ To require advice from the configured classifier for implicit native owner
 decisions, start Pi with `pi --orchestratorv2 --force-jev`. This does not need
 `PI_ORCHESTRATOR_ROUTER=jev` or change your classifier settings. It applies even
 when only one child is eligible, but not to explicit child targets, explicit
-new-child requests, attach/focus, or host-managed routing. The requirement is
-prompt policy, not a runtime gate on send or spawn. See the
+new-child requests, attach/focus, or host-managed routing. Outside split mode
+this requirement remains prompt policy. See the
 [launch examples and failure behavior](docs/jev-routing.md#require-classifier-advice-for-implicit-native-routing).
 
 ## Cancellation context snapshots (opt-in)

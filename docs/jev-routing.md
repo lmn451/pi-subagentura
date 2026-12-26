@@ -79,9 +79,10 @@ assessment without selecting an owner. Apply the owner-selection rule below.
 Do not treat stale, unknown, or incomplete ownership as proof of absence. On
 `state_changed`, recheck current authority before making a new decision.
 
-The advisor validates input shape, bounds, and classifier results. The parent
-model's choice to call or bypass it, describe the work safely, split, or dispatch
-one handoff per part is **prompt policy**, not a runtime gate on send or spawn.
+The advisor validates input shape, bounds, and classifier results. Outside
+split mode the choice to call it remains prompt policy. In split mode the
+parent also checks the plan before native sends and spawns. This does not
+verify the meaning of free text or grant permission to dispatch.
 
 ## Enable optional advice without the flag
 
@@ -208,6 +209,26 @@ zero eligible children, this assessment offers `split` and `none`. A
 whole-request match gives one handoff to an authorized owner. On `no_match`,
 apply the owner-selection rule to the whole request: if reliable discovery
 establishes no suitable owner, create one specialist, not a split.
+
+**Native planning checks.** On both `subagent_interactive` and
+`send_interactive_subagent_message`, repeat the exact `routingDescription`
+for the assessed scope. A match requires that recipient. A `no_match` still
+requires the normal ownership checks. After `split_needed`, the parent must
+assess at least two distinct parts before the first handoff. The combined
+request and intermediate split decisions cannot serve as parts. Only the
+assigned part's material belongs in `task`, `context`, or `message`.
+
+A missing plan returns `split_plan_required` before dispatch. A named-child
+scope check does not count. Reassess after a new user request, session change,
+or reload. Plans are local to the live parent, not saved routing authority.
+Without an advisor, include `splitPlan` on each call: an array of 1–32 distinct
+responsibility descriptions, with `routingDescription` equal to one entry.
+Use one entry only for indivisible work. For explicit child selections or an
+explicit new-child request only, supply `explicitTarget` instead: a short,
+non-sensitive exact quote of the instruction from the latest user message.
+This quote is checked locally. The runtime checks that the quote exists,
+not its meaning. A backend preference does not select a child. Never supply
+private text. Host-managed work and nested children do not use this check.
 
 **Ordinary `--split`: one level.** Only `split_needed` starts decomposition.
 For each independent part, call the advisor with `part: true` and that part's
