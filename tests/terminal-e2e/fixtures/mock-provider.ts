@@ -843,6 +843,7 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       model: "subagentura-e2e/mock",
       mux: "herdr-core",
       routingDescription: "Reviews the Core startup fixture.",
+      splitPlan: ["Reviews the Core startup fixture."],
     });
   }
   if (marker.includes("INTERACTIVE")) {

@@ -580,6 +580,7 @@ describe("InteractiveParams", () => {
         "completionPolicy",
         "context",
         "cwd",
+        "explicitTarget",
         "includeContext",
         "model",
         "mux",
@@ -587,6 +588,7 @@ describe("InteractiveParams", () => {
         "persona",
         "routingAliases",
         "routingDescription",
+        "splitPlan",
         "task",
         "thinkingLevel",
       ].sort(),
@@ -597,6 +599,21 @@ describe("InteractiveParams", () => {
     expect(providerSchema.properties.routingAliases.description).toContain(
       "Requires routingDescription",
     );
+  });
+
+  it("bounds parent split plans and target quotes", () => {
+    const valid = check(InteractiveParams);
+    expect(valid({ task: "t", splitPlan: ["API", "release"] })).toBe(true);
+    for (const splitPlan of [
+      [],
+      ["API", "API"],
+      [""],
+      Array.from({ length: 33 }, (_, i) => `part ${i}`),
+    ]) {
+      expect(valid({ task: "t", splitPlan })).toBe(false);
+    }
+    expect(valid({ task: "t", explicitTarget: "new reviewer" })).toBe(true);
+    expect(valid({ task: "t", explicitTarget: "a".repeat(257) })).toBe(false);
   });
 
   /* ---------- optional initial routing metadata ---------- */

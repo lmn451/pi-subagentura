@@ -680,6 +680,8 @@ export async function launchInteractiveSubagent(params: {
   completionOwner?: "standalone" | "workflow";
   /** Install user-attention activity gating in an Orchestrator v2 child. */
   requireActivePaneForUserAttention?: boolean;
+  /** Recheck the parent plan after asynchronous mux operations. */
+  assertSplitPlanCurrent?: () => void;
   /**
    * The parent session's working directory, used for the state file location.
    * If omitted, falls back to `cwd` (backward-compatible for tests).
@@ -871,6 +873,7 @@ export async function launchInteractiveSubagent(params: {
       reportSpawnFailure("pane_launch", mux, "pane_launch");
       throw new Error("Interactive launch cancelled");
     }
+    params.assertSplitPlanCurrent?.();
   };
   assertLaunchCurrent();
 

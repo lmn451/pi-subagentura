@@ -81,7 +81,12 @@ import {
   upsertOrchestratorRoutingEntry,
   type OrchestratorRoutingEntry,
 } from "../orchestrator-routing";
-import { InteractiveParams, MAX_INTERACTIVE_CONTEXT_BYTES } from "../schemas";
+import {
+  InteractiveParams,
+  MAX_INTERACTIVE_CONTEXT_BYTES,
+  SplitHandoffFields,
+} from "../schemas";
+import { checkSplitHandoff } from "../split-dispatch";
 import { registerToolWithDefaultGuidance } from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
@@ -744,6 +749,22 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
+      const plan =
+        topLevelOrchestratorV2 && registration.scope
+          ? checkSplitHandoff(
+              registration.scope,
+              () => parentBranchEntries(ctx),
+              params,
+            )
+          : undefined;
+      if (plan?.error) {
+        reportSpawnFailure("context", undefined, "routing_metadata_validation");
+        return {
+          content: [{ type: "text", text: plan.error }],
+          details: { status: "split_plan_required" },
+          isError: true,
+        };
+      }
       const contextParams = params as typeof params & {
         includeContext?: boolean;
         context?: string;
@@ -903,6 +924,7 @@ export function registerInteractiveSubagentTools(
           sessionScope: registration.scope,
           spawnTreeContext: registration.scope?.spawnTreeContext,
           requireActivePaneForUserAttention: topLevelOrchestratorV2,
+          assertSplitPlanCurrent: plan?.assertCurrent,
           telemetryInvocationSource: "interactive",
           telemetryAsync: true,
           spawnRequestedAt: spawnStartedAt,
@@ -1257,6 +1279,15 @@ export function registerInteractiveSubagentTools(
         description:
           "Interactive sub-agent ID returned by subagent_interactive",
       }),
+      ...SplitHandoffFields,
+      routingDescription: Type.Optional(
+        Type.String({
+          minLength: 1,
+          maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+          description:
+            "For an implicit split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
+        }),
+      ),
       message: Type.String({
         description:
           "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
@@ -1266,11 +1297,15 @@ export function registerInteractiveSubagentTools(
     async execute(
       _toolCallId,
       params,
+      _signal,
+      _onUpdate,
+      ctx,
     ): Promise<
       AgentToolResult<{
         id: string;
         status:
           | InteractiveSubagentState["status"]
+          | "split_plan_required"
           | "invalid_id"
           | "empty_message"
           | "message_too_large"
@@ -1371,6 +1406,22 @@ export function registerInteractiveSubagentTools(
             },
           ],
           details: { id: params.id, status: state.status },
+          isError: true,
+        };
+      }
+      const plan =
+        !isChild && registration?.scope && isOrchestratorV2Enabled(pi)
+          ? checkSplitHandoff(
+              registration.scope,
+              () => parentBranchEntries(ctx),
+              params,
+              params.id,
+            )
+          : undefined;
+      if (plan?.error) {
+        return {
+          content: [{ type: "text", text: plan.error }],
+          details: { id: params.id, status: "split_plan_required" },
           isError: true,
         };
       }
