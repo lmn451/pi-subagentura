@@ -22,7 +22,7 @@ import {
   reloadEnabled,
   trackWorkflowReload,
 } from "./workflow-reload";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import { abortableWait } from "./abortable-wait";
 import {
   debugLog,
@@ -75,6 +75,7 @@ import {
   startWorkflowJob,
   workflowJobsForOwner,
   type WorkflowJobState,
+  type WorkflowJobStatus,
 } from "./workflow-jobs";
 import { renderProgress } from "./workflow-ui";
 import { awaitInteractiveResult, stringify } from "./workflow-worker";
@@ -374,6 +375,118 @@ const WorkflowListOutputSchema = Type.Object({
     }),
   ),
 });
+
+type StructuredResult<Details, Output = Details> = AgentToolResult<Details> & {
+  structuredContent: Output;
+};
+
+type WorkflowError = { status: "error"; error: string };
+type WorkflowNotFound = { status: "not_found"; workflowId: string };
+type DurableDetails =
+  | WorkflowNotFound
+  | (Static<typeof CheckpointOutput> & { usage: WorkflowUsage });
+
+type WorkflowProgressDetails = Pick<
+  WorkflowProgress,
+  "agentsSpawned" | "runningCount" | "errorCount" | "tokensSpent"
+> & {
+  status: "running";
+  usage: WorkflowProgress["usage"];
+  budgetTotal: WorkflowProgress["budgetTotal"];
+};
+
+// A settled job retains its own status, even when the caller catches an error.
+type WorkflowSummary = Pick<
+  WorkflowRunResult,
+  "agentsSpawned" | "errorCount" | "tokensSpent" | "phases"
+> & {
+  status: WorkflowJobStatus;
+  presentationStatus: string;
+  name: string;
+  cancelledCount: number;
+  usage: WorkflowRunResult["usage"];
+  budgetTotal: WorkflowJobState["snapshot"]["budgetTotal"];
+};
+
+export type WorkflowDetails =
+  | WorkflowError
+  | { status: "session_unavailable"; error: string }
+  | {
+      status: "interrupted";
+      runEpoch: FlowSuspended["epoch"];
+      deadline: FlowSuspended["deadline"];
+      gateId: FlowSuspended["gateId"];
+      durableId?: string;
+      command: string;
+    }
+  | { status: "started"; workflowId: string; name: string; durableId?: string }
+  | (WorkflowSummary & { usage: WorkflowUsage; durableId?: string })
+  | {
+      status: WorkflowJobStatus;
+      error: string;
+      cancelledCount: number;
+      budgetTotal: number;
+      usage?: WorkflowUsage;
+      durableId?: string;
+    };
+
+type WorkflowStatusDetails =
+  | DurableDetails
+  | (WorkflowJobState["snapshot"] & {
+      status: WorkflowJobStatus;
+      presentationStatus: string;
+      workflowId: string;
+      name: string;
+      elapsedMs: number;
+      cancelledCount: number;
+    });
+
+type WorkflowResultDetails =
+  | DurableDetails
+  | { status: "wait_cancelled"; workflowId: string }
+  | (WorkflowSummary & { workflowId: string })
+  | {
+      status: WorkflowJobStatus;
+      workflowId: string;
+      error: string;
+      errorCount: number;
+      cancelledCount: number;
+      budgetTotal?: number;
+      usage?: WorkflowUsage;
+    };
+
+type WorkflowStatusResponse = StructuredResult<
+  WorkflowStatusDetails,
+  Static<typeof WorkflowStatusOutputSchema>
+>;
+export type WorkflowResultResponse = StructuredResult<
+  WorkflowResultDetails,
+  Static<typeof WorkflowResultOutputSchema>
+>;
+type WorkflowListResponse = StructuredResult<
+  Static<typeof WorkflowListOutputSchema>
+>;
+
+export type WorkflowCancelDetails =
+  | DurableDetails
+  | { status: "done" | "error"; workflowId: string; cancelled: false }
+  | {
+      status: "cancelled";
+      workflowId: string;
+      cancelled: true;
+      snapshots: NonNullable<WorkflowJobState["cancellationSnapshots"]>;
+    };
+
+type WorkflowApprovalDetails =
+  | WorkflowError
+  | { status: "pending"; requestId: string; version: number };
+type WorkflowSaveDetails =
+  | WorkflowError
+  | { status: "saved"; name: string; file: string };
+type WorkflowDeleteDetails =
+  | WorkflowError
+  | { status: "deleted" | "not_found"; name: string };
+
 /**
  * One derivation of the reported completion-policy dimension for every workflow
  * entry point. Each caller already knows the coordination settings it is about
@@ -521,7 +634,7 @@ export function registerWorkflowTool(
     ctx: ExtensionContext,
     action: "status" | "result" | "cancel",
     epoch?: number,
-  ): AgentToolResult<unknown> | undefined {
+  ): StructuredResult<DurableDetails> | undefined {
     if (!workflowId.startsWith("checkpoint:")) return;
     const current = owner();
     const sessionId = ctx?.sessionManager?.getSessionId?.();
@@ -541,7 +654,7 @@ export function registerWorkflowTool(
       current,
     );
     if (!data) {
-      const details = { status: "not_found", workflowId };
+      const details: WorkflowNotFound = { status: "not_found", workflowId };
       return {
         content: [
           {
@@ -1254,7 +1367,7 @@ export function registerWorkflowTool(
       signal,
       onUpdate,
       ctx: ExtensionContext,
-    ): Promise<AgentToolResult<unknown>> {
+    ): Promise<AgentToolResult<WorkflowDetails>> {
       const orchestrationContext = getOrchestrationContext();
       if (orchestrationContext) {
         const error =
@@ -1690,7 +1803,11 @@ export function registerWorkflowTool(
         };
       }
     },
-  } satisfies ToolDefinition<typeof workflowParameters>;
+  } satisfies ToolDefinition<
+    typeof workflowParameters,
+    WorkflowDetails | WorkflowProgressDetails,
+    unknown
+  >;
 
   registerToolWithDefaultGuidance(pi, workflowTool);
   const eager = sessionScope
@@ -1739,7 +1856,7 @@ export function registerWorkflowTool(
       _signal,
       _update,
       ctx,
-    ): Promise<AgentToolResult<unknown>> {
+    ): Promise<WorkflowStatusResponse> {
       const durable = durableQuery(params.workflowId, ctx, "status");
       if (durable) return durable;
       const st = getWorkflowJobForOwner(params.workflowId, owner());
@@ -1845,7 +1962,7 @@ export function registerWorkflowTool(
       signal,
       _update,
       ctx,
-    ): Promise<AgentToolResult<unknown>> {
+    ): Promise<WorkflowResultResponse> {
       const durable = durableQuery(params.workflowId, ctx, "result");
       if (durable) return durable;
       const workflowOwner = owner();
@@ -2072,7 +2189,13 @@ export function registerWorkflowTool(
       },
       { additionalProperties: false },
     ),
-    async execute(_id, params, _signal, _update, ctx) {
+    async execute(
+      _id,
+      params,
+      _signal,
+      _update,
+      ctx,
+    ): Promise<AgentToolResult<WorkflowApprovalDetails>> {
       try {
         const current = owner();
         if (
@@ -2154,7 +2277,7 @@ export function registerWorkflowTool(
       _signal,
       _update,
       ctx,
-    ): Promise<AgentToolResult<unknown>> {
+    ): Promise<AgentToolResult<WorkflowCancelDetails>> {
       const durable = durableQuery(
         params.workflowId,
         ctx,
@@ -2235,7 +2358,7 @@ export function registerWorkflowTool(
         description: "The workflow script to save (validated before writing).",
       }),
     }),
-    async execute(_id, params): Promise<AgentToolResult<unknown>> {
+    async execute(_id, params): Promise<AgentToolResult<WorkflowSaveDetails>> {
       try {
         const file = saveWorkflowScript(params.name, params.script);
         return {
@@ -2265,7 +2388,7 @@ export function registerWorkflowTool(
     description: "List saved workflows (name + description).",
     parameters: Type.Object({}),
     outputSchema: WorkflowListOutputSchema,
-    async execute() {
+    async execute(): Promise<WorkflowListResponse> {
       const items = listSavedWorkflows();
       const text = items.length
         ? items.map((w) => `- ${w.name}: ${w.description}`).join("\n")
@@ -2294,7 +2417,10 @@ export function registerWorkflowTool(
         description: "Name of the saved workflow to delete.",
       }),
     }),
-    async execute(_id, params): Promise<AgentToolResult<unknown>> {
+    async execute(
+      _id,
+      params,
+    ): Promise<AgentToolResult<WorkflowDeleteDetails>> {
       try {
         const existed = deleteWorkflowScript(params.name);
         return {

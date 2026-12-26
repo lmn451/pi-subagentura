@@ -89,7 +89,7 @@ describe("asynchronous current mux discovery", () => {
     expect(execFileSync).not.toHaveBeenCalled();
   });
 });
-it.each([
+const candidates = [
   ["tmux", { TMUX_PANE: "%4" }],
   ["zellij", { ZELLIJ: "1" }],
   ["herdr", { HERDR_ENV: "1" }],
@@ -101,7 +101,9 @@ it.each([
   ["wezterm", { WEZTERM_PANE: "1" }],
   ["cmux", { TERM_PROGRAM: "cmux" }],
   ["kitty", { KITTY_WINDOW_ID: "1", KITTY_LISTEN_ON: "unix:/tmp/kitty.sock" }],
-] as const)(
+] as const;
+
+it.each(candidates)(
   "reports Linux process-table failures before probing %s",
   async (mux, markers) => {
     vi.spyOn(process, "platform", "get").mockReturnValue("linux");
@@ -109,6 +111,9 @@ it.each([
     const result = resolveCurrentMuxContextAsync(markers);
     const read = pending.shift()!;
     expect(read.file).toBe("ps");
+    expect(vi.mocked(execFile).mock.calls[0]![2]).toMatchObject({
+      timeout: 1500,
+    });
     now.mockReturnValue(1522);
     read.reply(
       Object.assign(new Error("private process text"), {
@@ -129,6 +134,52 @@ it.each([
     expect(execFile).toHaveBeenCalledTimes(1);
   },
 );
+
+it.each(candidates)(
+  "limits %s launch discovery to two process reads on Linux after timeouts",
+  async (mux, markers) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    const result = resolveCurrentMuxContextAsync(markers, undefined, "launch");
+    for (const timeout of [3000, 5000]) {
+      const read = pending.shift()!;
+      expect(read.file).toBe("ps");
+      expect(vi.mocked(execFile).mock.lastCall![2]).toMatchObject({ timeout });
+      read.reply(
+        Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }),
+        "",
+        "",
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(pending).toEqual([]);
+    await expect(result).resolves.toMatchObject({
+      kind: "unavailable",
+      candidates: [mux],
+      message: expect.stringContaining(
+        "stage=process_table, reason=ps_timeout",
+      ),
+    });
+  },
+);
+
+it("rejects a late full process table before a macOS cmux launch", async () => {
+  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  const result = resolveCurrentMuxContextAsync(
+    { TERM_PROGRAM: "cmux" },
+    undefined,
+    "launch",
+  );
+  now.mockReturnValue(3000);
+  pending.shift()!.reply(null, table, "");
+  await expect(result).resolves.toMatchObject({
+    kind: "unavailable",
+    message: expect.stringContaining(
+      "stage=process_table, reason=deadline_elapsed",
+    ),
+  });
+  expect(execFile).toHaveBeenCalledOnce();
+});
 
 describe("asynchronous kitty discovery", () => {
   const server = "unix:/tmp/test kitty #1.sock";
@@ -172,6 +223,31 @@ describe("asynchronous kitty discovery", () => {
     expect(pending).toEqual([]);
     expect(execFile).toHaveBeenCalledTimes(2);
     expect(execFileSync).not.toHaveBeenCalled();
+  });
+
+  it("verifies the kitty owner after a full process table timeout", async () => {
+    stubKittyProcessEnv();
+    const launch = resolveMuxForLaunch();
+    const timeout = Object.assign(new Error("timeout"), {
+      code: null,
+      killed: true,
+      signal: "SIGTERM",
+    });
+    pending.shift()!.reply(timeout, "", "");
+    await Promise.race([
+      launch,
+      new Promise<void>((resolve) => setImmediate(resolve)),
+    ]);
+    expect(pending.map(({ file }) => file)).toEqual(["ps"]);
+    pending.shift()!.reply(null, kittyTable, "");
+    await vi.waitFor(() => expect(pending[0]?.file).toBe("kitty"));
+    expect(vi.mocked(execFile).mock.lastCall![2]).toMatchObject({
+      timeout: 1500,
+    });
+    pending.shift()!.reply(null, listing(101), "");
+    await expect(launch).resolves.toMatchObject({
+      context: { mux: "kitty", paneId: "7" },
+    });
   });
 
   it("blocks auto launch when the kitty window is not listed", async () => {

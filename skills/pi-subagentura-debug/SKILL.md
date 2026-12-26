@@ -61,11 +61,15 @@ Herdr, or other terminal.
    of the affected Pi PID and its ancestry, record PID, PPID, TTY, and command
    name. On macOS with a valid Herdr Core candidate, the selector first reads
    `ps -axo pid=,ppid=`, then reads TTY and command names only for Pi and its
-   ancestors. The links must agree in both snapshots within one 1.5-second
-   process-inspection budget. Async Core ancestry reads share two slots per
-   Pi process. Each admitted read starts a fresh budget. A full queue, expired
-   wait, or failed inspection cannot authorize a launch. Other macOS and
-   Linux paths use `ps -axo pid=,ppid=,tty=,comm=`. An ancestry failure stops
+   ancestors. Both snapshots must agree and share one budget per attempt.
+   Async Core inspections share two slots per Pi process. A retry keeps its
+   slot and starts again from `links`. Other macOS and Linux paths use a
+   single `ps -axo pid=,ppid=,tty=,comm=` read per attempt.
+   For all backends, automatic launches get 3 seconds for the first process
+   inspection. Only a `ps_timeout` starts one retry with a new 5-second
+   budget. The error describes the final attempt only. Startup and activity
+   checks get 1.5 seconds and do not retry. A full queue, expired wait, or
+   failed inspection cannot authorize a launch. An ancestry failure stops
    the selector before host verification; it does not establish a host CLI
    failure. For any failed mux process read, save `stage`, `reason`, and
    `elapsed` from the tool result. `process_table` is the single full-table

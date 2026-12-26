@@ -1900,7 +1900,9 @@ function readJournal(
       : [];
     const uncertain = uncertainIds.length > 0;
     return {
-      status: terminal?.kind ?? (running ? "running" : "interrupted"),
+      status:
+        terminal?.kind ??
+        (running ? ("running" as const) : ("interrupted" as const)),
       runEpoch,
       usage: usage(),
       ...(flow

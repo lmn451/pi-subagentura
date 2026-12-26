@@ -58,6 +58,7 @@ let server: Server;
 const pid = process.pid;
 const table = `${pid} 1 pts/2 node\n1 0 ? init\n`;
 let cwd: string;
+let maxProcessTimeout: number;
 
 function flush(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -120,9 +121,12 @@ beforeEach(async () => {
   vi.stubEnv("HC_TERMINAL_ID", "t13s");
   vi.stubEnv("HC_TERMINAL_SOCKET", socket);
   pending.length = 0;
+  maxProcessTimeout = 1500;
   asyncQuery.mockReset().mockImplementation((command, args, options, reply) => {
     expect(options.timeout).toBeGreaterThan(0);
-    expect(options.timeout).toBeLessThanOrEqual(1500);
+    expect(options.timeout).toBeLessThanOrEqual(
+      command === "ps" ? maxProcessTimeout : 1500,
+    );
     const kill = vi.fn();
     const closePipes = vi.fn();
     pending.push({ command, args, options, reply, kill, closePipes });
@@ -198,11 +202,13 @@ describe("native mux startup guidance (no Intercom)", () => {
     await completeOwnership("t13s");
     expect(root.note()).toContain("Pane: t13s");
 
+    maxProcessTimeout = 3000;
     const launch = resolveMuxForLaunch();
     const rejected = expect(launch).rejects.toThrow(
       /No pane was created.*get_current_pane_activity.*mux and pane.*unknown focus.*without retrying.*only if the user explicitly/i,
     );
     expect(pending.map(({ command }) => command)).toEqual(["ps"]);
+    expect(pending[0]?.options.timeout).toBe(3000);
     expect(pending[0]?.options.killSignal).toBeUndefined();
     pending.shift()!.reply(new Error("private process error"), "");
     await rejected;
