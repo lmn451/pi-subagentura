@@ -686,6 +686,7 @@ function persistPolledState(
   entry: InteractiveSubagentPersistedStateV2,
 ): void {
   entry.eventByteCursor = state.eventByteCursor ?? 0;
+  entry.usageRetry = state.usageRetry;
   entry.activeTurnId = state.activeTurnId;
   entry.pendingDeliveries = state.pendingDeliveries ?? [];
   entry.deliveryReceipts = state.deliveryReceipts ?? [];
@@ -847,19 +848,44 @@ async function runPollArtifactChanges(
         state.parentSessionId ?? state.usageParentSessionId,
         state.id,
       );
+      // Replay at most one batch behind the lifecycle cursor. Never replay
+      // notifications or let accounting failures block completion delivery.
+      const retry = state.usageRetry;
+      if (retry && retry.offset < cursor) {
+        const backlog = readEventBatch(art, retry.offset);
+        let turnId = retry.turnId;
+        let offset = Math.min(backlog.endOffset, cursor);
+        for (const record of backlog.records) {
+          if (record.endOffset > cursor) break;
+          const ev = record.event;
+          if (ev.type === "turn_started") turnId = ev.turnId;
+          if (
+            ev.type === "usage_settled" &&
+            ev.turnId === turnId &&
+            !writeUsage([ev.sample])
+          ) {
+            offset = record.startOffset;
+            break;
+          }
+        }
+        state.usageRetry = offset < cursor ? { offset, turnId } : undefined;
+      } else {
+        state.usageRetry = undefined;
+      }
       let nextCursor = cursor;
       let queueBlocked = false;
       for (const record of records) {
         const ev = record.event;
         if (ev.type === "usage_settled") {
           if (
+            !state.usageRetry &&
             lifecycle.currentTurnId === ev.turnId &&
             !writeUsage([ev.sample])
           ) {
-            // Leave the failed record unconsumed for the next poll.
-            pendingUsage.add(state.id);
-            queueBlocked = true;
-            break;
+            state.usageRetry = {
+              offset: record.startOffset,
+              turnId: ev.turnId,
+            };
           }
           nextCursor = record.endOffset;
           continue;
@@ -1148,6 +1174,7 @@ async function runPollArtifactChanges(
         state.status === "cancelled" || state.status === "exited";
       if (
         terminal &&
+        !state.usageRetry &&
         !pendingUsage.has(state.id) &&
         state.parentSessionId &&
         (state.pendingDeliveries?.length ?? 0) === 0

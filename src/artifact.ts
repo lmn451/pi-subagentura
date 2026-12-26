@@ -1562,6 +1562,7 @@ export interface InteractiveSubagentPersistedStateV2 {
   /** Closed analytics dimensions only; never task, prompt, output, or identity. */
   telemetry?: PersistedInteractiveTelemetry;
   eventByteCursor?: number;
+  usageRetry?: { offset: number; turnId: string };
   activeTurnId?: string;
   pendingDeliveries?: PersistedDeliveryIntent[];
   deliveryReceipts?: string[];
@@ -2358,6 +2359,21 @@ function normalizeV2StatePayload(
           ? { parentSessionId: entry.parentSessionId }
           : {}),
         eventByteCursor: cursor(entry.eventByteCursor, 0),
+        ...(entry.usageRetry &&
+        typeof entry.usageRetry === "object" &&
+        "offset" in entry.usageRetry &&
+        "turnId" in entry.usageRetry &&
+        typeof entry.usageRetry.turnId === "string" &&
+        entry.usageRetry.turnId.length <= MAX_TURN_ID_LENGTH &&
+        cursor(entry.usageRetry.offset, -1) >= 0 &&
+        cursor(entry.usageRetry.offset, -1) < cursor(entry.eventByteCursor, 0)
+          ? {
+              usageRetry: {
+                offset: cursor(entry.usageRetry.offset, 0),
+                turnId: entry.usageRetry.turnId,
+              },
+            }
+          : {}),
         ...(typeof entry.activeTurnId === "string"
           ? { activeTurnId: entry.activeTurnId }
           : {}),
@@ -2634,6 +2650,7 @@ export function appendInteractiveState(
     current.states[entry.id] = {
       ...entry,
       eventByteCursor: "eventByteCursor" in entry ? entry.eventByteCursor : 0,
+      usageRetry: "usageRetry" in entry ? entry.usageRetry : undefined,
       pendingDeliveries:
         "pendingDeliveries" in entry ? entry.pendingDeliveries : [],
       deliveryReceipts:

@@ -190,6 +190,62 @@ it("retries an uncredited usage checkpoint after the parent write fails", async 
   expect(appendUsage).toHaveBeenCalledTimes(2);
 });
 
+it("delivers completion and exit once while usage writes keep failing", async () => {
+  const { art, appendUsage, entries, pi, scope, state } = setup();
+  const poll = () =>
+    pollArtifactChanges(pi as unknown as ExtensionAPI, sessionOwner(scope));
+  pi.appendEntry.mockImplementation((customType, data) => {
+    entries.push({
+      type: "custom",
+      customType,
+      data,
+      id: "receipt",
+      parentId: null,
+      timestamp: new Date(0).toISOString(),
+    });
+  });
+  const usageEntries = () => entries.filter((entry) => entry.type === "usage");
+  const fail = () => {
+    throw new Error("usage unavailable");
+  };
+  appendUsage.mockImplementationOnce(fail).mockImplementationOnce(fail);
+  appendTurnStarted(art);
+  appendUsageSample(art);
+  const base = {
+    version: 2,
+    turnId: "pi-user-entry-1",
+    status: "done",
+    exitCode: 0,
+  } as const;
+  appendEvent(art, {
+    ...base,
+    type: "completion",
+    eventId: "complete",
+    ts: 11,
+    outcome: "done",
+    source: "agent_settled",
+  });
+  appendEvent(art, {
+    ...base,
+    type: "process_exited",
+    eventId: "exit",
+    ts: 12,
+  });
+  await poll();
+  expect(state.status).toBe("exited");
+  expect(state.lifecycle?.completionOutcome).toBe("done");
+  expect(state.eventByteCursor).toBe(readEventRecords(art).at(-1)?.endOffset);
+  await poll();
+  expect(usageEntries()).toHaveLength(0);
+  expect(state.deliveryReceipts).toHaveLength(1);
+  await poll();
+  await poll();
+  expect(usageEntries()).toHaveLength(1);
+  expect(appendUsage).toHaveBeenCalledTimes(3);
+  expect(pi.appendEntry).toHaveBeenCalledOnce();
+  expect(state.deliveryReceipts).toHaveLength(1);
+});
+
 it("does not credit usage to a different live parent session", async () => {
   const { art, appendUsage, pi, scope, state } = setup({
     sessionId: "replacement-session",

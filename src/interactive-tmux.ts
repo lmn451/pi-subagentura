@@ -323,6 +323,7 @@ export interface InteractiveSubagentState {
   artifactDir: string;
   /** Physical byte offset consumed from events.ndjson. */
   eventByteCursor?: number;
+  usageRetry?: { offset: number; turnId: string };
   /** Current child Pi turn identity, persisted across reloads. */
   activeTurnId?: string;
   /** Durable completion queue and reconciled custom-message receipts. */
