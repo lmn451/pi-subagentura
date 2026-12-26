@@ -43,6 +43,7 @@ import {
   isForceJevEnabled,
   isRoutingEnabled,
 } from "./routing-factory";
+import { registerNamedAgents } from "./named-agents";
 import { detectEnvironment } from "./environment";
 import { registerSessionHandlers } from "./session-handlers";
 import {
@@ -216,6 +217,7 @@ On cancellation, stop routing that request.
 `.trim();
 
 export default function (pi: ExtensionAPI) {
+  registerNamedAgents(pi);
   const environment = detectEnvironment();
   const inheritedChildMarker = process.env.PI_SUBAGENTURA_CHILD === "1";
   const hasChildArtifactBootstrap = Boolean(
@@ -299,9 +301,14 @@ export default function (pi: ExtensionAPI) {
       }
     }
     prompts.push(...hostPrompts);
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n${prompts.join("\n\n")}`,
-    };
+    const guidance = prompts.join("\n\n");
+    const options = event.systemPromptOptions;
+    if (options?.sections && options.forceSystemPrompt === undefined) {
+      options.sections.pi_subagentura = guidance;
+      return;
+    }
+    // Pi ignores sections when an earlier handler has forced an exact prompt.
+    return { systemPrompt: `${event.systemPrompt}\n\n${guidance}` };
   });
   if (childArtifactOwnership) {
     registerChildProtocol(pi, childArtifactOwnership);

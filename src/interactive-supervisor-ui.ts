@@ -971,6 +971,8 @@ function focusReturnHint(state: InteractiveSubagentState): string {
       return "Rex block focus; use the terminal focus command above";
     case "cmux":
       return "cmux surface focus; use the terminal focus command above";
+    case "kitty":
+      return "kitty window focus; use the terminal focus command above";
     case "wezterm":
       return "WezTerm pane focus; use the terminal focus command above";
     case "zellij":

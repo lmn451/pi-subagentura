@@ -162,6 +162,8 @@ interface CompletionCoordinatorState {
   groupReservations: Map<string, number>;
   reservedGroups: Set<string>;
   groupsSealed: boolean;
+  workflowScans?: number;
+  incompleteWorkflowGroups?: Set<string>;
   overflow: CompletionOverflowState;
   manifestRetryAttempt: number;
   manifestRetryExhausted: boolean;
@@ -1383,6 +1385,10 @@ function readyRecords(state: CompletionCoordinatorState): CompletionRecord[] {
     (record) =>
       !state.consumed.has(record.completionId) &&
       !state.dispatchAttempted.has(record.completionId) &&
+      !(state.workflowScans && record.policy === "group") &&
+      !(
+        record.groupId && state.incompleteWorkflowGroups?.has(record.groupId)
+      ) &&
       (record.status === "error" || groupIsReady(state, record)),
   );
 }
@@ -1806,6 +1812,67 @@ export function registerCompletionExpectations(
   pruneCoordinatorState(state);
 }
 
+/** Restore existing members only. Never open the recovered group to new work.
+ * Keep already persisted group notices behind the barrier during discovery. */
+export function beginWorkflowNoticeScan(owner: SessionOwnerToken) {
+  const state = getState(owner);
+  if (!state) return;
+  state.workflowScans = (state.workflowScans ?? 0) + 1;
+  const restoring = new Set<string>();
+  const verifiedGroups = new Set<string>();
+  for (const record of state.records.values())
+    if (
+      record.source === "workflow" &&
+      record.groupId &&
+      record.references.some((ref) => ref.label === "checkpoint")
+    )
+      restoring.add(record.groupId);
+  let finished = false;
+  return {
+    register(groupId: string, sourceId: string, received = false) {
+      if (finished || getState(owner) !== state) return;
+      const key = completionMemberKey("workflow", sourceId);
+      const normalized = normalizeGroupId(groupId);
+      restoring.add(normalized);
+      let group = state.groups.get(normalized);
+      if (!group) {
+        if (
+          state.groups.size + state.reservedGroups.size >=
+          MAX_COMPLETION_GROUPS
+        )
+          throw new Error("Too many recovered workflow groups");
+        group = {
+          groupId: normalized,
+          members: new Set(),
+          terminalMembers: new Set(),
+          sealed: true,
+        };
+        state.groups.set(normalized, group);
+      }
+      if (!group.members.has(key) && group.members.size >= MAX_GROUP_MEMBERS)
+        throw new Error("Recovered group is full");
+      group.members.add(key);
+      verifiedGroups.add(normalized);
+      if (received) group.terminalMembers.add(key);
+    },
+    finish(complete: boolean) {
+      if (finished) return;
+      finished = true;
+      if (complete) {
+        // Only journal-backed groups seen in this pass can leave quarantine.
+        // A transcript entry alone does not verify recovered membership.
+        for (const groupId of verifiedGroups)
+          state.incompleteWorkflowGroups?.delete(groupId);
+      } else {
+        const blocked = (state.incompleteWorkflowGroups ??= new Set());
+        for (const groupId of restoring) blocked.add(groupId);
+      }
+      state.workflowScans = (state.workflowScans ?? 1) - 1;
+      if (!state.workflowScans && getState(owner) === state)
+        scheduleFlush(state);
+    },
+  };
+}
 export function publishCompletion(
   value: CompletionRecord,
   owner?: SessionOwnerToken,
@@ -2084,6 +2151,35 @@ export function flushCompletionManifests(owner?: SessionOwnerToken): void {
   }
   reconcileState(state);
 }
+// An accepted tool call or a persisted notice is not a delivery receipt.
+// Retire a discovery hint only for a manifest or explicit result collection.
+export function workflowDeliveryReceipts(
+  owner: SessionOwnerToken,
+): (id: string) => boolean {
+  const receipts = new Set<string>();
+  let offset = 0;
+  return (id) => {
+    const entries =
+      resolveLiveSessionScope(owner)?.sessionManager?.getEntries?.() ?? [];
+    if (entries.length < offset) {
+      receipts.clear();
+      offset = 0;
+    }
+    for (; offset < entries.length; offset++) {
+      const entry = entries[offset];
+      for (const id of completionIdsFromManifest(entry))
+        if (id.startsWith("workflow:")) receipts.add(id);
+      const consumed = consumptionFromEntry(entry);
+      if (!consumed || consumed.reason === "lifecycle") continue;
+      if ("completionIds" in consumed) {
+        for (const id of consumed.completionIds)
+          if (id.startsWith("workflow:")) receipts.add(id);
+      } else if (consumed.source === "workflow")
+        receipts.add("workflow:" + consumed.sourceId);
+    }
+    return receipts.has(id);
+  };
+}
 export function retireSessionScopedCompletions(
   owner: SessionOwnerToken,
   includeInteractive = false,
@@ -2093,6 +2189,16 @@ export function retireSessionScopedCompletions(
   reconcileState(state);
   const completionIds = [...state.records.values()]
     .filter((record) => includeInteractive || record.source !== "interactive")
+    .filter(
+      (record) =>
+        !(
+          record.source === "workflow" &&
+          record.references.some(
+            (ref) =>
+              ref.label === "checkpoint" && ref.value.startsWith("checkpoint:"),
+          )
+        ),
+    )
     .filter((record) => !state.consumed.has(record.completionId))
     .map((record) => record.completionId);
   if (completionIds.length === 0) return;

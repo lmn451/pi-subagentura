@@ -65,6 +65,12 @@ export interface ExtensionSettings {
 export type InvalidSettingReporter = (message: string) => void;
 
 export function registerExtensionSettings(pi: ExtensionAPI): void {
+  pi.registerFlag("workflow-eager", {
+    type: "string",
+    default: "off",
+    description:
+      "Route eligible interactive requests to a durable workflow: off, preferred or always.",
+  });
   pi.registerFlag(SPLIT_FLAG, {
     description:
       "Automatically split broad requests into coordinated parts, with default depth 4 (requires --orchestratorv2)",

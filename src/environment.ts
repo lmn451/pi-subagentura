@@ -1,4 +1,5 @@
 import { posix, win32 } from "node:path";
+import { isKittyListenAddress } from "./multiplexer-contracts";
 import type {
   TelemetryParentMux,
   TelemetrySessionHost,
@@ -63,6 +64,7 @@ export function sanitizeTelemetryParentMux(value: unknown): TelemetryParentMux {
     value === "rex" ||
     value === "wezterm" ||
     value === "cmux" ||
+    value === "kitty" ||
     value === "herdr-core"
     ? value
     : "unknown";
@@ -137,6 +139,12 @@ export function detectEnvironment(
     hasNativeMarker(env.CMUX_SURFACE_ID)
   ) {
     muxCandidates.push("cmux");
+  }
+  if (
+    hasNativeMarker(env.KITTY_WINDOW_ID) &&
+    isKittyListenAddress(env.KITTY_LISTEN_ON)
+  ) {
+    muxCandidates.push("kitty");
   }
   const parentMux = sanitizeTelemetryParentMux(
     muxCandidates.length === 1 ? muxCandidates[0] : "unknown",

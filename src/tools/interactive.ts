@@ -1,3 +1,7 @@
+import {
+  CAPTURE_RESPONSE_FILE,
+  resolveAgentLaunch,
+} from "../named-agent-launch";
 import { readArtifactDocument } from "../artifact-read";
 import {
   artifactOutputContent,
@@ -21,7 +25,13 @@ import { Text } from "@earendil-works/pi-tui";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Type, type Static } from "typebox";
 import isPathInside from "is-path-inside";
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
@@ -71,7 +81,12 @@ import {
   upsertOrchestratorRoutingEntry,
   type OrchestratorRoutingEntry,
 } from "../orchestrator-routing";
-import { InteractiveParams, MAX_INTERACTIVE_CONTEXT_BYTES } from "../schemas";
+import {
+  InteractiveParams,
+  MAX_INTERACTIVE_CONTEXT_BYTES,
+  SplitHandoffFields,
+} from "../schemas";
+import { checkSplitHandoff } from "../split-dispatch";
 import { registerToolWithDefaultGuidance } from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
@@ -120,6 +135,7 @@ const CurrentPaneActivityOutputSchema = Type.Object({
       Type.Literal("wezterm"),
       Type.Literal("herdr-core"),
       Type.Literal("cmux"),
+      Type.Literal("kitty"),
     ]),
   ),
   paneId: Type.Optional(Type.String()),
@@ -143,6 +159,7 @@ const InteractiveStatusItemOutputSchema = Type.Object({
     Type.Literal("wezterm"),
     Type.Literal("herdr-core"),
     Type.Literal("cmux"),
+    Type.Literal("kitty"),
   ]),
   paneId: Type.String(),
   startedAt: Type.Number(),
@@ -579,7 +596,7 @@ export function registerInteractiveSubagentTools(
     label: "Interactive Subagent",
     description: [
       "Spawn an attachable Pi child in a supported terminal and return immediately with attach or focus commands and its session file.",
-      "Leave mux unset unless the user selects a backend. Auto uses the verified current terminal (tmux, Zellij, Herdr, Herdr Core, WezTerm, Rex, or cmux); it uses detached tmux only when no current host is detected, not when ownership is unclear.",
+      "Leave mux unset unless the user selects a backend. Auto uses the verified current terminal (tmux, Zellij, Herdr, Herdr Core, WezTerm, Rex, cmux, or kitty); it uses detached tmux only when no current host is detected, not when ownership is unclear.",
       "Use this when the user wants to attach to the sub-agent session and continue follow-ups there.",
       "This is intentionally separate from SDK subagents: it favors observability and attachability over in-process execution.",
       "By default, prefer the current/parent provider and model.",
@@ -732,6 +749,22 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
+      const plan =
+        topLevelOrchestratorV2 && registration.scope
+          ? checkSplitHandoff(
+              registration.scope,
+              () => parentBranchEntries(ctx),
+              params,
+            )
+          : undefined;
+      if (plan?.error) {
+        reportSpawnFailure("context", undefined, "routing_metadata_validation");
+        return {
+          content: [{ type: "text", text: plan.error }],
+          details: { status: "split_plan_required" },
+          isError: true,
+        };
+      }
       const contextParams = params as typeof params & {
         includeContext?: boolean;
         context?: string;
@@ -775,6 +808,20 @@ export function registerInteractiveSubagentTools(
           undefined,
           "completion_policy_validation",
         );
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [
+            { type: "text", text: `Sub-agent not started: ${message}` },
+          ],
+          details: { status: "error", error: message },
+          isError: true,
+        };
+      }
+      let launch: ReturnType<typeof resolveAgentLaunch>;
+      try {
+        launch = resolveAgentLaunch(pi, ctx, params);
+      } catch (error) {
+        reportSpawnFailure("context");
         const message = error instanceof Error ? error.message : String(error);
         return {
           content: [
@@ -850,7 +897,10 @@ export function registerInteractiveSubagentTools(
       }
 
       const taskPreview = params.task.replace(/\s+/g, " ").slice(0, 48);
-      const name = params.name ?? `Subagent: ${taskPreview || "interactive"}`;
+      const name =
+        params.name ??
+        params.agent ??
+        `Subagent: ${taskPreview || "interactive"}`;
       const targetCwd = params.cwd ?? ctx.cwd;
 
       try {
@@ -858,8 +908,10 @@ export function registerInteractiveSubagentTools(
           signal,
           name,
           task: params.task,
-          persona: params.persona,
-          model: params.model,
+          persona: launch.systemPrompt ?? launch.persona,
+          tools: launch.tools,
+          model: launch.model,
+          modelProvider: launch.resolvedModel?.provider,
           cwd: targetCwd,
           contextText,
           background: params.background, // defaults to true (hidden) inside the helper
@@ -868,10 +920,11 @@ export function registerInteractiveSubagentTools(
           muxPreference: params.mux, // pass through user's mux preference
           parentCwd: ctx.cwd,
           parentSessionId,
-          thinkingLevel: params.thinkingLevel,
+          thinkingLevel: launch.thinkingLevel,
           sessionScope: registration.scope,
           spawnTreeContext: registration.scope?.spawnTreeContext,
           requireActivePaneForUserAttention: topLevelOrchestratorV2,
+          assertSplitPlanCurrent: plan?.assertCurrent,
           telemetryInvocationSource: "interactive",
           telemetryAsync: true,
           spawnRequestedAt: spawnStartedAt,
@@ -1217,8 +1270,8 @@ export function registerInteractiveSubagentTools(
       "only after its completed turn is idle and its workflow runner has consumed the result. It is",
       "promoted to standalone only after that follow-up is sent successfully. An idle follow-up resets",
       "future completion delivery to independent each; a source can satisfy a group only once, so later",
-      "turns from that source/group are also independent. The child will run the new turn and (per its",
-      "system prompt) call '$ARTIFACT_DIR/cli.mjs done 0' again when it finishes. Use",
+      "turns from that source/group are also independent. The child will run the new turn and follow its",
+      "system prompt to report completion. Use",
       "get_interactive_subagent_status to check the pane state first if you're not sure it's still alive.",
     ].join("\n"),
     parameters: Type.Object({
@@ -1226,6 +1279,15 @@ export function registerInteractiveSubagentTools(
         description:
           "Interactive sub-agent ID returned by subagent_interactive",
       }),
+      ...SplitHandoffFields,
+      routingDescription: Type.Optional(
+        Type.String({
+          minLength: 1,
+          maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+          description:
+            "For an implicit split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
+        }),
+      ),
       message: Type.String({
         description:
           "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
@@ -1235,11 +1297,15 @@ export function registerInteractiveSubagentTools(
     async execute(
       _toolCallId,
       params,
+      _signal,
+      _onUpdate,
+      ctx,
     ): Promise<
       AgentToolResult<{
         id: string;
         status:
           | InteractiveSubagentState["status"]
+          | "split_plan_required"
           | "invalid_id"
           | "empty_message"
           | "message_too_large"
@@ -1343,12 +1409,33 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
+      const plan =
+        !isChild && registration?.scope && isOrchestratorV2Enabled(pi)
+          ? checkSplitHandoff(
+              registration.scope,
+              () => parentBranchEntries(ctx),
+              params,
+              params.id,
+            )
+          : undefined;
+      if (plan?.error) {
+        return {
+          content: [{ type: "text", text: plan.error }],
+          details: { id: params.id, status: "split_plan_required" },
+          isError: true,
+        };
+      }
       // sendCommandToPane uses send-keys + Enter; it throws synchronously if the
       // pane is gone (e.g. the child exited between the status check and now).
       // Wrap so the parent gets a structured error instead of an exception trace.
       const startsNewTurn = state.status === "idle";
       try {
-        sendCommandToPane(state, params.message + FOLLOWUP_COMPLETION_REMINDER);
+        const reminder =
+          state.artifactDir &&
+          existsSync(join(state.artifactDir, CAPTURE_RESPONSE_FILE))
+            ? ""
+            : FOLLOWUP_COMPLETION_REMINDER;
+        sendCommandToPane(state, params.message + reminder);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return {

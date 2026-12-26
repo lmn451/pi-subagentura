@@ -21,6 +21,7 @@ import type {
   ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 
+import { excludeImplicitMcp } from "./named-agent-launch";
 import * as CodingAgent from "@earendil-works/pi-coding-agent";
 import {
   createAgentSession,
@@ -746,30 +747,29 @@ export function resolveModel(
 
   // Only exact matching — no fuzzy/substring guessing.
   // The AI should call list_available_models and pick from the list.
-  if (parentModelRegistry) {
-    if (modelId.includes("/")) {
-      const [provider, id] = modelId.split("/", 2);
-      const exact = parentModelRegistry.find(provider, id);
-      if (exact) return exact;
-    } else {
-      // Bare id — search all models in parent registry
-      for (const m of parentModelRegistry.getAll()) {
-        if (m.id === modelId) return m;
-      }
-    }
-  }
-
-  // Fall back to the generated built-in catalog (built-in models only)
-  if (modelId.includes("/")) {
-    const [provider, id] = modelId.split("/", 2);
+  const lookup = getBuiltinModel as (
+    provider: BuiltinProvider,
+    id: string,
+  ) => Model<Api> | undefined;
+  const separator = modelId.indexOf("/");
+  if (separator !== -1) {
+    const provider = modelId.slice(0, separator);
+    const id = modelId.split("/", 2)[1];
     return (
-      getBuiltinModel(provider as BuiltinProvider, id as never) ?? defaultModel
+      parentModelRegistry?.find(provider, id) ??
+      lookup(provider as BuiltinProvider, id) ??
+      defaultModel
     );
   }
 
+  const registered = parentModelRegistry
+    ?.getAll()
+    .find((model) => model.id === modelId);
+  if (registered) return registered;
+
   // Bare id — exact match across all providers
   for (const provider of getBuiltinProviders()) {
-    const found = getBuiltinModel(provider, modelId as never);
+    const found = lookup(provider, modelId);
     if (found) return found;
   }
 
@@ -829,6 +829,9 @@ export function buildLiveUpdate(
 // ── startSubagentJob ────────────────────────────────────────────────
 
 export interface StartSubagentJobParams {
+  resolvedModel?: Model<Api>;
+  systemPrompt?: string;
+  tools?: string[];
   task: string;
   persona: string | undefined;
   modelOverride: string | undefined;
@@ -941,15 +944,11 @@ export async function startSubagentJob(
     );
   }
 
-  // Resolve model: exact match only, fallback to default
-  // Uses parent's modelRegistry to find extension-added models (e.g. minimax)
   let targetModel: Model<Api> | undefined;
   try {
-    targetModel = resolveModel(
-      modelOverride,
-      defaultModel,
-      parentModelRegistry,
-    );
+    targetModel =
+      params.resolvedModel ??
+      resolveModel(modelOverride, defaultModel, parentModelRegistry);
     if (targetModel) {
       copyProviderConfig(
         sessionRuntime,
@@ -1044,8 +1043,22 @@ export async function startSubagentJob(
 
   let session: AgentSession;
   try {
+    const { systemPrompt, tools } = params;
+    const resourceLoader = systemPrompt
+      ? new CodingAgent.DefaultResourceLoader({
+          cwd,
+          agentDir: CodingAgent.getAgentDir(),
+          appendSystemPromptOverride: (base) => [...base, systemPrompt],
+        })
+      : undefined;
+    if (resourceLoader) await resourceLoader.reload();
     session = (
       await createAgentSession({
+        ...(resourceLoader ? { resourceLoader } : {}),
+        ...(tools ? { tools } : {}),
+        ...(tools && excludeImplicitMcp(tools)
+          ? { excludeTools: ["mcp__*"] }
+          : {}),
         sessionManager: SessionManager.inMemory(),
         model: targetModel,
         cwd,

@@ -9,6 +9,7 @@ import {
   isRoutingEnabled,
 } from "../routing-factory";
 import {
+  MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
   listOrchestratorRoutingAuthorityEntries,
   loadOrchestratorAgentRegistryView,
   type OrchestratorAgentRegistryView,
@@ -32,13 +33,21 @@ import type {
   RoutingNoMatchReason,
 } from "../routing-engine";
 import { isValidRoutingEvidence } from "../routing-engine";
-import { readOrchestratorSplitMode } from "../settings";
+import {
+  readOrchestratorSplitMode,
+  isOrchestratorSplitEnabled,
+} from "../settings";
+import {
+  beginSplitAssessment,
+  latestSplitRequest,
+  registerSplitAdvisor,
+} from "../split-dispatch";
 import { assertNever } from "../artifact";
 
 /** Maximum task size handed to the provider adapter. */
 export const MAX_ORCHESTRATOR_ROUTE_TASK_BYTES = 16 * 1024;
 
-const MAX_ORCHESTRATOR_ROUTE_TASK_CHARS = 16 * 1024;
+const MAX_ORCHESTRATOR_ROUTE_TASK_CHARS = MAX_ORCHESTRATOR_ROUTE_TASK_BYTES;
 
 const ResolveOrchestratorRouteParams = Type.Object({
   scopeCheckChildId: Type.Optional(
@@ -58,7 +67,7 @@ const ResolveOrchestratorRouteParams = Type.Object({
       minLength: 1,
       maxLength: MAX_ORCHESTRATOR_ROUTE_TASK_CHARS,
       description:
-        "Minimal classifier-safe description of action, scope, deliverable, and required access for the whole request or one part. No embedded work material, secrets, private excerpts, or full request text. If a safe description is insufficient, do not call. Do not combine with task.",
+        "Minimal classifier-safe description of action, scope, deliverable, and required access for the whole request or one part (max 4096 UTF-8 bytes in split mode). No embedded work material, secrets, private excerpts, or full request text. If a safe description is insufficient, do not call. Do not combine with task.",
     }),
   ),
   task: Type.Optional(
@@ -187,7 +196,7 @@ export function registerOrchestratorRouterTool(
     name: "resolve_orchestrator_route",
     label: "Resolve Orchestrator Route",
     description:
-      "Ask the enabled advisor to assess a classifier-safe routing description, not a worker handoff. In split mode, assess the whole description first, then use part=true for each separate part only after split_needed. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
+      "Ask the enabled advisor to assess a classifier-safe routing description, not a worker handoff. In split mode, assess the whole request first. After split_needed assess at least two distinct parts with part=true before dispatch, then repeat the exact leaf routingDescription on each send or spawn. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
     parameters: ResolveOrchestratorRouteParams,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       let usage: Usage | undefined;
@@ -200,6 +209,23 @@ export function registerOrchestratorRouterTool(
             usage = sample;
           },
         });
+      const scope = resolveToolSessionScope(toolToken);
+      const record =
+        scope &&
+        params?.scopeCheckChildId === undefined &&
+        isOrchestratorSplitEnabled(pi)
+          ? beginSplitAssessment(
+              scope,
+              latestUserRequestIdentity(ctx)?.id,
+              params?.routingDescription,
+              params?.part === true,
+              signal,
+            )
+          : undefined;
+      if (record === "cancelled")
+        return routingAdviceResult({ kind: "cancelled" });
+      if (typeof record === "string")
+        return routingAdviceResult(errorDecision(record));
       const result = await resolveOrchestratorRoute({
         pi,
         toolToken,
@@ -211,6 +237,7 @@ export function registerOrchestratorRouterTool(
           ? createNativeEngine
           : (options.createEngine ?? createNativeEngine),
       });
+      record?.(result.details.decision);
       const advice =
         params?.scopeCheckChildId === undefined
           ? result
@@ -218,6 +245,7 @@ export function registerOrchestratorRouterTool(
       return { ...advice, ...(usage ? { usage } : {}) };
     },
   });
+  registerSplitAdvisor(pi);
   return true;
 }
 
@@ -259,10 +287,14 @@ async function resolveOrchestratorRoute(params: {
     params.params,
     !params.forceJev && !split,
   );
+  const maxBytes =
+    split && params.params?.scopeCheckChildId === undefined
+      ? MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES
+      : MAX_ORCHESTRATOR_ROUTE_TASK_BYTES;
   if (
     typeof description !== "string" ||
     description.trim().length === 0 ||
-    Buffer.byteLength(description, "utf8") > MAX_ORCHESTRATOR_ROUTE_TASK_BYTES
+    Buffer.byteLength(description, "utf8") > maxBytes
   ) {
     return routingAdviceResult(errorDecision("invalid_input"));
   }
@@ -606,17 +638,8 @@ function parentBranchEntries(ctx: unknown): readonly unknown[] {
 function latestUserRequestIdentity(
   ctx: unknown,
 ): UserRequestIdentity | undefined {
-  const branch = parentBranchEntries(ctx);
-  for (let index = branch.length - 1; index >= 0; index--) {
-    const entry = branch[index];
-    if (!entry || typeof entry !== "object") continue;
-    const record = entry as { id?: unknown; type?: unknown; message?: unknown };
-    if (record.type !== "message" || typeof record.id !== "string") continue;
-    if (!record.message || typeof record.message !== "object") continue;
-    if ((record.message as { role?: unknown }).role !== "user") continue;
-    return { id: record.id };
-  }
-  return undefined;
+  const request = latestSplitRequest(parentBranchEntries(ctx));
+  return request && { id: request.id };
 }
 
 function textContent(content: unknown): string {

@@ -155,6 +155,7 @@ function setUpPiPackages(agentDir: string, cwd: string): void {
   writeFileSync(
     join(agentDir, "settings.json"),
     JSON.stringify({
+      radiusIntroShown: true,
       packages: [source],
       extensions: [join(fixture, "mock-provider.ts"), "-builtin:mcp"],
     }),

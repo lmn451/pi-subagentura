@@ -53,6 +53,8 @@ export type WorkflowThinkingLevel =
   | "max";
 
 export interface WorkflowAgentOptions {
+  /** Stable operation ID for opt-in sequential checkpoints. */
+  readonly id?: string;
   readonly schema?: WorkflowJSONSchema;
   readonly label?: string;
   readonly phase?: string;
@@ -180,6 +182,7 @@ declare global {
   function workflow(
     name: string,
     childArgs?: WorkflowJSONValue,
+    options?: { readonly id: string },
   ): Promise<unknown>;
   function phase(title: string): void;
   function log(message: unknown): void;

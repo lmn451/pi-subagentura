@@ -1,4 +1,5 @@
 import { Type } from "typebox";
+import { MAX_LOCAL_SPLIT_PARTS } from "./split-dispatch";
 import {
   MAX_ORCHESTRATOR_ROUTING_ALIASES,
   MAX_ORCHESTRATOR_ROUTING_ALIAS_BYTES,
@@ -26,8 +27,18 @@ function thinkingLevelSchema(description: string) {
   });
 }
 
+const agentProfile = Type.Optional(
+  Type.String({
+    minLength: 1,
+    maxLength: 128,
+    description:
+      "Named agent profile. Its instructions precede persona. Explicit model and thinkingLevel override profile defaults. Named agents require an exact registered provider/id or a unique bare ID.",
+  }),
+);
+
 export const BaseParams = Type.Object(
   {
+    agent: agentProfile,
     task: Type.String({ description: "Task to delegate to the sub-agent" }),
     persona: Type.Optional(
       Type.String({
@@ -122,11 +133,39 @@ export const CancelParams = Type.Object({
   }),
 });
 
+export const SplitHandoffFields = {
+  splitPlan: Type.Optional(
+    Type.Array(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+      }),
+      {
+        minItems: 1,
+        maxItems: MAX_LOCAL_SPLIT_PARTS,
+        uniqueItems: true,
+        description:
+          "Only for a split parent without a routing advisor. List all independent responsibilities before dispatch. Use one entry only for indivisible work.",
+      },
+    ),
+  ),
+  explicitTarget: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 256,
+      description:
+        "Only for a user-selected child or explicit new-child request in split mode: short exact quote of that instruction from the current user. Never quote private material.",
+    }),
+  ),
+};
+
 const InteractiveSpawnFields = Type.Object({
+  ...SplitHandoffFields,
+  agent: agentProfile,
   name: Type.Optional(
     Type.String({
       description:
-        "Display name for the sub-agent session. Defaults to a task preview.",
+        "Display name for the sub-agent session. Defaults to the agent profile name or a task preview.",
     }),
   ),
   task: Type.String({
@@ -161,7 +200,7 @@ const InteractiveSpawnFields = Type.Object({
       minLength: 1,
       maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
       description:
-        "Optional initial responsibility description persisted for Orchestratorv2 routing after the child starts.",
+        "Initial responsibility persisted for Orchestratorv2. In split mode use the exact assessed or planned leaf description.",
     }),
   ),
   routingAliases: Type.Optional(
@@ -208,6 +247,7 @@ const InteractiveSpawnFields = Type.Object({
         Type.Literal("wezterm"),
         Type.Literal("herdr-core"),
         Type.Literal("cmux"),
+        Type.Literal("kitty"),
       ],
       {
         description:

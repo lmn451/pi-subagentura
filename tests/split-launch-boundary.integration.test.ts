@@ -205,6 +205,57 @@ const noOrchestration = {
 };
 
 describe("split configuration at the Pi launch boundary", () => {
+  it("blocks an unplanned first handoff before resolving a worker in a real recursive Pi session", async () => {
+    await withIsolatedPiRuntime(async ({ cwd }) => {
+      const harness = await createPiSessionHarness(cwd, {
+        extensionRoot: repoRoot,
+        extensionFlags: {
+          orchestratorv2: true,
+          split: true,
+          "recursive-split": true,
+          "force-jev": true,
+        },
+        bindExtensionLifecycle: true,
+        includeTools: true,
+      });
+      disposedHarnesses.push(harness);
+      installControlledProvider(harness);
+      await harness.session.prompt(
+        "Review API compatibility and independently check release packaging.",
+      );
+      const runner = harness.session.extensionRunner;
+      const context = runner.createToolContext("split-test", undefined);
+      const list = runner.getToolDefinition("list_orchestrator_agents")!;
+      const agents = await list.execute(
+        "list",
+        {},
+        undefined,
+        undefined,
+        context,
+      );
+      expect(agents.details).toMatchObject({ total: 0 });
+      const spawn = runner.getToolDefinition("subagent_interactive")!;
+      const blocked = await spawn.execute(
+        "spawn",
+        {
+          task: "Handle both reviews",
+          routingDescription: "Review both API compatibility and packaging",
+          // A missing profile also prevents a real pane if the guard regresses.
+          agent: "absent-fixture-profile",
+        },
+        undefined,
+        undefined,
+        context,
+      );
+      expect(blocked.details).toMatchObject({ status: "split_plan_required" });
+      expect(blocked.content).toEqual([
+        expect.objectContaining({
+          text: expect.stringContaining("resolve_orchestrator_route"),
+        }),
+      ]);
+    });
+  });
+
   it.each([
     {
       name: "ordinary sessions",

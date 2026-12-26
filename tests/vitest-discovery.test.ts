@@ -73,6 +73,7 @@ describe("root Vitest discovery", () => {
           "tests/tmux.integration.test.ts",
           "tests/zellij.integration.test.ts",
           "tests/herdr.integration.test.ts",
+          "tests/kitty.integration.test.ts",
           "tests/terminal-e2e/tui.test.ts",
           ".pi/git/repo/tests/nested-repo.test.ts",
           ".worktrees/repo/tests/worktree.test.ts",
@@ -91,6 +92,7 @@ describe("root Vitest discovery", () => {
           "tests/tmux.integration.test.ts",
           "tests/zellij.integration.test.ts",
           "tests/herdr.integration.test.ts",
+          "tests/kitty.integration.test.ts",
           "tests/terminal-e2e/tui.test.ts",
         ].sort();
         expect(listFiles(fixtureRoot)).toEqual(rootTests);
@@ -102,6 +104,8 @@ describe("root Vitest discovery", () => {
           "tests/zellij.integration.test.ts",
           "--exclude",
           "tests/herdr.integration.test.ts",
+          "--exclude",
+          "tests/kitty.integration.test.ts",
           "--exclude",
           "tests/terminal-e2e/**",
         ];

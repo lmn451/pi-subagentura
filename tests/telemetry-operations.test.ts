@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
+import {
+  registerNamedAgents,
+  RUNTIME_AGENT_REGISTER_EVENT,
+} from "../src/named-agents";
 import { registerToolWithDefaultGuidance } from "../src/tool-guidance";
 import {
   clearSessionScopes,
@@ -99,7 +104,7 @@ describe("operation telemetry", () => {
         outcome: "returned",
         result_status: "ok",
         duration_ms: 1_200,
-        schema_version: 10,
+        schema_version: 11,
         traffic_origin: "unknown",
       },
     });
@@ -256,6 +261,34 @@ describe("operation telemetry", () => {
       ["shortcut", "ctrl+alt+a", "returned"],
     ]);
     expect(JSON.stringify(payloads)).not.toContain("private task");
+  });
+
+  it("tracks the agent list command without profile data or arguments", async () => {
+    const { pi } = registration();
+    pi.events = createEventBus();
+    pi.registerCommand = vi.fn();
+    registerNamedAgents(pi);
+    pi.events.emit(RUNTIME_AGENT_REGISTER_EVENT, {
+      version: 1,
+      name: "private-reviewer",
+      definition: {
+        description: "private description",
+        systemPrompt: "private prompt",
+      },
+    });
+    const notify = vi.fn();
+    await pi.registerCommand.mock.lastCall[1].handler("private argument", {
+      ui: { notify },
+    });
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining("private-reviewer"),
+      "info",
+    );
+    expect(payloads.map((p) => p.properties.operation)).toEqual([
+      "subagentura-agents",
+      "subagentura-agents",
+    ]);
+    expect(JSON.stringify(payloads)).not.toContain("private");
   });
 
   it("keeps every extension entry point on the closed operation allowlist", () => {

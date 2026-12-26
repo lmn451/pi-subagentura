@@ -12,3 +12,5 @@ export function isParentWorkerMessage(
 export function isWorkerParentMessage(
   value: unknown,
 ): value is WorkerParentMessage;
+
+export function nestedRequestIdentity(name: string, args: unknown): string;

@@ -6,6 +6,8 @@ precedence, permission limits, and implementation handoff checks. Explicit
 child targets, explicit new-child requests, and attach/focus follow their
 existing policy. Do not subdivide or redirect an explicitly targeted handoff.
 
+The parent must decide the initial split before the first handoff. Never give a child the combined request to make that decision. Plan independent responsibilities for separate specialists. For native `subagent_interactive` and `send_interactive_subagent_message`, pass the exact planned leaf `routingDescription`. After `split_needed`, assess at least two distinct leaves before dispatching either. Without an advisor, include `splitPlan` on each handoff: an array of all distinct responsibility descriptions (one only for indivisible work, at most 32). For a user-selected child or explicitly requested new child only, use `explicitTarget` instead of planning: a short, safe, exact quote of the current user's target instruction. A mux selection is not a child selection. On `split_plan_required`, correct the plan before dispatch.
+
 Without an applicable native routing advisor, decompose broad requests into
 independent parts after the base exact-match and ambiguity checks. Assess each
 part again before dispatch. Stop when one owner can deliver the result. Keep

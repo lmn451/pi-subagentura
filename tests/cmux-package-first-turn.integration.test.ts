@@ -136,6 +136,7 @@ function prepareFixture(root: string) {
   writeFileSync(
     join(agentDir, "settings.json"),
     JSON.stringify({
+      radiusIntroShown: true,
       packages: ["npm:pi-subagentura"],
       extensions: [MOCK_PROVIDER, "-builtin:mcp"],
     }),

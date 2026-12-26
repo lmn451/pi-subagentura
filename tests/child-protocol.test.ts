@@ -1,8 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  writeFileSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifactPath, readEvents, type SubagentEvent } from "../src/artifact";
+import {
+  appendCompletionEvent,
+  artifactPath,
+  readEvents,
+  type SubagentEvent,
+} from "../src/artifact";
 import { readActiveTurn, registerChildProtocol } from "../src/child-protocol";
 import {
   acquireRuntimeChildArtifactOwnership,
@@ -45,6 +56,126 @@ describe("child protocol lifecycle", () => {
     delete process.env[CHILD_ARTIFACT_BOOTSTRAP_ENV];
     resetRuntimeChildArtifactOwnershipForTests();
     rmSync(root, { recursive: true, force: true });
+  });
+
+  function restrictedTurn() {
+    mkdirSync(artifactDir);
+    writeFileSync(join(artifactDir, ".capture-response"), "");
+    const handlers = registerHandlers();
+    const art = artifactPath(root, "child");
+    const ctx = {};
+    handlers.get("before_agent_start")!({}, ctx);
+    const turnId = readActiveTurn(art)!.turnId;
+    function settle(
+      stopReason = "stop",
+      aborted = false,
+      text = "private reply",
+    ) {
+      handlers.get("agent_end")!(
+        {
+          messages: [
+            {
+              role: "assistant",
+              stopReason,
+              content: [{ type: "text", text }],
+            },
+          ],
+        },
+        ctx,
+      );
+      handlers.get("agent_settled")!({ aborted }, ctx);
+      return readEvents(art).filter((event) => event.type === "completion");
+    }
+    return { art, turnId, settle };
+  }
+
+  it.each([
+    ["stop", true, "private reply"],
+    ["toolUse", false, "private reply"],
+    ["length", false, "private reply"],
+    ["stop", false, "   "],
+    ["stop", false, ""],
+  ] as const)(
+    "rejects incomplete capture: %s, aborted=%s, text=%s",
+    (reason, aborted, text) => {
+      const { art, settle } = restrictedTurn();
+      const events = settle(reason, aborted, text);
+      expect(events).toMatchObject([
+        { outcome: "error", exitCode: 1, errorMessage: expect.any(String) },
+      ]);
+      expect(JSON.stringify(events)).not.toContain("private reply");
+      expect(readFileSync(art.outputFile, "utf8")).toBe("");
+    },
+  );
+
+  it("records a capture write failure without exposing the reply or path", () => {
+    const { art, settle } = restrictedTurn();
+    mkdirSync(art.outputFile + ".tmp");
+    const events = settle();
+    expect(events).toMatchObject([
+      { outcome: "error", exitCode: 1, errorMessage: expect.any(String) },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("private reply");
+    expect(JSON.stringify(events)).not.toContain(artifactDir);
+  });
+
+  it.each(["cancelled", "done"] as const)(
+    "preserves output after %s",
+    (outcome) => {
+      const { art, turnId, settle } = restrictedTurn();
+      writeFileSync(art.outputFile, "original");
+      appendCompletionEvent(art, {
+        turnId,
+        outcome,
+        source: outcome === "cancelled" ? "parent" : "agent_settled",
+      });
+      expect(settle()).toMatchObject([{ outcome }]);
+      expect(readFileSync(art.outputFile, "utf8")).toBe("original");
+    },
+  );
+
+  it("captures only final text for restricted interactive turns", () => {
+    mkdirSync(artifactDir);
+    writeFileSync(join(artifactDir, ".capture-response"), "");
+    const handlers = registerHandlers();
+    const entries: unknown[] = [];
+    const ctx = { sessionManager: { getEntries: () => entries } };
+    const art = artifactPath(root, "child");
+    for (const [stopReason, text, expected] of [
+      ["stop", "result", "result"],
+      ["error", "partial", ""],
+      ["aborted", "partial", ""],
+      ["stop", "", ""],
+    ]) {
+      handlers.get("before_agent_start")!({}, ctx);
+      entries.push({
+        id: String(entries.length + 1),
+        type: "message",
+        message: { role: "user" },
+      });
+      handlers.get("turn_start")!({}, ctx);
+      handlers.get("agent_end")!(
+        {
+          messages: [
+            {
+              role: "assistant",
+              stopReason,
+              content: [
+                { type: "thinking", thinking: "hidden" },
+                { type: "text", text },
+              ],
+            },
+          ],
+        },
+        ctx,
+      );
+      handlers.get("agent_settled")!({}, ctx);
+      handlers.get("agent_settled")!({}, ctx);
+      expect(readFileSync(art.outputFile, "utf8")).toBe(expected);
+      expect(
+        readEvents(art).filter((event) => event.type === "completion"),
+      ).toHaveLength(entries.length);
+    }
   });
 
   it("binds persisted turns and records activity plus settled completion", () => {

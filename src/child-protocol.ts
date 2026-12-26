@@ -1,6 +1,7 @@
 import {
   closeSync,
   constants,
+  existsSync,
   fstatSync,
   mkdirSync,
   openSync,
@@ -17,7 +18,7 @@ import {
   isCurrentChildArtifactOwnership,
   type ChildArtifactOwnership,
 } from "./child-artifact-ownership";
-import { debugLog } from "./helpers";
+import { debugLog, extractTextFromContent } from "./helpers";
 import {
   MAX_ACTIVE_TOOL_ID_LENGTH,
   MAX_ACTIVE_TOOL_RECORDS,
@@ -31,6 +32,7 @@ import {
   writeOutput,
   type SubagentEventV2,
 } from "./artifact";
+import { CAPTURE_RESPONSE_FILE } from "./named-agent-launch";
 import { parseJsonValue } from "./json-input";
 import { assistantEntryUsage } from "./parent-usage";
 
@@ -317,7 +319,34 @@ export function registerChildProtocol(
 ): void {
   const art = getArtifact(ownership);
   const usage = createChildUsagePublisher(art);
+  const captureResponse = existsSync(join(art.dir, CAPTURE_RESPONSE_FILE));
   let startupAgentStarted = false;
+  const expectedModel = process.env.PI_SUBAGENTURA_EXPECTED_MODEL;
+  if (expectedModel) {
+    pi.on("input", (_event, ctx) => {
+      if (
+        startupAgentStarted ||
+        (ctx.model && `${ctx.model.provider}/${ctx.model.id}` === expectedModel)
+      )
+        return;
+      const message =
+        "The child model does not match the requested named agent model.";
+      try {
+        appendCompletionEvent(art, {
+          turnId: "process",
+          outcome: "error",
+          source: "explicit",
+          exitCode: 1,
+          message,
+          errorMessage: message,
+        });
+        ctx.ui.notify(message, "error");
+      } catch {
+        debugLog("warn", "child_model_mismatch_report_failed");
+      }
+      return { action: "handled" };
+    });
+  }
   let deferredBind: ReturnType<typeof setTimeout> | undefined;
   const cancelDeferredBind = () => {
     clearTimeout(deferredBind);
@@ -486,7 +515,7 @@ export function registerChildProtocol(
     bindPersistedTurn(ctx, Date.now());
     latestAgentMessages = [...event.messages];
   });
-  pi.on("agent_settled", (_event, ctx) => {
+  pi.on("agent_settled", (event, ctx) => {
     // Print mode can invalidate ctx before the deferred bind gets to run.
     cancelDeferredBind();
     const active = bindPersistedTurn(ctx, Date.now());
@@ -497,16 +526,25 @@ export function registerChildProtocol(
     const assistant = [...latestAgentMessages]
       .reverse()
       .find((message: any) => message?.role === "assistant") as any;
-    const stopReason = assistant?.stopReason;
-    const errorMessage =
-      typeof assistant?.errorMessage === "string"
+    const stopReason =
+      captureResponse && event.aborted ? "aborted" : assistant?.stopReason;
+    const capturedOutput =
+      captureResponse && stopReason === "stop" && !assistant?.errorMessage
+        ? extractTextFromContent(assistant.content ?? [])
+        : undefined;
+    const errorMessage = captureResponse
+      ? capturedOutput?.trim()
+        ? undefined
+        : "No final assistant response was available."
+      : typeof assistant?.errorMessage === "string"
         ? assistant.errorMessage
         : undefined;
     const failed =
       Boolean(errorMessage) ||
-      assistant?.stopReason === "error" ||
-      assistant?.stopReason === "aborted";
+      stopReason === "error" ||
+      stopReason === "aborted";
     appendCompletionEvent(art, {
+      capturedOutput: failed ? undefined : capturedOutput,
       turnId: active.turnId,
       outcome: failed ? "error" : "done",
       source: "agent_settled",
