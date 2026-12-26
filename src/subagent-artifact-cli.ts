@@ -605,11 +605,14 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
   const prior = protocolRead(resolutionPath(attemptId));
   if (prior && (prior.version !== 1 || prior.attemptId !== attemptId || !["confirmed", "rejected", "uncertain"].includes(prior.outcome) || typeof prior.ownsResult !== "boolean"))
     throw new Error("invalid pending-stop resolution receipt");
+  const marker = currentStop();
+  if (marker && marker.attemptId !== attemptId) throw new Error("pending-stop ownership changed");
+  // The first verdict is binding even when proof failed before writing the receipt.
+  if (marker && ["confirmed", "rejected"].includes(marker.outcome) && marker.outcome !== outcome)
+    throw new Error("pending-stop resolution is immutable");
   if (prior?.version === 1 && prior.attemptId === attemptId && prior.outcome !== "uncertain") {
     if (prior.outcome !== outcome) throw new Error("pending-stop resolution is immutable");
     if (prior.captureState === "identity_unrecoverable") throw new Error("close verdict is known but the legacy exit identity requires explicit repair");
-    const marker = currentStop();
-    if (marker && marker.attemptId !== attemptId) throw new Error("pending-stop ownership changed");
     // The earliest receipts omitted captureState even for an observed exit.
     let observed = prior.captureState !== undefined || marker?.observationStarted === true || prior.recovery?.observationStarted === true || existsSync(observationPath(attemptId));
     try {
@@ -639,8 +642,7 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
     if (marker?.attemptId === attemptId) rmSync(pendingStopFile);
     return { version: 1, attemptId, outcome: prior.outcome, ownsResult: prior.ownsResult };
   }
-  const marker = currentStop();
-  if (!marker || marker.attemptId !== attemptId) throw new Error("pending-stop ownership changed");
+  if (!marker) throw new Error("pending-stop ownership changed");
   protocolWrite(pendingStopFile, { ...marker, outcome });
   let ownsResult = false;
   let terminal;

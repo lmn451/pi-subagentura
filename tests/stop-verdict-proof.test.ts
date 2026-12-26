@@ -75,15 +75,13 @@ function cli(...args: string[]) {
   if (r.status !== 0) throw new Error(r.stderr || String(r.error));
   return r.stdout ? JSON.parse(r.stdout) : undefined;
 }
-function settle(mode: string, outcome = "confirmed"): any {
+function settle(
+  mode: string,
+  outcome: "confirmed" | "rejected" | "uncertain" = "confirmed",
+) {
   return mode === "helper"
     ? cli("stop-settle", attempt, outcome)
-    : runPendingStopOperation(
-        art.dir,
-        "stop-settle",
-        attempt,
-        outcome as "confirmed" | "rejected",
-      );
+    : runPendingStopOperation(art.dir, "stop-settle", attempt, outcome);
 }
 function observe() {
   cli("process-exit", "23");
@@ -148,6 +146,51 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 describe.each(["helper", "parent"])(
   "expected verdict/attempt through %s",
   (mode) => {
+    it.each([
+      ["confirmed", "rejected"],
+      ["rejected", "confirmed"],
+      ["confirmed", "uncertain"],
+      ["rejected", "uncertain"],
+    ] as const)(
+      "keeps the %s marker immutable before a receipt on %s retry",
+      async (known, conflict) => {
+        const marker = file(".pending-launch-stop");
+        const receipt = file(`.stop-resolution-${attempt}.json`);
+        const other = mode === "helper" ? "parent" : "helper";
+        mkdirSync(art.statusFile);
+        expect(() => settle(mode, known)).toThrow(/EISDIR/);
+        rmSync(art.statusFile, { recursive: true });
+        const bytes = readFileSync(marker);
+        expect(JSON.parse(bytes.toString()).outcome).toBe(known);
+        expect(() => settle(other, conflict)).toThrow(/immutable/);
+        expect(readFileSync(marker)).toEqual(bytes);
+        expect(existsSync(receipt)).toBe(false);
+        expect(existsSync(file(".cancelled"))).toBe(known === "confirmed");
+        expect(existsSync(art.statusFile)).toBe(false);
+        expect(settle(other, known)).toMatchObject({ outcome: known });
+        expect(existsSync(marker)).toBe(false);
+        expect(await terminals()).toHaveLength(known === "confirmed" ? 1 : 0);
+      },
+    );
+    it("keeps confirmation after proof fails on an unchanged ledger", () => {
+      const prefix = filler(1366);
+      writeFileSync(art.statusFile, prefix);
+      expect(() => settle(mode)).toThrow(/budget/);
+      const marker = file(".pending-launch-stop");
+      const bytes = readFileSync(marker);
+      expect(() => settle(mode, "rejected")).toThrow(/immutable/);
+      expect(readFileSync(marker)).toEqual(bytes);
+      expect(readFileSync(art.statusFile, "utf8")).toBe(prefix);
+      expect(existsSync(file(`.stop-resolution-${attempt}.json`))).toBe(false);
+    });
+    it("does not let an older uncertain receipt override a known marker", () => {
+      settle(mode, "uncertain");
+      mkdirSync(art.statusFile);
+      expect(() => settle(mode, "rejected")).toThrow(/EISDIR/);
+      rmSync(art.statusFile, { recursive: true });
+      expect(() => settle(mode)).toThrow(/immutable/);
+      expect(settle(mode, "rejected")).toMatchObject({ outcome: "rejected" });
+    });
     it.each(["done", "error", "wrong-attempt", "wrong-verdict"])(
       "does not own a reserved same-turn authoritative terminal: %s",
       async (damage) => {
