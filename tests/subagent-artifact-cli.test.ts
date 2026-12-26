@@ -81,6 +81,74 @@ describe("subagent-artifact CLI", () => {
     });
   });
 
+  it.each([
+    ["done", "0", 2047],
+    ["done", "0", 2048],
+    ["error", "failed", 2048],
+    ["process-exit", "23", 1365],
+    ["process-exit", "23", 1366],
+    ["process-exit", "23", 2048],
+    ["done", "0", 4097],
+  ] as const)(
+    "preserves ordinary %s %s and retries after %i activity rows",
+    (command, argument, count) => {
+      const art = artifactPath(tmp, "0123456789abcdef");
+      mkdirSync(art.dir, { recursive: true });
+      const prefix = Array.from({ length: count }, (_, i) =>
+        JSON.stringify({
+          version: 2,
+          eventId: "tool-" + i,
+          turnId: "process",
+          ts: i,
+          type: "tool_activity",
+          phase: i % 2 ? "end" : "start",
+          tool: "read",
+        }),
+      ).join("\n");
+      writeFileSync(art.statusFile, prefix + "\n");
+      writeFileSync(art.outputFile, "original");
+      const invoke = () => {
+        const result = runCli(art.dir, [command, argument]);
+        expect(result.status, result.stderr).toBe(0);
+        return readEvents(art);
+      };
+      const first = invoke();
+      const terminal = first.find((event) => event.type === "completion");
+      expect(terminal).toMatchObject({
+        turnId: "process",
+        source: command === "process-exit" ? "process_exit" : "explicit",
+        outcome: command === "done" ? "done" : "error",
+      });
+      if (command === "process-exit") {
+        expect(first.at(-1)).toMatchObject({
+          type: "process_exited",
+          exitCode: 23,
+        });
+      }
+      writeFileSync(art.outputFile, "later");
+      expect(invoke().filter((event) => event.type === "completion")).toEqual([
+        terminal,
+      ]);
+      expect(readFileSync(terminal!.output!.path, "utf8")).toBe("original");
+    },
+  );
+
+  it("reads an ordinary completion beyond the stop byte budget", () => {
+    const art = artifactPath(tmp, "0123456789abcdef");
+    mkdirSync(art.dir, { recursive: true });
+    const head = Buffer.alloc(9 * 1024 * 1024, 0x78);
+    writeFileSync(art.statusFile, Buffer.concat([head, Buffer.from("\n")]));
+    for (let i = 0; i < 2; i++) {
+      const result = runCli(art.dir, ["done", "0"]);
+      expect(result.status, result.stderr).toBe(0);
+    }
+    expect(
+      readEvents(art).filter((event) => event.type === "completion"),
+    ).toEqual([
+      expect.objectContaining({ outcome: "done", turnId: "process" }),
+    ]);
+  });
+
   describe("done", () => {
     it("writes one explicit v2 completion for repeated done commands", () => {
       runCli(tmp, ["done", "0"]);

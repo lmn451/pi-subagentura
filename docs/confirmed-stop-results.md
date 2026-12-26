@@ -36,7 +36,9 @@ The native protocol independently binds the completion ID to the exact stop-atte
 
 ## Bounded production proof reads
 
-All ledger scans in one helper operation share an 8 MiB physical-byte allowance and 4096 completed-record allowance, including malformed/blank records and charged failed/short I/O reservations. Scans keep a 64 KiB chunk and at most one 1 MiB physical record buffer, validate size before UTF-8 decoding, project only identity fields, and stop early on an exact terminal. No whole-ledger read/decode/split or unbounded event array remains. Exhaustion is explicitly incomplete proof, never evidence of absence, and retains/restores the exact fence without publication, resnapshot or backend redispatch.
+All ledger scans for one correlated stop operation share an 8 MiB physical-byte allowance and 4096 completed-record allowance, including malformed/blank records and charged failed/short I/O reservations. Scans keep a 64 KiB chunk and at most one 1 MiB physical record buffer, validate size before UTF-8 decoding, project only identity fields, and can stop early on an exact terminal unless proof requires uniqueness. No whole-ledger read/decode/split or unbounded event array remains. Exhaustion is explicitly incomplete proof, never evidence of absence, and retains/restores the exact fence without publication, resnapshot or backend redispatch.
+
+Ordinary CLI completions and uncorrelated process exits stream the captured ledger prefix with the same chunk and record limits. They do not spend the stop-proof allowance on historical activity. They still check turn and event identity before publication and verify the appended record before reporting success.
 
 Readable exact terminals remain usable even with an unrelated partial tail, including first reconciliation after terminal publication and repeat settlement. Only a required new append checks the final physical boundary. Physical limits count input bytes, not replacement-character re-encoding; a production-visible cap-sized record containing invalid UTF-8 is still recognized.
 

@@ -123,21 +123,23 @@ const proofEvent = (bytes) => {
     ...(isAttemptId(value.completionEventId) ? { completionEventId: value.completionEventId } : {}) };
 };
 // One descriptor, one bounded record buffer, physical limits before decoding.
-// Every scan in this operation shares the same byte/record work allowance.
-const scanEvents = (visit) => {
+// Ordinary commands stream to a captured EOF, like readEvents. Stop operations
+// also share a fixed allowance across every scan, including failed reads.
+const scanEvents = (visit, ordinary = false) => {
   let fd;
   try {
     try { fd = openSync(statusFile, EVENT_READ_FLAGS); }
     catch (error) { if (error?.code === "ENOENT") return false; throw error; }
     const end = ledgerStat(fd).size;
+    const budget = ordinary ? null : proofBudget;
     const chunk = Buffer.alloc(64 * 1024);
     const record = Buffer.alloc(${MAX_EVENT_RECORD_BYTES});
     let offset = 0;
     let physicalBytes = 0;
     while (offset < end) {
-      if (proofBudget.bytes <= 0) throw incompleteProof("Artifact event proof byte budget exhausted; absence is not established");
-      const requested = Math.min(chunk.length, end - offset, proofBudget.bytes);
-      proofBudget.bytes -= requested; // Failed/short reads cannot evade the work limit.
+      if (budget && budget.bytes <= 0) throw incompleteProof("Artifact event proof byte budget exhausted; absence is not established");
+      const requested = Math.min(chunk.length, end - offset, budget?.bytes ?? chunk.length);
+      if (budget) budget.bytes -= requested;
       const count = readSync(fd, chunk, 0, requested, offset);
       if (count <= 0) throw incompleteProof("Artifact event proof ended before the captured ledger prefix");
       offset += count;
@@ -149,8 +151,8 @@ const scanEvents = (visit) => {
         if (nextSize <= ${MAX_EVENT_RECORD_BYTES}) chunk.copy(record, physicalBytes, start, finish);
         physicalBytes = nextSize;
         if (at < 0) break;
-        if (proofBudget.records <= 0) throw incompleteProof("Artifact event proof record budget exhausted; absence is not established");
-        proofBudget.records--;
+        if (budget && budget.records <= 0) throw incompleteProof("Artifact event proof record budget exhausted; absence is not established");
+        if (budget) budget.records--;
         if (physicalBytes <= ${MAX_EVENT_RECORD_BYTES}) {
           const event = proofEvent(record.subarray(0, physicalBytes));
           if (event && visit(event) === true) return true;
@@ -165,9 +167,9 @@ const scanEvents = (visit) => {
     throw incompleteProof("Artifact event log could not be read safely (" + (error?.code ?? "read failure") + ")", error);
   } finally { if (fd !== undefined) closeSync(fd); }
 };
-const findEvent = (predicate) => {
+const findEvent = (predicate, ordinary = false) => {
   let found;
-  scanEvents((event) => { if (!predicate(event)) return false; found = event; return true; });
+  scanEvents((event) => { if (!predicate(event)) return false; found = event; return true; }, ordinary);
   return found;
 };
 const uniqueAttemptFact = (attemptId) => {
@@ -379,12 +381,18 @@ const writeVerifiedTerminal = (event) => {
     throw incompleteProof("Terminal append occurred but proof failed; recovery remains fenced", error);
   } finally { if (fd !== undefined) closeSync(fd); }
 };
-const completion = (outcome, source, extra = {}, observation) => withCompletionLock(() => {
+const completion = (outcome, source, extra = {}, observation, ordinary = false) => withCompletionLock(() => {
   const selectedTurnId = observation?.turnId ?? turnId;
-  const previous = terminalFor(selectedTurnId);
-  if (previous) return { event: previous, created: false, verified: true };
   const eventId = observation?.eventId ?? (isAttemptId(extra.eventId) ? extra.eventId : randomUUID());
-  if (findEvent((event) => event.eventId === eventId))
+  let occupied = false;
+  const previous = ordinary ? findEvent((event) => {
+    // Check both identities in one pass. Only an existing terminal can stop it early.
+    if (event.eventId === eventId) occupied = true;
+    return event.type === "completion" && event.turnId === selectedTurnId;
+  }, true) : terminalFor(selectedTurnId);
+  if (previous) return { event: previous, created: false, verified: true };
+  if (observation?.requireTerminal) throw new Error("exit observation remains unresolved; refusing to resnapshot");
+  if (ordinary ? occupied : findEvent((event) => event.eventId === eventId))
     throw new Error("completion identity already belongs to another durable record; recovery remains fenced");
   reserveTerminalReadback();
   assertLedgerBoundary();
@@ -709,31 +717,32 @@ const recordProcessExit = (exitCode) => withStopLock(() => {
       return;
     }
   }
-  const previousExit = findEvent((event) => event.version === 2 && event.type === "process_exited");
+  const previousExit = findEvent((event) => event.type === "process_exited", !marker);
   const observedTurnId = previousExit?.turnId ?? turnId;
-  if (previousExit && !terminalFor(observedTurnId)) throw new Error("exit observation remains unresolved; refusing to resnapshot");
-  const result = completion("error", "process_exit", { exitCode, message: "sub-agent process exited before turn completion" }, previousExit ? { turnId: observedTurnId } : undefined);
+  const result = completion("error", "process_exit", { exitCode, message: "sub-agent process exited before turn completion" },
+    previousExit ? { turnId: observedTurnId, requireTerminal: true } : undefined, !marker);
   const cancelled = result.event.outcome === "cancelled";
   write({ version: 2, eventId: randomUUID(), turnId: observedTurnId, ts: Date.now(), type: "process_exited",
     status: cancelled ? "cancelled" : exitCode === 0 ? "done" : "error", exitCode,
     ...processExitDiagnostics(exitCode, cancelled, !result.created) });
 });
 
+const ordinaryCompletion = (outcome, source, extra) => completion(outcome, source, extra, undefined, true);
 const execute = (cmd, arg, verdict) => {
 switch (cmd) {
   case "done": {
     const exitCode = Number(arg ?? 0);
-    completion(exitCode === 0 ? "done" : "error", "explicit", { exitCode });
+    ordinaryCompletion(exitCode === 0 ? "done" : "error", "explicit", { exitCode });
     break;
   }
   case "error":
     const errorMessage = boundedOptionalEventText(arg ?? "unknown error");
-    completion("error", "explicit", {
+    ordinaryCompletion("error", "explicit", {
       ...(errorMessage ? { message: errorMessage, errorMessage } : {}),
     });
     break;
   case "cancelled":
-    completion("cancelled", "parent");
+    ordinaryCompletion("cancelled", "parent");
     break;
   case "process-exit": {
     const exitCode = Number(arg ?? 0);
