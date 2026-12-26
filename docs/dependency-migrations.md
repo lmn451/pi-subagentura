@@ -1,5 +1,14 @@
 # Dependency maintenance
 
+## Pi 1.12 development SDK
+
+All four Pi development dependencies use 1.12.0. The minimum peer version
+remains 1.2.0. Keep the minimum and latest CI jobs. The 1.12.0 coding agent
+pins minimatch 11.0.13 and Undici 8.12.4, so the overrides scoped to the
+1.5.0 coding agent are no longer needed. The Stryker overrides are separate.
+
+## Previous maintenance baseline
+
 This update starts at `9da38ff64152780d54cad7d31b6274fa0c1fab66`.
 The four Pi SDK development pins were already 1.5.0 at that baseline. Their
 minimum peer versions remain 1.2.0, and CI continues to test minimum and latest
