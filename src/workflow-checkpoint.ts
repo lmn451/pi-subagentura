@@ -716,6 +716,17 @@ export function readRootSnapshot(
     throw new Error("Checkpoint not found in this session and directory.");
   return journal.rootForResume(epoch, args, options.model);
 }
+export interface FlowReport {
+  readonly operation: string;
+  readonly output: string;
+  readonly recipients: readonly string[];
+}
+
+// Keep the optional provider capability outside the shared Flow ABI.
+type ReportableFlow = FlowRun & {
+  visibleReports?(): readonly FlowReport[];
+};
+
 // Read both projections from one replay, without adding reports to ordinary inspection.
 export function inspectCheckpointMessages(location: Location, cwd: string) {
   const journal = readJournal(location, cwd);
@@ -1194,7 +1205,7 @@ function readJournal(
     op.feedback = feedback;
     op.retries = (op.retries ?? 0) + 1;
   }
-  let flow: FlowRun | undefined;
+  let flow: ReportableFlow | undefined;
   let gateReadyAt: number | undefined;
   const operations: Operation[] = [];
   function checkPlanStart(plan: PlanIndex | undefined, id: string) {
