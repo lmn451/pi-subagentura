@@ -1,5 +1,6 @@
-import { runToolCall } from "@earendil-works/pi-agent-core";
+import { runAgentLoop, runToolCall } from "@earendil-works/pi-agent-core";
 import {
+  createFauxCore,
   fauxAssistantMessage,
   fauxToolCall,
   validateToolArguments,
@@ -244,16 +245,18 @@ describe("routing argument validation", () => {
     task: apiMaterial,
   };
 
+  function routeTool(s: Scenario) {
+    return {
+      ...s.tool(advisor),
+      execute: (_id: string, params: Record<string, unknown>) =>
+        s.call(advisor, params),
+    };
+  }
+
   function route(s: Scenario, args: Parameters<typeof fauxToolCall>[1]) {
     const call = fauxToolCall(advisor, args);
     return runToolCall(call, {
-      tools: [
-        {
-          ...s.tool(advisor),
-          execute: (_id: string, params: Record<string, unknown>) =>
-            s.call(advisor, params),
-        },
-      ],
+      tools: [routeTool(s)],
       assistantMessage: fauxAssistantMessage(call),
       context: { messages: [] },
     });
@@ -307,24 +310,94 @@ describe("routing argument validation", () => {
     expectSafePayload(s, 0, apiWork);
   });
 
-  it("does not reuse a plan after Pi rejects a replacement assessment", async () => {
+  const handoff = { ...description, id: apiId, message: apiMaterial };
+  const follow = "send_interactive_subagent_message";
+
+  it.each(["optional", "forced"] as const)(
+    "blocks a rejected %s replacement even with a null child ID",
+    async (mode) => {
+      const s = await setup(mode);
+      addOwner(s, apiId, apiWork);
+      s.modelRegistry.classify.mockResolvedValueOnce(
+        classifierResult("candidate_0", { candidate_0: 1, none: 0, split: 0 }),
+      );
+      expect((await route(s, description)).result.details.decision.kind).toBe(
+        "match",
+      );
+      const retry = await route(s, {
+        ...description,
+        scopeCheckChildId: null,
+        task: apiMaterial,
+      });
+      expect((await s.call(follow, handoff)).details.status).toBe(
+        "split_plan_required",
+      );
+      expect(retry.isError).toBe(true);
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it("blocks a rejected replacement in the same Pi batch", async () => {
     const s = await setup("forced");
+    addOwner(s, apiId, apiWork);
     s.modelRegistry.classify.mockResolvedValueOnce(
-      classifierResult("none", { none: 1, split: 0 }),
+      classifierResult("candidate_0", { candidate_0: 1, none: 0, split: 0 }),
     );
-    expect((await route(s, description)).isError).toBe(false);
-    expect(
-      (await route(s, { ...description, task: apiMaterial })).isError,
-    ).toBe(true);
-    expect(
-      (
-        await s.call("subagent_interactive", {
-          ...description,
-          task: apiMaterial,
-        })
-      ).details.status,
-    ).toBe("split_plan_required");
-    expect(launch).not.toHaveBeenCalled();
+    const faux = createFauxCore({});
+    faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall(advisor, description),
+          fauxToolCall(advisor, { ...description, task: apiMaterial }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("Done"),
+    ]);
+    const messages = await runAgentLoop(
+      [{ role: "user", content: apiWork, timestamp: 1 }],
+      { messages: [], tools: [routeTool(s)] },
+      {
+        model: faux.models[0],
+        convertToLlm: () => [],
+        toolExecution: "parallel",
+      },
+      () => {},
+      undefined,
+      faux.streamSimple,
+    );
+    expect(s.modelRegistry.classify).toHaveBeenCalledOnce();
+    expect((await s.call(follow, handoff)).details.status).toBe(
+      "split_plan_required",
+    );
+    expect(messages.filter((m) => m.role === "toolResult")).toMatchObject([
+      { isError: false },
+      { isError: true },
+    ]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("keeps sibling advice when a rejected part is corrected", async () => {
+    const s = await setup("forced");
+    addOwner(s, apiId, apiWork);
+    s.modelRegistry.classify
+      .mockResolvedValueOnce(
+        classifierResult("split", { candidate_0: 0, none: 0, split: 1 }),
+      )
+      .mockResolvedValue(
+        classifierResult("candidate_0", { candidate_0: 1, none: 0 }),
+      );
+    await route(s, { routingDescription: whole });
+    await route(s, { routingDescription: releaseWork, part: true });
+    const part = { ...description, part: true };
+    await route(s, part);
+    await route(s, { ...part, task: apiMaterial });
+    expect((await s.call(follow, handoff)).details.status).toBe(
+      "split_plan_required",
+    );
+    expect((await route(s, part)).result.details.decision.kind).toBe("match");
+    expect((await s.call(follow, handoff)).details.status).toBe("sent");
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it("marks invalid direct calls as errors without echoing work material", async () => {

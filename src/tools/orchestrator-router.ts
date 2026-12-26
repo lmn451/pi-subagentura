@@ -168,6 +168,33 @@ interface RuntimeSnapshot {
   completionOwner?: "standalone" | "workflow";
 }
 
+// Validation can stop a call before execute. Both paths must replace the same
+// plan slot: whole requests retire prior advice, parts preserve their siblings,
+// and separate scope checks never affect planning.
+function startAssessment(
+  scope: SessionScope,
+  ctx: Parameters<typeof parentBranchEntries>[0],
+  args: unknown,
+  signal?: AbortSignal,
+) {
+  const input = args && typeof args === "object" ? args : {};
+  if (
+    "scopeCheckChildId" in input &&
+    typeof input.scopeCheckChildId === "string"
+  )
+    return;
+  return beginSplitAssessment(
+    scope,
+    latestSplitRequest(parentBranchEntries(ctx))?.id,
+    "routingDescription" in input &&
+      typeof input.routingDescription === "string"
+      ? input.routingDescription
+      : undefined,
+    "part" in input && input.part === true,
+    signal,
+  );
+}
+
 interface RouterRegistrationOptions {
   createEngine?: () => RoutingEngine | undefined;
   modelRegistry?: unknown;
@@ -206,22 +233,14 @@ export function registerOrchestratorRouterTool(
     description:
       "For a whole request, supply only routingDescription. Use a classifier-safe description, not a worker handoff. In split mode, assess the whole request first. After split_needed assess at least two distinct parts with part=true before dispatch, then repeat the exact leaf routingDescription on each send or spawn. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
     parameters,
+    // Parallel Pi batches prepare every call before executing the first one.
+    // Keep rejected replacements in order with successful assessments.
+    ...(split ? { executionMode: "sequential" as const } : {}),
     prepareArguments(args) {
       if (Value.Check(parameters, args)) return args;
-      // Pi rejects bad arguments before execute and otherwise echoes the raw input.
-      // A failed replacement must still block dispatch under the previous plan.
+      // Reject before Pi can echo raw work material in a schema error.
       const scope = split && resolveToolSessionScope(toolToken);
-      if (
-        scope &&
-        !(args && typeof args === "object" && "scopeCheckChildId" in args)
-      ) {
-        beginSplitAssessment(
-          scope,
-          latestSplitRequest(parentBranchEntries(scope))?.id,
-          undefined,
-          false,
-        );
-      }
+      if (scope) startAssessment(scope, scope, args);
       throw new Error(`Invalid routing arguments. ${routeCorrection}`);
     },
     async execute(_toolCallId, params: RouteInput, signal, _onUpdate, ctx) {
@@ -237,16 +256,8 @@ export function registerOrchestratorRouterTool(
         });
       const scope = resolveToolSessionScope(toolToken);
       const record =
-        scope &&
-        params?.scopeCheckChildId === undefined &&
-        isOrchestratorSplitEnabled(pi)
-          ? beginSplitAssessment(
-              scope,
-              latestUserRequestIdentity(ctx)?.id,
-              params?.routingDescription,
-              params?.part === true,
-              signal,
-            )
+        scope && isOrchestratorSplitEnabled(pi)
+          ? startAssessment(scope, ctx, params, signal)
           : undefined;
       if (record === "cancelled")
         return routingAdviceResult({ kind: "cancelled" });
