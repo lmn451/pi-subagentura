@@ -40,10 +40,12 @@ jobs:
         run: npm run typecheck
       - name: Run property tests
         run: npm run test:property
+      # Pi can exit successfully on --help even when the extension is missing.
       - name: Verify extension loads
-        run: >-
-          PI_OFFLINE=1 npx --no-install pi --offline --no-session
-          -e ./src/subagent.ts --help
+        shell: bash
+        run: |
+          PI_OFFLINE=1 npx --no-install pi --offline --no-session --no-extensions \
+            -e ./src/subagent.ts --help | grep -E '^[[:space:]]*--orchestratorv2[[:space:]]'
       - name: Verify package can be packed
         run: npm run pack:check
 
@@ -88,10 +90,11 @@ jobs:
           npm install --no-save --package-lock=false "${pi_packages[@]}"
 
       - name: Verify extension loads in selected Pi
+        shell: bash
         run: |
           npx --no-install pi --version
-          PI_OFFLINE=1 npx --no-install pi --offline --no-session \
-            -e ./src/subagent.ts --help
+          PI_OFFLINE=1 npx --no-install pi --offline --no-session --no-extensions \
+            -e ./src/subagent.ts --help | grep -E '^[[:space:]]*--orchestratorv2[[:space:]]'
 
       - name: Install tmux
         run: |
