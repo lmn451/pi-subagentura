@@ -22,6 +22,7 @@ import { registerSessionHandlers } from "../src/session-handlers";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createPiSessionHarness } from "./helpers/pi-session-harness";
+import { muxEnvironmentKeys } from "./helpers/mux-environment";
 
 const { asyncQuery, syncQuery } = vi.hoisted(() => ({
   asyncQuery: vi.fn(),
@@ -50,35 +51,14 @@ const pending: {
   kill: ReturnType<typeof vi.fn>;
   closePipes: ReturnType<typeof vi.fn>;
 }[] = [];
-const MUX_MARKERS = [
-  "TMUX",
-  "TMUX_PANE",
-  "PI_SUBAGENTURA_TMUX_SOCKET",
-  "ZELLIJ",
-  "ZELLIJ_SESSION_NAME",
-  "ZELLIJ_PANE_ID",
-  "HERDR_ENV",
-  "HERDR_SOCKET_PATH",
-  "HERDR_PANE_ID",
-  "HC_TERMINAL_ID",
-  "HC_TERMINAL_SOCKET",
-  "HC_SOCKET",
-  "REX_SESSION",
-  "REX_BLOCK",
-  "REX_SERVER",
-  "TERM_PROGRAM",
-  "WEZTERM_PANE",
-  "WEZTERM_UNIX_SOCKET",
-  "CMUX_SOCKET_PATH",
-  "CMUX_WORKSPACE_ID",
-  "CMUX_SURFACE_ID",
-];
+
 const sessions: (() => void)[] = [];
 let socket: string;
 let server: Server;
 const pid = process.pid;
 const table = `${pid} 1 pts/2 node\n1 0 ? init\n`;
 let cwd: string;
+let maxProcessTimeout: number;
 
 function flush(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -137,13 +117,16 @@ beforeEach(async () => {
   vi.mocked(statSync).mockClear();
   vi.mocked(stat).mockClear();
   vi.spyOn(process, "platform", "get").mockReturnValue("linux");
-  for (const marker of MUX_MARKERS) vi.stubEnv(marker, undefined);
+  for (const marker of muxEnvironmentKeys) vi.stubEnv(marker, undefined);
   vi.stubEnv("HC_TERMINAL_ID", "t13s");
   vi.stubEnv("HC_TERMINAL_SOCKET", socket);
   pending.length = 0;
+  maxProcessTimeout = 1500;
   asyncQuery.mockReset().mockImplementation((command, args, options, reply) => {
     expect(options.timeout).toBeGreaterThan(0);
-    expect(options.timeout).toBeLessThanOrEqual(1500);
+    expect(options.timeout).toBeLessThanOrEqual(
+      command === "ps" ? maxProcessTimeout : 1500,
+    );
     const kill = vi.fn();
     const closePipes = vi.fn();
     pending.push({ command, args, options, reply, kill, closePipes });
@@ -219,15 +202,72 @@ describe("native mux startup guidance (no Intercom)", () => {
     await completeOwnership("t13s");
     expect(root.note()).toContain("Pane: t13s");
 
+    maxProcessTimeout = 3000;
     const launch = resolveMuxForLaunch();
     const rejected = expect(launch).rejects.toThrow(
       /No pane was created.*get_current_pane_activity.*mux and pane.*unknown focus.*without retrying.*only if the user explicitly/i,
     );
     expect(pending.map(({ command }) => command)).toEqual(["ps"]);
+    expect(pending[0]?.options.timeout).toBe(3000);
     expect(pending[0]?.options.killSignal).toBeUndefined();
     pending.shift()!.reply(new Error("private process error"), "");
     await rejected;
     expect(pending).toEqual([]);
+  });
+
+  it("verifies a kitty window at startup without exposing its socket", async () => {
+    const server = `unix:${socket}`;
+    vi.stubEnv("HC_TERMINAL_ID", undefined);
+    vi.stubEnv("HC_TERMINAL_SOCKET", undefined);
+    vi.stubEnv("KITTY_WINDOW_ID", "7");
+    vi.stubEnv("KITTY_LISTEN_ON", server);
+    vi.stubEnv("KITTY_RC_PASSWORD", "private password");
+    const root = session();
+    root.start();
+    pending.shift()!.reply(null, table);
+    await vi.waitFor(() => expect(pending[0]?.command).toBe("kitty"));
+    expect(pending[0]).toMatchObject({
+      args: [
+        "@",
+        `--to=${server}`,
+        "--use-password=never",
+        "ls",
+        "--match=id:7",
+      ],
+      options: { timeout: 1500, maxBuffer: 65536 },
+    });
+    expect(pending[0]!.options.env).not.toHaveProperty("KITTY_RC_PASSWORD");
+    pending
+      .shift()!
+      .reply(
+        null,
+        JSON.stringify([
+          { id: 1, tabs: [{ id: 2, windows: [{ id: 7, pid }] }] },
+        ]),
+      );
+    await flush();
+    expect(root.note()).toContain(
+      "Verified mux: kitty. Pane: 7. Focus: unknown.",
+    );
+    expect(root.note()).not.toContain(socket);
+    expect(syncQuery).not.toHaveBeenCalled();
+  });
+
+  it("reports an unlisted kitty window as an unverified candidate", async () => {
+    vi.stubEnv("HC_TERMINAL_ID", undefined);
+    vi.stubEnv("HC_TERMINAL_SOCKET", undefined);
+    vi.stubEnv("KITTY_WINDOW_ID", "7");
+    vi.stubEnv("KITTY_LISTEN_ON", `unix:${socket}`);
+    const root = session();
+    root.start();
+    pending.shift()!.reply(null, table);
+    await vi.waitFor(() => expect(pending[0]?.command).toBe("kitty"));
+    pending.shift()!.reply(new Error("No matching windows"), "");
+    await flush();
+    expect(root.note()).toContain(
+      "Detected mux candidates: kitty. Ownership not verified.",
+    );
+    expect(root.note()).not.toMatch(/Pane:|No matching/);
   });
 
   it("reports a candidate without exposing its unverified selectors or child output", async () => {

@@ -25,6 +25,10 @@
  */
 
 import {
+  CAPTURE_RESPONSE_FILE,
+  excludeImplicitMcp,
+} from "./named-agent-launch";
+import {
   findSessionScope,
   cancelPendingInteractiveLaunch,
   sessionOwner,
@@ -171,12 +175,21 @@ const CHILD_COORDINATION_PROMPT = readFileSync(
 export function buildChildSubagentProtocol(
   artifactDir: string,
   requireActivePaneForUserAttention = false,
+  captureResponse = false,
 ): string {
   const cliPath = `${artifactDir}/cli.mjs`;
   const outputPath = `${artifactDir}/output.md`;
   const userAttentionGuidance = requireActivePaneForUserAttention
     ? "USER ATTENTION AND PANE ACTIVITY. Before calling any tool or extension that may wait for user input, call get_current_pane_activity immediately first. If it reports active, continue with the user-attention call in this pane. If it reports inactive or unknown, do not open a prompt here; include the exact decision needed in your result so the orchestrator can ask the user."
     : "";
+  if (captureResponse) {
+    return [
+      "You are a Pi sub-agent. Return your complete result in your final reply each turn. The parent receives it automatically. Stay in the session for follow-up messages.",
+      userAttentionGuidance,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
   return `You are running inside a Pi sub-agent launched by a parent agent. The parent agent reads your work from two files in your artifact directory and from one CLI command. You MUST follow this protocol or your work will be lost.
 
 BE BRIEF. The parent does not need a play-by-play of your reasoning — it needs a concise final answer in output.md and a one-sentence summary after the lifecycle command succeeds. Skip the recap, the apology, and the "let me know if..." closer. Long preambles waste tokens and delay the done signal.
@@ -400,7 +413,8 @@ export function tmuxSetupHint(): string {
     "  hc run --bg pi  (then attach to the Herdr Core terminal)\n" +
     "  WezTerm requires a live WEZTERM_PANE/WEZTERM_UNIX_SOCKET context.\n" +
     "  Rex requires a live REX_SESSION/REX_BLOCK/REX_SERVER context.\n" +
-    "  cmux requires a verified terminal surface and a local v2 socket."
+    "  cmux requires a verified terminal surface and a local v2 socket.\n" +
+    "  kitty requires allow_remote_control and a unix: listen_on socket."
   );
 }
 
@@ -438,17 +452,19 @@ export function createInteractiveSubagentPaths(params: {
 }
 
 export function buildInteractivePrompt(params: {
+  captureResponse?: boolean;
   task: string;
   contextText?: string | null;
 }): string {
-  const footer =
-    "\n\n" +
-    "MANDATORY COMPLETION PROTOCOL: before sending your final assistant response, " +
-    "write your result to output.md (path from the system prompt), run the command below, " +
-    "and wait for it to succeed. Repeat this for every turn:\n" +
-    '  "$ARTIFACT_DIR/cli.mjs" done 0\n' +
-    "After completion is recorded, remain in the Pi REPL and wait for follow-up. " +
-    "Do not intentionally exit or close the pane unless explicitly asked.";
+  const footer = params.captureResponse
+    ? ""
+    : "\n\n" +
+      "MANDATORY COMPLETION PROTOCOL: before sending your final assistant response, " +
+      "write your result to output.md (path from the system prompt), run the command below, " +
+      "and wait for it to succeed. Repeat this for every turn:\n" +
+      '  "$ARTIFACT_DIR/cli.mjs" done 0\n' +
+      "After completion is recorded, remain in the Pi REPL and wait for follow-up. " +
+      "Do not intentionally exit or close the pane unless explicitly asked.";
 
   if (!params.contextText) return params.task + footer;
   return (
@@ -471,6 +487,8 @@ export function buildPiInteractiveCommand(params: {
   name: string;
   promptFile: string;
   systemPromptFile?: string;
+  tools?: string[];
+  modelProvider?: string;
   model?: string;
   cwd: string;
   thinkingLevel?: ThinkingLevel;
@@ -483,11 +501,24 @@ export function buildPiInteractiveCommand(params: {
     "--name",
     escape(params.name),
   ];
-  if (params.model) {
+  if (params.modelProvider && params.model) {
+    parts.push(
+      "--provider",
+      escape(params.modelProvider),
+      "--model",
+      escape(params.model.slice(params.modelProvider.length + 1)),
+    );
+  } else if (params.model) {
     parts.push("--model", escape(params.model));
   }
   if (params.thinkingLevel) {
     parts.push("--thinking", escape(params.thinkingLevel));
+  }
+  if (params.tools?.length === 0) parts.push("--no-tools");
+  else if (params.tools) {
+    parts.push("--tools", escape(params.tools.join(",")));
+    if (excludeImplicitMcp(params.tools))
+      parts.push("--exclude-tools", escape("mcp__*"));
   }
   if (params.systemPromptFile) {
     parts.push("--append-system-prompt", escape(params.systemPromptFile));
@@ -753,6 +784,8 @@ export async function launchInteractiveSubagent(params: {
   name: string;
   task: string;
   persona?: string;
+  tools?: string[];
+  modelProvider?: string;
   model?: string;
   cwd: string;
   contextText?: string | null;
@@ -776,12 +809,15 @@ export async function launchInteractiveSubagent(params: {
   sessionScope?: SessionScope;
   /** Explicit lineage authority; ambient lineage environment is never consulted. */
   spawnTreeContext?: ParsedSpawnTreeContext;
+  processJournal?: import("./workflow-checkpoint").ProcessLaunchJournal;
   /** Workflow owner for grouping and cancellation. */
   workflowId?: string;
   /** Workflow-managed completions are consumed by the workflow runner. */
   completionOwner?: "standalone" | "workflow";
   /** Install user-attention activity gating in an Orchestrator v2 child. */
   requireActivePaneForUserAttention?: boolean;
+  /** Recheck the parent plan after asynchronous mux operations. */
+  assertSplitPlanCurrent?: () => void;
   /**
    * The parent session's working directory, used for the state file location.
    * If omitted, falls back to `cwd` (backward-compatible for tests).
@@ -973,6 +1009,7 @@ export async function launchInteractiveSubagent(params: {
       reportSpawnFailure("pane_launch", mux, "pane_launch");
       throw new Error("Interactive launch cancelled");
     }
+    params.assertSplitPlanCurrent?.();
   };
   assertLaunchCurrent();
 
@@ -1040,13 +1077,21 @@ export async function launchInteractiveSubagent(params: {
     }
   };
   ensureLineageCapacity();
+  const captureResponse =
+    params.tools !== undefined &&
+    (!params.tools.includes("bash") || !params.tools.includes("write"));
   const prompt = buildInteractivePrompt({
+    captureResponse,
     task: params.task,
     contextText: params.contextText,
   });
   let firstArtifactDir: string | undefined;
   try {
     firstArtifactDir = mkdirSync(paths.artifactDir, { recursive: true });
+    if (captureResponse)
+      writeFileSync(join(paths.artifactDir, CAPTURE_RESPONSE_FILE), "", {
+        mode: 0o600,
+      });
     if (artifactOwnerSessionId) {
       writeFileSync(
         join(paths.artifactDir, INTERACTIVE_ARTIFACT_OWNER_FILE),
@@ -1075,6 +1120,7 @@ export async function launchInteractiveSubagent(params: {
     const protocol = buildChildSubagentProtocol(
       paths.artifactDir,
       params.requireActivePaneForUserAttention,
+      captureResponse,
     );
     const systemPromptContent = params.persona
       ? `# Persona\n\n${params.persona}\n\n`
@@ -1167,6 +1213,12 @@ export async function launchInteractiveSubagent(params: {
   let windowName: string | undefined;
   let muxSession: string | undefined;
   let muxServer: string | undefined;
+  // Persist the unique child binding before the mux can allocate anything.
+  const workflowNonce = params.processJournal?.intent({
+    childId: id,
+    artifactDir: paths.artifactDir,
+    sessionFile: paths.sessionFile,
+  });
   let waitedForAllocation = false;
   try {
     const allocation = mux.createPane({
@@ -1201,6 +1253,12 @@ export async function launchInteractiveSubagent(params: {
       if (mux.closeLaunchPane) {
         await mux.closeLaunchPane(created, assertCurrent);
         await retireFence();
+      } else if (mux.killPaneAsync) {
+        await mux.killPaneAsync(
+          paneId,
+          muxSession,
+          ...muxServerArgs(muxServer),
+        );
       } else {
         mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
       }
@@ -1344,11 +1402,20 @@ export async function launchInteractiveSubagent(params: {
   };
   let command: string;
   try {
+    params.processJournal?.assigned({
+      mux: mux.name,
+      paneId,
+      session: muxSession,
+      server: muxServer,
+      terminalId: muxTerminalId,
+    });
     command = buildPiInteractiveCommand({
       sessionFile: paths.sessionFile,
       name: params.name,
       promptFile: paths.promptFile,
       systemPromptFile,
+      tools: params.tools,
+      modelProvider: params.modelProvider,
       model: params.model,
       cwd,
       thinkingLevel: params.thinkingLevel,
@@ -1385,13 +1452,27 @@ export async function launchInteractiveSubagent(params: {
     await cleanupFailedSpawn(err);
     throw err;
   }
+  const needsShellPath =
+    mux.name === "herdr-core" || mux.name === "cmux" || mux.name === "kitty";
   try {
+    if (workflowNonce) {
+      // No overwrite: a second execution of the wrapper must not start Pi.
+      if (!/^[a-f0-9-]{36}$/.test(workflowNonce))
+        throw new Error("Invalid workflow launch identity.");
+      command = [
+        'wrapper_start=$(LC_ALL=C TZ=UTC0 /bin/ps -p "$$" -o lstart= 2>/dev/null || true)',
+        `(umask 077; set -C; printf '%s %s %s\\n' '${workflowNonce}' "$$" "$wrapper_start" > "$ARTIFACT_DIR/.workflow-started")`,
+        command,
+      ].join("\n");
+    }
     writeLaunchScript(paths.launchScriptFile, command, paths.artifactDir, {
       PI_SUBAGENTURA_MUX: mux.name,
+      PI_SUBAGENTURA_EXPECTED_MODEL: params.modelProvider
+        ? (params.model ?? "")
+        : "",
       // Independent app terminals may not load the parent's shell startup files.
       // Preserve the parent's executable search path for this local wrapper.
-      ...((mux.name === "herdr-core" || mux.name === "cmux") &&
-      process.env.PATH !== undefined
+      ...(needsShellPath && process.env.PATH !== undefined
         ? { PATH: process.env.PATH }
         : {}),
       [CHILD_ARTIFACT_BOOTSTRAP_ENV]: childArtifactBootstrapPath,
@@ -1432,9 +1513,9 @@ export async function launchInteractiveSubagent(params: {
   try {
     const escape = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
     // These app terminals do not source the parent's shell startup files.
-    const bash =
-      mux.name === "herdr-core" || mux.name === "cmux" ? "/bin/bash" : "bash";
+    const bash = needsShellPath ? "/bin/bash" : "bash";
     const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
+    params.processJournal?.submit();
     if (mux.sendLaunchCommand) {
       // Wait for the reply even if cancelled: the command might have reached
       // the terminal. Never resubmit it.
@@ -1722,7 +1803,8 @@ export function getLineagePaneLiveness(
     backend !== "rex" &&
     backend !== "wezterm" &&
     backend !== "herdr-core" &&
-    backend !== "cmux"
+    backend !== "cmux" &&
+    backend !== "kitty"
   ) {
     return "unknown";
   }
@@ -1909,9 +1991,11 @@ function cancelInteractivePane(
     }
     throw error;
   };
+  const deferStop = !mux.confirmsPaneStop && !!mux.killPaneAsync;
   if (mux.confirmsPaneStop || guarded) {
     try {
-      stop();
+      if (deferStop) assertCurrent?.();
+      else stop();
     } catch (error) {
       restoreMarkerAndThrow(error);
     }
@@ -1921,8 +2005,17 @@ function cancelInteractivePane(
     appendCancellation(state, context);
   } finally {
     state.status = "cancelled";
-    // Legacy best-effort callers persist intent before teardown.
-    if (!mux.confirmsPaneStop && !guarded) stop();
+    // Keep the durable intent before teardown on best-effort backends.
+    if (!mux.confirmsPaneStop && (!guarded || deferStop)) {
+      if (mux.killPaneAsync) {
+        assertCurrent?.();
+        // Cancellation and shutdown callers are synchronous. The durable
+        // intent is already recorded; do not hold up the parent on the CLI.
+        void mux
+          .killPaneAsync(paneId, muxSession, ...serverArgs)
+          .catch(() => {});
+      } else stop();
+    }
   }
 }
 
@@ -2008,29 +2101,7 @@ export function cancelInteractiveDescendantByState(
   return state;
 }
 
-/**
- * Kills a tmux pane and writes the .cancelled flag for an interactive sub-agent,
- * bypassing the registry. Used by the session_shutdown handler which snapshots
- * running states before clearing the registry (see subagent.ts session_shutdown
- * handler — snapshot-before-clear pattern).
- *
- * Differs from `cancelInteractiveSubagent` in three intentional ways:
- *   1. NO registry lookup: takes the full `InteractiveSubagentState` by value
- *      instead of looking it up by id. This is required because the shutdown
- *      handler clears the registry BEFORE killing panes (to prevent the
- *      in-flight poll tick race), so `cancelInteractiveSubagent(id)` would
- *      early-return `undefined` and the pane-kill would be skipped.
- *   2. NO `state.status = "cancelled"` update: the state object is a snapshot
- *      detached from the registry; mutating it would have no observable
- *      effect (the registry is already cleared, no future poll will see it).
- *   3. `mux.killPane` wrapped in try/catch: a synchronous `execFileSync` failure
- *      (e.g. tmux already exited, session torn down) must not abort the
- *      shutdown loop over remaining running states. The original function
- *      relies on its caller to wrap in try/catch; this variant does it
- *      internally so the shutdown handler is a clean loop.
- *
- * @param state - the snapshotted state of the sub-agent to cancel
- */
+/** Cancel a detached session snapshot without looking it up in the registry. */
 export function cancelInteractiveSubagentByState(
   state: InteractiveSubagentState,
   context: ParentCancellationContext = { origin: "session_shutdown" },
@@ -2049,37 +2120,9 @@ export function cancelInteractiveSubagentByState(
   });
   state.cancellationSnapshot = snapshot;
 
-  // 1. Write .cancelled flag (best-effort)
-  try {
-    writeFileSync(join(state.artifactDir, ".cancelled"), "", { mode: 0o600 });
-  } catch {
-    /* best-effort */
-  }
-  retireLineageBootstraps(state.artifactDir);
-  try {
-    appendCancellation(state, context);
-  } finally {
-    // Teardown must outlive artifact failures during destructive transitions.
-    const mux = getMuxForState(state);
-    if (
-      mux.getPaneLiveness(
-        state.paneId,
-        state.muxSession,
-        ...muxServerArgs(state.muxServer),
-      ) !== "dead"
-    ) {
-      try {
-        mux.killPane(
-          state.paneId,
-          state.muxSession,
-          ...muxServerArgs(state.muxServer),
-        );
-      } catch {
-        /* best-effort */
-      }
-    }
-  }
-  // Does NOT update state.status — see JSDoc point 2.
+  // Keep the detached snapshot's status unchanged. The session handler catches
+  // failures per pane so an unconfirmed stop never blocks the rest of shutdown.
+  cancelInteractivePane({ ...state }, context);
 }
 
 /** Pure status-decision matrix shared by pruning and the artifact poller. */

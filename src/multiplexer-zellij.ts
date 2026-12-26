@@ -40,9 +40,11 @@ import type {
 } from "./multiplexer-contracts";
 import {
   validateMuxLaunchContext,
+  isZellijSessionName,
   boundCaptureOutput,
   commandExists,
   execMuxOrThrow,
+  muxCommandError,
   MUX_CAPABILITIES,
   PANE_LIVENESS_CACHE_MS,
   safeSegment,
@@ -183,7 +185,10 @@ function parseClientListing(output: string): boolean {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  if (lines.length === 0 || lines[0] !== ZELLIJ_CLIENT_HEADER) {
+  if (
+    lines.length === 0 ||
+    lines[0].replace(/[ \t]+/g, " ") !== ZELLIJ_CLIENT_HEADER
+  ) {
     throw new Error("Malformed zellij client listing");
   }
   return lines.length > 1;
@@ -292,58 +297,82 @@ export class ZellijMultiplexer implements Multiplexer {
     parentPane?: string;
     windowName?: string;
     id?: string;
-  }): { paneId: string; windowName?: string; session?: string } {
+  }): Promise<PaneRef> {
     validateMuxLaunchContext(this.name, opts.context);
-    if (!commandExists("zellij")) {
-      throw new Error(
-        "zellij is not available. Install zellij or set PATH to include it.",
-      );
-    }
-
-    let windowName: string | undefined;
+    return this.queueAllocation(opts);
+  }
+  private async queueAllocation(
+    opts: Parameters<Multiplexer["createPane"]>[0],
+  ): Promise<PaneRef> {
     const isInZellij = opts.context
       ? opts.context.kind === "attached"
       : !!process.env.ZELLIJ;
 
-    let session: string;
-    if (!isInZellij) {
-      // Relaxed path: parent not in zellij. Create a background session.
-      session = `pi-subagent-${opts.id ?? safeSegment(opts.name)}`;
-      execMuxOrThrow(
-        "zellij",
-        "attach --create-background",
-        "zellij",
-        ["attach", "--create-background", session],
-        {
-          encoding: "utf8",
-          timeout: 10000,
-        },
-      );
-    } else {
-      session =
-        opts.context?.kind === "attached"
-          ? opts.context.session!
-          : (process.env.ZELLIJ_SESSION_NAME ?? "");
+    const session = !isInZellij
+      ? `pi-subagent-${opts.id ?? safeSegment(opts.name)}`
+      : opts.context?.kind === "attached"
+        ? opts.context.session!
+        : (process.env.ZELLIJ_SESSION_NAME ?? "");
+    // Before/after diffs for the same session must not overlap. Capture the
+    // target before the first await, not from a later session's environment.
+    const previous = this.allocations.get(session);
+    let release!: () => void;
+    const lease = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.allocations.set(session, lease);
+    try {
+      if (previous) await previous;
+      return await this.allocate(opts, session, isInZellij);
+    } finally {
+      release();
+      if (this.allocations.get(session) === lease)
+        this.allocations.delete(session);
     }
-
+  }
+  private readonly allocations = new Map<string, Promise<void>>();
+  private async allocate(
+    opts: Parameters<Multiplexer["createPane"]>[0],
+    session: string,
+    isInZellij: boolean,
+  ): Promise<PaneRef> {
+    let windowName: string | undefined;
+    if (!isInZellij)
+      await this.launchCli("attach --create-background", [
+        "attach",
+        "--create-background",
+        session,
+      ]);
     const sessionFlag = this.sessionFlag(session);
-
-    // A visible side-by-side split only works when a client is attached to
-    // the session: in a detached session zellij doesn't materialize the new
-    // pane (it never shows up in `list-panes`). When the parent isn't in
-    // zellij we have no attached client, so force background (new-tab) mode
-    // — matching how the tmux backend treats its relaxed path. `new-tab`
-    // panes are tracked in detached sessions; `new-pane` panes are not.
-    const useBackground = opts.background || !isInZellij;
 
     // Snapshot panes before creating, so we can identify the new pane by
     // diffing afterwards. Neither `new-tab` nor `new-pane` gives us an id
     // that round-trips against `list-panes` (new-pane prints a `terminal_N`
     // counter that is distinct from the `id` field every other op compares
     // against), so the diff is the canonical way to recover the pane id.
-    const panesBefore = this.listPanes(session);
-
-    if (useBackground) {
+    // A detached server may accept commands before it publishes its initial
+    // shell. Never treat that shell as the child. Retry reads, not creation.
+    const panesBefore = await this.creationSnapshot(
+      session,
+      !isInZellij,
+      (panes) => panes.some((p) => !p.is_plugin),
+    );
+    if (!isInZellij && !panesBefore.some((p) => !p.is_plugin))
+      throw new Error("Failed to determine pane ID: missing terminal baseline");
+    const floatingStartup =
+      !isInZellij &&
+      panesBefore.some((p) => p.is_plugin && p.is_floating && !p.is_suppressed);
+    if (floatingStartup) {
+      // Zellij 0.46.2 can acknowledge new-tab without creating a tab while
+      // the welcome plugin floats. A directionless pane works in that state.
+      await this.launchCli("new-pane", [
+        ...sessionFlag,
+        "action",
+        "new-pane",
+        "--name",
+        safeSegment(opts.name),
+      ]);
+    } else if (opts.background || !isInZellij) {
       windowName = opts.windowName ?? safeSegment(opts.name);
       // Save the current active tab position before creating the new tab,
       // so we can switch back afterwards. zellij's new-tab always focuses
@@ -352,34 +381,31 @@ export class ZellijMultiplexer implements Multiplexer {
       let previousTabPosition: number | undefined;
       if (isInZellij) {
         try {
-          previousTabPosition = this.currentTabPosition(sessionFlag);
+          previousTabPosition = await this.currentTabPosition(sessionFlag);
         } catch {
           // Best effort — if we can't get the current tab, we'll still
           // create the new tab, just won't restore focus.
         }
       }
-      execMuxOrThrow(
-        "zellij",
+      await this.launchCli("new-tab", [
+        ...sessionFlag,
+        "action",
         "new-tab",
-        "zellij",
-        [...sessionFlag, "action", "new-tab", "--name", windowName],
-        {
-          encoding: "utf8",
-          timeout: 10000,
-        },
-      );
+        "--name",
+        windowName,
+      ]);
       // Restore focus to the previous tab if we saved its position.
       if (previousTabPosition !== undefined) {
         try {
-          execFileSync(
-            "zellij",
+          await this.launchCli(
+            "tab selection",
             [
               ...sessionFlag,
               "action",
               "go-to-tab",
               String(previousTabPosition),
             ],
-            { encoding: "utf8", timeout: 3000 },
+            3000,
           );
         } catch {
           // Best effort — cosmetic only.
@@ -392,16 +418,13 @@ export class ZellijMultiplexer implements Multiplexer {
       // `opts.parentPane` is intentionally ignored. No `--close-on-exit`:
       // that flag makes a trailing `<COMMAND>` mandatory, and we want a
       // plain shell pane that outlives the launch script (like tmux's split).
-      execMuxOrThrow(
-        "zellij",
+      await this.launchCli("new-pane", [
+        ...sessionFlag,
+        "action",
         "new-pane",
-        "zellij",
-        [...sessionFlag, "action", "new-pane", "--direction", "right"],
-        {
-          encoding: "utf8",
-          timeout: 10000,
-        },
-      );
+        "--direction",
+        "right",
+      ]);
     }
 
     // Ignore plugin panes (the tab-bar / status-bar / link plugins zellij
@@ -410,12 +433,21 @@ export class ZellijMultiplexer implements Multiplexer {
     // integers with terminal ids (see `paneRowMatches`). Keeping plugin ids in
     // `beforeIds` would mask a genuinely new terminal pane whose integer
     // happens to match an existing plugin pane.
-    const terminalsAfter = this.listPanes(session).filter((p) => !p.is_plugin);
     const beforeIds = new Set(
       panesBefore.filter((p) => !p.is_plugin).map((p) => String(p.id)),
     );
-    const newPanes = terminalsAfter.filter((p) => !beforeIds.has(String(p.id)));
-    // Never launch into a terminal that existed before pane creation.
+    const fresh = (p: ZellijPaneRow) =>
+      !p.is_plugin && !p.exited && !beforeIds.has(String(p.id));
+    const panesAfter = await this.creationSnapshot(
+      session,
+      !isInZellij,
+      (panes) => panes.some(fresh),
+    );
+    const newPanes = panesAfter.filter(fresh);
+    if (newPanes.length > 1)
+      throw new Error(
+        "Failed to determine pane ID: ambiguous terminal listing",
+      );
     const chosen = newPanes[0];
     const paneId = chosen ? normalizePaneId(String(chosen.id)) : "";
     if (!paneId) {
@@ -439,11 +471,13 @@ export class ZellijMultiplexer implements Multiplexer {
    * `No active tab found for current client` on stdout with exit 0 rather than
    * failing, so a parse miss (not an exception) is the signal.
    */
-  private currentTabPosition(sessionFlag: string[]): number | undefined {
-    const output = execFileSync(
-      "zellij",
+  private async currentTabPosition(
+    sessionFlag: string[],
+  ): Promise<number | undefined> {
+    const output = await this.launchCli(
+      "tab selection",
       [...sessionFlag, "action", "current-tab-info", "--json"],
-      { encoding: "utf8", timeout: 3000 },
+      3000,
     );
     try {
       const parsed = parseJsonRecord(output);
@@ -455,18 +489,86 @@ export class ZellijMultiplexer implements Multiplexer {
     return positionMatch ? parseInt(positionMatch[1], 10) : undefined;
   }
 
-  /** Run `list-panes --json` against a session, returning [] on any failure. */
-  private listPanes(session?: string): ZellijPaneRow[] {
-    try {
-      const output = execFileSync(
-        "zellij",
-        [...this.sessionFlag(session), "action", "list-panes", "--json"],
-        { encoding: "utf8", timeout: 5000 },
-      );
-      return parsePaneListing(output);
-    } catch {
-      return [];
+  private async creationSnapshot(
+    session: string,
+    detached: boolean,
+    ready: (panes: ZellijPaneRow[]) => boolean,
+  ): Promise<ZellijPaneRow[]> {
+    if (!detached) return this.listPanes(session);
+    const deadline = performance.now() + 2000;
+    for (let i = 0; i < 6; i++) {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) break;
+      try {
+        const panes = await this.listPanes(session, remaining);
+        if (ready(panes)) return panes;
+      } catch {
+        /* A detached server can still be starting. */
+      }
     }
+    return [];
+  }
+  private async listPanes(
+    session: string,
+    timeout = 5000,
+  ): Promise<ZellijPaneRow[]> {
+    const output = await this.launchCli(
+      "list-panes",
+      [...this.sessionFlag(session), "action", "list-panes", "--json"],
+      timeout,
+    );
+    return parsePaneListing(output);
+  }
+  private launchCli(
+    operation: string,
+    args: string[],
+    timeout = 10000,
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile(
+        "zellij",
+        args,
+        { encoding: "utf8", timeout },
+        (error, stdout, stderr) => {
+          if (error)
+            reject(
+              muxCommandError(
+                "zellij",
+                operation,
+                error,
+                stderr === undefined ? undefined : { stdout, stderr },
+              ),
+            );
+          else resolve(stdout);
+        },
+      );
+    });
+  }
+  async sendLaunchCommand(
+    paneId: string,
+    text: string,
+    _server: string | undefined,
+    assertCurrent: () => void,
+    session?: string,
+  ): Promise<void> {
+    if (!session)
+      throw new Error("Zellij launch requires an explicit session.");
+    const target = normalizePaneId(paneId);
+    if (!/^\d+$/.test(target) || paneId.startsWith("plugin_"))
+      throw new Error("Invalid Zellij launch pane.");
+    const prefix = [...this.sessionFlag(session), "action"];
+    assertCurrent();
+    await this.launchCli(
+      "write-chars",
+      [...prefix, "write-chars", "--pane-id", target, "--", text],
+      5000,
+    );
+    assertCurrent();
+    await this.launchCli(
+      "write 13",
+      [...prefix, "write", "--pane-id", target, "--", "13"],
+      5000,
+    );
   }
 
   /**
@@ -710,21 +812,43 @@ export class ZellijMultiplexer implements Multiplexer {
    * Kill the pane. Best-effort — no throw on already-dead panes.
    */
   killPane(paneId: string, session?: string): void {
-    try {
-      execFileSync(
-        "zellij",
-        [
-          ...this.sessionFlag(session),
-          "action",
-          "close-pane",
-          "--pane-id",
-          normalizePaneId(paneId),
-        ],
-        { stdio: "ignore", timeout: 5000 },
-      );
-    } catch {
-      // Best effort — pane may already be dead.
-    }
+    void this.killPaneAsync(paneId, session);
+  }
+
+  private readonly closing = new Map<string, Promise<void>>();
+  killPaneAsync(paneId: string, session?: string): Promise<void> {
+    // Never fall back to the parent's ambient session or a colliding plugin ID.
+    if (!isZellijSessionName(session) || !/^(?:terminal_)?\d+$/.test(paneId))
+      return Promise.resolve();
+    const target = normalizePaneId(paneId);
+    const key = JSON.stringify([session, target]);
+    const pending = this.closing.get(key);
+    if (pending) return pending;
+    // A missing pane is already stopped. Send the scoped command directly,
+    // without blocking on a synchronous (or cached) liveness observation.
+    const close = this.launchCli(
+      "close-pane",
+      [
+        ...this.sessionFlag(session),
+        "action",
+        "close-pane",
+        "--pane-id",
+        target,
+      ],
+      5000,
+    )
+      .then(
+        () => {},
+        () => {
+          /* best effort, including already closed panes */
+        },
+      )
+      .finally(() => {
+        this.closing.delete(key);
+        this.paneListingProbes.delete(session);
+      });
+    this.closing.set(key, close);
+    return close;
   }
 
   focusPane(ref: PaneRef): Promise<void> {

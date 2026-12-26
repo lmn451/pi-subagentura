@@ -22,7 +22,8 @@ export type MuxName =
   | "herdr-core"
   | "rex"
   | "wezterm"
-  | "cmux";
+  | "cmux"
+  | "kitty";
 export function isTmuxSocketLabel(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -82,6 +83,12 @@ export type MuxTarget =
       readonly paneId: string;
       readonly session: string;
       readonly server: string;
+    }
+  | {
+      readonly mux: "kitty";
+      readonly paneId: string;
+      readonly server: string;
+      readonly session?: never;
     };
 export type MuxLaunchContext =
   | (MuxTarget & { readonly kind: "attached" })
@@ -132,8 +139,13 @@ export function validateMuxLaunchContext(
                 ? isCmuxId(context.paneId) &&
                   isCmuxId(context.session) &&
                   isMuxSocketPath(context.server)
-                : /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(context.paneId) &&
-                  isMuxSocketPath(context.session);
+                : context.mux === "kitty"
+                  ? isKittyWindowId(context.paneId) &&
+                    isKittyListenAddress(context.server) &&
+                    context.session === undefined
+                  : /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(
+                      context.paneId,
+                    ) && isMuxSocketPath(context.session);
   if (!valid) throw new Error("Invalid multiplexer launch context");
 }
 
@@ -142,6 +154,20 @@ const MUX_UUID_PATTERN =
 
 export function isCmuxId(value: unknown): value is string {
   return typeof value === "string" && MUX_UUID_PATTERN.test(value);
+}
+export function isKittyWindowId(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9]\d{0,9}$/.test(value);
+}
+
+export function isKittyListenAddress(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 4096) return false;
+  if (value.startsWith("unix:@"))
+    return /^[A-Za-z0-9._-]{1,100}$/.test(value.slice(6));
+  return value.startsWith("unix:/") && !/[\0\n]/.test(value);
+}
+
+export function isKittyNonce(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{16}$/.test(value);
 }
 export function isZellijSessionName(value: unknown): value is string {
   return (
@@ -295,6 +321,11 @@ export const MUX_CAPABILITIES: Readonly<
     structuredFocus: true,
     boundedCapture: false,
     nativeOverlay: false,
+  },
+  kitty: {
+    structuredFocus: true,
+    boundedCapture: true,
+    nativeOverlay: true,
   },
 } as const;
 
@@ -469,6 +500,12 @@ export interface Multiplexer {
    *                 tmux ignores it).
    */
   killPane(paneId: string, session?: string, server?: string): void;
+  /** Best-effort, explicitly addressed close. Does not confirm process exit. */
+  killPaneAsync?(
+    paneId: string,
+    session?: string,
+    server?: string,
+  ): Promise<void>;
 
   /** `killPane` throws unless the backend accepts the stop or the pane is gone. */
   readonly confirmsPaneStop?: true;

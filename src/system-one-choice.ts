@@ -1,3 +1,7 @@
+import type {
+  ClassifierChoiceQuestion,
+  ClassifierContext,
+} from "@earendil-works/pi-ai";
 import {
   DEFAULT_ROUTING_POLICY,
   type RoutingCandidate,
@@ -91,7 +95,7 @@ export interface ParsedSystemOneChoiceResponse {
 }
 
 /** Structural shape shared with Pi 0.99 classifiers; older hosts never use it. */
-export interface NativeChoiceContext {
+export interface NativeChoiceContext extends ClassifierContext {
   state: {
     task: string;
     candidates: {
@@ -102,11 +106,7 @@ export interface NativeChoiceContext {
     }[];
   };
   questions: {
-    route: {
-      type: "choice";
-      instructions: string;
-      criteria: Record<string, string>;
-    };
+    route: ClassifierChoiceQuestion;
   };
 }
 

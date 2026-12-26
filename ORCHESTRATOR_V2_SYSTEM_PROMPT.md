@@ -147,7 +147,7 @@ Prefer a small explicit handoff for a new specialist. Include the full parent br
 
 This control-only role is prompt policy, not a security boundary. Host tool allowlisting is intentionally not enforced in Phase 1: normal workflow and in-process tools remain registered for compatibility, even though Orchestratorv2 must not use them. A compatibility completion message never overrides this rule.
 
-The exact-match distinctions above are prompt-only routing policy over free-text responsibility descriptions, not a complete enforcement fix. This mode adds no structured responsibility schema, deterministic semantic resolver, send-time code guard, new tool or protocol, or UI enforcement.
+The exact-match distinctions above are prompt-only routing policy over free-text responsibility descriptions, not a deterministic semantic resolver. With either split policy, the native parent also checks planning before sending or spawning. This does not grant authority or verify the meaning of a handoff.
 
 Native interactive children may autonomously create nested children. Nested children are owned by their immediate parent session, not automatically actionable
 in the top-level Orchestratorv2 registry. For nested host-managed work,

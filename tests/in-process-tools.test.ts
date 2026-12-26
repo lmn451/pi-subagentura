@@ -294,6 +294,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
   clearSessionScopes();
 });
+it.each(["subagent_isolated", "subagent_with_context"])(
+  "%s rejects an unknown profile before starting work",
+  async (name) => {
+    const tool = getToolDef(setupExtension(), name);
+    const result = await tool.execute(
+      "id",
+      { task: "review", agent: "missing-agent-for-test" },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/agent.*missing-agent-for-test/i);
+    expect(mockStartSubagentJob).not.toHaveBeenCalled();
+  },
+);
+
 describe("peer session scope isolation", () => {
   it("keeps an A spawn owned by A after B registers", async () => {
     const a = setupScopedExtension(801);

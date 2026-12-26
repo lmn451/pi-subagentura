@@ -43,7 +43,7 @@ describe("bounded artifact output reads", () => {
   afterEach(() => {
     clearSessionScopes();
     vi.restoreAllMocks();
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -164,32 +164,41 @@ describe("bounded artifact output reads", () => {
 
   it.each(["staging", "snapshot"])(
     "bounds descriptor reads during mocked %s growth",
-    (kind) => {
+    async (kind) => {
+      const actual = await vi.importActual<typeof fs>("node:fs");
       const art = artifactPath(root, "child");
       ensureArtifactDir(art);
       fs.writeFileSync(art.outputFile, "ok");
-      appendCompletionEvent(art, {
+      const event = appendCompletionEvent(art, {
         turnId: "turn",
         outcome: "done",
         source: "agent_settled",
       });
       vi.clearAllMocks();
-      vi.mocked(fs.openSync).mockReturnValueOnce(987);
-      vi.mocked(fs.fstatSync).mockReturnValueOnce({
-        isFile: () => true,
-        size: MAX_OUTPUT_SNAPSHOT_BYTES,
-      } as fs.Stats);
-      vi.mocked(fs.readSync).mockImplementationOnce((...args: unknown[]) => {
-        const buffer = args[1] as Buffer;
-        expect(buffer.length).toBe(MAX_OUTPUT_SNAPSHOT_BYTES + 1);
-        expect(args[3]).toBe(MAX_OUTPUT_SNAPSHOT_BYTES + 1);
-        return MAX_OUTPUT_SNAPSHOT_BYTES + 1;
+      const target = kind === "staging" ? art.outputFile : event!.output!.path;
+      // Snapshot lookup reads the event log before it opens the output.
+      vi.mocked(fs.openSync).mockImplementation((path, flags, mode) => {
+        if (path !== target) return actual.openSync(path, flags, mode);
+        vi.mocked(fs.fstatSync).mockReturnValueOnce({
+          isFile: () => true,
+          size: MAX_OUTPUT_SNAPSHOT_BYTES,
+        } as fs.Stats);
+        vi.mocked(fs.readSync).mockReturnValueOnce(
+          MAX_OUTPUT_SNAPSHOT_BYTES + 1,
+        );
+        vi.mocked(fs.closeSync).mockImplementationOnce(() => {});
+        return 987;
       });
-      vi.mocked(fs.closeSync).mockImplementationOnce(() => {});
       expect(
         kind === "staging" ? readOutput(art) : readOutputForTurnId(art, "turn"),
       ).toBeNull();
-      expect(fs.readSync).toHaveBeenCalledTimes(1);
+      const reads = vi
+        .mocked(fs.readSync)
+        .mock.calls.filter(([fd]) => fd === 987);
+      const limit = MAX_OUTPUT_SNAPSHOT_BYTES + 1;
+      expect(reads).toEqual([
+        [987, expect.objectContaining({ length: limit }), 0, limit, 0],
+      ]);
       expect(fs.closeSync).toHaveBeenCalledWith(987);
     },
   );
