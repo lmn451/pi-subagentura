@@ -15,12 +15,13 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  deleteInteractiveStatesFile,
   hasPersistedTelemetryField,
   loadInteractiveStates,
   removeInteractiveState,
   updateInteractiveStates,
   updatePersistedTelemetrySession,
+  removeEmptyInteractiveStatesFile,
+  readPendingCancellationWriteId,
 } from "./artifact";
 import {
   updateRunningSubagentFooter,
@@ -50,14 +51,12 @@ import {
   type ParsedSpawnTreeContext,
 } from "./spawn-tree-context";
 import { rehydrateInteractiveSubagents } from "./rehydrate";
-import {
-  deleteOrchestratorRoutingFile,
-  loadOrchestratorRoutingMetadata,
-} from "./orchestrator-routing";
+import { loadOrchestratorRoutingMetadata } from "./orchestrator-routing";
 import {
   cancelInteractiveSubagentByState,
   removeInteractiveSubagentState,
   type InteractiveSubagentState,
+  getInteractivePaneLiveness,
 } from "./interactive-tmux";
 import { cleanupWorkflowJobsForOwner } from "./workflow-jobs";
 import {
@@ -103,6 +102,8 @@ import {
   resolveTelemetryTrafficOrigin,
   TELEMETRY_ORIGIN_ENV,
 } from "./telemetry";
+import { hasPendingStopFence } from "./pending-stop-fence";
+import { getMux } from "./multiplexer";
 
 type PollerState = typeof globalThis & {
   __piSubagenturaInteractivePollerHandle?: ReturnType<typeof setInterval>;
@@ -398,7 +399,8 @@ function cleanupScopeGeneration(
       destroysPane &&
       (state.status === "running" ||
         state.status === "idle" ||
-        state.status === "unknown");
+        state.status === "unknown" ||
+        exitedPaneStillNeedsStop(state));
     if (destroysPane) {
       captureInteractiveLifecycleCancellation(
         scope,
@@ -409,6 +411,7 @@ function cleanupScopeGeneration(
     }
     removeInteractiveSubagentState(state);
     if (destroysStandalonePanes) retireLineageBootstraps(state.artifactDir);
+    let cancellationFailed = false;
     if (cancelsActivePane) {
       try {
         cancelInteractiveSubagentByState(state, {
@@ -416,12 +419,23 @@ function cleanupScopeGeneration(
           lifecycleReason: cancellationLifecycleReason(event?.reason),
         });
       } catch (error) {
+        cancellationFailed = true;
+
         debugLog("warn", "interactive_lifecycle_cancellation_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       }
     }
-    if (event?.reason === "new" || event?.reason === "fork") {
+    const pendingClaim = readPendingCancellationWriteId(state.artifactDir);
+    const unresolvedStop =
+      hasPendingStopFence(state.artifactDir) ||
+      (pendingClaim !== undefined &&
+        pendingClaim !== state.lifecycle?.parentCancellationEventId);
+    if (
+      !cancellationFailed &&
+      !unresolvedStop &&
+      (event?.reason === "new" || event?.reason === "fork")
+    ) {
       try {
         removeInteractiveState(state.cwd, state.id);
       } catch {
@@ -938,14 +952,25 @@ export function registerSessionHandlers(
     }
 
     if (event?.reason === "new" && ctx?.cwd) {
+      // A later generation has no authority over retained or peer recovery rows.
       try {
-        deleteInteractiveStatesFile(ctx.cwd);
-        deleteOrchestratorRoutingFile(ctx.cwd);
+        removeEmptyInteractiveStatesFile(ctx.cwd);
       } catch {
-        /* best effort */
+        /* retain recovery data when cleanup cannot be confirmed */
       }
     }
   });
 
   return scope;
+}
+function exitedPaneStillNeedsStop(state: InteractiveSubagentState): boolean {
+  if (state.status !== "exited") return false;
+  try {
+    return (
+      getMux({ preference: state.mux }).confirmsPaneStop === true &&
+      getInteractivePaneLiveness(state) !== "dead"
+    );
+  } catch {
+    return true;
+  }
 }

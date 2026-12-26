@@ -3,6 +3,7 @@ import {
   resolveAgentLaunch,
 } from "../named-agent-launch";
 import { readArtifactDocument } from "../artifact-read";
+import { readLatestArtifactEvent } from "../artifact-event-reader";
 import {
   artifactOutputContent,
   artifactOutputState,
@@ -39,7 +40,6 @@ import {
   removeInteractiveState,
   INTERACTIVE_ARTIFACT_OWNER_FILE,
   loadInteractiveStates,
-  lastEvent,
   MAX_TURN_ID_LENGTH,
   updateInteractiveState,
   type SubagentArtifact,
@@ -61,6 +61,7 @@ import {
   getCurrentPaneActivity,
   removeInteractiveSubagentState,
   formatInteractiveState,
+  InteractiveLaunchCancelledError,
   launchInteractiveSubagent,
   pruneDeadInteractiveSubagents,
   sendCommandToPane,
@@ -239,6 +240,8 @@ const SubagentArtifactReadOutputSchema = Type.Object({
         Type.Literal("cancelled"),
       ]),
       turnId: Type.String({ maxLength: MAX_TURN_ID_LENGTH }),
+      completionDeferred: Type.Optional(Type.Literal(true)),
+      stopAttemptId: Type.Optional(Type.String({ maxLength: 36 })),
     }),
   ),
   turnId: Type.Optional(Type.String({ maxLength: MAX_TURN_ID_LENGTH })),
@@ -1013,7 +1016,9 @@ export function registerInteractiveSubagentTools(
       } catch (error) {
         releaseCompletionGroup(completionReservation);
         lastFailure ??= { stage: "unknown" };
-        resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
+        const cancelled =
+          signal?.aborted || error instanceof InteractiveLaunchCancelledError;
+        resolveFailedLaunch(cancelled ? "cancelled" : "rejected");
         const msg = error instanceof Error ? error.message : String(error);
         return {
           content: [
@@ -1022,7 +1027,7 @@ export function registerInteractiveSubagentTools(
               text: `Failed to start interactive sub-agent: ${msg}\n${tmuxSetupHint()}`,
             },
           ],
-          details: { status: "error", error: msg },
+          details: { status: cancelled ? "cancelled" : "error", error: msg },
           isError: true,
         };
       }
@@ -1553,7 +1558,7 @@ export function registerInteractiveSubagentTools(
     }),
     outputSchema: SubagentArtifactReadOutputSchema,
 
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const registration = resolveInteractiveToolStates(toolToken);
       const staleScope =
         !registration && toolToken ? findSessionScope(toolToken.id) : undefined;
@@ -1612,7 +1617,7 @@ export function registerInteractiveSubagentTools(
       } else if (registration && !foreignInMemoryState) {
         art = findOwnedDiskArtifact(ctx.cwd, params.id, registration.scope);
       }
-      if (!art) {
+      if (!art || !registration) {
         captureResultRead("unavailable");
         return {
           content: [
@@ -1634,14 +1639,37 @@ export function registerInteractiveSubagentTools(
           },
         };
       }
+      const readOwner = sessionOwner(registration.scope);
+      const artifactDir = state?.artifactDir;
+      const isReadCurrent = () =>
+        !signal?.aborted &&
+        resolveLiveSessionScope(readOwner) === registration.scope &&
+        registration.scope.interactiveStates === registration.states &&
+        registration.states.get(params.id) === state &&
+        state?.artifactDir === artifactDir;
       try {
-        const document = readArtifactDocument(art, params);
+        const document = await readArtifactDocument(art, params, isReadCurrent);
+        if (
+          !isReadCurrent() ||
+          (!state &&
+            (getStartedSessionScopes().some(
+              (scope) =>
+                scope !== registration.scope &&
+                scope.interactiveStates.has(params.id),
+            ) ||
+              findOwnedDiskArtifact(ctx.cwd, params.id, registration.scope)
+                ?.dir !== art.dir))
+        ) {
+          throw new Error(
+            "Artifact read interrupted: ownership changed or read was cancelled.",
+          );
+        }
         const { result, events, outputHistory } = document;
         const consumption = recordArtifactReadConsumption(
           pi,
           params.id,
           result,
-          registration?.scope ? sessionOwner(registration.scope) : undefined,
+          readOwner,
         );
         const view = renderArtifactRead(params.id, document, params);
         captureResultRead(
@@ -1679,6 +1707,13 @@ export function registerInteractiveSubagentTools(
                     ts: lastEventValue.ts,
                     status: lastEventValue.status,
                     turnId: lastEventValue.turnId,
+                    ...(lastEventValue.type === "process_exited" &&
+                    lastEventValue.completionDeferred
+                      ? {
+                          completionDeferred: true as const,
+                          stopAttemptId: lastEventValue.stopAttemptId,
+                        }
+                      : {}),
                   },
                 }),
             ...(result.turnId === undefined ? {} : { turnId: result.turnId }),
@@ -1704,7 +1739,7 @@ export function registerInteractiveSubagentTools(
     parameters: Type.Object({}),
     outputSchema: SubagentArtifactListOutputSchema,
 
-    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, _params, signal, _onUpdate, ctx) {
       const registration = resolveInteractiveToolStates(toolToken);
       const visibleStates = registration?.states;
       if (visibleStates) {
@@ -1714,20 +1749,48 @@ export function registerInteractiveSubagentTools(
           registration.scope ? sessionOwner(registration.scope) : undefined,
         );
       }
-      const states = visibleStates ? [...visibleStates.values()] : [];
-      const summary = states.map((s) => {
-        const art = getArtifactForState(s);
-        const last = lastEvent(art);
-        return {
-          id: s.id,
-          name: s.name,
-          task: s.task,
-          status: s.status,
-          lastEvent: last,
-          lastUpdate: last?.ts,
-          artifactDir: s.artifactDir,
-        };
-      });
+      const owner = registration && sessionOwner(registration.scope);
+      const isListCurrent = () =>
+        !signal?.aborted &&
+        owner !== undefined &&
+        resolveLiveSessionScope(owner) === registration?.scope &&
+        registration?.scope.interactiveStates === visibleStates;
+      const reads: Array<{
+        state: InteractiveSubagentState;
+        artifactDir: string;
+        last: Awaited<ReturnType<typeof readLatestArtifactEvent>>;
+      }> = [];
+      for (const state of visibleStates ? [...visibleStates.values()] : []) {
+        if (!isListCurrent()) break;
+        if (visibleStates?.get(state.id) !== state) continue;
+        const artifactDir = state.artifactDir;
+        const last = await readLatestArtifactEvent(
+          getArtifactForState(state),
+          () =>
+            isListCurrent() &&
+            visibleStates?.get(state.id) === state &&
+            state.artifactDir === artifactDir,
+        );
+        reads.push({ state, artifactDir, last });
+      }
+      const summary = isListCurrent()
+        ? reads.flatMap(({ state, artifactDir, last }) =>
+            visibleStates?.get(state.id) === state &&
+            state.artifactDir === artifactDir
+              ? [
+                  {
+                    id: state.id,
+                    name: state.name,
+                    task: state.task,
+                    status: state.status,
+                    lastEvent: last,
+                    lastUpdate: last?.ts,
+                    artifactDir,
+                  },
+                ]
+              : [],
+          )
+        : [];
       if (summary.length === 0) {
         return {
           content: [

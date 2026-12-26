@@ -214,6 +214,8 @@ export type PaneLivenessFailureReason =
 export interface PaneLivenessDiagnostic {
   readonly liveness: PaneLiveness;
   readonly failureReason?: PaneLivenessFailureReason;
+  /** Recheck before committing a liveness-only terminal state. */
+  readonly isCurrent?: () => boolean;
 }
 /** Result of a pane-focus activity probe for the user's mux client. */
 export type PaneActivity = "active" | "inactive" | "unknown";
@@ -232,7 +234,11 @@ export interface PaneRef {
 /** The backend may have allocated a pane, but its identity was not confirmed. */
 export class UnconfirmedPaneAllocationError extends Error {}
 
+/** A launch command may have been submitted; its outcome is not confirmed. */
 export class UnconfirmedLaunchSubmissionError extends Error {}
+
+/** A close may have taken effect; retrying against this ref is unsafe. */
+export class UnconfirmedPaneStopError extends Error {}
 
 /**
  * Optional transport features supported by a multiplexer backend.
@@ -405,6 +411,15 @@ export interface Multiplexer {
    */
   createPane(opts: {
     context?: MuxLaunchContext;
+    /** Check launch authority immediately before a create mutation after a wait. */
+    assertCurrent?: () => void;
+    /** Abort preflight reads, never an allocation already sent. */
+    signal?: AbortSignal;
+    /**
+     * Terminate this attempt before handing off the first allocating operation.
+     * Preserve the thrown proof so the launcher can rethrow the original reason.
+     */
+    allocationNotDispatched?: (reason: unknown) => never;
     name: string;
     cwd: string;
     background: boolean;
@@ -436,6 +451,9 @@ export interface Multiplexer {
     session?: string,
     server?: string,
   ): Promise<PaneLiveness>;
+
+  /** Optional route fence for a probe whose result may wait before use. */
+  capturePaneLivenessFence?(server?: string): () => boolean;
 
   /** Optional closed diagnostic detail for an unknown liveness result. */
   getPaneLivenessDiagnosticAsync?(
@@ -564,7 +582,11 @@ export interface Multiplexer {
     server: string | undefined,
     assertCurrent: () => void,
     session?: string,
+    options?: { readonly pane: PaneRef; readonly signal?: AbortSignal },
   ): Promise<void>;
+
+  /** Close the exact allocation or confirm it is gone. Throw if unconfirmed. */
+  closeLaunchPane?(ref: PaneRef, assertCurrent?: () => void): Promise<void>;
 }
 
 /**
@@ -839,3 +861,5 @@ export function submitMuxCommand(
   mux.sendKeys(paneId, text, session, ...server);
   mux.sendEnter(paneId, session, ...server);
 }
+/** The backend explicitly rejected a stop; no ambiguous close is authorized. */
+export class PaneStopRejectedError extends Error {}

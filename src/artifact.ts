@@ -56,6 +56,13 @@ import {
 } from "./telemetry";
 import { parseJsonRecord, parseJsonValue } from "./json-input";
 import { assertNever } from "./assert-never";
+import {
+  hasPendingLaunchFence,
+  isPendingLaunchFenceMetadata,
+  isRetiredPendingLaunch,
+} from "./pending-launch-fence";
+import { hasPendingStopFence } from "./pending-stop-fence";
+
 export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
@@ -198,6 +205,8 @@ export type SubagentEventV2 =
       status: "done" | "error" | "cancelled";
       outcome: CompletionOutcome;
       source: CompletionSource;
+      stopAttemptId?: string;
+      stopOutcome?: "confirmed" | "rejected";
       cancellationOrigin?: ParentCancellationOrigin;
       cancellationLifecycleReason?: ParentCancellationLifecycleReason;
       agentStopReason?: "error" | "aborted";
@@ -216,6 +225,8 @@ export type SubagentEventV2 =
       type: "process_exited";
       status: "done" | "error" | "cancelled";
       exitCode: number;
+      completionDeferred?: true;
+      stopAttemptId?: string;
       terminationReason?: ProcessTerminationReason;
       signal?: ProcessSignal;
       lastTool?: string;
@@ -252,8 +263,9 @@ export function isTurnTerminal(
 export function isArtifactOutputSettled(event: SubagentEvent): boolean {
   switch (event.type) {
     case "completion":
-    case "process_exited":
       return true;
+    case "process_exited":
+      return event.completionDeferred !== true;
     case "turn_started":
     case "tool_activity":
       return false;
@@ -906,6 +918,15 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
       cancellationOrigin,
       cancellationLifecycleReason,
       ...(agentStopReason ? { agentStopReason } : {}),
+      ...((obj.source === "process_exit" || obj.source === "parent") &&
+      normalizeStopAttemptId(obj.stopAttemptId) &&
+      ((obj.stopOutcome === "confirmed" && obj.outcome === "cancelled") ||
+        (obj.stopOutcome === "rejected" && obj.outcome === "error"))
+        ? {
+            stopAttemptId: normalizeStopAttemptId(obj.stopAttemptId),
+            stopOutcome: obj.stopOutcome,
+          }
+        : {}),
     };
   }
   if (
@@ -920,6 +941,8 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
     );
     const signal = normalizeProcessSignal(obj.signal);
     const lastTool = normalizeDiagnosticTool(obj.lastTool);
+    const stopAttemptId = normalizeStopAttemptId(obj.stopAttemptId);
+    if (obj.completionDeferred === true && !stopAttemptId) return null;
     return {
       ...base,
       type: "process_exited",
@@ -928,6 +951,9 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
       ...(terminationReason === undefined ? {} : { terminationReason }),
       ...(signal === undefined ? {} : { signal }),
       ...(lastTool === undefined ? {} : { lastTool }),
+      ...(obj.completionDeferred === true
+        ? { completionDeferred: true as const, stopAttemptId }
+        : {}),
       message,
     };
   }
@@ -1121,12 +1147,7 @@ export function readEventBatch(
     const recordStart = offset + start;
     const recordEnd = offset + lineEnd;
     const raw = content.subarray(start, newline).toString("utf8");
-    let normalized: SubagentEvent | null = null;
-    try {
-      normalized = normalizeEvent(parseJsonValue(raw));
-    } catch {
-      normalized = null;
-    }
+    const normalized = parseArtifactEventLine(raw);
     if (normalized) {
       records.push({
         event: normalized,
@@ -1145,6 +1166,15 @@ export function readEventBatch(
     endOffset = recordEnd;
   }
   return { records, issues, endOffset };
+}
+
+/** Decode one complete, size-checked physical event record. */
+export function parseArtifactEventLine(raw: string): SubagentEvent | null {
+  try {
+    return normalizeEvent(parseJsonValue(raw));
+  } catch {
+    return null;
+  }
 }
 
 export function eventLogEndOffset(art: SubagentArtifact): number {
@@ -1270,6 +1300,7 @@ export function lastEvent(art: SubagentArtifact): SubagentEvent | null {
 // ── Cleanup / TTL ───────────────────────────────────────────────────
 
 export interface CleanupResult {
+  /** Artifacts removed (or that would be removed); retired launches keep fence metadata. */
   removed: number;
   /** Number of directories that matched the TTL but were skipped (active or recent). */
   skipped: number;
@@ -1362,6 +1393,19 @@ function discoverArtifactRoots(realRoot: string): string[] {
   return [...roots];
 }
 
+function cleanupRetiredArtifactPayload(dir: string, dryRun?: boolean): boolean {
+  const payload = readdirSync(dir).filter(
+    (name) =>
+      !isPendingLaunchFenceMetadata(name) &&
+      name !== INTERACTIVE_ARTIFACT_OWNER_FILE,
+  );
+  if (!dryRun) {
+    for (const name of payload)
+      rmSync(join(dir, name), { recursive: true, force: true });
+  }
+  return payload.length > 0;
+}
+
 function cleanupArtifactRoot(
   artifactRoot: string,
   realRoot: string,
@@ -1399,8 +1443,9 @@ function cleanupArtifactRoot(
         continue;
       }
 
-      // Only directories that actually look like artifact dirs are eligible.
-      if (!hasDirectArtifactFiles(candidate)) continue;
+      // A retired launch can contain only its original prompt and metadata.
+      const retired = isRetiredPendingLaunch(candidate);
+      if (!retired && !hasDirectArtifactFiles(candidate)) continue;
       if (options?.ownerSessionId !== undefined) {
         let artifactOwner: string | undefined;
         try {
@@ -1417,7 +1462,12 @@ function cleanupArtifactRoot(
         }
       }
       // Active-ids check.
-      if (activeIds?.has(name)) {
+      if (
+        activeIds?.has(name) ||
+        hasPendingStopFence(candidate) ||
+        readPendingCancellationWriteId(candidate) !== undefined ||
+        (!retired && hasPendingLaunchFence(candidate))
+      ) {
         result.skipped++;
         continue;
       }
@@ -1436,8 +1486,11 @@ function cleanupArtifactRoot(
         continue;
       }
 
-      // Past all checks — delete (or dry-run report).
-      if (!options?.dryRun) {
+      if (retired) {
+        // A reader may still hold a pre-stop snapshot. Keep its fence in place.
+        if (!cleanupRetiredArtifactPayload(candidate, options?.dryRun))
+          continue;
+      } else if (!options?.dryRun) {
         rmSync(candidate, { recursive: true, force: true });
       }
       result.removed++;
@@ -1578,16 +1631,67 @@ export interface PersistedDeliveryIntent {
 export const MAX_DELIVERY_RECEIPTS = 256;
 const MAX_PERSISTED_DELIVERY_INTENTS = 32;
 
+export const PENDING_CANCELLATION_WRITE_FILE = ".cancellation-write-pending";
+const CANCELLATION_WRITE_ID_BYTES = 36;
+
+export function readPendingCancellationWriteId(
+  artifactDir: string,
+): string | null | undefined {
+  const marker = join(artifactDir, PENDING_CANCELLATION_WRITE_FILE);
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      marker,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const status = fstatSync(fd);
+    if (!status.isFile() || status.size !== CANCELLATION_WRITE_ID_BYTES) {
+      return null;
+    }
+    const buffer = Buffer.alloc(CANCELLATION_WRITE_ID_BYTES + 1);
+    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+    if (bytesRead !== status.size) return null;
+    const value = buffer.toString("utf8", 0, bytesRead).trim();
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      value,
+    )
+      ? value
+      : null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? undefined
+      : null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function clearPendingCancellationWriteMarker(
+  artifactDir: string,
+  eventId: string,
+): boolean {
+  if (readPendingCancellationWriteId(artifactDir) !== eventId) return false;
+  try {
+    unlinkSync(join(artifactDir, PENDING_CANCELLATION_WRITE_FILE));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+}
+
 export interface PersistedLifecycleFold {
   startedAt?: number;
   currentTurnId?: string;
   completionTurnId?: string;
+  parentCancellationEventId?: string;
   completionOutcome?: CompletionOutcome;
   completionSource?: CompletionSource;
   completionExitCode?: number;
   processStatus?: "done" | "error" | "cancelled";
   processExitCode?: number;
   parentCancelled?: boolean;
+  pendingStopAttemptId?: string;
 }
 
 export interface InteractiveSubagentStateFile {
@@ -2170,6 +2274,15 @@ function normalizeV2StatePayload(
             rawLifecycle.completionTurnId.length <= MAX_TURN_ID_LENGTH
               ? { completionTurnId: rawLifecycle.completionTurnId }
               : {}),
+            ...(typeof rawLifecycle.parentCancellationEventId === "string" &&
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+              rawLifecycle.parentCancellationEventId,
+            )
+              ? {
+                  parentCancellationEventId:
+                    rawLifecycle.parentCancellationEventId,
+                }
+              : {}),
             ...(rawLifecycle.completionOutcome === "done" ||
             rawLifecycle.completionOutcome === "error" ||
             rawLifecycle.completionOutcome === "cancelled"
@@ -2194,6 +2307,13 @@ function normalizeV2StatePayload(
             ...(typeof rawLifecycle.processExitCode === "number" &&
             Number.isSafeInteger(rawLifecycle.processExitCode)
               ? { processExitCode: rawLifecycle.processExitCode }
+              : {}),
+            ...(normalizeStopAttemptId(rawLifecycle.pendingStopAttemptId)
+              ? {
+                  pendingStopAttemptId: normalizeStopAttemptId(
+                    rawLifecycle.pendingStopAttemptId,
+                  ),
+                }
               : {}),
             ...(rawLifecycle.parentCancelled === true
               ? { parentCancelled: true }
@@ -2694,13 +2814,18 @@ export function updateInteractiveState(
 /**
  * Convenience: load + drop entry by id + save. No-op if absent or file missing.
  */
-export function removeInteractiveState(cwd: string, id: string): void {
+export function removeInteractiveState(
+  cwd: string,
+  id: string,
+  shouldRemove?: (entry: InteractiveSubagentPersistedStateV2) => boolean,
+): void {
   withInteractiveStateLock(cwd, () => {
     const result = loadInteractiveStatesResult(cwd);
     if (result.kind === "missing") return;
     if (result.kind === "invalid") throw stateLoadError(cwd, result);
     const current = result.payload;
-    if (!(id in current.states)) return;
+    const entry = current.states[id];
+    if (!entry || (shouldRemove && !shouldRemove(entry))) return;
     delete current.states[id];
     writeInteractiveStatesUnlocked(cwd, current);
   });
@@ -2717,4 +2842,25 @@ export function deleteInteractiveStatesFile(cwd: string): void {
       /* best effort — file may not exist */
     }
   });
+}
+export function removeEmptyInteractiveStatesFile(cwd: string): void {
+  withInteractiveStateLock(cwd, () => {
+    const result = loadInteractiveStatesResult(cwd);
+    if (result.kind === "missing") return;
+    if (result.kind === "invalid") throw stateLoadError(cwd, result);
+    if (
+      Object.keys(result.payload.states).length === 0 &&
+      !result.payload.telemetry
+    ) {
+      unlinkSync(stateFilePath(cwd));
+    }
+  });
+}
+function normalizeStopAttemptId(value: unknown): string | undefined {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      value,
+    )
+    ? value
+    : undefined;
 }

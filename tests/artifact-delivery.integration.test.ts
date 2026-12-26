@@ -3,10 +3,11 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   appendCompletionEvent,
   appendEvent,
+  appendInteractiveState,
   artifactPath,
   readEventRecords,
   readOutputForTurnId,
@@ -32,6 +33,7 @@ import {
   getStartedSessionScopes,
   registerSessionScope,
   sessionOwner,
+  type SessionScope,
 } from "../src/session-scope";
 import {
   flushCompletionManifests,
@@ -174,10 +176,10 @@ it("reads raw terminal diagnostics through a live Pi host within the byte bound"
   expect(boundedDiagnostic).toMatch(/… \[truncated\]$/);
 });
 
-function makeArtifact() {
+function makeArtifact(id = "child0001") {
   const root = mkdtempSync(join(tmpdir(), "subagentura-v2-delivery-"));
   roots.push(root);
-  return artifactPath(root, "child0001");
+  return artifactPath(root, id);
 }
 
 function makeState(artifactDir: string): InteractiveSubagentState {
@@ -187,8 +189,8 @@ function makeState(artifactDir: string): InteractiveSubagentState {
     task: "",
     paneId: "%1",
     mux: "tmux",
-    sessionFile: "",
-    cwd: artifactDir,
+    sessionFile: join(artifactDir, "session.jsonl"),
+    cwd: dirname(artifactDir),
     startedAt: 0,
     status: "idle",
     attachCommand: "",
@@ -201,6 +203,21 @@ function makeState(artifactDir: string): InteractiveSubagentState {
     eventByteCursor: 0,
     completionPolicy: "each",
   };
+}
+
+function registerPollFixture(
+  scope: SessionScope,
+  state: InteractiveSubagentState,
+): void {
+  appendInteractiveState(state.cwd, {
+    id: state.id,
+    paneId: state.paneId,
+    mux: state.mux,
+    artifactDir: state.artifactDir,
+    sessionFile: state.sessionFile,
+    parentSessionId: state.parentSessionId,
+  });
+  scope.interactiveStates.set(state.id, state);
 }
 
 const nativeAuthProviderId = "subagentura-native-auth";
@@ -400,7 +417,7 @@ describe("protocol-v2 artifact delivery", () => {
       },
     });
     const state = makeState(art.dir);
-    scope.interactiveStates.set(state.id, state);
+    registerPollFixture(scope, state);
     const mux = {
       getPaneLiveness: () => "alive",
       getPaneLivenessAsync: async () => "alive",
@@ -454,7 +471,7 @@ describe("protocol-v2 artifact delivery", () => {
       },
     });
     const state = makeState(art.dir);
-    scope.interactiveStates.set(state.id, state);
+    registerPollFixture(scope, state);
     registerCompletionCoordinator(pi as any, scope);
     __setTmuxMultiplexer({
       getPaneLiveness: () => "alive",
@@ -491,7 +508,8 @@ describe("protocol-v2 artifact delivery", () => {
     "publishes settled HTTP 402 provider errors before group completion with %s policy",
     async (policy) => {
       const art = makeArtifact();
-      const siblingArt = policy === "group" ? makeArtifact() : undefined;
+      const siblingArt =
+        policy === "group" ? makeArtifact("sibling") : undefined;
       let providerRequests = 0;
       const providerServer = createServer((_request, response) => {
         providerRequests += 1;
@@ -572,10 +590,8 @@ describe("protocol-v2 artifact delivery", () => {
         ? { ...makeState(siblingArt.dir), id: "sibling" }
         : undefined;
       const owner = sessionOwner(scope);
-      scope.interactiveStates.set(state.id, state);
-      if (siblingState) {
-        scope.interactiveStates.set(siblingState.id, siblingState);
-      }
+      registerPollFixture(scope, state);
+      if (siblingState) registerPollFixture(scope, siblingState);
       registerCompletionCoordinator(pi as any, scope);
       if (policy === "group") {
         registerCompletionMember(
@@ -664,7 +680,8 @@ describe("protocol-v2 artifact delivery", () => {
     "reports a missing-auth startup failure to the parent with %s policy",
     async (policy) => {
       const art = makeArtifact();
-      const siblingArt = policy === "group" ? makeArtifact() : undefined;
+      const siblingArt =
+        policy === "group" ? makeArtifact("sibling") : undefined;
       const harness = await createPiSessionHarness(repoRoot, {
         bindExtensionLifecycle: true,
         childArtifactDir: art.dir,
@@ -734,9 +751,8 @@ describe("protocol-v2 artifact delivery", () => {
         ? { ...makeState(siblingArt.dir), id: "sibling" }
         : undefined;
       const owner = sessionOwner(scope);
-      scope.interactiveStates.set(state.id, state);
-      if (siblingState)
-        scope.interactiveStates.set(siblingState.id, siblingState);
+      registerPollFixture(scope, state);
+      if (siblingState) registerPollFixture(scope, siblingState);
       registerCompletionCoordinator(pi as any, scope);
       if (policy === "group") {
         registerCompletionMember(
@@ -1021,7 +1037,7 @@ describe("protocol-v2 artifact delivery", () => {
       ...makeState(art.dir),
       completionOwner: "workflow" as const,
     };
-    scope.interactiveStates.set(state.id, state);
+    registerPollFixture(scope, state);
     __setTmuxMultiplexer({
       getPaneLiveness: () => "alive",
       getPaneLivenessAsync: async () => "alive",

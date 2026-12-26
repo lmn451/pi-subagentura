@@ -16,9 +16,19 @@ vi.mock("../src/artifact", async (importOriginal) => {
       artifactReads.fullReads++;
       return actual.readEvents(...args);
     },
-    readEventBatch: (...args: Parameters<typeof actual.readEventBatch>) => {
-      artifactReads.batchOffsets.push(args[1] ?? 0);
-      return actual.readEventBatch(...args);
+  };
+});
+
+vi.mock("../src/artifact-event-reader", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/artifact-event-reader")>();
+  return {
+    ...actual,
+    scanArtifactEventLog: (
+      ...args: Parameters<typeof actual.scanArtifactEventLog>
+    ) => {
+      artifactReads.batchOffsets.push(args[1].offset);
+      return actual.scanArtifactEventLog(...args);
     },
   };
 });

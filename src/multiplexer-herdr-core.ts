@@ -12,6 +12,7 @@ import {
   muxCommandError,
   shellEscape,
   validateMuxLaunchContext,
+  UnconfirmedPaneStopError,
   type CapturePaneOptions,
   type CapturePaneResult,
   type Multiplexer,
@@ -278,6 +279,23 @@ export class HerdrCoreMultiplexer implements Multiplexer {
       server,
       { operation: "send", assertLaunchCurrent },
     );
+  }
+
+  async closeLaunchPane(
+    { paneId, server }: PaneRef,
+    assertLaunchCurrent?: () => void,
+  ): Promise<void> {
+    try {
+      await runAsync(["kill", "--json", requireTerminal(paneId)], server, {
+        assertLaunchCurrent,
+      });
+    } catch (error) {
+      if (failedLiveness(error) !== "dead")
+        throw new UnconfirmedPaneStopError(
+          "Core launch pane stop unconfirmed",
+          { cause: error },
+        );
+    }
   }
 
   killPane(paneId: string, _session?: string, server?: string): void {

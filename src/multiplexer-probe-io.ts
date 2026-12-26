@@ -6,6 +6,7 @@ interface ProbeCommandOptions {
   maxBuffer: number;
   env?: NodeJS.ProcessEnv;
   killSignal?: "SIGKILL";
+  input?: string;
 }
 
 export function execMuxProbeAsync(
@@ -16,13 +17,15 @@ export function execMuxProbeAsync(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
+    const { input, ...execOptions } = options;
     let subscription: ReturnType<typeof addAbortListener> | undefined;
+    let inputError: Error | undefined;
     let finished = false;
     const child = execFile(
       command,
       args,
       {
-        ...options,
+        ...execOptions,
         encoding: "utf8",
         shell: false,
         ...(signal ? { killSignal: "SIGKILL" } : {}),
@@ -30,7 +33,7 @@ export function execMuxProbeAsync(
       (error, output) => {
         finished = true;
         subscription?.[Symbol.dispose]();
-        if (error) reject(error);
+        if (error ?? inputError) reject(error ?? inputError);
         else resolve(output);
       },
     );
@@ -49,6 +52,12 @@ export function execMuxProbeAsync(
         reject(signal.reason);
       });
     }
-    child?.stdin?.end();
+    if (input === undefined) child?.stdin?.end();
+    else {
+      child.stdin?.on("error", (error) => {
+        inputError = error;
+      });
+      child.stdin?.end(input);
+    }
   });
 }

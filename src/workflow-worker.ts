@@ -18,14 +18,17 @@ import { StringDecoder } from "node:string_decoder";
 import { join, dirname, basename } from "node:path";
 import {
   assertNever,
-  eventLogEndOffset,
   isTurnTerminal,
-  readEventBatch,
-  readOutputForTurnId,
   type SubagentArtifact,
   type SubagentEvent,
   type TurnTerminalEvent,
 } from "./artifact";
+import {
+  scanArtifactEventLog,
+  type ArtifactEventCursor,
+} from "./artifact-event-reader";
+import { readArtifactCompletionSnapshot } from "./artifact-output-reader";
+import { resolveLiveSessionScope } from "./session-scope";
 import {
   asNumericIdentifier,
   type WorkflowAttemptId,
@@ -1633,8 +1636,8 @@ async function awaitRecordedChild(
       await file.close();
     }
   }
-  let offset = 0,
-    turn: string | undefined,
+  let cursor: ArtifactEventCursor = { offset: 0 };
+  let turn: string | undefined,
     misses = 0,
     wrapperPid: number | undefined,
     wrapperStart: string | undefined;
@@ -1669,25 +1672,32 @@ async function awaitRecordedChild(
       let completion:
         | Extract<SubagentEvent, { type: "completion" }>
         | undefined;
-      if (eventLogEndOffset(art) < offset) throw mismatch();
-      for (;;) {
-        const batch = readEventBatch(art, offset);
-        for (const { event } of batch.records) {
-          if (event.type === "turn_started") {
-            if (turn !== undefined)
-              throw new Error("Ambiguous process turn history.");
-            turn = event.turnId;
-            started(turn, hash);
-          } else if (event.type === "completion") {
-            if (!turn || event.turnId !== turn || completion)
-              throw new Error("Mismatched process turn.");
-            completion = event;
+      if (
+        cursor.offset &&
+        !lstatSync(art.statusFile, { throwIfNoEntry: false })
+      )
+        throw mismatch();
+      cursor = await scanArtifactEventLog(
+        art,
+        cursor,
+        (batch) => {
+          if (batch.issues.length) throw mismatch();
+          for (const { event } of batch.records) {
+            if (event.type === "turn_started") {
+              if (turn !== undefined)
+                throw new Error("Ambiguous process turn history.");
+              turn = event.turnId;
+              started(turn, hash);
+            } else if (event.type === "completion") {
+              if (!turn || event.turnId !== turn || completion)
+                throw new Error("Mismatched process turn.");
+              completion = event;
+            }
           }
-        }
-        if (batch.endOffset <= offset) break;
-        offset = batch.endOffset;
-        if (offset >= eventLogEndOffset(art)) break;
-      }
+        },
+        { continueReading: () => !signal.aborted },
+      );
+      signal.throwIfAborted();
       if (completion) {
         const usage = await parseUsageFromSessionFile(child.sessionFile);
         if ((await readProof()).hash !== hash) throw mismatch();
@@ -1714,7 +1724,7 @@ async function awaitRecordedChild(
           return result;
         }
         const output = completion.output
-          ? readOutputForTurnId(art, completion.turnId)
+          ? await readArtifactCompletionSnapshot(art, completion)
           : null;
         if (completion.outputError || output === null)
           throw Object.assign(
@@ -1758,7 +1768,7 @@ async function awaitRecordedChild(
 }
 
 interface InteractiveResultEventCursor {
-  byteOffset: number;
+  scan: ArtifactEventCursor;
   activeTurnId?: string;
   sawTurnStart: boolean;
   terminal: TurnTerminalEvent | null;
@@ -1783,26 +1793,31 @@ function foldInteractiveResultEvent(
   if (isTurnTerminal(event)) cursor.terminal = event;
 }
 
-function readCurrentTurnTerminal(
+async function readCurrentTurnTerminal(
   art: SubagentArtifact,
   cursor: InteractiveResultEventCursor,
-): TurnTerminalEvent | null {
-  if (eventLogEndOffset(art) < cursor.byteOffset) {
-    cursor.byteOffset = 0;
-    cursor.activeTurnId = undefined;
-    cursor.sawTurnStart = false;
-    cursor.terminal = null;
-  }
-  for (;;) {
-    const batch = readEventBatch(art, cursor.byteOffset);
-    for (const record of batch.records) {
-      foldInteractiveResultEvent(cursor, record.event);
-    }
-    if (batch.endOffset <= cursor.byteOffset) break;
-    cursor.byteOffset = batch.endOffset;
-    if (cursor.byteOffset >= eventLogEndOffset(art)) break;
-  }
-  return cursor.terminal;
+  continueReading: () => boolean,
+): Promise<TurnTerminalEvent | null> {
+  let unreadable = false;
+  cursor.scan = await scanArtifactEventLog(
+    art,
+    cursor.scan,
+    ({ reset, records, issues }) => {
+      if (reset) {
+        cursor.activeTurnId = undefined;
+        cursor.sawTurnStart = false;
+        cursor.terminal = null;
+      }
+      if (issues.some(({ kind }) => kind === "artifact_unreadable")) {
+        unreadable = true;
+        return false;
+      }
+      for (const { event } of records)
+        foldInteractiveResultEvent(cursor, event);
+    },
+    { rewindOnReplacement: true, continueReading },
+  );
+  return unreadable ? null : cursor.terminal;
 }
 
 function requestInteractiveCancellation(
@@ -1876,13 +1891,21 @@ export async function awaitInteractiveResult(
   let deadTicks = 0;
   let muxProbeFailureTicks = 0;
   const eventCursor: InteractiveResultEventCursor = {
-    byteOffset: 0,
+    scan: { offset: 0 },
     sawTurnStart: false,
     terminal: null,
   };
+  const owner = state.sessionOwner ?? state.supervisorOwner;
+  const artifactDir = state.artifactDir;
+  const ownerIsCurrent = () =>
+    state.artifactDir === artifactDir &&
+    (!owner ||
+      resolveLiveSessionScope(owner)?.interactiveStates.get(state.id) ===
+        state);
+  const continueReading = () => !signal?.aborted && ownerIsCurrent();
   let cancellationRequested = false;
   const requestCancellationOnce = () => {
-    if (cancellationRequested) return;
+    if (cancellationRequested || !ownerIsCurrent()) return;
     cancellationRequested = true;
     requestInteractiveCancellation(state, onCancellationSnapshot);
   };
@@ -1892,18 +1915,31 @@ export async function awaitInteractiveResult(
   try {
     for (;;) {
       let terminal: TurnTerminalEvent | null;
-      if (signal?.aborted) {
-        requestCancellationOnce();
+      if (!continueReading()) {
+        if (signal?.aborted) requestCancellationOnce();
         const cancellationUsage = await parseUsageFromSessionFile(
           state.sessionFile,
         );
         return abortedInteractiveResult(cancellationUsage);
       }
-      terminal = readCurrentTurnTerminal(art, eventCursor);
+      terminal = await readCurrentTurnTerminal(
+        art,
+        eventCursor,
+        continueReading,
+      );
+      if (!continueReading()) continue;
       if (terminal) {
         const usage = await parseUsageFromSessionFile(state.sessionFile);
-        if (signal?.aborted) {
-          requestCancellationOnce();
+        if (!continueReading()) {
+          if (signal?.aborted) requestCancellationOnce();
+          return abortedInteractiveResult(usage);
+        }
+        const output =
+          terminal.outcome === "done" && terminal.outputError
+            ? null
+            : await readArtifactCompletionSnapshot(art, terminal);
+        if (!continueReading()) {
+          if (signal?.aborted) requestCancellationOnce();
           return abortedInteractiveResult(usage);
         }
         switch (terminal.outcome) {
@@ -1920,7 +1956,6 @@ export async function awaitInteractiveResult(
                 errorMessage,
               };
             }
-            const output = readOutputForTurnId(art, terminal.turnId);
             if (terminal.output && output === null) {
               return {
                 isError: true,
@@ -1941,8 +1976,7 @@ export async function awaitInteractiveResult(
           case "cancelled": {
             const result: SubagentResult = {
               isError: true,
-              output:
-                readOutputForTurnId(art, terminal.turnId) ?? "(no output)",
+              output: output ?? "(no output)",
               usage,
               errorMessage:
                 terminal.errorMessage ??
@@ -1965,6 +1999,7 @@ export async function awaitInteractiveResult(
       } catch {
         liveness = "unknown";
       }
+      if (!continueReading()) continue;
       if (liveness === "dead") {
         clearRuntimeFailureEpisode(state.artifactDir, "mux_probe");
         deadTicks++;
@@ -1976,8 +2011,8 @@ export async function awaitInteractiveResult(
         if (deadTicks >= INTERACTIVE_DEAD_GRACE_TICKS) {
           const output = "(no output)";
           const usage = await parseUsageFromSessionFile(state.sessionFile);
-          if (signal?.aborted) {
-            requestCancellationOnce();
+          if (!continueReading()) {
+            if (signal?.aborted) requestCancellationOnce();
             return abortedInteractiveResult(usage);
           }
           return {
@@ -1997,8 +2032,8 @@ export async function awaitInteractiveResult(
         if (muxProbeFailureTicks >= INTERACTIVE_DEAD_GRACE_TICKS) {
           const output = "(no output)";
           const usage = await parseUsageFromSessionFile(state.sessionFile);
-          if (signal?.aborted) {
-            requestCancellationOnce();
+          if (!continueReading()) {
+            if (signal?.aborted) requestCancellationOnce();
             return abortedInteractiveResult(usage);
           }
           reportMuxProbeRuntimeFailure(state, telemetry);

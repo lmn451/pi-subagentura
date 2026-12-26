@@ -62,7 +62,6 @@ describe("WezTermMultiplexer", () => {
         options: Record<string, unknown>,
       ) => {
         calls.push({ args, options });
-        if (args.includes("spawn")) return `${childPane}\n`;
         if (args.includes("list"))
           return JSON.stringify([{ pane_id: Number(childPane) }]);
         return "";
@@ -74,7 +73,12 @@ describe("WezTermMultiplexer", () => {
         callback: (error: Error | null, output: string) => void,
       ) => {
         calls.push({ args, options });
-        callback(null, args.includes("get-text") ? "one\ntwo\nthree" : "[]");
+        const output = args.includes("spawn")
+          ? `${childPane}\n`
+          : args.includes("get-text")
+            ? "one\ntwo\nthree"
+            : "[]";
+        callback(null, output);
         return { stdin: { end: () => {} } };
       },
     }));
@@ -82,7 +86,7 @@ describe("WezTermMultiplexer", () => {
       typeof import("../src/multiplexer-wezterm")
     >("../src/multiplexer-wezterm");
     const mux = new WezTermMultiplexer();
-    const created = mux.createPane({
+    const created = await mux.createPane({
       context: {
         kind: "attached",
         mux: "wezterm",
@@ -114,4 +118,119 @@ describe("WezTermMultiplexer", () => {
       ),
     ).toBe(true);
   });
+  it("rechecks owner authority immediately before dispatching a launch close", async () => {
+    const calls: string[][] = [];
+    vi.resetModules();
+    vi.doMock("node:child_process", () => ({
+      execFileSync: vi.fn(),
+      execFile: (
+        _file: string,
+        args: string[],
+        _options: Record<string, unknown>,
+        callback: (error: Error | null, output: string) => void,
+      ) => {
+        calls.push(args);
+        callback(null, "");
+        return { stdin: { end: () => {} } };
+      },
+    }));
+    const { WezTermMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-wezterm")
+    >("../src/multiplexer-wezterm");
+    const mux = new WezTermMultiplexer();
+    const assertCurrent = vi.fn(() => {
+      throw new Error("owner generation changed");
+    });
+
+    await expect(
+      mux.closeLaunchPane({ paneId: childPane, server: socket }, assertCurrent),
+    ).rejects.toThrow("owner generation changed");
+    expect(calls).toEqual([]);
+  });
+});
+
+it("classifies a failed wezterm spawn before Enter as a definite rejection", async () => {
+  vi.resetModules();
+  let calls = 0;
+  vi.doMock("node:child_process", () => ({
+    execFileSync: () => "",
+    execFile: (
+      _file: string,
+      _args: string[],
+      _options: Record<string, unknown>,
+      callback: (error: unknown, output: string) => void,
+    ) => {
+      calls++;
+      const child = {
+        on: () => child,
+        stdin: { end: () => {}, on: () => {} },
+      };
+      if (calls === 2)
+        callback(
+          Object.assign(new Error("spawn wezterm ENOENT"), {
+            code: "ENOENT",
+            syscall: "spawn wezterm",
+          }),
+          "",
+        );
+      else callback(null, "");
+      return child;
+    },
+  }));
+  const { WezTermMultiplexer } = await importFresh<
+    typeof import("../src/multiplexer-wezterm")
+  >("../src/multiplexer-wezterm");
+  const mux = new WezTermMultiplexer();
+  await expect(
+    mux.sendLaunchCommand(childPane, "echo hi", socket, () => {}),
+  ).rejects.toMatchObject({
+    code: "ENOENT",
+    syscall: "spawn wezterm",
+  });
+  await expect(
+    mux.closeLaunchPane({ paneId: childPane, server: socket }),
+  ).resolves.toBeUndefined();
+  expect(calls).toBe(3);
+});
+
+it("classifies a positive Enter exit after spawn as an unconfirmed submission", async () => {
+  vi.resetModules();
+  let calls = 0;
+  vi.doMock("node:child_process", () => ({
+    execFileSync: () => "",
+    execFile: (
+      _file: string,
+      _args: string[],
+      _options: Record<string, unknown>,
+      callback: (error: unknown, output: string) => void,
+    ) => {
+      calls++;
+      const child = {
+        on: (event: string, listener: () => void) => {
+          if (event === "spawn" && calls > 1) {
+            listener();
+            queueMicrotask(() =>
+              callback(
+                Object.assign(new Error("Command failed"), { code: 1 }),
+                "",
+              ),
+            );
+          }
+          return child;
+        },
+        stdin: { end: () => {}, on: () => {} },
+      };
+      if (calls === 1) callback(null, "");
+      return child;
+    },
+  }));
+  const { WezTermMultiplexer } = await importFresh<
+    typeof import("../src/multiplexer-wezterm")
+  >("../src/multiplexer-wezterm");
+  const { UnconfirmedLaunchSubmissionError } =
+    await import("../src/multiplexer-contracts");
+  const mux = new WezTermMultiplexer();
+  await expect(
+    mux.sendLaunchCommand(childPane, "echo hi", socket, () => {}),
+  ).rejects.toBeInstanceOf(UnconfirmedLaunchSubmissionError);
 });

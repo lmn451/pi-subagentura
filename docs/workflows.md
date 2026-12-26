@@ -804,7 +804,7 @@ await agent(prompt, { label: "verify:claim-x" });
 
 Ambiguous or unverifiable current-mux ownership rejects the agent attempt. A
 cmux or kitty allocation that cannot be confirmed also rejects the attempt:
-the terminal may already have created a window. So does a kitty launch command
+the terminal may already have created a window. So does a kitty or WezTerm launch command
 whose outcome cannot be confirmed: the child may already be running. None of
 these cases triggers automatic in-process fallback. Other process-isolation availability failures
 retain the existing fallback, including when no native mux is installed.

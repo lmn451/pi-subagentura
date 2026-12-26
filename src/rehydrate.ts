@@ -39,6 +39,7 @@ import {
   type SessionOwnerToken,
   type SessionScope,
 } from "./session-scope";
+import { hasPendingLaunchFence } from "./pending-launch-fence";
 
 export const FAILED_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
 const MAX_RECOVERY_COUNTS = 1_000;
@@ -233,7 +234,8 @@ export function rehydrateInteractiveSubagents(
     }
     if (
       scope.interactiveStates.has(entry.id) ||
-      isPendingInteractiveLaunch(entry.id)
+      isPendingInteractiveLaunch(entry.id) ||
+      hasPendingLaunchFence(entry.artifactDir)
     ) {
       continue;
     }
@@ -300,6 +302,7 @@ export function rehydrateInteractiveSubagents(
       completionPolicy: entry.completionPolicy,
       completionGroupId: entry.completionGroupId,
       parentSessionId: entry.parentSessionId ?? "pi",
+      recoveryStatePersisted: true,
       eventByteCursor: entry.eventByteCursor ?? 0,
       activeTurnId: entry.activeTurnId,
       pendingDeliveries: [...(entry.pendingDeliveries ?? [])],

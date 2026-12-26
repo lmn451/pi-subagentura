@@ -1,16 +1,23 @@
-import {
-  listOutputHistory,
-  readEvents,
-  readOutputForTurnId,
-  readOutputWithDiagnostics,
-  type OutputHistoryEntry,
-  type SubagentArtifact,
-  type SubagentEvent,
+import type {
+  CompletionEvent,
+  OutputHistoryEntry,
+  SubagentArtifact,
+  SubagentEvent,
 } from "./artifact";
 import {
+  artifactLogPrefixIsCurrent,
+  scanArtifactEventLog,
+  type ArtifactEventCursor,
+} from "./artifact-event-reader";
+import {
+  readArtifactCompletionSnapshot,
+  readStagingArtifactOutput,
+} from "./artifact-output-reader";
+import {
   artifactReadRequest,
+  createCompletionSelection,
   isMetadataReadPlan,
-  planArtifactRead,
+  planSelectedArtifactRead,
   resolveArtifactRead,
   type ArtifactReadResult,
   type ArtifactReadSource,
@@ -30,45 +37,90 @@ export interface ArtifactReadDocument {
   readonly outputHistory: readonly OutputHistoryEntry[];
 }
 
-function readSelectedOutput(
+async function readSelectedOutput(
   artifact: SubagentArtifact,
   source: ArtifactReadSource,
-): ArtifactReadValue {
+  event: CompletionEvent | undefined,
+  scanned: ArtifactEventCursor,
+): Promise<ArtifactReadValue> {
   switch (source.kind) {
     case "not_requested":
     case "unavailable":
       return { kind: "not_read" };
     case "snapshot": {
-      const content = readOutputForTurnId(artifact, source.turnId);
+      const content = await readArtifactCompletionSnapshot(artifact, event);
       return content === null
         ? { kind: "missing" }
         : { kind: "content", content };
     }
     case "staging": {
-      const { content, outputError } = readOutputWithDiagnostics(artifact);
-      if (outputError) return { kind: "error", error: outputError };
-      return content === null
-        ? { kind: "missing" }
-        : { kind: "content", content };
+      const value = await readStagingArtifactOutput(artifact);
+      // An append may move staging to a different turn even when the parent
+      // has not polled that new turn into its in-memory state.
+      if (
+        value.kind !== "missing" &&
+        !(await artifactLogPrefixIsCurrent(artifact, scanned))
+      ) {
+        return { kind: "missing" };
+      }
+      return value;
     }
     default:
       return assertNever(source);
   }
 }
 
-export function readArtifactDocument(
+export async function readArtifactDocument(
   artifact: SubagentArtifact,
   params: ArtifactReadParams,
-): ArtifactReadDocument {
-  const allEvents = readEvents(artifact);
-  const plan = planArtifactRead(allEvents, artifactReadRequest(params));
+  continueReading?: () => boolean,
+): Promise<ArtifactReadDocument> {
+  const request = artifactReadRequest(params);
+  const selection = createCompletionSelection(
+    request.kind === "turn" ? request : {},
+  );
+  const events: SubagentEvent[] = [];
+  const outputHistory: OutputHistoryEntry[] = [];
+  let unreadable = false;
+  const scanned = await scanArtifactEventLog(
+    artifact,
+    { offset: 0 },
+    ({ records, issues }) => {
+      if (issues.some(({ kind }) => kind === "artifact_unreadable")) {
+        unreadable = true;
+        return false;
+      }
+      for (const { event } of records) {
+        selection.observe(event);
+        if (params.since === undefined || event.ts >= params.since)
+          events.push(event);
+        if (event.type === "completion") {
+          outputHistory.push({
+            turnId: event.turnId,
+            eventId: event.eventId,
+            ...(event.output ? { output: event.output } : {}),
+            ...(event.outputError ? { outputError: event.outputError } : {}),
+          });
+        }
+      }
+    },
+    { continueReading },
+  );
+  if (unreadable)
+    throw new Error("Artifact event log could not be read safely.");
+  if (continueReading?.() === false)
+    throw new Error("Artifact read interrupted.");
+  const plan = planSelectedArtifactRead(selection.selection, request);
   const result = isMetadataReadPlan(plan)
     ? resolveArtifactRead(plan, { kind: "not_read" })
-    : resolveArtifactRead(plan, readSelectedOutput(artifact, plan.source));
-  const since = params.since;
-  const events =
-    since === undefined
-      ? allEvents
-      : allEvents.filter((event) => event.ts >= since);
-  return { result, events, outputHistory: listOutputHistory(artifact) };
+    : resolveArtifactRead(
+        plan,
+        await readSelectedOutput(
+          artifact,
+          plan.source,
+          selection.snapshotEvent,
+          scanned,
+        ),
+      );
+  return { result, events, outputHistory };
 }

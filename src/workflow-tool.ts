@@ -35,6 +35,9 @@ import {
   type StartSubagentJobResult,
 } from "./helpers";
 import {
+  InteractiveLaunchCancelledError,
+  InteractiveLaunchPublicationError,
+  InteractiveLaunchRollbackError,
   launchInteractiveSubagent,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
@@ -65,6 +68,7 @@ import {
   formatWorkflowUsage,
   presentWorkflowUsage,
   workflowUsageFromUsage,
+  zeroUsage,
 } from "./workflow-core";
 import {
   cancelWorkflowJob,
@@ -835,10 +839,21 @@ export function registerWorkflowTool(
             resolveFailedLaunch("cancelled");
             throw err;
           }
+          if (err instanceof InteractiveLaunchCancelledError) {
+            resolveFailedLaunch("cancelled");
+            return {
+              cancelled: true,
+              isError: false,
+              output: "",
+              usage: zeroUsage(),
+            };
+          }
           if (
             err instanceof MultiplexerContextUnavailableError ||
             err instanceof UnconfirmedPaneAllocationError ||
-            err instanceof UnconfirmedLaunchSubmissionError
+            err instanceof UnconfirmedLaunchSubmissionError ||
+            err instanceof InteractiveLaunchRollbackError ||
+            err instanceof InteractiveLaunchPublicationError
           ) {
             resolveFailedLaunch("rejected");
             throw err;
