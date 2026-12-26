@@ -625,11 +625,66 @@ function emitWorkflowResultReadTelemetry(
   );
 }
 
+function answerWorkflowStatus(request: unknown, scope: SessionScope): void {
+  try {
+    if (!request || typeof request !== "object" || Array.isArray(request))
+      return;
+    const query = request as Record<string, unknown>;
+    const { version, sessionId, cwd, runId } = query;
+    if (
+      version !== 1 ||
+      query.result !== undefined ||
+      typeof runId !== "string" ||
+      !runId ||
+      typeof sessionId !== "string" ||
+      !sessionId ||
+      typeof cwd !== "string" ||
+      !cwd ||
+      getOrchestrationContext() ||
+      scope.lineageMode !== "root" ||
+      scope.workflowAdmissionClosed ||
+      resolveLiveSessionScope(sessionOwner(scope)) !== scope ||
+      scope.cwd !== cwd ||
+      scope.sessionManager?.getSessionId?.() !== sessionId
+    )
+      return;
+    const data = inspectCheckpoint({ sessionId, runId }, cwd);
+    if (!data) return;
+    // Never forward checkpoint objects: even a decision can contain free text.
+    const { status, flow } = data;
+    query.result = flow
+      ? {
+          status,
+          flow: {
+            id: flow.id,
+            version: flow.version,
+            state: flow.state,
+            reason: flow.reason,
+            history: flow.history.map(({ role, outcome }) => ({
+              role,
+              outcome,
+            })),
+            next: flow.next ? { role: flow.next.role } : null,
+            decisions: flow.decisions.map(({ action }) => ({ action })),
+            ...(flow.gate ? { gate: { deadline: flow.gate.deadline } } : {}),
+          },
+        }
+      : { status };
+  } catch {
+    // Invalid requests and unreadable checkpoints are indistinguishable from missing runs.
+  }
+}
+
 export function registerWorkflowTool(
   pi: ExtensionAPI,
   sessionScope?: SessionScope,
 ): void {
   debugLog("info", "workflow_registered", {});
+  if (sessionScope) {
+    pi.events?.on?.("pi-subagentura:workflow-status:v1", (request) =>
+      answerWorkflowStatus(request, sessionScope),
+    );
+  }
   const owner = (): SessionOwnerToken | undefined =>
     sessionScope ? sessionOwner(sessionScope) : undefined;
   const instances = new WeakMap<SessionScope, FlowInstances<SessionManager>>();

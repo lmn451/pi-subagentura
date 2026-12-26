@@ -684,6 +684,30 @@ Pi package source
 
 The `workflow` tool runs scripts inside a [`Worker` thread](../src/workflow-worker-thread.mjs) that communicates progress events back to the parent via an RPC protocol. This section documents what the user sees during execution and where the gaps are.
 
+### Read checkpoint status from another Pi extension
+
+Emit a fresh mutable request on the parent Pi event bus. The host sets
+`request.result` synchronously. Use the current session ID, exact working
+directory and run ID without the `checkpoint:` prefix.
+
+```js
+const request = {
+  version: 1,
+  sessionId: ctx.sessionManager.getSessionId(),
+  cwd: ctx.cwd,
+  runId,
+};
+pi.events.emit("pi-subagentura:workflow-status:v1", request);
+const summary = request.result;
+```
+
+An absent result means the host or checkpoint is unavailable, or the request
+does not match the live parent session. A result contains only `status` and,
+for Flow runs, `flow` with `id`, `version`, `state`, a reason code or null
+(`reason`), `history: [{ role, outcome }]`, `next: { role } | null`,
+`decisions: [{ action }]` and optional `gate: { deadline }`. This read does not
+consume output or return task text, feedback, diffs or workflow results.
+
 ### What the TUI shows (sync mode)
 
 Every `agent()`, `phase()`, and `log()` call emits a progress event. The parent pipes these through `renderProgress()` and streams them as `onUpdate` calls:
