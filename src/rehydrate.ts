@@ -15,6 +15,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   INTERACTIVE_ARTIFACT_OWNER_FILE,
+  hasActiveFailedRecoveryTombstone,
   loadInteractiveStates,
   updateInteractiveState,
   type InteractiveSubagentPersistedStateV2,
@@ -40,7 +41,7 @@ import {
   type SessionScope,
 } from "./session-scope";
 
-export const FAILED_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
+export { FAILED_TOMBSTONE_TTL_MS } from "./artifact";
 const MAX_RECOVERY_COUNTS = 1_000;
 
 /**
@@ -206,16 +207,7 @@ export function rehydrateInteractiveSubagents(
   for (const entry of Object.values(
     payload.states,
   ) as Array<InteractiveSubagentPersistedStateV2>) {
-    const tombstoneAt = entry.completionTombstoneAt;
-    const tombstoneExpired =
-      tombstoneAt === undefined ||
-      (typeof tombstoneAt === "number" &&
-        Number.isFinite(tombstoneAt) &&
-        tombstoneAt <= now &&
-        now - tombstoneAt >= FAILED_TOMBSTONE_TTL_MS);
-    if (entry.completionTombstone === "failed" && !tombstoneExpired) {
-      continue;
-    }
+    if (hasActiveFailedRecoveryTombstone(entry, now)) continue;
     if (currentSessionId && entry.parentSessionId !== currentSessionId) {
       continue;
     }
@@ -300,6 +292,7 @@ export function rehydrateInteractiveSubagents(
       completionPolicy: entry.completionPolicy,
       completionGroupId: entry.completionGroupId,
       parentSessionId: entry.parentSessionId ?? "pi",
+      recoveryStatePersisted: true,
       eventByteCursor: entry.eventByteCursor ?? 0,
       activeTurnId: entry.activeTurnId,
       pendingDeliveries: [...(entry.pendingDeliveries ?? [])],

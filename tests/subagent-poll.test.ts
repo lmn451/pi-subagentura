@@ -944,12 +944,14 @@ describe("pollArtifactChanges", () => {
     const pollA = mod.pollArtifactChanges({} as any, ownerA);
     await Promise.resolve();
     const pollB = mod.pollArtifactChanges({} as any, ownerB);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const bProcessedWhileAWasBlocked = (b.state.eventByteCursor ?? 0) > 0;
-    releaseA();
-    await Promise.all([pollA, pollB]);
-
-    expect(bProcessedWhileAWasBlocked).toBe(true);
+    try {
+      await vi.waitFor(() =>
+        expect(b.state.eventByteCursor).toBeGreaterThan(0),
+      );
+    } finally {
+      releaseA();
+      await Promise.all([pollA, pollB]);
+    }
   });
 
   it("retains shared activity rows and footer when a sibling owner has none", async () => {
