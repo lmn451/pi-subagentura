@@ -67,6 +67,7 @@ import {
   type WorkflowProgress,
   type WorkflowProgressUpdate,
   type WorkflowRunResultWithUsage,
+  FlowSuspended,
   WorkflowExecutionError,
   WorkflowFailureError,
   WorkflowWallTimeoutError,
@@ -359,6 +360,12 @@ export function startWorkflowExecution(
         phases: [...engine.phases],
       };
     } catch (error) {
+      if (
+        error instanceof FlowSuspended &&
+        !abort.signal.aborted &&
+        !cancelError
+      )
+        throw error;
       const cause = workflowFailureCause(error, opts.signal);
       if (!abort.signal.aborted) abort.abort(error);
       await drainActiveAgentRuns(engine);
@@ -442,7 +449,10 @@ async function executeScript(
   let planFailure: Error | undefined;
   const runAgentCall = async (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts?: WorkflowAgentOpts & {
+      flowProfile?: string;
+      flowInstance?: import("./flow-host").InstanceRequest;
+    };
   }): Promise<AgentResponse> => {
     if (typeof payload.prompt !== "string" || payload.prompt.trim() === "") {
       throw new Error("agent(prompt): prompt must be a non-empty string.");
@@ -544,51 +554,69 @@ async function executeScript(
           const dispatch = agentOpts.id
             ? engine.checkpoint?.dispatch(agentOpts.id, isProcess)
             : undefined;
-          const agentRun = Promise.resolve().then(() =>
-            dispatch?.recovery
-              ? awaitRecordedChild(
-                  dispatch.recovery,
-                  engine.signal,
-                  dispatch.started,
-                )
-              : engine.runAgent({
-                  ...(dispatch?.launch
-                    ? { processJournal: dispatch.launch }
-                    : {}),
-                  prompt: finalPrompt,
-                  persona: agentOpts.persona,
-                  model: agentOpts.model,
-                  signal: engine.signal,
-                  isolation,
-                  label: agentOpts.label,
-                  ...(hasSchema && !isProcess
-                    ? { schema: agentOpts.schema }
-                    : {}),
-                  onCancellationSnapshot: engine.onCancellationSnapshot,
-                  thinkingLevel: agentOpts.thinkingLevel,
-                  onProgress: (ev) => {
-                    if (ev.liveUsage) {
-                      activeRun.liveUsage = { ...ev.liveUsage };
-                      dispatch?.observe(activeRun.liveUsage);
-                    }
-                    if (ev.kind === "phase") {
-                      if (ev.phase) {
-                        emit({
-                          ...ev,
-                          phase: resolvedPhase ?? ev.phase,
-                          agentId,
-                        });
-                      }
-                      return;
-                    }
+          const agentRun = Promise.resolve().then(() => {
+            if (dispatch?.recovery)
+              return awaitRecordedChild(
+                dispatch.recovery,
+                engine.signal,
+                dispatch.started,
+              );
+            engine.signal.throwIfAborted();
+            if (engine.closed) throw new Error("Workflow stopped.");
+            const flowOperationId =
+              agentOpts.flowProfile && agentOpts.id ? agentOpts.id : undefined;
+            let flowMarked = false;
+            const markFlowStarted = () => {
+              if (!flowOperationId || flowMarked) return;
+              flowMarked = true;
+              engine.checkpoint?.markFlowStarted(flowOperationId);
+            };
+            if (flowOperationId && !agentOpts.flowInstance) markFlowStarted();
+            return engine.runAgent({
+              ...(dispatch?.launch ? { processJournal: dispatch.launch } : {}),
+              ...(agentOpts.flowProfile
+                ? {
+                    flowProfile: agentOpts.flowProfile,
+                    ...(flowOperationId && agentOpts.flowInstance
+                      ? { onFlowStart: markFlowStarted }
+                      : {}),
+                    ...(agentOpts.flowInstance
+                      ? { flowInstance: agentOpts.flowInstance }
+                      : {}),
+                  }
+                : {}),
+              prompt: finalPrompt,
+              persona: agentOpts.persona,
+              model: agentOpts.model,
+              signal: engine.signal,
+              isolation,
+              label: agentOpts.label,
+              ...(hasSchema && !isProcess ? { schema: agentOpts.schema } : {}),
+              onCancellationSnapshot: engine.onCancellationSnapshot,
+              thinkingLevel: agentOpts.thinkingLevel,
+              onProgress: (ev) => {
+                if (ev.liveUsage) {
+                  activeRun.liveUsage = { ...ev.liveUsage };
+                  dispatch?.observe(activeRun.liveUsage);
+                }
+                if (ev.kind === "phase") {
+                  if (ev.phase) {
                     emit({
                       ...ev,
                       phase: resolvedPhase ?? ev.phase,
                       agentId,
                     });
-                  },
-                }),
-          );
+                  }
+                  return;
+                }
+                emit({
+                  ...ev,
+                  phase: resolvedPhase ?? ev.phase,
+                  agentId,
+                });
+              },
+            });
+          });
           activeRun.promise = agentRun;
           engine.activeAgentRuns.add(activeRun);
           try {
@@ -693,7 +721,8 @@ async function executeScript(
               tokensDelta,
               agentOutcome: status,
               checkpointUsage: { ...engine.usage },
-              partial: !terminalUsage || !!dispatch?.recovery,
+              partial:
+                !terminalUsage || !!dispatch?.recovery || !!res.usagePartial,
             };
           }
           if (res.cancelled) {
@@ -723,14 +752,15 @@ async function executeScript(
               agentOpts.id,
               res.output,
               engine.usage,
-              !terminalUsage || !!dispatch?.recovery,
+              !terminalUsage || !!dispatch?.recovery || !!res.usagePartial,
             );
           }
           if (!hasSchema)
             return {
               value: res.output,
               tokensDelta,
-              partial: !terminalUsage || !!dispatch?.recovery,
+              partial:
+                !terminalUsage || !!dispatch?.recovery || !!res.usagePartial,
               checkpointUsage: engine.checkpoint
                 ? { ...engine.usage }
                 : undefined,
@@ -740,7 +770,8 @@ async function executeScript(
             agentOpts.schema,
             isProcess,
           );
-          const partial = !terminalUsage || !!dispatch?.recovery;
+          const partial =
+            !terminalUsage || !!dispatch?.recovery || !!res.usagePartial;
           if (validation.ok)
             return {
               value: validation.value,
@@ -909,7 +940,10 @@ function runWorkflowWorker(
   emit: (p: WorkflowProgressUpdate) => void,
   runAgentCall: (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts?: WorkflowAgentOpts & {
+      flowProfile?: string;
+      flowInstance?: import("./flow-host").InstanceRequest;
+    };
   }) => Promise<AgentResponse>,
 ): Promise<{ meta: WorkflowMeta; result: unknown }> {
   return new Promise((resolve, reject) => {
@@ -1038,10 +1072,109 @@ async function handleWorkerRpc(
   engine: Engine,
   runAgentCall: (payload: {
     prompt: unknown;
-    opts?: WorkflowAgentOpts;
+    opts?: WorkflowAgentOpts & {
+      flowProfile?: string;
+      flowInstance?: import("./flow-host").InstanceRequest;
+    };
   }) => Promise<AgentResponse>,
 ): Promise<void> {
+  if (msg.method === "flow") {
+    const journal = engine.checkpoint;
+    if (!journal) throw new Error("Flow requires a checkpoint.");
+    const run = journal.startFlow(parseJsonValue(msg.payload));
+    // Rebuild the script-visible sequence by consuming each original start in
+    // order. The journal supplies committed responses without a model call.
+    while (run.gate || run.next()) {
+      engine.signal.throwIfAborted();
+      const gate = run.gate ? journal.reconcileGate(run) : undefined;
+      if (gate)
+        throw new FlowSuspended(gate.id, gate.deadline, journal.runEpoch);
+      const pending = run.pendingSteps();
+      if (!pending.length) continue;
+      const wave = pending.map((step) => {
+        const prompt = run.prompt(step);
+        const opts = {
+          id: step.operation,
+          flowProfile: step.profile,
+          ...(run.instance ? { flowInstance: run.instance } : {}),
+          label: step.role,
+          isolation: "in-process" as const,
+        };
+        return { step, prompt, opts };
+      });
+      // Journal every sibling start in declaration order before dispatch.
+      const replies = await Promise.all(
+        wave.map(({ prompt, opts }) => journal.begin(prompt, opts)),
+      );
+      const fresh: typeof wave = [];
+      for (let i = 0; i < wave.length; i++) {
+        const item = wave[i]!;
+        const saved = replies[i];
+        if (saved) {
+          engine.counters.agentsSpawned++;
+          if (saved.result.agentOutcome) engine.counters.errorCount++;
+          run.accept(
+            item.step.operation,
+            saved.result.agentOutcome ? null : saved.result.value,
+            saved.result.agentOutcome === "rejected"
+              ? saved.result.value
+              : undefined,
+          );
+          continue;
+        }
+        fresh.push(item);
+      }
+      if (!fresh.length) continue;
+      engine.signal.throwIfAborted();
+      const settled = await Promise.allSettled(
+        fresh.map(async ({ step, prompt, opts }) => {
+          engine.signal.throwIfAborted();
+          if (engine.closed) throw new Error("Workflow stopped.");
+          const response = await runAgentCall({ prompt, opts });
+          engine.signal.throwIfAborted();
+          if (engine.closed || !response.checkpointUsage)
+            throw new Error("Flow stopped before recording result.");
+          const outcome =
+            response.rejection !== undefined
+              ? "rejected"
+              : response.agentOutcome;
+          const text =
+            response.rejection ?? (outcome ? "null" : response.value);
+          if (typeof text !== "string")
+            throw new Error("Expected Flow text response.");
+          journal.commit(
+            step.operation,
+            text,
+            response.checkpointUsage,
+            response.partial,
+            undefined,
+            outcome,
+          );
+          run.accept(step.operation, outcome ? null : text, response.rejection);
+        }),
+      );
+      const failed = settled.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === "rejected",
+      );
+      if (failed) throw failed.reason;
+    }
+    const output = journal.usage().output;
+    postWorkerResponse(worker, {
+      id: msg.id,
+      ok: true,
+      value: run.result(),
+      tokensDelta: output - engine.reportedOutput,
+    });
+    engine.reportedOutput = output;
+    return;
+  }
   if (msg.method === "agent") {
+    if (
+      msg.payload.opts &&
+      ("flowInstance" in msg.payload.opts || "flowProfile" in msg.payload.opts)
+    )
+      throw new Error("Reserved Flow options.");
     const checkpoint = engine.checkpoint;
     if (checkpoint && msg.payload.scope) {
       const local = msg.payload.opts?.id;

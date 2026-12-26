@@ -105,7 +105,96 @@ export interface WorkflowBudget {
   remaining(): number;
 }
 
+export interface FlowRole {
+  readonly role: string;
+  readonly profile: string;
+}
+export interface GatePolicy {
+  readonly questions: {
+    readonly id: string;
+    readonly question: string;
+    readonly options: string[];
+  }[];
+  readonly timeoutMs: number;
+  readonly transfer?: FlowRole & { readonly reason: string };
+}
+export type GateDecision = {
+  readonly action: "approve" | "reject" | "changes" | "transfer" | "expired";
+  readonly answers: number[];
+};
+export interface FlowGate {
+  readonly id: string;
+  readonly policy: GatePolicy;
+  readonly revision: string;
+  readonly generation: number;
+  readonly owner: string;
+}
+export interface FlowDecisionSummary {
+  readonly gateId: string;
+  readonly action: GateDecision["action"];
+  readonly answers: string[];
+  readonly role?: string;
+  readonly profile?: string;
+}
+export interface FlowTask {
+  readonly id: string;
+  readonly version: string;
+  readonly goal: string;
+  readonly acceptance: string;
+  readonly owner: FlowRole & {
+    readonly assignment?:
+      | { mode: "create" }
+      | { mode: "reassign"; instanceId: string; onMissing: string }
+      | { mode: "require" | "prefer"; instanceId: string };
+  };
+  readonly maxCorrections?: number;
+  readonly consultation?: FlowRole & {
+    readonly reason: string;
+    readonly maxCorrections: number;
+  };
+  readonly checks?: readonly FlowRole[];
+  readonly gate?: GatePolicy;
+}
+export interface FlowEvent {
+  readonly operation: string;
+  readonly instanceId?: string;
+  readonly role: string;
+  readonly profile: string;
+  readonly revision: string;
+  readonly attempt: number;
+  readonly kind: "work" | "consult";
+  readonly outcome:
+    | "pending"
+    | "missing"
+    | "ready"
+    | "approved"
+    | "changes"
+    | "failed"
+    | "invalid";
+}
+export interface FlowResult {
+  readonly id: string;
+  readonly version: string;
+  readonly owner: string;
+  readonly ownerGeneration: number;
+  readonly instanceId?: string;
+  readonly state: "done" | "blocked";
+  readonly reason:
+    | "accepted"
+    | "correction_limit"
+    | "invalid_response"
+    | "instance_missing"
+    | "agent_failure"
+    | "human_rejected"
+    | "human_timeout";
+  readonly history: readonly FlowEvent[];
+  readonly decisions?: readonly FlowDecisionSummary[];
+  readonly output: string | null;
+  readonly feedback: string | null;
+}
 declare global {
+  /** One task in a checkpointed root script. */
+  function flow(task: FlowTask): Promise<FlowResult>;
   function agent(
     prompt: string,
     options?: WorkflowAgentOptions & { readonly schema?: undefined },

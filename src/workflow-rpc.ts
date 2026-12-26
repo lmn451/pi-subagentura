@@ -22,6 +22,7 @@ export interface WorkerAgentOpts {
 }
 
 export type WorkerRpcRequest =
+  | { id: number; method: "flow"; payload: string }
   | {
       id: number;
       method: "agent";

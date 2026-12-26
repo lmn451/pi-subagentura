@@ -1,3 +1,13 @@
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
+import {
+  type FlowInstances,
+  missingInstanceMessage,
+  type GateDecision,
+  type FlowMetricRow,
+  requireFlowProvider,
+} from "./flow-host";
+import { resolveAgentLaunch } from "./named-agent-launch";
 import { registerWorkflowEager } from "./workflow-eager";
 import { realpathSync } from "node:fs";
 import { Value } from "typebox/value";
@@ -45,7 +55,9 @@ import {
   saveWorkflowScript,
   deleteWorkflowScript,
   type WorkflowAgentRunner,
+  FlowSuspended,
   WorkflowExecutionError,
+  WorkflowAgentRejection,
   type WorkflowMeta,
   type WorkflowProgress,
   type WorkflowRunResult,
@@ -126,6 +138,114 @@ import {
   ApprovalProposal,
 } from "./workflow-checkpoint";
 import { parseJsonValue } from "./json-input";
+
+// A read-only pager, not an editor or a notification in the transcript.
+// ASCII JSON preserves every code unit without terminal or bidi interpretation.
+function reviewFlowProposal(
+  ui: ExtensionContext["ui"],
+  proposal: string,
+  authorized: () => boolean,
+) {
+  const text = JSON.stringify(proposal).replace(
+    /[^ -~]/g,
+    (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  return ui.custom<boolean>((tui, _theme, _keys, done) => {
+    let page = 0;
+    let capacity = 0;
+    let rendered = false;
+    return {
+      invalidate() {},
+      render(width) {
+        rendered = false;
+        if (!authorized()) return [];
+        const rows = tui.terminal.rows - 6;
+        if (width < 40 || rows < 1)
+          return ["Enlarge terminal or Esc to cancel".slice(0, width)];
+        const columns = width - 4;
+        if (capacity !== rows * columns) page = 0;
+        capacity = rows * columns;
+        const start = page * capacity;
+        const lines = [
+          "UNTRUSTED PROPOSAL (JSON string)",
+          "Page " + (page + 1) + "/" + Math.ceil(text.length / capacity),
+        ];
+        for (
+          let i = start;
+          i < Math.min(start + capacity, text.length);
+          i += columns
+        )
+          lines.push("| " + text.slice(i, i + columns) + " |");
+        lines.push(
+          "End of untrusted page",
+          start + capacity < text.length
+            ? "n: next   p: back   Esc: cancel"
+            : "Enter: continue   p: back   Esc: cancel",
+        );
+        rendered = true;
+        return lines;
+      },
+      handleInput(key) {
+        if (matchesKey(key, "escape") || !authorized()) return done(false);
+        if (!rendered) return;
+        const last = (page + 1) * capacity >= text.length;
+        if (matchesKey(key, "enter") && last) return done(true);
+        if (matchesKey(key, "n") && !last) page++;
+        else if (matchesKey(key, "p") && page > 0) page--;
+        else return;
+        rendered = false;
+        tui.requestRender();
+      },
+    };
+  });
+}
+
+function terminalSafeGateText(value: string): string {
+  return value
+    .replace(
+      /[\u0000-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g,
+      " ",
+    )
+    .slice(0, 512);
+}
+
+// RPC clients can supply UI responses too. Only the original parent TUI
+// may review or decide a gate, including after each asynchronous prompt.
+function flowParent(ctx: ExtensionContext, owner: SessionOwnerToken) {
+  try {
+    const ui = ctx.ui;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const cwd = realpathSync(ctx.cwd);
+    const authorized = () => {
+      try {
+        const scope = resolveLiveSessionScope(owner);
+        return (
+          !!sessionId &&
+          !!scope &&
+          scope.lineageMode === "root" &&
+          scope.pi.getActiveTools().includes("workflow") &&
+          !scope.workflowAdmissionClosed &&
+          !getOrchestrationContext() &&
+          ctx.mode === "tui" &&
+          ctx.hasUI === true &&
+          ctx.ui === ui &&
+          (!scope.ui || scope.ui === ui) &&
+          sessionId === ctx.sessionManager.getSessionId() &&
+          sessionId === scope.sessionManager?.getSessionId?.() &&
+          !!scope.cwd &&
+          cwd === realpathSync(scope.cwd) &&
+          cwd === realpathSync(ctx.cwd)
+        );
+      } catch {
+        return false;
+      }
+    };
+    if (authorized()) return { sessionId, cwd, authorized, ui };
+  } catch {
+    /* No live UI or directory. */
+  }
+  return undefined;
+}
 
 const WORKFLOW_SESSION_SCOPE_MESSAGE =
   "Workflow jobs are scoped to the current parent session and do not survive reload/resume/new/quit.";
@@ -395,6 +515,7 @@ export function registerWorkflowTool(
   debugLog("info", "workflow_registered", {});
   const owner = (): SessionOwnerToken | undefined =>
     sessionScope ? sessionOwner(sessionScope) : undefined;
+  const instances = new WeakMap<SessionScope, FlowInstances<SessionManager>>();
   function durableQuery(
     workflowId: string,
     ctx: ExtensionContext,
@@ -471,6 +592,9 @@ export function registerWorkflowTool(
       onProgress,
       onCancellationSnapshot,
       processJournal,
+      flowProfile,
+      flowInstance,
+      onFlowStart,
     }) => {
       const launchRequestedAt = Date.now();
       const tryProcess = isolation !== "in-process";
@@ -646,169 +770,235 @@ export function registerWorkflowTool(
         );
       };
 
-      // Own the child session so its parent abort cascades to it and exact-scope
-      // shutdown can drain it from the authoritative job map.
-      const abort = new AbortController();
-      const forwardAbort = () => abort.abort(signal?.reason);
-      signal?.addEventListener("abort", forwardAbort, { once: true });
-      const spawnRequestedAt = Date.now();
-      let prepared: StartSubagentJobResult;
-      try {
-        prepared = await startSubagentJob({
-          task: prompt,
-          persona,
-          modelOverride: model,
-          cwd: ctx.cwd,
-          contextText: null,
-          signal: abort.signal,
-          onUpdate: (partial) => {
-            const liveUsage = workflowUsageFromUsage(
-              partial.details?.subagentStatus?.usage,
-            );
-            const status = partial.details?.subagentStatus;
-            if (status?.activeTool) {
-              maybeEmitUpdate(`⚙ ${status.activeTool.name}`, liveUsage);
-            } else if (status?.output) {
-              const preview = (status.output || "")
-                .slice(0, 60)
-                .replace(/\s+/g, " ")
-                .trim();
-              if (preview) maybeEmitUpdate(`💭 ${preview}`, liveUsage);
-            } else if (liveUsage) maybeEmitUpdate("↻ usage", liveUsage);
-          },
-          defaultModel: ctx.model,
-          parentModelRegistry: ctx.modelRegistry,
-          onCancellationSnapshot,
-          cancellationSource: "workflow",
-          thinkingLevel,
-          // The child binds this depth into its own orchestration context, so a
-          // sub-agent it spawns counts from here. Left unset, the child bound
-          // depth 0 and its own children reported depth 1 — the same value as
-          // their parent — so the dimension was non-monotone within one spawn
-          // tree and the depth cap never saw a workflow grandchild.
-          depth: spawn.childDepth,
-          rootSessionId: spawn.rootSessionId,
-          owner: childOwner,
-          telemetry: childTelemetry
-            ? {
-                session: childTelemetry,
-                invocationSource: "workflow",
-                async: workflowAsync,
-                depth: spawn.childDepth,
-                completionPolicy: telemetryCompletionPolicy,
-              }
-            : undefined,
-          ...(isolation === "in-process" && schema !== undefined
-            ? { workflowStructuredOutputSchema: schema }
-            : {}),
-          spawnRequestedAt,
-        });
-      } catch (error) {
-        const failureStage = spawnFailureStage(error) ?? "unknown";
-        captureSpawnFailure(failureStage, spawnRequestedAt);
-        signal?.removeEventListener("abort", forwardAbort);
-        resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
-        throw error;
-      }
-      if (signal?.aborted) {
-        signal.removeEventListener("abort", forwardAbort);
-        discardWorkflowChildSpawn(abort, prepared);
-        resolveFailedLaunch("cancelled");
-        throw new Error(
-          "Workflow agent cancelled before the child was registered.",
-        );
-      }
-      // The parent session can shut down while startSubagentJob is awaited above.
-      // session_shutdown drains the SessionScope registry, so registering now would re-insert
-      // into an already-drained registry and start a model turn that no abort path
-      // can reach (the PR #59 shutdown-escape hole).
-      if (childOwner && !isSessionOwnerLive(childOwner)) {
-        signal?.removeEventListener("abort", forwardAbort);
-        captureSpawnFailure("parent_shutdown", spawnRequestedAt);
-        discardWorkflowChildSpawn(abort, prepared);
-        resolveFailedLaunch("cancelled");
-        throw new Error(
-          "Workflow agent cancelled: parent session shut down before the child was registered.",
-        );
-      }
-
-      const childJob: JobState = {
-        id: prepared.jobId,
-        status: "running",
-        liveStatus: prepared.liveStatus,
-        session: prepared.session,
-        startedAt: Date.now(),
-        cwd: ctx.cwd,
-        promise: prepared.jobPromise,
-        modelLabel: prepared.modelLabel,
-        thinkingLevel: prepared.thinkingLevel,
-        abort,
-        workflowId: ownedWorkflowId,
-        completionOwner: "workflow",
-        deliveryOwner: {
-          pi,
-          sessionScopeId: childOwner?.id,
-          sessionScopeGeneration: childOwner?.generation,
-        },
-      };
-      if (childOwner) {
-        let registered: boolean;
+      const resolveLaunch = () =>
+        flowProfile
+          ? resolveAgentLaunch(pi, ctx, { agent: flowProfile })
+          : undefined;
+      const binding = (launch: ReturnType<typeof resolveLaunch>) =>
+        JSON.stringify([
+          supervisorOwner?.generation,
+          realpathSync(ctx.cwd),
+          flowProfile,
+          launch?.systemPrompt,
+          launch?.tools,
+          launch?.model ?? ctx.model?.provider,
+          ctx.model?.id,
+          launch?.thinkingLevel,
+        ]);
+      if (flowInstance) {
+        if (!childScope || !flowProfile || tryProcess)
+          throw new Error(
+            "Pinned Flow requires a live parent and an in-process profile.",
+          );
+        let pool = instances.get(childScope);
+        if (!pool) {
+          pool = new (requireFlowProvider().FlowInstances)(() =>
+            SessionManager.inMemory(),
+          );
+          instances.set(childScope, pool);
+        }
+        const key = binding(resolveLaunch());
+        let failed: Awaited<ReturnType<WorkflowAgentRunner>> | undefined;
         try {
-          registered = registerInProcessJob(childJob, childOwner);
+          return await pool.turn(flowInstance, key, signal, async (session) => {
+            if (
+              resolveLiveSessionScope(supervisorOwner) !== childScope ||
+              childScope.workflowAdmissionClosed
+            )
+              throw new Error("Flow parent closed.");
+            // A pinned turn starts only once its instance queue has drained.
+            onFlowStart?.();
+            const result = await executeTurn(session, key);
+            if (result.isError || result.cancelled) {
+              failed = result;
+              throw new Error("Failed Flow turn.");
+            }
+            return result;
+          });
         } catch (error) {
-          signal?.removeEventListener("abort", forwardAbort);
-          captureSpawnFailure("registration", spawnRequestedAt);
-          discardWorkflowChildSpawn(abort, prepared);
-          resolveFailedLaunch("rejected");
+          if (failed) return failed;
+          if (error instanceof requireFlowProvider().MissingInstance)
+            throw new WorkflowAgentRejection(missingInstanceMessage);
           throw error;
         }
-        if (!registered) {
-          const failureStage = isSessionOwnerLive(childOwner)
-            ? "registration"
-            : "parent_shutdown";
-          signal?.removeEventListener("abort", forwardAbort);
+      }
+      return executeTurn();
+      async function executeTurn(flowSession?: SessionManager, key?: string) {
+        // Own the child session so its parent abort cascades to it and exact-scope
+        // shutdown can drain it from the authoritative job map.
+        const abort = new AbortController();
+        const forwardAbort = () => abort.abort(signal?.reason);
+        signal?.addEventListener("abort", forwardAbort, { once: true });
+        const spawnRequestedAt = Date.now();
+        let prepared: StartSubagentJobResult;
+        try {
+          const launch = resolveLaunch();
+          if (flowSession && key !== binding(launch))
+            throw new Error("Flow profile changed while queued.");
+          prepared = await startSubagentJob({
+            ...(flowSession ? { flowSession } : {}),
+            task: prompt,
+            persona,
+            modelOverride: launch?.resolvedModel ? undefined : model,
+            ...(launch
+              ? {
+                  resolvedModel: launch.resolvedModel,
+                  systemPrompt: launch.systemPrompt,
+                  tools: launch.tools,
+                }
+              : {}),
+            cwd: ctx.cwd,
+            contextText: null,
+            signal: abort.signal,
+            onUpdate: (partial) => {
+              const liveUsage = workflowUsageFromUsage(
+                partial.details?.subagentStatus?.usage,
+              );
+              const status = partial.details?.subagentStatus;
+              if (status?.activeTool) {
+                maybeEmitUpdate(`⚙ ${status.activeTool.name}`, liveUsage);
+              } else if (status?.output) {
+                const preview = (status.output || "")
+                  .slice(0, 60)
+                  .replace(/\s+/g, " ")
+                  .trim();
+                if (preview) maybeEmitUpdate(`💭 ${preview}`, liveUsage);
+              } else if (liveUsage) maybeEmitUpdate("↻ usage", liveUsage);
+            },
+            defaultModel: ctx.model,
+            parentModelRegistry: ctx.modelRegistry,
+            onCancellationSnapshot,
+            cancellationSource: "workflow",
+            thinkingLevel: launch?.thinkingLevel ?? thinkingLevel,
+            // The child binds this depth into its own orchestration context, so a
+            // sub-agent it spawns counts from here. Left unset, the child bound
+            // depth 0 and its own children reported depth 1 — the same value as
+            // their parent — so the dimension was non-monotone within one spawn
+            // tree and the depth cap never saw a workflow grandchild.
+            depth: spawn.childDepth,
+            rootSessionId: spawn.rootSessionId,
+            owner: childOwner,
+            telemetry: childTelemetry
+              ? {
+                  session: childTelemetry,
+                  invocationSource: "workflow",
+                  async: workflowAsync,
+                  depth: spawn.childDepth,
+                  completionPolicy: telemetryCompletionPolicy,
+                }
+              : undefined,
+            ...(isolation === "in-process" && schema !== undefined
+              ? { workflowStructuredOutputSchema: schema }
+              : {}),
+            spawnRequestedAt,
+          });
+        } catch (error) {
+          const failureStage = spawnFailureStage(error) ?? "unknown";
           captureSpawnFailure(failureStage, spawnRequestedAt);
+          signal?.removeEventListener("abort", forwardAbort);
+          resolveFailedLaunch(signal?.aborted ? "cancelled" : "rejected");
+          throw error;
+        }
+        if (signal?.aborted) {
+          signal.removeEventListener("abort", forwardAbort);
           discardWorkflowChildSpawn(abort, prepared);
-          resolveFailedLaunch(
-            failureStage === "parent_shutdown" ? "cancelled" : "rejected",
-          );
+          resolveFailedLaunch("cancelled");
           throw new Error(
-            `Workflow agent could not start: ${MAX_REGISTRY_SIZE} in-process sub-agent jobs are retained or running.`,
+            "Workflow agent cancelled before the child was registered.",
           );
         }
-        // Without settlement the row would stay "running" forever: cancellable in
-        // the supervisor after it finished, double-counted against its own
-        // workflow in the footer, and given a false cancellation record on quit.
-        attachAsyncJobSettlement(childJob.id, childJob);
-      } else {
-        debugLog("warn", "workflow_child_unregistered", {
-          jobId: childJob.id,
+        // The parent session can shut down while startSubagentJob is awaited above.
+        // session_shutdown drains the SessionScope registry, so registering now would re-insert
+        // into an already-drained registry and start a model turn that no abort path
+        // can reach (the PR #59 shutdown-escape hole).
+        if (childOwner && !isSessionOwnerLive(childOwner)) {
+          signal?.removeEventListener("abort", forwardAbort);
+          captureSpawnFailure("parent_shutdown", spawnRequestedAt);
+          discardWorkflowChildSpawn(abort, prepared);
+          resolveFailedLaunch("cancelled");
+          throw new Error(
+            "Workflow agent cancelled: parent session shut down before the child was registered.",
+          );
+        }
+
+        const childJob: JobState = {
+          id: prepared.jobId,
+          status: "running",
+          liveStatus: prepared.liveStatus,
+          session: prepared.session,
+          startedAt: Date.now(),
+          cwd: ctx.cwd,
+          promise: prepared.jobPromise,
+          modelLabel: prepared.modelLabel,
+          thinkingLevel: prepared.thinkingLevel,
+          abort,
           workflowId: ownedWorkflowId,
-          reason: "no live session scope to own the child",
+          completionOwner: "workflow",
+          deliveryOwner: {
+            pi,
+            sessionScopeId: childOwner?.id,
+            sessionScopeGeneration: childOwner?.generation,
+          },
+        };
+        if (childOwner) {
+          let registered: boolean;
+          try {
+            registered = registerInProcessJob(childJob, childOwner);
+          } catch (error) {
+            signal?.removeEventListener("abort", forwardAbort);
+            captureSpawnFailure("registration", spawnRequestedAt);
+            discardWorkflowChildSpawn(abort, prepared);
+            resolveFailedLaunch("rejected");
+            throw error;
+          }
+          if (!registered) {
+            const failureStage = isSessionOwnerLive(childOwner)
+              ? "registration"
+              : "parent_shutdown";
+            signal?.removeEventListener("abort", forwardAbort);
+            captureSpawnFailure(failureStage, spawnRequestedAt);
+            discardWorkflowChildSpawn(abort, prepared);
+            resolveFailedLaunch(
+              failureStage === "parent_shutdown" ? "cancelled" : "rejected",
+            );
+            throw new Error(
+              `Workflow agent could not start: ${MAX_REGISTRY_SIZE} in-process sub-agent jobs are retained or running.`,
+            );
+          }
+          // Without settlement the row would stay "running" forever: cancellable in
+          // the supervisor after it finished, double-counted against its own
+          // workflow in the footer, and given a false cancellation record on quit.
+          attachAsyncJobSettlement(childJob.id, childJob);
+        } else {
+          debugLog("warn", "workflow_child_unregistered", {
+            jobId: childJob.id,
+            workflowId: ownedWorkflowId,
+            reason: "no live session scope to own the child",
+          });
+        }
+        const started = prepared.start?.() ?? false;
+        launchResolution({
+          outcome: started
+            ? fallbackAttempted
+              ? "recovered"
+              : "started"
+            : "cancelled",
+          ...(started ? { execution: "in-process" as const } : {}),
+          mux: started ? "none" : (initialFailure?.mux ?? "unknown"),
+          fallback_attempted: fallbackAttempted,
+          ...(initialFailure
+            ? {
+                initial_failure_stage: initialFailure.stage,
+                initial_failure_operation: initialFailure.operation,
+              }
+            : {}),
         });
-      }
-      const started = prepared.start?.() ?? false;
-      launchResolution({
-        outcome: started
-          ? fallbackAttempted
-            ? "recovered"
-            : "started"
-          : "cancelled",
-        ...(started ? { execution: "in-process" as const } : {}),
-        mux: started ? "none" : (initialFailure?.mux ?? "unknown"),
-        fallback_attempted: fallbackAttempted,
-        ...(initialFailure
-          ? {
-              initial_failure_stage: initialFailure.stage,
-              initial_failure_operation: initialFailure.operation,
-            }
-          : {}),
-      });
-      try {
-        return await prepared.jobPromise;
-      } finally {
-        signal?.removeEventListener("abort", forwardAbort);
-        if (childOwner) removeInProcessJob(childJob.id, childOwner);
+        try {
+          return await prepared.jobPromise;
+        } finally {
+          signal?.removeEventListener("abort", forwardAbort);
+          if (childOwner) removeInProcessJob(childJob.id, childOwner);
+        }
       }
     };
   }
@@ -1179,6 +1369,17 @@ export function registerWorkflowTool(
       const durableId = checkpoint
         ? `checkpoint:${checkpoint.runId}`
         : undefined;
+      const parent = checkpoint && flowParent(ctx, workflowOwner);
+      function suspension(error: FlowSuspended) {
+        const command = `/workflow-plan ${params.checkpointId} ${error.epoch} gate ${error.gateId}`;
+        const text = `Workflow ${durableId} suspended at gate ${error.gateId}. Parent user review required: ${command}`;
+        try {
+          if (parent?.authorized()) parent.ui.notify(text, "info");
+        } catch {
+          /* Notification failure must not change the durable outcome. */
+        }
+        return { command, text };
+      }
       const baseOpts = (workflowId: string) => ({
         checkpoint:
           checkpoint && params.async !== false
@@ -1288,6 +1489,14 @@ export function registerWorkflowTool(
             plan,
           );
         if (plan && checkpoint) eager?.observe(checkpoint.runId, plan, ctx);
+        void job.promise.catch((error) => {
+          if (
+            checkpoint &&
+            error instanceof FlowSuspended &&
+            job.status !== "cancelled"
+          )
+            suspension(error);
+        });
         return {
           content: [
             {
@@ -1404,6 +1613,24 @@ export function registerWorkflowTool(
           },
         };
       } catch (err) {
+        if (
+          checkpoint &&
+          err instanceof FlowSuspended &&
+          job?.status !== "cancelled"
+        ) {
+          const { command, text } = suspension(err);
+          return {
+            content: [{ type: "text", text }],
+            details: {
+              runEpoch: err.epoch,
+              deadline: err.deadline,
+              status: "interrupted",
+              gateId: err.gateId,
+              ...(durableId ? { durableId } : {}),
+              command,
+            },
+          };
+        }
         const msg = err instanceof Error ? err.message : String(err);
         emitWorkflowResultReadTelemetry(
           job,
@@ -2282,7 +2509,7 @@ export function registerWorkflowTool(
 
     registerCommandWithTelemetry(pi, "workflow-plan", {
       description:
-        "Start with create <task>, resume <checkpointId> <epoch> [JSON args], or edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+        "Start with create <task>, resume <checkpointId> <epoch> [JSON args], decide a waiting gate with <checkpointId> <epoch> gate <64hex>, summarize Flow metrics with metrics <checkpointId>..., or edit an interrupted plan: <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
       handler: async (raw: string, ctx: ExtensionCommandContext) => {
         const current = owner();
         if (
@@ -2295,6 +2522,183 @@ export function registerWorkflowTool(
         )
           return;
         try {
+          const metrics = /^metrics(?:\s+([\s\S]+))?$/.exec(raw.trim());
+          const gateMatch =
+            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+gate\s+([a-f0-9]{64})$/.exec(
+              raw.trim(),
+            );
+          const match =
+            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+([1-9]\d*)\s+(block|unblock|skip|append|budget|review)\s+([\s\S]+)$/.exec(
+              raw.trim(),
+            );
+          if (gateMatch || (metrics && !match)) {
+            const parent = flowParent(ctx, current);
+            if (!parent) return;
+            const { sessionId, cwd, authorized, ui } = parent;
+            try {
+              if (metrics && !gateMatch) {
+                const ids = (metrics[1] ?? "").split(/\s+/).filter(Boolean);
+                if (
+                  ids.length < 1 ||
+                  ids.length > 32 ||
+                  ids.some(
+                    (id) => !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(id),
+                  )
+                )
+                  throw new Error(
+                    "Use /workflow-plan metrics <checkpointId> ... with 1 to 32 checkpoint IDs.",
+                  );
+
+                const rows: FlowMetricRow[] = [];
+                for (const id of ids) {
+                  const data = inspectCheckpoint({ sessionId, runId: id }, cwd);
+                  if (!data)
+                    throw new Error(
+                      "Checkpoint " +
+                        id +
+                        " not found in this session and directory.",
+                    );
+                  if (!data.flow)
+                    throw new Error("Checkpoint " + id + " has no Flow state.");
+                  rows.push({ id, flow: data.flow });
+                }
+                if (authorized())
+                  ui.notify(
+                    JSON.stringify(
+                      requireFlowProvider().summarizeFlows(rows),
+                      null,
+                      2,
+                    ),
+                  );
+                return;
+              }
+              if (gateMatch) {
+                const [, runId, epochText, gateId] = gateMatch;
+                const epoch = Number(epochText);
+                if (!Number.isSafeInteger(epoch) || epoch < 1)
+                  throw new Error("Invalid checkpoint epoch.");
+
+                const location = { sessionId, runId };
+                const saved = inspectCheckpoint(location, cwd);
+                if (
+                  saved?.status !== "interrupted" ||
+                  saved.runEpoch !== epoch ||
+                  saved.flow?.state !== "waiting" ||
+                  saved.flow.gate?.id !== gateId
+                )
+                  throw new Error(
+                    "Read current status before deciding a waiting Flow gate.",
+                  );
+                const journal = approvalJournal(
+                  location,
+                  cwd,
+                  current,
+                  authorized,
+                );
+                const gate = journal.reviewGate(epoch, gateId);
+                const stillWaiting = () => {
+                  if (!authorized()) return false;
+                  if (Date.now() >= gate.deadline)
+                    throw new Error("Gate expired.");
+                  return true;
+                };
+                if (!stillWaiting()) return;
+                const reviewed = await reviewFlowProposal(
+                  ui,
+                  gate.proposal,
+                  authorized,
+                );
+                if (reviewed !== true || !stillWaiting()) return;
+                const answers: number[] = [];
+                for (const question of gate.policy.questions) {
+                  const labels = question.options.map(
+                    (option, index) =>
+                      `${index + 1}. ${terminalSafeGateText(option)}`,
+                  );
+                  const selected = await ui.select(
+                    `Checkpoint ${runId}, ${gate.owner}, revision ${gate.revision}. Question: ${terminalSafeGateText(question.question)}`,
+                    labels,
+                  );
+                  if (!stillWaiting()) return;
+                  if (selected == null) return;
+                  const answer = labels.indexOf(selected);
+                  if (answer < 0) return;
+                  answers.push(answer);
+                }
+                const actionLabels: GateDecision["action"][] = [
+                  "approve",
+                  "reject",
+                  "changes",
+                ];
+                if (gate.policy.transfer) actionLabels.push("transfer");
+                const selectedAction = await ui.select(
+                  "Select gate action for " +
+                    runId +
+                    " (" +
+                    gate.revision +
+                    "):",
+                  actionLabels,
+                );
+                if (!stillWaiting()) return;
+                if (selectedAction == null) return;
+                const action = actionLabels.find(
+                  (candidate) => candidate === selectedAction,
+                );
+                if (!action) return;
+                const decision: GateDecision = { action, answers };
+                const summary = [
+                  "Checkpoint: " + runId + " (epoch " + epoch + ")",
+                  "Deadline: " + new Date(gate.deadline).toISOString(),
+                  "Action: " + action,
+                  "Owner: " + terminalSafeGateText(gate.owner),
+                  "Revision: " + terminalSafeGateText(gate.revision),
+                  ...gate.policy.questions.map(
+                    (question, index) =>
+                      `${terminalSafeGateText(question.question)}: ${terminalSafeGateText(question.options[answers[index]!]!)}`,
+                  ),
+                ];
+                if (action === "transfer" && gate.policy.transfer) {
+                  summary.push(
+                    "Transfer recipient: " +
+                      terminalSafeGateText(gate.policy.transfer.role) +
+                      "/" +
+                      terminalSafeGateText(gate.policy.transfer.profile),
+                  );
+                  summary.push(
+                    "Transfer reason: " +
+                      terminalSafeGateText(gate.policy.transfer.reason),
+                  );
+                }
+                summary.push(
+                  "This does not resume the workflow. Resume separately with the existing /workflow-plan resume command.",
+                );
+                const confirmed = await ui.confirm(
+                  "Decide Flow gate " + gateId + "?",
+                  summary.join("\n"),
+                );
+                if (confirmed !== true || !stillWaiting()) return;
+                journal.decideGate(epoch, gateId, decision);
+                if (!authorized()) return;
+                ui.notify(
+                  "Gate decision recorded. Resume separately with /workflow-plan resume " +
+                    runId +
+                    " " +
+                    epoch +
+                    " [JSON args].",
+                );
+                return;
+              }
+            } catch (error) {
+              if (authorized())
+                ui.notify(
+                  gateMatch && error instanceof Error
+                    ? error.message
+                    : "Use /workflow-plan metrics with 1 to 32 valid Flow checkpoint IDs in this session and directory.",
+                  "error",
+                );
+            }
+            return;
+          }
           const create = /^create(?:\s+([\s\S]*))?$/.exec(raw.trim());
           if (create && eager) {
             await eager.start(create[1] ?? "", ctx);
@@ -2376,13 +2780,9 @@ export function registerWorkflowTool(
               );
             return;
           }
-          const match =
-            /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\s+([1-9]\d*)\s+([1-9]\d*)\s+(block|unblock|skip|append|budget|review)\s+([\s\S]+)$/.exec(
-              raw.trim(),
-            );
           if (!match)
             throw new Error(
-              "Use /workflow-plan <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total> or review <requestId>.",
+              "Use /workflow-plan <checkpointId> <runEpoch> <revision> block|unblock|skip <taskId>, append <phase JSON>, budget <total>, review <requestId>, <checkpointId> <epoch> gate <64hex> or metrics <checkpointId>....",
             );
           const [, runId, epochText, revisionText, action, target] = match;
           const epoch = Number(epochText),

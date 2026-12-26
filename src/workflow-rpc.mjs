@@ -30,7 +30,7 @@ export function isWorkflowAgentIsolation(value) {
 /** @param {unknown} value */
 function options(value) {
   if (value === undefined) return true;
-  if (!record(value)) return false;
+  if (!record(value) || "flowProfile" in value) return false;
   if (
     value.isolation !== undefined &&
     !isWorkflowAgentIsolation(value.isolation)
@@ -78,6 +78,10 @@ export function isWorkerParentMessage(value) {
       );
     default:
       if (!id(value.id)) return false;
+      if (value.method === "flow")
+        return (
+          typeof value.payload === "string" && value.payload.length <= 65536
+        );
       if (value.method === "nestedReturn")
         return typeof value.payload === "string";
       if (value.method === "loadWorkflow")

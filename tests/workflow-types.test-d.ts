@@ -29,6 +29,14 @@ const options = {
 } satisfies WorkflowAgentOptions;
 
 async function authorWorkflow(): Promise<unknown> {
+  const task = await flow({
+    id: "one",
+    version: "v1",
+    goal: "Inspect",
+    acceptance: "No errors",
+    owner: { role: "returns", profile: "returns" },
+  });
+  log(task.history[0]?.revision);
   phase(meta.phases?.[0]?.title ?? "Scan");
   log({ cwd, args, remaining: budget.remaining() });
 
