@@ -27,6 +27,11 @@ import {
   type InteractiveSubagentPersistedStateV2,
 } from "./artifact";
 import {
+  beginPaneObservation,
+  hasNewerPendingPaneObservation,
+  selectPaneObservation,
+} from "./interactive-liveness-observation";
+import {
   deriveInteractiveSubagentStatusFromLifecycle,
   foldInteractiveLifecycle,
   getInteractivePaneLivenessDiagnosticAsync,
@@ -792,9 +797,11 @@ async function runPollArtifactChanges(
     const states = [...stateMap.values()];
     const liveness = await Promise.all(
       states.map(async (state) => {
+        const observation = beginPaneObservation(state);
         try {
           return [
             state,
+            observation,
             await getInteractivePaneLivenessDiagnosticAsync(state),
           ] as const;
         } catch (err) {
@@ -802,7 +809,15 @@ async function runPollArtifactChanges(
             stateId: state.id,
             error: err instanceof Error ? err.message : String(err),
           });
-          return [state, { liveness: "unknown" as const }] as const;
+          return [
+            state,
+            observation,
+            {
+              liveness: "unknown" as const,
+              failureReason: undefined,
+              isCurrent: undefined,
+            },
+          ] as const;
         }
       }),
     );
@@ -817,17 +832,17 @@ async function runPollArtifactChanges(
     }
     const ui = ownerContext.ui;
     const persistedStates: InteractiveSubagentState[] = [];
-    for (const [state, livenessDiagnostic] of liveness) {
+    for (const [state, observation, livenessDiagnostic] of liveness) {
       if (stateMap.get(state.id) !== state) continue;
-      const paneLiveness = livenessDiagnostic.liveness;
-      if (paneLiveness === "unknown") {
-        logMuxProbeUnknown(state, livenessDiagnostic.failureReason);
-      } else {
-        clearRuntimeFailureEpisodeForState(state, "mux_probe");
-      }
-      // Cancelled is terminal. Unknown means pane liveness is unavailable, so keep polling
-      // the artifact log: a later done/error event must still reach the parent.
-      // 'exited' is intentionally not skipped: a follow-up user entry can revive it to "running".
+      const pane = selectPaneObservation(
+        state,
+        observation,
+        livenessDiagnostic.isCurrent?.() === false
+          ? "unknown"
+          : livenessDiagnostic.liveness,
+      );
+      // Always fold artifacts, even when a newer observation supersedes this probe.
+      // 'exited' is intentionally not skipped: a follow-up user entry can revive it.
       const art = artifactPath(
         dirname(state.artifactDir),
         basename(state.artifactDir),
@@ -1082,10 +1097,25 @@ async function runPollArtifactChanges(
       }
       if (!queueBlocked) nextCursor = batch.endOffset;
       state.eventByteCursor = nextCursor;
-      const next = deriveInteractiveSubagentStatusFromLifecycle(
-        lifecycle,
-        paneLiveness,
-      );
+      const isFresh = pane.record?.();
+      const paneLiveness = isFresh === false ? undefined : pane.liveness;
+      if (isFresh) {
+        if (paneLiveness === "unknown") {
+          logMuxProbeUnknown(state, livenessDiagnostic.failureReason);
+        } else {
+          clearRuntimeFailureEpisodeForState(state, "mux_probe");
+        }
+      }
+      const next =
+        paneLiveness !== undefined ||
+        lifecycle.parentCancelled ||
+        lifecycle.processStatus ||
+        lifecycle.completionOutcome === "cancelled"
+          ? deriveInteractiveSubagentStatusFromLifecycle(
+              lifecycle,
+              paneLiveness ?? "unknown",
+            )
+          : state.status;
       if (next !== state.status) state.status = next;
       if (next === "exited") {
         if (lifecycle.processExitCode !== undefined) {
@@ -1103,12 +1133,20 @@ async function runPollArtifactChanges(
     const now = Date.now();
     const widgetRows = projectActivityWidgetRows(ui, owner, now);
     flushDeliveries(interactivePi, ui, owner);
-    for (const state of states) {
+    for (const [state, , livenessDiagnostic] of liveness) {
       if (stateMap.get(state.id) !== state) continue;
       const terminal =
         state.status === "cancelled" || state.status === "exited";
+      // A pending newer result can reverse a liveness-only exit. Keep the
+      // recovery row until that result can no longer do so.
+      const provisionalExit =
+        state.status === "exited" &&
+        !state.lifecycle?.processStatus &&
+        (hasNewerPendingPaneObservation(state) ||
+          livenessDiagnostic.isCurrent?.() === false);
       if (
         terminal &&
+        !provisionalExit &&
         state.parentSessionId &&
         (state.pendingDeliveries?.length ?? 0) === 0
       ) {
