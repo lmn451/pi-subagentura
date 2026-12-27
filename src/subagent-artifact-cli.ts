@@ -582,7 +582,7 @@ const finalizeObservation = (observation, outcome, context) => {
   const result = completion(outcome === "confirmed" ? "cancelled" : "error", outcome === "confirmed" ? "parent" : "process_exit", {
     ...(outcome === "confirmed" ? stopContext(context?.cancellationOrigin, context?.cancellationLifecycleReason) : {}),
     exitCode: observation.exitCode, stopAttemptId: observation.attemptId, stopOutcome: outcome,
-    message: outcome === "confirmed" ? "correlated supervisor close confirmed" : "process exited; supervisor close refused",
+    message: outcome === "confirmed" ? "correlated supervisor close confirmed" : "process exited; supervisor close not confirmed",
   }, observation);
   const ownsResult = result.event.eventId === observation.eventId;
   if (ownsResult && !matchesExpectedTerminal(result.event, observation.eventId, observation.turnId, observation.attemptId, outcome, outcome === "confirmed" ? "parent" : "process_exit", outcome === "confirmed"))
@@ -686,7 +686,7 @@ const restoreResolvedFence = (prior, marker, attemptId, outcome, observed) => {
     ...(context ? { resolvedTerminal: terminalReference(prior.terminal) } : {}),
     ...(observed || identity ? { observationStarted: true } : {}), ...(identity ? { observationIdentity: identity } : {}) });
 };
-const settleStop = (attemptId, outcome) => withStopLock(() => {
+const settleStop = (attemptId, outcome, requireExit = false) => withStopLock(() => {
   if (!isAttemptId(attemptId) || !["confirmed", "rejected", "uncertain"].includes(outcome))
     throw new Error("invalid pending-stop resolution");
   const saved = protocolRead(resolutionPath(attemptId));
@@ -695,6 +695,22 @@ const settleStop = (attemptId, outcome) => withStopLock(() => {
   const marker = currentStop();
   const prior = withRestoredBinding(marker, saved);
   if (marker && marker.attemptId !== attemptId) throw new Error("pending-stop ownership changed");
+  if (requireExit) {
+    if (protocolRead(claimPath, true) !== attemptId || (marker && !marker.nativeClaim))
+      throw new Error("SSH stop claim changed");
+    if (!prior && !readObservation(attemptId)) {
+      // A completed task gets a non-deferred wrapper exit, not another
+      // completion. Require both durable facts for that same turn.
+      const task = terminalFor(turnId);
+      const exited = findEvent((event) => event.type === "process_exited" && !event.completionDeferred && event.turnId === turnId);
+      if (marker?.observationStarted || !task || !exited || (marker && marker.outcome !== "pending"))
+        throw new Error("No verified exit observation for this SSH stop");
+      const result = { version: 1, attemptId, outcome, ownsResult: false, terminal: terminalReference(task) };
+      protocolWrite(resolutionPath(attemptId), result);
+      if (marker) rmSync(pendingStopFile);
+      return result;
+    }
+  }
   if (marker?.resolved && (!prior || prior.outcome === "uncertain" || !matchesRestoredContext(marker, prior)))
     throw new Error("resolved stop requires its original receipt and identity");
   // The first verdict is binding even when proof failed before writing the receipt.
@@ -906,6 +922,8 @@ switch (cmd) {
   }
   case "stop-settle":
     return settleStop(arg, verdict);
+  case "stop-recover":
+    return settleStop(arg, "rejected", true);
   default:
     throw new Error("Unknown command: " + cmd);
 }
@@ -929,11 +947,12 @@ import { constants as osConstants } from "node:os";
 const dir = process.env.ARTIFACT_DIR;
 if (!dir) { process.stderr.write("ARTIFACT_DIR not set\n"); process.exit(2); }
 const cmd = process.argv[2];
-if (!["done", "error", "cancelled", "process-exit", "stop-begin", "stop-settle"].includes(cmd)) {
+if (!["done", "error", "cancelled", "process-exit", "stop-begin", "stop-settle", "stop-recover"].includes(cmd)) {
   process.stderr.write("Unknown command: " + cmd + "\n"); process.exit(2);
 }
 const make = new Function("runtime", ${JSON.stringify(CLI_PROGRAM)});
-const result = make({ dir, fs, crypto, path, osConstants }).execute(cmd, process.argv[3], process.argv[4]);
+const stopContext = cmd === "stop-begin" ? { origin: process.argv[4], lifecycleReason: process.argv[5] } : undefined;
+const result = make({ dir, fs, crypto, path, osConstants, stopContext }).execute(cmd, process.argv[3], process.argv[4]);
 if (result !== undefined) process.stdout.write(JSON.stringify(result));
 `;
 const createArtifactProtocol = new Function(
