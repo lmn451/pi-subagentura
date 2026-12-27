@@ -104,6 +104,7 @@ import {
 } from "./telemetry";
 import { hasPendingStopFence } from "./pending-stop-fence";
 import { getMux } from "./multiplexer";
+import * as ssh from "./ssh";
 
 type PollerState = typeof globalThis & {
   __piSubagenturaInteractivePollerHandle?: ReturnType<typeof setInterval>;
@@ -378,7 +379,8 @@ function cleanupScopeGeneration(
   event: { reason?: string } | undefined,
   lifecycleOrigin: "session_start" | "session_shutdown",
   ctx?: ExtensionContext,
-): void {
+): Promise<void> | undefined {
+  const remoteStops: Promise<void>[] = [];
   const sessionId = sessionIdForScope(scope, ctx?.sessionManager);
   const reason = `${lifecycleOrigin} (${event?.reason ?? "unknown"})`;
   snapshotOwnedJobs(scope, sessionId, ctx?.cwd, reason);
@@ -408,6 +410,42 @@ function cleanupScopeGeneration(
         lifecycleOrigin,
         event?.reason,
       );
+    }
+    if (cancelsActivePane && ssh.remote(state)) {
+      // Dispatch before detaching the owner. Do not leave a retiring scope
+      // available to tools or the poller while waiting for the reply.
+      const stopped = ssh.stop(
+        state,
+        lifecycleOrigin,
+        cancellationLifecycleReason(event?.reason),
+      );
+      removeInteractiveSubagentState(state);
+      retireLineageBootstraps(state.artifactDir);
+      remoteStops.push(
+        stopped
+          .then(() => {
+            removeInteractiveState(
+              state.cwd,
+              state.id,
+              (entry) =>
+                entry.parentSessionId === state.parentSessionId &&
+                entry.paneId === state.paneId &&
+                entry.artifactDir === state.artifactDir,
+            );
+          })
+          .catch((error) => {
+            logSessionError("interactive_lifecycle_cancellation_failed", error);
+            try {
+              ctx?.ui?.notify?.(
+                `SSH cleanup not confirmed for ${state.id}. Resume the original session to check and retry.`,
+                "warning",
+              );
+            } catch {
+              /* The outgoing UI may already be unavailable. */
+            }
+          }),
+      );
+      continue;
     }
     removeInteractiveSubagentState(state);
     if (destroysStandalonePanes) retireLineageBootstraps(state.artifactDir);
@@ -461,6 +499,7 @@ function cleanupScopeGeneration(
     removeInProcessJob(jobId, owner);
   }
   if (scope.ui) clearSessionScopeUiContributions(scope.ui, owner);
+  if (remoteStops.length) return Promise.all(remoteStops).then(() => {});
 }
 
 const STARTUP_MUX_PREFIX =
@@ -665,6 +704,7 @@ export function registerSessionHandlers(
   });
 
   pi.on("session_start", (event, ctx) => {
+    let remoteCleanup: Promise<void> | undefined;
     recoveryHint = undefined;
     startupMux?.retire();
     startupMux = undefined;
@@ -683,7 +723,13 @@ export function registerSessionHandlers(
       const previousOwner = sessionOwner(scope);
       retireTelemetrySession(scope.telemetry);
       closeActiveInteractiveSupervisor(previousOwner);
-      cleanupScopeGeneration(scope, previousOwner, event, "session_start", ctx);
+      remoteCleanup = cleanupScopeGeneration(
+        scope,
+        previousOwner,
+        event,
+        "session_start",
+        ctx,
+      );
       retireSessionScopedCompletions(
         previousOwner,
         event.reason === "new" || event.reason === "fork",
@@ -911,9 +957,10 @@ export function registerSessionHandlers(
     }
     if (allowRootLineage) resumeWorkflows(scope, ctx, event.reason);
     if (ctx.mode === "tui" && ctx.hasUI) startupMux = observeStartupMux();
+    return remoteCleanup;
   });
 
-  pi.on("session_shutdown", (event, ctx) => {
+  pi.on("session_shutdown", async (event, ctx) => {
     recoveryHint = undefined;
     if (scope.lifecycle !== "started") return;
     startupMux?.retire();
@@ -923,7 +970,13 @@ export function registerSessionHandlers(
     const owner = sessionOwner(scope);
     retireTelemetrySession(scope.telemetry);
     closeActiveInteractiveSupervisor(owner);
-    cleanupScopeGeneration(scope, owner, event, "session_shutdown", ctx);
+    const remoteCleanup = cleanupScopeGeneration(
+      scope,
+      owner,
+      event,
+      "session_shutdown",
+      ctx,
+    );
     clearFreshChildLineage(scope, event?.reason);
     retireSessionScopedCompletions(
       owner,
@@ -939,7 +992,7 @@ export function registerSessionHandlers(
     removeSessionScope(scope.id);
 
     const remainingScopes = getStartedSessionScopes();
-    if (remainingScopes.length > 0) return;
+    if (remainingScopes.length > 0) return remoteCleanup;
 
     const handle = globalState.__piSubagenturaInteractivePollerHandle;
     if (handle) {
@@ -951,6 +1004,7 @@ export function registerSessionHandlers(
       globalState.__piSubagenturaInteractivePollerHandle = undefined;
     }
 
+    if (remoteCleanup) await remoteCleanup;
     if (event?.reason === "new" && ctx?.cwd) {
       // A later generation has no authority over retained or peer recovery rows.
       try {
@@ -965,6 +1019,7 @@ export function registerSessionHandlers(
 }
 function exitedPaneStillNeedsStop(state: InteractiveSubagentState): boolean {
   if (state.status !== "exited") return false;
+  if (ssh.remote(state)) return getInteractivePaneLiveness(state) !== "dead";
   try {
     return (
       getMux({ preference: state.mux }).confirmsPaneStop === true &&

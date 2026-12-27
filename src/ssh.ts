@@ -52,7 +52,7 @@ export class LaunchRejected extends Error {}
 // Only fixed code crosses the shell. Data uses stdin.
 const program = String.raw`
 const f=require("fs"), run=require("child_process").execFileSync, check=require("assert")
-const {owner,id,files,cwd,session,local,offset,message,stop,paneId,claim}=JSON.parse(f.readFileSync(0))
+const {owner,id,files,cwd,session,local,offset,message,stop,paneId,claim,origin,lifecycleReason}=JSON.parse(f.readFileSync(0))
 const name="pi-"+id, dir=require("os").homedir()+"/.pi/ssh/"+id
 const tm=(...a)=>run("tmux",["-L",name,...a],{encoding:"utf8",timeout:5000}).trim()
 const read=p=>f.readFileSync(p,"utf8"), put=(p,v)=>f.writeFileSync(p,v,{flag:"wx",mode:p==="cli.mjs"?0o700:0o600})
@@ -103,7 +103,7 @@ if(stop&&!f.existsSync("confirmed")){
   if(f.existsSync(".pending-launch-stop")){
     const pending=JSON.parse(read(".pending-launch-stop"))
     check(pending.version===1&&pending.attemptId===claim&&pending.outcome==="pending"&&pending.nativeClaim===true)
-  }else cli("stop-begin",claim)
+  }else cli("stop-begin",claim,origin,lifecycleReason||"")
   check(live())
   tm("kill-pane","-t",pane); put("confirmed",claim)
 }
@@ -173,10 +173,16 @@ export function lineageLiveness(manifest: LineageManifest): PaneLiveness {
 async function call(s: State, args: object, onDispatch?: () => void) {
   const { id, paneId, artifactDir: local, parentSessionId: owner } = s;
   attach(paneId);
-  const check = () => {
+  const retiring = "lifecycleReason" in args && "stop" in args;
+  const check = (reply = false) => {
     const entry = art.loadInteractiveStates(s.cwd)?.states[id];
-    const scope = resolveLiveSessionScope(s.sessionOwner);
-    assert(scope?.interactiveStates.get(id) === s && entry?.paneId === paneId);
+    // Teardown dispatches while the owner is live, then detaches the scope.
+    // Its reply can only retire this exact persisted allocation and claim.
+    if (!reply || !retiring) {
+      const scope = resolveLiveSessionScope(s.sessionOwner);
+      assert(scope?.interactiveStates.get(id) === s);
+    }
+    assert(entry?.paneId === paneId);
     assert(entry.artifactDir === local && paneId.endsWith(":" + id));
     assert(entry.parentSessionId === owner && text(local + "/.ssh") === paneId);
     assert(text(local + "/.parent-session-id") === owner);
@@ -208,7 +214,9 @@ async function call(s: State, args: object, onDispatch?: () => void) {
     if (child.pid !== undefined) onDispatch?.();
     child.stdin!.on("error", fail).end(input);
   });
-  check();
+  check(true);
+  if (retiring)
+    assert(claim && art.readPendingCancellationWriteId(local) === claim);
   const r = parseJsonRecord(raw);
   assert(r && r.owner === owner && r.id === id);
   const launching = "files" in args;
@@ -222,7 +230,7 @@ async function call(s: State, args: object, onDispatch?: () => void) {
       !/[\x00-\x1f\x7f]/.test(sessionFile) &&
       sessionFile.endsWith("/.pi/ssh/" + id + "/session.jsonl"),
   );
-  if (s.sessionFile !== sessionFile || launching) {
+  if (!retiring && (s.sessionFile !== sessionFile || launching)) {
     art.updateInteractiveState(s.cwd, id, (entry) => {
       assert(
         entry.paneId === paneId &&
@@ -269,10 +277,18 @@ export async function start(s: State) {
 export async function send(s: State, message: string) {
   await call(s, { message });
 }
-export async function stop(s: State) {
+export async function stop(
+  s: State,
+  origin: art.ParentCancellationOrigin = "cancel_interactive_subagent",
+  lifecycleReason?: art.ParentCancellationLifecycleReason,
+) {
   // Reuse the durable identity after a lost request or reply. The remote
   // checks the same claim and pane before acting, or replays its receipt.
-  const result = await call(s, { stop: true });
+  const result = await call(s, {
+    stop: true,
+    origin,
+    ...(lifecycleReason ? { lifecycleReason } : {}),
+  });
   assert(result.alive === false, "SSH stop not confirmed");
   s.status = "cancelled";
   return s;

@@ -3,6 +3,9 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { pollArtifactChanges } from "../src/artifact-poller";
+import { cancelAllFlows } from "../src/cancel-all-flows";
+import { registerCancelAllFlows } from "../src/cancel-all-flows-registration";
+import { registerSessionHandlers } from "../src/session-handlers";
 import {
   loadInteractiveStates,
   readPendingCancellationWriteId,
@@ -560,6 +563,127 @@ exec real-tmux "$@"`,
     });
     expect((await f.launch()).isError).toBe(true);
     expect(f.scope.interactiveStates.size).toBe(1);
+  });
+
+  it("cancel-all stops running and unknown SSH children, but not idle ones", async () => {
+    const f = fixture();
+    const running = await f.start();
+    const unknown = await f.start();
+    const idle = await f.start();
+    unknown.status = "unknown";
+    idle.status = "idle";
+    expect(await cancelAllFlows(f.owner)).toMatchObject({
+      interactiveKilled: 2,
+      interactivePreserved: 1,
+    });
+    for (const state of [running, unknown]) {
+      expect(await poll(state)).toBe("dead");
+      expect(
+        fs.readFileSync(join(f.dir(state.id), "events.ndjson"), "utf8"),
+      ).toContain('"cancellationOrigin":"cancel_all"');
+    }
+    expect(await poll(idle)).toBe("alive");
+  });
+
+  it("reports unconfirmed cancel-all stops and reuses the claim on retry", async () => {
+    const f = fixture();
+    const s = await f.start();
+    const { pi } = f.scope;
+    const notify = vi.fn();
+    const ctx = { ui: { notify } };
+    const handlers: Array<() => Promise<unknown>> = [];
+    pi.registerCommand = (_, command) => {
+      handlers.push(() =>
+        command.handler(
+          "",
+          ctx as unknown as Parameters<typeof command.handler>[1],
+        ),
+      );
+    };
+    pi.registerShortcut = (_, shortcut) => {
+      handlers.push(async () =>
+        shortcut.handler(
+          ctx as unknown as Parameters<typeof shortcut.handler>[0],
+        ),
+      );
+    };
+    registerCancelAllFlows(pi, f.scope);
+    f.ssh(offline);
+    for (const run of handlers) {
+      await run();
+      expect(notify).toHaveBeenLastCalledWith(
+        expect.stringContaining(s.id),
+        "warning",
+      );
+    }
+    expect(handlers).toHaveLength(2);
+    const claim = readPendingCancellationWriteId(s.artifactDir);
+    f.ssh(online);
+    expect((await cancelAllFlows(f.owner)).interactiveKilled).toBe(1);
+    expect(fs.readFileSync(join(f.dir(s.id), "confirmed"), "utf8")).toBe(claim);
+  });
+
+  it.each([
+    "new",
+    "fork",
+    "reload",
+    "quit",
+    "resume",
+    "offline",
+    "replacement",
+  ])("handles SSH lifecycle teardown: %s", async (mode) => {
+    const f = fixture();
+    const s = await f.start();
+    f.scope.interactiveStates.clear();
+    const handlers = new Map<string, Function>();
+    const scope = registerSessionHandlers({
+      on: (event: string, handler: Function) => handlers.set(event, handler),
+    } as unknown as typeof f.scope.pi);
+    const notify = vi.fn();
+    const ctx = {
+      cwd: f.cwd,
+      sessionManager: f.scope.sessionManager,
+      ui: { notify },
+    };
+    const start = handlers.get("session_start")!;
+    const shutdown = handlers.get("session_shutdown")!;
+    try {
+      await start({ reason: "resume" }, ctx);
+      const restored = scope.interactiveStates.get(s.id)!;
+      expect(restored).toBeDefined();
+      restored.status = "idle";
+      if (mode === "offline") f.ssh(offline);
+      const reason =
+        mode === "offline" || mode === "replacement" ? "new" : mode;
+      const replace = mode === "replacement";
+      await (replace ? start : shutdown)({ reason }, ctx);
+      const dir = f.dir(s.id);
+      const removed = ["new", "fork", "replacement"].includes(mode);
+      expect(fs.existsSync(join(dir, "confirmed"))).toBe(removed);
+      expect(!!loadInteractiveStates(f.cwd)?.states[s.id]).toBe(!removed);
+      if (removed) {
+        const events = fs.readFileSync(join(dir, "events.ndjson"), "utf8");
+        expect(events).toContain(
+          '"cancellationOrigin":"' +
+            (replace ? "session_start" : "session_shutdown") +
+            '"',
+        );
+        expect(events).toContain(
+          '"cancellationLifecycleReason":"' + reason + '"',
+        );
+      } else if (mode === "offline") {
+        expect(notify).toHaveBeenCalledWith(
+          expect.stringContaining(s.id),
+          "warning",
+        );
+        expect(readPendingCancellationWriteId(s.artifactDir)).toBeTruthy();
+        f.ssh(online);
+        f.reload(s.id);
+        expect((await f.cancel(s.id)).isError).not.toBe(true);
+      }
+    } finally {
+      await shutdown({ reason: "quit" }, ctx);
+    }
   });
 
   it("keeps unknown agents at the cap but frees capacity after exit", async () => {

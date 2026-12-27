@@ -933,7 +933,8 @@ if (!["done", "error", "cancelled", "process-exit", "stop-begin", "stop-settle"]
   process.stderr.write("Unknown command: " + cmd + "\n"); process.exit(2);
 }
 const make = new Function("runtime", ${JSON.stringify(CLI_PROGRAM)});
-const result = make({ dir, fs, crypto, path, osConstants }).execute(cmd, process.argv[3], process.argv[4]);
+const stopContext = cmd === "stop-begin" ? { origin: process.argv[4], lifecycleReason: process.argv[5] } : undefined;
+const result = make({ dir, fs, crypto, path, osConstants, stopContext }).execute(cmd, process.argv[3], process.argv[4]);
 if (result !== undefined) process.stdout.write(JSON.stringify(result));
 `;
 const createArtifactProtocol = new Function(

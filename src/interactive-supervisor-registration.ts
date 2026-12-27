@@ -633,7 +633,7 @@ async function cancelProjectedState(
     }
   };
   assertCurrent();
-  if (direct && ssh.remote(state)) return ssh.stop(state);
+  if (direct && ssh.remote(state)) return ssh.stop(state, "supervisor");
   if (direct)
     return cancelInteractiveSubagent(
       state.id,

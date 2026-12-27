@@ -11,6 +11,7 @@
  */
 import { inProcessJobsForOwner, scheduleJobCleanup } from "./helpers";
 import { cancelInteractiveSubagent } from "./interactive-tmux";
+import * as ssh from "./ssh";
 import {
   cancelWorkflowJob,
   normalizeCancelledWorkflowState,
@@ -32,6 +33,7 @@ export interface CancelAllResult {
   workflowsAborted: number;
   interactiveKilled: number;
   interactivePreserved: number;
+  unconfirmedStops?: string[];
   snapshots?: CancellationSnapshotReceipt[];
 }
 
@@ -69,6 +71,7 @@ export async function cancelAllFlows(
       parentSessionId: state.parentSessionId,
       cwd: state.cwd,
       sessionFile: state.sessionFile,
+      remoteSession: ssh.remote(state),
       artifactDir: state.artifactDir,
       startedAt: state.startedAt,
       source: "cancel_all",
@@ -134,8 +137,22 @@ export async function cancelAllFlows(
   }
 
   // 3. Kill active interactive agents; preserve confirmed-idle ones
+  const remoteStops: Promise<void>[] = [];
   for (const state of interactiveStates) {
     if (state.status === "running" || state.status === "unknown") {
+      if (ssh.remote(state)) {
+        remoteStops.push(
+          ssh.stop(state, "cancel_all").then(
+            () => {
+              result.interactiveKilled++;
+            },
+            () => {
+              (result.unconfirmedStops ??= []).push(state.id);
+            },
+          ),
+        );
+        continue;
+      }
       try {
         const cancelled = cancelInteractiveSubagent(
           state.id,
@@ -149,7 +166,7 @@ export async function cancelAllFlows(
           }
         }
       } catch {
-        /* best effort */
+        (result.unconfirmedStops ??= []).push(state.id);
       }
     } else if (state.status === "idle") {
       // Idle panes consume no tokens — preserve them
@@ -157,5 +174,6 @@ export async function cancelAllFlows(
     }
   }
 
+  if (remoteStops.length) await Promise.all(remoteStops);
   return result;
 }
