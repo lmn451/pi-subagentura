@@ -17,7 +17,11 @@ import { registerInteractiveSupervisor } from "../src/interactive-supervisor-reg
 import { showInteractiveSupervisor } from "../src/interactive-supervisor-ui";
 import { commandExists } from "../src/multiplexer-contracts";
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
-import { clearSessionScopes, sessionOwner } from "../src/session-scope";
+import {
+  advanceSessionScopeGeneration,
+  clearSessionScopes,
+  sessionOwner,
+} from "../src/session-scope";
 import {
   createRootSpawnTreeContext,
   parseSpawnTreeContext,
@@ -123,19 +127,24 @@ sleep 60`,
   pi.registerTool = (t) => tools.set(t.name, t);
   registerCompletionCoordinator(pi, scope);
   registerInteractiveSubagentTools(pi, scope);
-  const confirm = vi.fn(async (_title: string, _message: string) => true);
+  const confirm = vi.fn(
+    async (
+      _title: string,
+      _message: string,
+      _opts?: { signal?: AbortSignal },
+    ) => true,
+  );
   const ui = { hasUI: true, ui: { confirm } };
-  const run = (name: string, args: object) =>
+  const run = (name: string, args: object, signal?: AbortSignal) =>
     tools
       .get(name)
-      .execute(name, args, undefined, undefined, { ...scope, cwd, ...ui });
-  const launch = (options: object = {}) =>
-    run("subagent_interactive", {
-      host: "dev",
-      cwd: remote,
-      task: "count",
-      ...options,
-    });
+      .execute(name, args, signal, undefined, { ...scope, cwd, ...ui });
+  const launch = (options: object = {}, signal?: AbortSignal) =>
+    run(
+      "subagent_interactive",
+      { host: "dev", cwd: remote, task: "count", ...options },
+      signal,
+    );
   const start = async (options: object = {}) => {
     const result = await launch(options);
     expect(result.isError, result.content[0].text).not.toBe(true);
@@ -188,6 +197,101 @@ describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
         ([, message]) => message.split("destination ")[1]?.split(" ")[0],
       ),
     ).toEqual(["dev", "dev", "other"]);
+  });
+
+  it("serializes SSH consent and requests context for each launch", async () => {
+    const f = fixture();
+    const destination = Promise.withResolvers<boolean>();
+    const context = Promise.withResolvers<boolean>();
+    f.confirm
+      .mockImplementationOnce(() => destination.promise)
+      .mockImplementationOnce(() => context.promise)
+      .mockResolvedValue(false);
+    const first = f.launch({ includeContext: true });
+    const second = f.launch({ includeContext: false, context: "private" });
+    await new Promise(setImmediate);
+    expect(f.confirm).toHaveBeenCalledTimes(1);
+    destination.resolve(true);
+    await new Promise(setImmediate);
+    expect(f.confirm).toHaveBeenCalledTimes(2);
+    expect(f.confirm.mock.calls[1][1]).toContain("parent conversation");
+    context.resolve(false);
+    expect((await first).isError).toBe(true);
+    expect((await second).isError).toBe(true);
+    expect(f.confirm).toHaveBeenCalledTimes(3);
+    expect(f.confirm.mock.calls[2][1]).toContain("supplied context");
+    expect(f.scope.interactiveStates.size).toBe(0);
+  });
+
+  it("cancels queued SSH consent without releasing the active selector", async () => {
+    const f = fixture();
+    const active = Promise.withResolvers<boolean>();
+    f.confirm
+      .mockImplementationOnce(() => active.promise)
+      .mockResolvedValue(false);
+    const first = f.launch();
+    const controller = new AbortController();
+    const middle = f.launch({ host: "middle" }, controller.signal);
+    const last = f.launch({ host: "last" });
+    await new Promise(setImmediate);
+    controller.abort();
+    expect((await middle).details.status).toBe("cancelled");
+    expect(f.confirm).toHaveBeenCalledTimes(1);
+    active.resolve(false);
+    expect((await first).isError).toBe(true);
+    expect((await last).isError).toBe(true);
+    expect(f.confirm).toHaveBeenCalledTimes(2);
+    expect(f.confirm.mock.calls[1][1]).toContain("destination last ");
+  });
+
+  it.each(["destination", "context"])(
+    "cancels active SSH consent for %s without accepting a late answer",
+    async (stage) => {
+      const f = fixture();
+      const active = Promise.withResolvers<boolean>();
+      const controller = new AbortController();
+      if (stage === "context") f.confirm.mockResolvedValueOnce(true);
+      f.confirm
+        .mockImplementationOnce(() => active.promise)
+        .mockResolvedValue(false);
+      const first = f.launch({ includeContext: true }, controller.signal);
+      await new Promise(setImmediate);
+      const prompt = f.confirm.mock.calls.at(-1)!;
+      expect(prompt[1]).toContain(
+        stage === "context" ? "parent conversation" : "destination dev ",
+      );
+      controller.abort();
+      expect(prompt[2]?.signal?.aborted).toBe(true);
+      expect((await first).details.status).toBe("cancelled");
+      const next = f.launch({ includeContext: true });
+      await new Promise(setImmediate);
+      expect(f.confirm.mock.calls.at(-1)).toBe(prompt);
+      active.resolve(true);
+      expect((await next).isError).toBe(true);
+      expect(f.confirm.mock.calls.at(-1)).not.toBe(prompt);
+      expect(f.confirm.mock.calls.at(-1)![1]).toBe(prompt[1]);
+      expect(f.scope.interactiveStates.size).toBe(0);
+    },
+  );
+
+  it("cancels active and queued SSH consent on shutdown", async () => {
+    const f = fixture();
+    const active = Promise.withResolvers<boolean>();
+    f.confirm
+      .mockImplementationOnce(() => active.promise)
+      .mockResolvedValue(false);
+    const first = f.launch();
+    const next = f.launch();
+    await new Promise(setImmediate);
+    f.scope.lifecycle = "shutdown";
+    advanceSessionScopeGeneration(f.scope.id);
+    expect(f.confirm.mock.calls[0][2]?.signal?.aborted).toBe(true);
+    expect((await first).isError).toBe(true);
+    expect((await next).isError).toBe(true);
+    active.resolve(true);
+    await new Promise(setImmediate);
+    expect(f.confirm).toHaveBeenCalledTimes(1);
+    expect(f.scope.interactiveStates.size).toBe(0);
   });
 
   it("discards a destination approval if the session changes during the prompt", async () => {

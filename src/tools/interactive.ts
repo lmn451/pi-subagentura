@@ -1,4 +1,5 @@
 import * as ssh from "../ssh";
+import { abortableWait } from "../abortable-wait";
 import {
   CAPTURE_RESPONSE_FILE,
   resolveAgentLaunch,
@@ -551,7 +552,7 @@ export function registerInteractiveSubagentTools(
 ): void {
   const sshApprovals = new WeakMap<
     SessionScope,
-    { generation: number; hosts: Set<string> }
+    { generation: number; hosts: Set<string>; tail: Promise<void> }
   >();
   const toolToken: SessionToolToken | undefined = registrationScope
     ? { id: registrationScope.id }
@@ -671,16 +672,20 @@ export function registerInteractiveSubagentTools(
           stage === "parent_shutdown" ? "cancelled" : "rejected",
         );
       };
-      if (signal?.aborted) {
+      const cancelledLaunch = () => {
         resolveFailedLaunch("cancelled");
         return {
           content: [
-            { type: "text", text: "Interactive sub-agent launch cancelled." },
+            {
+              type: "text" as const,
+              text: "Interactive sub-agent launch cancelled.",
+            },
           ],
           details: { status: "cancelled" },
           isError: true,
         };
-      }
+      };
+      if (signal?.aborted) return cancelledLaunch();
       if (!registration) {
         reportSpawnFailure(
           staleScope?.lifecycle === "shutdown"
@@ -838,10 +843,14 @@ export function registerInteractiveSubagentTools(
             muxPreference: params.mux,
           });
           const scope = registration.scope;
+          const retirement = (scope.sshApprovalAbort ??= new AbortController());
+          const approvalSignal = signal
+            ? AbortSignal.any([signal, retirement.signal])
+            : retirement.signal;
           const check = () => {
             if (
               !ctx.hasUI ||
-              signal?.aborted ||
+              approvalSignal.aborted ||
               resolveLiveSessionScope(launchOwner) !== scope
             )
               throw new Error(
@@ -854,40 +863,52 @@ export function registerInteractiveSubagentTools(
             approvals = {
               generation: launchOwner.generation,
               hosts: new Set(),
+              tail: Promise.resolve(),
             };
             sshApprovals.set(scope, approvals);
           }
-          if (!approvals.hosts.has(host)) {
-            const allow = await ctx.ui.confirm(
-              "Allow SSH launches?",
-              "Allow remote agents on SSH destination " +
-                host +
-                " for this session? Tasks and launch instructions will be sent there. This does not approve sharing conversation history.",
-            );
+          const approval = approvals.tail.then(async () => {
             check();
-            if (allow !== true)
-              throw new Error("SSH destination not approved.");
-            approvals.hosts.add(host);
-          }
-          if (
-            includeContext === true ||
-            (includeContext === false && context !== undefined)
-          ) {
-            const share = await ctx.ui.confirm(
-              "Share context for this launch?",
-              "Send " +
-                (includeContext
-                  ? "the parent conversation"
-                  : "the supplied context") +
-                " to " +
-                host +
-                "? It may contain private information. Declining cancels this launch.",
-            );
-            check();
-            if (share !== true)
-              throw new Error("SSH context sharing not approved.");
-          }
+            if (!approvals.hosts.has(host)) {
+              const allow = await ctx.ui.confirm(
+                "Allow SSH launches?",
+                "Allow remote agents on SSH destination " +
+                  host +
+                  " for this session? Tasks and launch instructions will be sent there. This does not approve sharing conversation history.",
+                { signal: approvalSignal },
+              );
+              check();
+              if (allow !== true)
+                throw new Error("SSH destination not approved.");
+              approvals.hosts.add(host);
+            }
+            if (
+              includeContext === true ||
+              (includeContext === false && context !== undefined)
+            ) {
+              const share = await ctx.ui.confirm(
+                "Share context for this launch?",
+                "Send " +
+                  (includeContext
+                    ? "the parent conversation"
+                    : "the supplied context") +
+                  " to " +
+                  host +
+                  "? It may contain private information. Declining cancels this launch.",
+                { signal: approvalSignal },
+              );
+              check();
+              if (share !== true)
+                throw new Error("SSH context sharing not approved.");
+            }
+          });
+          // Pi 1.2 has one selector. Cancel the caller's wait, but advance
+          // the queue only when the actual dialog settles, even on denial.
+          approvals.tail = approval.catch(() => undefined);
+          await abortableWait(approval, approvalSignal);
+          check();
         } catch (error) {
+          if (signal?.aborted) return cancelledLaunch();
           reportSpawnFailure("context");
           const message =
             error instanceof Error ? error.message : "SSH approval failed.";
