@@ -425,6 +425,7 @@ describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
   it("reports the Pi --session path at launch and after reload", async () => {
     const f = fixture();
     const result = await f.launch();
+    expect(result.isError, result.content[0].text).not.toBe(true);
     const { id, sessionFile } = result.details;
     const file = join(f.dir(id), "actual-session");
     await vi.waitFor(() => expect(fs.existsSync(file)).toBe(true));
@@ -498,6 +499,38 @@ exec real-tmux "$@"`,
     );
     expect(f.sendMessage).toHaveBeenCalledTimes(1);
     expect((await f.start()).id).not.toBe(s.id);
+  });
+
+  it("releases an unsent launch on missing local ssh, including after reload", async () => {
+    const f = fixture(1);
+    const path = process.env.PATH;
+    vi.stubEnv("PATH", f.cwd);
+    try {
+      const failed = await f.launch();
+      expect(failed.isError).toBe(true);
+      expect.soft(failed.details.error).toMatch(/cannot start local ssh/i);
+      expect.soft(f.scope.interactiveStates.size).toBe(0);
+      expect
+        .soft(Object.keys(loadInteractiveStates(f.cwd)?.states ?? {}))
+        .toEqual([]);
+    } finally {
+      vi.stubEnv("PATH", path);
+    }
+    f.scope.interactiveStates.clear();
+    rehydrateInteractiveSubagents(f.cwd, "parent", [], f.scope);
+    expect(f.scope.interactiveStates.size).toBe(0);
+    await f.start();
+  });
+
+  it("retains an ambiguous launch after a lost reply and recovers it at the cap", async () => {
+    const f = fixture(1);
+    f.ssh(lostReply);
+    expect((await f.launch()).isError).toBe(true);
+    const [s] = f.scope.interactiveStates.values();
+    expect(s.status).toBe("unknown");
+    f.ssh(online);
+    expect(await poll(f.reload(s.id))).toBe("alive");
+    expect((await f.launch()).details.error).toMatch(/max nodes/);
   });
 
   it("keeps unknown agents at the cap but frees capacity after exit", async () => {

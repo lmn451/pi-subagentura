@@ -155,7 +155,7 @@ export function lineageLiveness(manifest: LineageManifest): PaneLiveness {
   }
   return "unknown";
 }
-async function call(s: State, args: object) {
+async function call(s: State, args: object, onDispatch?: () => void) {
   const { id, paneId, artifactDir: local, parentSessionId: owner } = s;
   attach(paneId);
   const check = () => {
@@ -190,6 +190,7 @@ async function call(s: State, args: object) {
       { timeout: 15000, maxBuffer: 6 << 20 },
       (err, out) => (err ? fail() : resolve(out)),
     );
+    if (child.pid !== undefined) onDispatch?.();
     child.stdin!.on("error", fail).end(input);
   });
   check();
@@ -230,12 +231,22 @@ async function call(s: State, args: object) {
 }
 export async function start(s: State) {
   const d = s.artifactDir;
-  fs.writeFileSync(d + "/.ssh", s.paneId, { flag: "wx" });
-  const files = fs.readdirSync(d).map((p) => [p, text(d + "/" + p)]);
-  retireLineageBootstraps(d);
+  let dispatched = false;
   starting.add(s);
   try {
-    await call(s, { files, cwd: s.workingCwd, session: s.sessionFile });
+    fs.writeFileSync(d + "/.ssh", s.paneId, { flag: "wx" });
+    const files = fs.readdirSync(d).map((p) => [p, text(d + "/" + p)]);
+    retireLineageBootstraps(d);
+    await call(s, { files, cwd: s.workingCwd, session: s.sessionFile }, () => {
+      dispatched = true;
+    });
+  } catch (error) {
+    // No process means no dispatch. A nonzero exit or a lost reply does not.
+    if (!dispatched)
+      throw new LaunchRejected("Cannot start local SSH launch", {
+        cause: error,
+      });
+    throw error;
   } finally {
     starting.delete(s);
   }
