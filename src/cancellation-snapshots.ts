@@ -85,6 +85,7 @@ export interface InteractiveSnapshotInput {
   parentSessionId?: string;
   cwd: string;
   sessionFile: string;
+  remoteSession?: boolean;
   artifactDir: string;
   startedAt?: number;
   source: CancellationSnapshotSource;
@@ -593,7 +594,9 @@ export function snapshotInteractiveContext(
       sessionFile: input.sessionFile,
       artifactDir: input.artifactDir,
       files: {
-        sessionFile: fileMetadata(input.sessionFile),
+        sessionFile: input.remoteSession
+          ? { path: input.sessionFile, remote: true }
+          : fileMetadata(input.sessionFile),
         events: fileMetadata(join(input.artifactDir, "events.ndjson")),
         output: fileMetadata(join(input.artifactDir, "output.md")),
         activeTurn: fileMetadata(join(input.artifactDir, "active-turn.json")),

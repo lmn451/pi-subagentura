@@ -835,9 +835,88 @@ terminal, or a verified Rex block. You can watch it live, attach to it, or send 
 parent without losing the child's context. The pane is the live view; durable
 artifacts are the source of truth.
 
+#### Remote agents over SSH
+
+Only the root Pi session can launch remote agents. The extension blocks SSH
+launches from local children so the parent can cancel the whole subtree.
+Give `subagent_interactive` an OpenSSH alias and an existing **remote**
+directory. The extension does not copy your checkout.
+
+```json
+{ "host": "build", "cwd": "/srv/project", "task": "Run the unit tests." }
+```
+
+1. Install Node.js ≥ 22.23.2, Pi ≥ 1.2.0 and the same SSH-capable version of
+   pi-subagentura on both machines. On the remote account, enable the extension,
+   configure Pi provider access and check project trust. Make `sh`, `bash`,
+   `node`, `tmux` and `pi` available on the **noninteractive** `PATH`. Keep
+   shell startup output off stdout. The account needs a writable home directory.
+2. Configure the local OpenSSH client in `~/.ssh/config`. Use a trusted alias,
+   not `user@host`, `host:port` or SSH flags. Verify the server key out of band
+   and provision it in `known_hosts`. Use noninteractive authentication, such
+   as a key already loaded in your local agent. Do not disable host key checks.
+
+   ```sshconfig
+   Host build
+     HostName build.example.org
+     User builder
+     StrictHostKeyChecking yes
+   ```
+
+3. From the package root, run this check **only with permission to connect**.
+   It sends the directory path, not a task. Compare the reported versions with
+   step 1. It does not test Pi authentication, extension loading or a child turn.
+
+   ```sh
+   node skills/pi-subagentura-debug/scripts/ssh-check.mjs --probe build /srv/project
+   ```
+
+**Approval and data.** In the interactive UI, approve each alias once per parent
+session for tasks and launch instructions. Approval is in memory only. Pi asks
+separately on **each** launch with parent history (`includeContext: true`) or
+explicit `context`. Split planning can read the branch locally before approval.
+Pi assembles and sends the remote launch payload only after approval. Declining
+or having no UI blocks launch; there is no local fallback. Keep sensitive data
+out of tasks and follow-ups too. The remote account and its Pi provider can see
+the work. Remote session and artifact files remain under `~/.pi/ssh/<id>/`.
+
+**Connection options.** These use ordinary `ssh`, not a built-in AWS or
+Tailscale client. The offline tests verify OpenSSH configuration only.
+
+- **AWS Systems Manager (SSM):** For an existing [port forward](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-sessions-start.html)
+  (`AWS-StartPortForwardingSession`) to SSH port 22, set `HostName 127.0.0.1`,
+  `Port 2222` (your local port) and a unique `HostKeyAlias` for that instance.
+  Keep the tunnel open. Alternatively,
+  use [SSH over Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started-enable-ssh-connections.html)
+  with the instance ID as `HostName` and the following directive. This starts
+  a proxy for each new connection, not a listener. Both routes need SSM access,
+  the CLI and plugin for the session, and working SSH authentication.
+
+  ```sshconfig
+  ProxyCommand aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
+  ```
+
+- **Tailscale:** A tailnet IP or MagicDNS name can route to ordinary `sshd`
+  with normal SSH authentication. If enabled, [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh)
+  handles tailnet port 22 instead. Both network and SSH policy must permit
+  the connection and user. A required interactive recheck can block automation.
+
+**Operation and recovery.** Leave `mux` unset or use `auto` or `tmux`. Remote
+children run in detached tmux and cannot spawn interactive descendants. Use
+the returned `ssh -t` attach command to view one. The parent uses `ssh -T`
+with `BatchMode=yes` for launch, polling, messages and cancellation. Each call
+must complete within 15 seconds, including proxy setup. This is not a task
+timeout. A lost reply does not prove that a launch or cancellation failed.
+The parent waits for the remote reader before sending the task. After dispatch,
+it keeps an uncertain launch registered. If the launch was interrupted, the
+parent retries its stop with the same identifier when the route recovers.
+Restore the route, resume the same parent in the same project, then check
+status and artifacts before retrying. Model delivery is at least once. See the
+[SSH troubleshooting steps](skills/pi-subagentura-debug/SKILL.md#remote-ssh-agents).
+
 #### `subagent_interactive`
 
-Starts a separate interactive `pi` process in the selected multiplexer and returns immediately with:
+Starts a separate interactive `pi` process and returns launch details without waiting for task completion:
 
 - sub-agent id
 - pane/block id and mux backend (tmux, zellij, herdr, herdr-core, rex, wezterm, cmux, or kitty)
@@ -854,7 +933,8 @@ Parameters:
 - `name` — optional display name for the pane/session
 - `persona` — optional system prompt appended to the child session
 - `model` — optional model override
-- `cwd` — optional working directory
+- `host` — optional OpenSSH alias for [remote execution](#remote-agents-over-ssh); omit for local execution
+- `cwd` — optional local working directory; required absolute remote path with `host`
 - `includeContext` — context mode selector: `true` includes the canonical parent session projection (including omission and replacement edits); `false` permits an explicit `context`; omitting both fields keeps the legacy independent mode
 - `context` — optional explicit handoff when `includeContext: false`; capped at 64 KiB and never concatenated with the parent branch
 - `routingDescription` — bounded responsibility persisted for top-level Orchestratorv2 routing; required by Orchestratorv2 policy and rejected outside that top-level mode
@@ -1234,6 +1314,12 @@ the latest turn in physical event order. A completed turn returns its immutable
 snapshot; a running turn returns its current staging `output.md`, even when an
 earlier turn has completed. Empty or missing current staging never falls back to
 an earlier snapshot.
+
+For SSH agents, reads use the last synchronized local copy. The parent polls
+hosts independently, backs off on failure and fetches a backlog in batches.
+A running turn can return `pending` and `null` until a stable, bounded draft is
+available for that turn. A status request for one agent refreshes its mirror;
+listing all agents does not wait for unreachable hosts.
 
 For a selected terminal `error`, the model-facing response includes a separate
 status and explicitly untrusted diagnostic, even when the immutable snapshot is

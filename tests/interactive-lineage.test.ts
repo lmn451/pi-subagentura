@@ -715,6 +715,21 @@ describe("interactive lineage pruning", () => {
 });
 
 describe("interactive lineage cancellation", () => {
+  it("counts an exit during the stop as already terminal", async () => {
+    const projection = await projectManifests(
+      [manifest("root")],
+      rootHash,
+      () => false,
+    );
+    const result = await cancelLineageSubtreeBestEffort(projection.roots[0]!, {
+      isStale: () => false,
+      isTerminal: () => false,
+      cancel: async () => "already-terminal" as const,
+    });
+    expect(result.alreadyTerminal).toEqual(["root"]);
+    expect(result.cancelled).toEqual([]);
+  });
+
   it("cancels deepest-first and continues after failures", async () => {
     const projection = await projectManifests(
       [

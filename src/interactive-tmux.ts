@@ -140,6 +140,7 @@ import {
 } from "./telemetry";
 
 import { debugLog } from "./helpers";
+import * as ssh from "./ssh";
 
 // Re-export the tmux-specific `readPaneExitCode` for the test suite. The
 // launch script's EXIT trap still writes the @pi-exit-code pane option
@@ -799,6 +800,7 @@ function holdPendingSubmission(
 }
 
 export async function launchInteractiveSubagent(params: {
+  host?: string;
   name: string;
   task: string;
   persona?: string;
@@ -921,9 +923,11 @@ export async function launchInteractiveSubagent(params: {
       `working cwd exceeds ${MAX_PERSISTED_WORKING_CWD_BYTES} bytes or contains NUL`,
     );
   }
+  const { host } = params;
+  if (host !== undefined) ssh.validate(host, params);
   let workingDirectoryStat: ReturnType<typeof statSync>;
   try {
-    workingDirectoryStat = statSync(cwd);
+    workingDirectoryStat = statSync(host ? params.parentCwd! : cwd);
   } catch (error) {
     reportSpawnFailure("context", undefined, "cwd_validation");
     const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -1036,7 +1040,8 @@ export async function launchInteractiveSubagent(params: {
   let mux: Multiplexer;
   let muxContext: MuxLaunchContext;
   try {
-    const resolution = resolveMuxForLaunch(
+    const dispatch = host ? () => ssh.stage(host, id) : resolveMuxForLaunch;
+    const resolution = dispatch(
       { preference: params.muxPreference },
       params.signal,
     );
@@ -1143,9 +1148,11 @@ export async function launchInteractiveSubagent(params: {
     const systemPromptContent = params.persona
       ? `# Persona\n\n${params.persona}\n\n`
       : "";
-    const coordination = spawnTreeContext?.splitMode
-      ? `${CHILD_COORDINATION_PROMPT}\n\n`
-      : "";
+    const coordination = host
+      ? "SSH agents cannot launch interactive children. Report any delegation needs to the parent.\n\n"
+      : spawnTreeContext?.splitMode
+        ? `${CHILD_COORDINATION_PROMPT}\n\n`
+        : "";
     writeFileSync(
       paths.systemPromptFile,
       `${systemPromptContent}${coordination}${protocol}`,
@@ -1289,6 +1296,7 @@ export async function launchInteractiveSubagent(params: {
   const closeAllocatedPane = (assertCurrent?: () => void): Promise<void> =>
     (paneClose ??= (async () => {
       assertCurrent?.();
+      if (host) return; // Remote dispatch follows registration.
       if (mux.closeLaunchPane) {
         await mux.closeLaunchPane(created, assertCurrent);
         await retireFence();
@@ -1341,8 +1349,10 @@ export async function launchInteractiveSubagent(params: {
         artifactDir: paths.artifactDir,
         sessionFile: paths.sessionFile,
         workingCwd: cwd,
-        completionPolicy,
-        completionGroupId: params.completionGroupId,
+        // Until SSH confirms launch, recover a possible child independently.
+        // A failed attempt must not hold the group's completion barrier.
+        completionPolicy: host ? "each" : completionPolicy,
+        completionGroupId: host ? undefined : params.completionGroupId,
         parentSessionId: params.parentSessionId,
         eventByteCursor: 0,
         pendingDeliveries: [],
@@ -1376,7 +1386,7 @@ export async function launchInteractiveSubagent(params: {
           startedAt: new Date().toISOString(),
           cwd,
           pane: {
-            backend: mux.name,
+            backend: host ? "ssh" : mux.name,
             ...(muxTerminalId ? { muxTerminalId } : {}),
             paneId,
             ...(muxSession ? { muxSession } : {}),
@@ -1568,7 +1578,7 @@ export async function launchInteractiveSubagent(params: {
         { pane: created, signal: params.signal },
       );
       assertCurrent();
-    } else {
+    } else if (!host) {
       submitMuxCommand(
         mux,
         paneId,
@@ -1693,6 +1703,41 @@ export async function launchInteractiveSubagent(params: {
   } finally {
     pending?.release();
   }
+  if (host) {
+    let acknowledged = false;
+    try {
+      await ssh.start(state, assertCurrent);
+      acknowledged = true;
+      assertCurrent();
+      if (readPendingCancellationWriteId(state.artifactDir) !== undefined)
+        throw new InteractiveLaunchCancelledError();
+      ssh.publishGroup(state);
+    } catch (error) {
+      reportSpawnFailure("pane_launch", mux.name, "pane_launch");
+      interactiveCreatedTelemetry.delete(state);
+      if (error instanceof ssh.LaunchRejected) {
+        removeInteractiveSubagentState(state);
+        forgetFailedSpawn();
+      } else {
+        state.completionPolicy = "each";
+        delete state.completionGroupId;
+        if (state.status !== "cancelled") state.status = "unknown";
+        if (
+          (params.signal?.aborted || acknowledged) &&
+          state.status !== "cancelled" &&
+          resolveLiveSessionScope(liveOwner) === liveScope
+        ) {
+          try {
+            await ssh.stop(state, "signal");
+          } catch (stopError) {
+            throw new InteractiveLaunchCancelledError(stopError, true);
+          }
+          throw new InteractiveLaunchCancelledError(error);
+        }
+      }
+      throw error;
+    }
+  }
   if (telemetryMetadata && !params.deferAgentCreatedTelemetry) {
     captureInteractiveSubagentCreatedTelemetry(state);
   }
@@ -1706,6 +1751,7 @@ export async function launchInteractiveSubagent(params: {
  * paid once per process.
  */
 function getMuxForState(state: InteractiveSubagentState): Multiplexer {
+  if (ssh.remote(state)) throw new Error("Remote pane requires SSH");
   return getMux({ preference: state.mux });
 }
 
@@ -1779,6 +1825,7 @@ export function showInteractiveSubagentNativeViewer(
 export function getInteractivePaneLiveness(
   state: InteractiveSubagentState,
 ): PaneLiveness {
+  if (ssh.remote(state)) return ssh.last.get(state) ?? "unknown";
   return getMuxForState(state).getPaneLiveness(
     state.paneId,
     state.muxSession,
@@ -1795,6 +1842,7 @@ export function isPaneAlive(state: InteractiveSubagentState): boolean {
 export function getInteractivePaneLivenessAsync(
   state: InteractiveSubagentState,
 ): Promise<PaneLiveness> {
+  if (ssh.remote(state)) return ssh.poll(state);
   return getMuxForState(state).getPaneLivenessAsync(
     state.paneId,
     state.muxSession,
@@ -1806,6 +1854,7 @@ export function getInteractivePaneLivenessAsync(
 export async function getInteractivePaneLivenessDiagnosticAsync(
   state: InteractiveSubagentState,
 ): Promise<PaneLivenessDiagnostic> {
+  if (ssh.remote(state)) return { liveness: await ssh.poll(state) };
   const mux = getMuxForState(state);
   const isCurrent = mux.capturePaneLivenessFence?.(state.muxServer);
   const args: Parameters<typeof mux.getPaneLivenessAsync> = [
@@ -1834,6 +1883,7 @@ export function getLineagePaneLiveness(
 ): PaneLiveness {
   if (hasPendingLaunchFence(manifest.artifactDir)) return "unknown";
   const backend = manifest.pane.backend;
+  if (backend === "ssh") return ssh.lineageLiveness(manifest);
   if (
     backend !== "tmux" &&
     backend !== "zellij" &&
@@ -1919,6 +1969,7 @@ export function buildAttachCommandsForState(
     | "muxServer"
   >,
 ): { attachCommand: string; focusCommand: string } {
+  if (ssh.remote(state)) return ssh.attach(state.paneId);
   return getMuxForState(state as InteractiveSubagentState).buildAttachCommands({
     paneId: state.paneId,
     terminalId: state.muxTerminalId,
@@ -2488,7 +2539,7 @@ export function formatInteractiveState(
   lines.push(`Artifact: ${state.artifactDir}`);
   lines.push(`State cwd: ${state.cwd}`);
   lines.push(`Working cwd: ${state.workingCwd ?? "unknown"}`);
-  if (!(state.mux === "tmux" && process.env.TMUX)) {
+  if (ssh.remote(state) || !(state.mux === "tmux" && process.env.TMUX)) {
     lines.push(`Attach: ${state.attachCommand}`);
   }
   lines.push(`Focus: ${state.selectPaneCommand}`);

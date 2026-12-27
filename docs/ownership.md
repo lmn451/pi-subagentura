@@ -57,6 +57,51 @@ context.
 A completion with no matching child turn is evidence of an artifact-identity or
 lifecycle issue. Do not infer a model failure from an empty snapshot alone.
 
+## SSH attempts and recovery
+
+The SSH launch path originally treated a local process ID as remote dispatch.
+It also compared snapshot path strings, skipped local cancellation snapshots,
+and waited for all hosts before reading any events. The later bulk and session
+stop paths reused the same remote protocol. These gaps affect SSH; a missing
+local tmux server is a separate case.
+
+| Boundary | First attempt                                                                                                       | Retry and recovery                                                                                                                                                                                                                    |
+| -------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Launch   | Wait for the remote reader before sending a launch request. Check the owner and cancellation again after dispatch.  | Never resend a task. A failed connection before any request bytes were sent cannot start a child. After dispatch, neither exit 255 nor a missing directory proves absence. Keep the same ID until a verified rejection, exit or stop. |
+| Stop     | Record a local snapshot before dispatch. A claim is intent, not a stop receipt.                                     | Reuse the claim. Preserve confirmed cancellation across older events. Report natural exit separately.                                                                                                                                 |
+| Mirror   | Validate physical snapshot identity inside the owned directory, size and hash. Mirror complete lines in byte order. | Replay only matching bytes. Checkpoint delivery before advancing the parent cursor. One slow host must not block local or other remote results.                                                                                       |
+
+The alias must continue to identify the same account and filesystem. A launch
+from an older version without proof of dispatch stays uncertain if recovery
+cannot find the owned remote state. Do not delete the mirror to force a retry.
+
+The original SSH path could publish group membership after a concurrent stop.
+A launch stays independent until the owner can publish it. A late reply must
+not restore cancelled membership on disk or after reload. Separate mirror
+refreshes must not consume a regular poll's turn or change its round-robin
+position. A verified exit with a fully drained mirror stays terminal even
+if the next status request cannot connect.
+A dead pane alone does not close a pending stop. Between pane exit and the
+remote receipt, the event log can still grow. Cache the final state only
+after mirroring that claim's parent event or confirming a natural exit.
+
+This also applies to the original SSH stop path: a positive tmux reply
+confirms cancellation, not wrapper exit. Keep the row until the wrapper
+PID is gone and its final ledger has been read. After an interrupted kill,
+wait for the original stop writer to exit. If the exact claim and its exit
+observation agree, resolve the unfinished turn as a process error, not a
+confirmed cancellation. Preserve any prior terminal result. If proof is
+missing, keep the claim and state for recovery; never infer a verdict from
+a transport error.
+
+Publish an immutable writer generation before starting the stop transaction.
+A retry needs the same claim, proof that the previous writer is gone, and
+another check of the live pane and wrapper. Only one retry can acquire the
+next generation. If the wrapper exited before the transaction began, require
+its existing terminal event and matching exit. Keep the recovered claim and
+verdict through reload until the final mirror and delivery checkpoint permit
+retirement.
+
 ## Pending interactive launches
 
 An asynchronous launch can have a pane before the multiplexer acknowledges the
