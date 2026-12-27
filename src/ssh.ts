@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { parseJsonRecord } from "./json-input";
 import * as art from "./artifact";
+import { snapshotInteractiveContext } from "./cancellation-snapshots";
 import { resolveLiveSessionScope } from "./session-scope";
 import { retireLineageBootstraps } from "./spawn-tree-context";
 import { shellEscape, type PaneLiveness } from "./multiplexer-contracts";
@@ -90,23 +91,48 @@ if(files){
   for(let i=0;i<100&&!f.existsSync("started");i++)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)
 }
 process.chdir(dir)
+check(f.realpathSync(dir)===f.realpathSync(require("path").dirname(dir))+"/"+id)
 check(read(".parent-session-id")===owner&&read(".ssh")===paneId)
 const started=read("started").trim(), pane=started.split(" ")[0]
 check(/^%\d+ \d+$/.test(started))
 const live=()=>tm("display-message","-p","-t",pane,"#{pane_id} #{pane_pid}")===started
 const cli=(...a)=>run("node",["cli.mjs",...a],{env:{...process.env,ARTIFACT_DIR:dir}})
 const probe=()=>{try{return live()}catch(e){check(e.status===1);return false}}
+const gone=pid=>{
+  check(Number.isSafeInteger(pid)&&pid>0)
+  try{process.kill(pid,0);return false}catch(e){check(e.code==="ESRCH");return true}
+}
+const marker=".cancellation-write-pending", pendingFile=".pending-launch-stop"
+const writerPath=n=>".ssh-stop-writer"+(n?"."+n:"")
+const writers=()=>{
+  let n=0
+  while(f.existsSync(writerPath(n))){check(n<4096);n++}
+  const last=n?JSON.parse(read(writerPath(n-1))):undefined
+  if(last)check(last.claim===claim)
+  return {last,n}
+}
+const acquireWriter=()=>{
+  const {last,n}=writers()
+  if(last)check(gone(last.pid))
+  else check(!f.existsSync(marker)&&!f.existsSync(pendingFile))
+  // Publish a complete, immutable generation. Concurrent retries contend
+  // for the same unused name; a loser cannot remove the winner's lock.
+  const tmp=writerPath(n)+"."+require("crypto").randomUUID()
+  put(tmp,JSON.stringify({claim,pid:process.pid}))
+  try{f.linkSync(tmp,writerPath(n))}finally{f.unlinkSync(tmp)}
+  check(!f.existsSync("confirmed")&&live())
+}
 if(stop&&!f.existsSync("confirmed")&&probe()){
   check(claim)
-  const marker=".cancellation-write-pending"
+  acquireWriter()
   if(f.existsSync(marker))check(read(marker)===claim)
   else put(marker,claim)
-  if(f.existsSync(".pending-launch-stop")){
-    const pending=JSON.parse(read(".pending-launch-stop"))
-    check(pending.version===1&&pending.attemptId===claim&&pending.outcome==="pending"&&pending.nativeClaim===true)
-  }else cli("stop-begin",claim,origin,lifecycleReason||"")
-  check(live())
-  tm("kill-pane","-t",pane); put("confirmed",claim)
+  if(!f.existsSync(pendingFile))cli("stop-begin",claim,origin,lifecycleReason||"")
+  const pending=JSON.parse(read(pendingFile))
+  check(pending.version===1&&pending.attemptId===claim&&pending.outcome==="pending"&&pending.nativeClaim===true)
+  check(read(".parent-session-id")===owner&&read(".ssh")===paneId&&read(marker)===claim)
+  check(writers().last.pid===process.pid&&!f.existsSync("confirmed")&&live())
+  tm("kill-pane","-t",pane);put("confirmed",claim)
 }
 if(f.existsSync("confirmed")){
   check(read("confirmed")===claim)
@@ -117,43 +143,71 @@ if(message){
   tm("send-keys","-t",pane,"-l","--",message)
   tm("send-keys","-t",pane,"Enter")
 }
-let alive=false
-if(!f.existsSync("confirmed")){
-  alive=probe()
-  // A failed tmux query is not evidence of exit while the wrapper still runs.
-  if(!alive){
-    const pid=Number(started.split(" ")[1])
-    check(Number.isSafeInteger(pid)&&pid>0)
-    let gone=false
-    try{process.kill(pid,0)}catch(e){gone=e.code==="ESRCH"}
-    check(gone)
+const confirmed=f.existsSync("confirmed")?read("confirmed"):undefined
+const pid=Number(started.split(" ")[1])
+// A successful kill acknowledges cancellation, not completion of the EXIT trap.
+// Give a short-lived wrapper a chance to finish; never infer death from time.
+if(stop&&confirmed)for(let i=0;i<20&&!gone(pid);i++)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)
+const alive=confirmed?!gone(pid):probe()
+if(!alive)check(gone(pid))
+let naturalExit,recovered
+if(!alive&&!confirmed&&claim){
+  const {last}=writers()
+  if(!last&&!f.existsSync(pendingFile)&&!f.existsSync(marker))naturalExit=claim
+  else if(last&&gone(last.pid)&&!f.existsSync("confirmed")){
+    // A writer can die before its claim or stop-begin is durable. In that
+    // case the CLI requires an existing terminal and ordinary exit fact.
+    if(!f.existsSync(marker)&&!f.existsSync(pendingFile))put(marker,claim)
+    check(read(marker)===claim)
+    const receipt=JSON.parse(cli("stop-recover",claim))
+    check(receipt.attemptId===claim&&receipt.outcome==="rejected")
+    naturalExit=recovered=claim
   }
 }
-// A normal exit before the first stop has no remote stop transaction.
-// An unresolved transaction is not proof of either outcome.
-const confirmed=f.existsSync("confirmed")?read("confirmed"):undefined
-const naturalExit=!alive&&!confirmed&&!f.existsSync(".pending-launch-stop")&&!f.existsSync(".cancellation-write-pending")?claim:undefined
 if(stop)check(claim&&(confirmed===claim||naturalExit===claim))
-const get=(p,o)=>{
-  check(f.realpathSync(p)===f.realpathSync(dir)+"/"+p)
-  const fd=f.openSync(p,"r"), b=Buffer.alloc(1048577)
-  check(f.fstatSync(fd).isFile())
-  return b.subarray(0,f.readSync(fd,b,0,b.length,o))
+const root=f.realpathSync(dir)
+const get=(p,o,limit=1048576)=>{
+  check(f.realpathSync(p)===root+"/"+p)
+  const fd=f.openSync(p,f.constants.O_RDONLY|f.constants.O_NOFOLLOW|f.constants.O_NONBLOCK)
+  try{
+    check(f.fstatSync(fd).isFile())
+    const b=Buffer.alloc(limit+1)
+    return b.subarray(0,f.readSync(fd,b,0,b.length,o))
+  }finally{f.closeSync(fd)}
 }
-let data,raw=""
+let data,raw="",more=false,atEnd=false,staging
 if(offset!=null){
-  const bytes=get("events.ndjson",offset), end=bytes.indexOf(10)+1
-  raw=new TextDecoder("utf8",{fatal:true}).decode(bytes.subarray(0,end))
-  if(raw){
-    const e=JSON.parse(raw), p="outputs/"+e.eventId+".md"
-    if(e.source==="parent")check(e.eventId===claim&&read("confirmed")===claim)
+  const bytes=get("events.ndjson",offset)
+  let end=0
+  for(let n=0;n<256;n++){
+    const next=bytes.indexOf(10,end)+1
+    if(!next)break
+    const e=JSON.parse(new TextDecoder("utf8",{fatal:true}).decode(bytes.subarray(end,next)))
+    if(e.source==="parent")check(e.eventId===claim&&confirmed===claim)
     if(e.output){
-      check(!e.outputError&&/^[a-zA-Z0-9._:-]+$/.test(e.eventId)&&e.output.path===dir+"/"+p)
+      // Bound the reply to one immutable snapshot plus one event batch.
+      if(data!==undefined)break
+      const p="outputs/"+e.eventId+".md"
+      check(!e.outputError&&/^[a-zA-Z0-9._:-]+$/.test(e.eventId))
+      check((e.output.path===dir+"/"+p||e.output.path===root+"/"+p)&&f.realpathSync(e.output.path)===root+"/"+p)
       data=get(p,0).toString("base64")
     }
+    end=next
+  }
+  raw=bytes.subarray(0,end).toString("base64")
+  more=end>0&&(bytes.indexOf(10,end)!==-1||bytes.length>1048576)
+  atEnd=offset+end===f.statSync("events.ndjson").size
+  if(atEnd&&alive&&f.existsSync("active-turn.json")&&f.existsSync("output.md")){
+    try{
+      const active=get("active-turn.json",0,8192)
+      check(active.length<=8192)
+      const turn=JSON.parse(active), output=get("output.md",0)
+      if(turn.started&&output.length<=1048576&&active.equals(get("active-turn.json",0,8192))&&offset+end===f.statSync("events.ndjson").size)
+        staging={turnId:turn.turnId,data:output.toString("base64")}
+    }catch{ /* A changing or unreadable draft cannot block immutable events. */ }
   }
 }
-process.stdout.write(JSON.stringify({id,owner,alive,raw,data,confirmed,naturalExit,sessionFile:dir+"/session.jsonl"}))`;
+process.stdout.write(JSON.stringify({id,owner,alive,raw,data,more,atEnd,staging,confirmed,naturalExit,recovered,sessionFile:dir+"/session.jsonl"}))`;
 
 export const last = new WeakMap<State, PaneLiveness>();
 const text = (p: string) => fs.readFileSync(p, "utf8");
@@ -206,19 +260,63 @@ async function call(s: State, args: object, onDispatch?: () => void) {
   }
   const claim = art.readPendingCancellationWriteId(local);
   assert(claim !== null, "Invalid SSH cancellation marker");
+  // An interrupted publication has no group member. Preserve the exact stop
+  // intent so a reconnect can finish it without resubmitting the launch.
+  if (claim && "origin" in args && args.origin === "signal") {
+    replaceFile(local + "/.ssh-abort", claim);
+    s.completionPolicy = "each";
+    delete s.completionGroupId;
+    art.updateInteractiveState(s.cwd, id, (entry) => {
+      assert(
+        entry.paneId === paneId &&
+          entry.artifactDir === local &&
+          entry.parentSessionId === owner,
+      );
+      entry.completionPolicy = "each";
+      delete entry.completionGroupId;
+    });
+  }
   const input = JSON.stringify({ id, owner, local, paneId, claim, ...args });
   assert(input.length <= 4 << 20, "SSH request too large");
   const host = paneId.split(":")[1];
   const raw = await new Promise<string>((resolve, reject) => {
+    const ready = onDispatch ? "pi-ssh-reader-v1\n" : "";
+    const source = ready
+      ? 'require("fs").writeSync(1,"pi-ssh-reader-v1\\n");' + program
+      : program;
+    let sent = false;
     const fail = () => reject(Error(`SSH operation unconfirmed for ${id}`));
     const child = execFile(
       "ssh",
-      ["-ToBatchMode=yes", "--", host, "node -e " + shellEscape(program)],
+      ["-ToBatchMode=yes", "--", host, "node -e " + shellEscape(source)],
       { timeout: 15000, maxBuffer: 6 << 20 },
-      (err, out) => (err ? fail() : resolve(out)),
+      (err, out) => (err || !sent ? fail() : resolve(out.slice(ready.length))),
     );
-    if (child.pid !== undefined) onDispatch?.();
-    child.stdin!.on("error", fail).end(input);
+    const stdin = child.stdin!;
+    stdin.on("error", fail);
+    const send = () => {
+      try {
+        check();
+        onDispatch?.();
+        sent = true;
+        stdin.end(input);
+      } catch (error) {
+        stdin.destroy();
+        reject(error);
+      }
+    };
+    if (!ready) return send();
+    // A local ssh PID does not prove the remote command even started. Never
+    // give a delayed reader the payload after cancellation or owner turnover.
+    let prefix = "";
+    child.stdout!.on("data", (chunk: string) => {
+      if (sent || stdin.destroyed) return;
+      prefix += chunk;
+      if (!ready.startsWith(prefix)) {
+        stdin.destroy();
+        fail();
+      } else if (prefix === ready) send();
+    });
   });
   check(true);
   if (retiring)
@@ -236,7 +334,7 @@ async function call(s: State, args: object, onDispatch?: () => void) {
       !/[\x00-\x1f\x7f]/.test(sessionFile) &&
       sessionFile.endsWith("/.pi/ssh/" + id + "/session.jsonl"),
   );
-  if (!retiring && (s.sessionFile !== sessionFile || launching)) {
+  if (!retiring && s.sessionFile !== sessionFile) {
     art.updateInteractiveState(s.cwd, id, (entry) => {
       assert(
         entry.paneId === paneId &&
@@ -244,43 +342,88 @@ async function call(s: State, args: object, onDispatch?: () => void) {
           entry.artifactDir === local,
       );
       entry.sessionFile = sessionFile;
-      if (launching) {
-        entry.completionPolicy = s.completionPolicy;
-        entry.completionGroupId = s.completionGroupId;
-      }
     });
     s.sessionFile = sessionFile;
   }
   if ("stop" in args) {
     assert(
-      !r.alive && claim && (r.confirmed === claim || r.naturalExit === claim),
+      claim && (r.confirmed === claim || (!r.alive && r.naturalExit === claim)),
       "SSH stop not confirmed",
     );
   }
-  if (!r.alive && !fs.existsSync(local + "/.ssh-exited"))
-    fs.writeFileSync(local + "/.ssh-exited", paneId, {
-      flag: "wx",
-      mode: 0o600,
-    });
-  if (retiring) {
-    const removed = art.removeInteractiveState(
-      s.cwd,
-      id,
-      (entry) =>
-        entry.parentSessionId === owner &&
-        entry.paneId === paneId &&
-        entry.artifactDir === local &&
-        art.readPendingCancellationWriteId(local) === claim,
-    );
-    assert(removed && claim, "SSH recovery row changed during teardown");
-    art.clearPendingCancellationWriteMarker(local, claim);
-  } else if (!r.alive && claim && r.naturalExit === claim && !r.confirmed) {
+  if (claim && r.confirmed === claim) {
+    replaceFile(local + "/.ssh-stop-confirmed", claim);
+    s.status = "cancelled";
+  }
+  if (
+    claim &&
+    !r.alive &&
+    r.recovered === claim &&
+    r.naturalExit === claim &&
+    !r.confirmed
+  ) {
+    // Recovery is not cancellation. Keep this exact claim until the final
+    // ledger is mirrored and the delivery checkpoint retires the row.
+    replaceFile(local + "/.ssh-stop-recovered", claim);
+    s.status = "exited";
+  } else if (
+    !retiring &&
+    !r.alive &&
+    claim &&
+    r.naturalExit === claim &&
+    !r.confirmed
+  ) {
     // No parent event will arrive. Let polling drain the natural exit.
     art.clearPendingCancellationWriteMarker(local, claim);
   }
   return r;
 }
-export async function start(s: State) {
+function matchesStopReceipt(s: State, name: string): boolean {
+  if (!remote(s)) return false;
+  const claim = art.readPendingCancellationWriteId(s.artifactDir);
+  if (!claim) return false;
+  try {
+    return (
+      text(s.artifactDir + "/" + name) === claim &&
+      text(s.artifactDir + "/.ssh") === s.paneId &&
+      text(s.artifactDir + "/.parent-session-id") === s.parentSessionId
+    );
+  } catch {
+    // Intent without the matching remote receipt is not confirmation.
+    return false;
+  }
+}
+
+export function confirmedStop(s: State) {
+  return matchesStopReceipt(s, ".ssh-stop-confirmed");
+}
+export function recoveredExit(s: State) {
+  return matchesStopReceipt(s, ".ssh-stop-recovered");
+}
+
+// Registration initially writes "each". A transport acknowledgement alone
+// cannot restore a group member that another stop just cancelled.
+export function publishGroup(s: State) {
+  if (s.completionPolicy !== "group") return;
+  let published = false;
+  art.updateInteractiveState(s.cwd, s.id, (entry) => {
+    assert(
+      entry.paneId === s.paneId &&
+        entry.parentSessionId === s.parentSessionId &&
+        entry.artifactDir === s.artifactDir,
+    );
+    assert(
+      art.readPendingCancellationWriteId(s.artifactDir) === undefined &&
+        s.status !== "cancelled",
+    );
+    entry.completionPolicy = "group";
+    entry.completionGroupId = s.completionGroupId;
+    published = true;
+  });
+  assert(published, "SSH launch is no longer registered");
+}
+
+export async function start(s: State, assertCurrent: () => void) {
   const d = s.artifactDir;
   let dispatched = false;
   starting.add(s);
@@ -289,10 +432,15 @@ export async function start(s: State) {
     const files = fs.readdirSync(d).map((p) => [p, text(d + "/" + p)]);
     retireLineageBootstraps(d);
     await call(s, { files, cwd: s.workingCwd, session: s.sessionFile }, () => {
+      assertCurrent();
+      assert(
+        art.readPendingCancellationWriteId(d) === undefined,
+        "SSH stop requested before launch",
+      );
       dispatched = true;
     });
   } catch (error) {
-    // No process means no dispatch. A nonzero exit or a lost reply does not.
+    // Only the remote reader acknowledgement permits the first payload byte.
     if (!dispatched)
       throw new LaunchRejected("Cannot start local SSH launch", {
         cause: error,
@@ -307,70 +455,324 @@ export async function send(s: State, message: string) {
 }
 export async function stop(
   s: State,
-  origin: art.ParentCancellationOrigin = "cancel_interactive_subagent",
+  origin:
+    | "signal"
+    | "cancel_all"
+    | "supervisor"
+    | "cancel_interactive_subagent"
+    | "session_start"
+    | "session_shutdown" = "cancel_interactive_subagent",
   lifecycleReason?: art.ParentCancellationLifecycleReason,
 ) {
+  if (recoveredExit(s)) {
+    s.status = "exited";
+    return s;
+  }
+  if (
+    !lifecycleReason &&
+    (drained.has(s) ||
+      (s.status === "exited" &&
+        last.get(s) === "dead" &&
+        art.readPendingCancellationWriteId(s.artifactDir) === undefined))
+  ) {
+    if (s.status !== "cancelled") s.status = "exited";
+    return s;
+  }
+  if (origin !== "cancel_all" || !s.cancellationSnapshot) {
+    s.cancellationSnapshot = snapshotInteractiveContext({
+      kind: "interactive",
+      id: s.id,
+      parentSessionId: s.parentSessionId,
+      cwd: s.cwd,
+      sessionFile: s.sessionFile,
+      remoteSession: true,
+      artifactDir: s.artifactDir,
+      startedAt: s.startedAt,
+      source:
+        origin === "session_start"
+          ? "session_shutdown"
+          : origin === "supervisor"
+            ? "cancel_interactive_subagent"
+            : origin,
+      cancellationOrigin: origin,
+      cancellationLifecycleReason: lifecycleReason,
+    });
+  }
   // Reuse the durable identity after a lost request or reply. The remote
   // checks the same claim and pane before acting, or replays its receipt.
-  const result = await call(s, {
+  const request = {
     stop: true,
     origin,
     ...(lifecycleReason ? { lifecycleReason } : {}),
-  });
+  };
+  const result = lifecycleReason
+    ? await syncBatch(s, request)
+    : await call(s, request);
   s.status = result.naturalExit ? "exited" : "cancelled";
-  last.set(s, "dead");
+  last.set(s, result.alive ? "alive" : "dead");
+  if (origin === "signal" && !result.alive) await poll(s);
   return s;
 }
-export async function poll(s: State): Promise<PaneLiveness> {
-  if (starting.has(s)) return "unknown";
-  let result: PaneLiveness = "unknown";
+// Only complete, validated records are published. The transport checkpoint
+// is separate from the poller's durable delivery cursor.
+function appendMirror(path: string, size: number, bytes: Buffer) {
+  const existing = fs.existsSync(path) ? fs.statSync(path).size - size : -size;
+  assert(existing >= 0);
+  if (existing) {
+    const overlap = Buffer.alloc(Math.min(existing, bytes.length));
+    const fd = fs.openSync(path, "r");
+    try {
+      assert(
+        fs.readSync(fd, overlap, 0, overlap.length, size) === overlap.length,
+      );
+      assert(
+        overlap.equals(bytes.subarray(0, overlap.length)),
+        "SSH event replay mismatch",
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  if (existing < bytes.length)
+    fs.appendFileSync(path, bytes.subarray(existing), {
+      flush: true,
+      mode: 0o600,
+    });
+}
+
+function mirrorSnapshot(d: string, event: art.SubagentEvent, data: unknown) {
+  assert(
+    event.type === "completion" && event.output && typeof data === "string",
+  );
+  const bytes = Buffer.from(data, "base64");
+  assert(
+    bytes.length <= art.MAX_OUTPUT_SNAPSHOT_BYTES &&
+      bytes.length === event.output.bytes,
+  );
+  assert(
+    createHash("sha256").update(bytes).digest("hex") === event.output.sha256,
+  );
+  const dir = d + "/outputs";
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = (event.output.path = dir + "/" + event.eventId + ".md");
+  if (!fs.existsSync(path))
+    fs.writeFileSync(path, bytes, { flag: "wx", mode: 0o600, flush: true });
+  else assert(fs.readFileSync(path).equals(bytes));
+}
+
+function replaceFile(path: string, data: string | Buffer) {
+  const tmp = path + "." + randomUUID();
+  try {
+    fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600, flush: true });
+    fs.renameSync(tmp, path);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+async function syncBatch(
+  s: State,
+  teardown?: { stop: boolean; origin: string; lifecycleReason?: string },
+) {
+  const d = s.artifactDir,
+    cursor = d + "/.ssh-offset";
+  const position = () => (fs.existsSync(cursor) ? text(cursor) : "0 0");
+  const before = position();
+  const [remotePos, localPos, turnId] = before.split(" ");
+  const offset = Number(remotePos),
+    size = Number(localPos);
+  assert([offset, size].every((n) => Number.isSafeInteger(n) && n >= 0));
+  const claim = art.readPendingCancellationWriteId(d);
+  const abort =
+    claim &&
+    fs.existsSync(d + "/.ssh-abort") &&
+    text(d + "/.ssh-abort") === claim &&
+    !confirmedStop(s) &&
+    !recoveredExit(s);
+  const { raw, data, alive, more, atEnd, staging, naturalExit, confirmed } =
+    await call(s, {
+      offset,
+      ...(teardown ?? (abort ? { stop: true, origin: "signal" } : {})),
+    });
+  assert(
+    typeof raw === "string" &&
+      typeof more === "boolean" &&
+      typeof atEnd === "boolean",
+  );
+  assert(
+    position() === before &&
+      (teardown ||
+        resolveLiveSessionScope(s.sessionOwner)?.interactiveStates.get(s.id) ===
+          s),
+  );
+  const bytes = Buffer.from(raw, "base64");
+  assert(bytes.length <= art.MAX_EVENT_RECORD_BYTES + 1);
+  const content = new TextDecoder("utf8", { fatal: true }).decode(bytes);
+  assert(!content || content.endsWith("\n"));
+  const records = content.split("\n").slice(0, -1);
+  assert(records.length <= 256 && (!more || records.length));
+  let active: string | undefined = turnId ?? s.lifecycle?.currentTurnId;
+  let parentEvent = s.lifecycle?.parentCancellationEventId;
+  const lines = records.map((line) => {
+    const input = parseJsonRecord(line),
+      event = art.parseArtifactEventLine(line);
+    assert(input && event && input.status === event.status);
+    if ("output" in input) mirrorSnapshot(d, event, data);
+    if ("outputError" in input)
+      assert(event.type === "completion" && event.outputError);
+    if (event.type === "turn_started") active = event.turnId;
+    if (event.type === "completion" && event.source === "parent")
+      parentEvent = event.eventId;
+    if (
+      event.type === "process_exited" ||
+      (event.type === "completion" && active === event.turnId)
+    )
+      active = undefined;
+    return JSON.stringify(event) + "\n";
+  });
+  // Remove the old turn's draft before making a new turn visible.
+  const draft = d + "/output.md";
+  if (records.length || !staging) fs.rmSync(draft, { force: true });
+  if (lines.length) {
+    const local = Buffer.from(lines.join(""));
+    appendMirror(d + "/events.ndjson", size, local);
+    replaceFile(
+      cursor,
+      `${offset + bytes.length} ${size + local.length} ${active ?? ""}`,
+    );
+  }
+  if (
+    active &&
+    staging &&
+    typeof staging === "object" &&
+    "turnId" in staging &&
+    staging.turnId === active &&
+    "data" in staging &&
+    typeof staging.data === "string"
+  ) {
+    const value = Buffer.from(staging.data, "base64");
+    assert(value.length <= art.MAX_OUTPUT_SNAPSHOT_BYTES);
+    replaceFile(draft, value);
+  }
+  const currentClaim = art.readPendingCancellationWriteId(d);
+  const complete =
+    atEnd &&
+    !alive &&
+    (currentClaim === undefined ||
+      (!!currentClaim &&
+        (currentClaim === parentEvent || currentClaim === naturalExit)));
+  if (complete) {
+    replaceFile(d + "/.ssh-exited", s.paneId);
+    if (teardown && !recoveredExit(s)) {
+      assert(
+        currentClaim &&
+          (currentClaim === confirmed || currentClaim === naturalExit),
+      );
+      const removed = art.removeInteractiveState(
+        s.cwd,
+        s.id,
+        (entry) =>
+          entry.parentSessionId === s.parentSessionId &&
+          entry.paneId === s.paneId &&
+          entry.artifactDir === d &&
+          art.readPendingCancellationWriteId(d) === currentClaim,
+      );
+      assert(removed, "SSH recovery row changed during teardown");
+      art.clearPendingCancellationWriteMarker(d, currentClaim);
+    }
+  }
+  return { alive, more, complete, naturalExit };
+}
+
+const flights = new WeakMap<State, Promise<PaneLiveness>>();
+const retry = new WeakMap<State, { delay: number; after: number }>();
+const pending = new WeakSet<State>();
+const drained = new WeakSet<State>();
+export function mirrorDrained(s: State) {
+  return drained.has(s);
+}
+function shouldPoll(s: State) {
+  return (
+    !starting.has(s) &&
+    !drained.has(s) &&
+    Date.now() >= (retry.get(s)?.after ?? 0)
+  );
+}
+
+async function sync(s: State): Promise<PaneLiveness> {
+  pending.delete(s);
   try {
     if (
       last.get(s) === "dead" &&
       !art.loadInteractiveStates(s.cwd)?.states[s.id]
     )
       return "dead";
-    const d = s.artifactDir,
-      cursor = d + "/.ssh-offset",
-      a = art.artifactPath(d, "");
-    const position = () => (fs.existsSync(cursor) ? text(cursor) : "0 0");
-    const before = position(),
-      [offset, size] = before.split(" ").map(Number);
-    const { raw, data, alive } = await call(s, { offset });
-    assert(typeof raw === "string" && position() === before);
-    if (raw) {
-      const input = parseJsonRecord(raw),
-        e = art.parseArtifactEventLine(raw);
-      assert(input && e && raw.endsWith("\n") && input.status === e.status);
-      if ("output" in input) {
-        assert(e.type === "completion" && e.output && typeof data === "string");
-        const b = Buffer.from(data, "base64");
-        assert(b.length <= art.MAX_OUTPUT_SNAPSHOT_BYTES);
-        assert(b.length === e.output.bytes);
-        const hash = createHash("sha256").update(b).digest("hex");
-        assert(hash === e.output.sha256);
-        fs.mkdirSync(d + "/outputs", { recursive: true });
-        const p = (e.output.path = d + "/outputs/" + e.eventId + ".md");
-        if (!fs.existsSync(p)) fs.writeFileSync(p, b, { flag: "wx" });
-        else assert(fs.readFileSync(p).equals(b));
-      }
-      if ("outputError" in input)
-        assert(e.type === "completion" && e.outputError);
-      // Replay after append but before checkpoint.
-      const line = JSON.stringify(e);
-      if (art.eventLogEndOffset(a) === size)
-        fs.appendFileSync(a.statusFile, line + "\n", { flush: true });
-      else assert(art.readEventRecords(a, size)[0]?.raw === line);
-      fs.writeFileSync(
-        cursor + ".tmp",
-        `${offset + Buffer.byteLength(raw)} ${size + Buffer.byteLength(line) + 1}`,
-      );
-      fs.renameSync(cursor + ".tmp", cursor);
-    }
-    result = alive ? "alive" : "dead";
+    const { alive, more, complete } = await syncBatch(s);
+    if (more) pending.add(s);
+    if (complete) drained.add(s);
+    else drained.delete(s);
+    retry.delete(s);
+    return alive ? "alive" : "dead";
   } catch {
-    // Retry from the verified cursor.
+    const delay = Math.min(60_000, (retry.get(s)?.delay ?? 250) * 2);
+    retry.set(s, { delay, after: Date.now() + delay });
+    return "unknown";
   }
-  last.set(s, result);
-  return result;
+}
+
+export function poll(s: State): Promise<PaneLiveness> {
+  if (starting.has(s)) return Promise.resolve("unknown");
+  if (drained.has(s)) return Promise.resolve("dead");
+  const current = flights.get(s);
+  if (current) return current;
+  const flight = sync(s).then((result) => {
+    flights.delete(s);
+    last.set(s, result);
+    return result;
+  });
+  flights.set(s, flight);
+  return flight;
+}
+
+// FIFO across owners, with one background slot per destination. A busy
+// backlog goes back to the tail after each bounded batch.
+const queued = new Map<State, () => void>();
+const busyHosts = new Set<string>();
+const scheduled = new WeakSet<State>();
+const MAX_CONCURRENT_POLLS = 4;
+
+export function schedule(s: State, refresh: () => void) {
+  if (scheduled.has(s) || !shouldPoll(s)) return;
+  scheduled.add(s);
+  queued.set(s, refresh);
+  pump();
+}
+
+function pump() {
+  for (const [s, refresh] of queued) {
+    if (busyHosts.size >= MAX_CONCURRENT_POLLS) break;
+    const host = s.paneId.split(":")[1];
+    if (busyHosts.has(host)) continue;
+    queued.delete(s);
+    const current = () =>
+      resolveLiveSessionScope(s.sessionOwner)?.interactiveStates.get(s.id) ===
+      s;
+    if (!current() || !shouldPoll(s)) {
+      scheduled.delete(s);
+      continue;
+    }
+    busyHosts.add(host);
+    void poll(s).then(() => {
+      busyHosts.delete(host);
+      scheduled.delete(s);
+      if (current()) {
+        refresh();
+        if (pending.has(s)) {
+          scheduled.add(s);
+          queued.set(s, refresh);
+        }
+      }
+      pump();
+    });
+  }
 }

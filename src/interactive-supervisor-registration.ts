@@ -831,7 +831,7 @@ export function registerInteractiveSupervisor(
             cancel: async (node) => {
               const nodeState = stateForNode(node, directAtConfirm);
               if (!nodeState) return;
-              await cancelProjectedState(
+              const outcome = await cancelProjectedState(
                 nodeState,
                 directAtConfirm.get(nodeState.id) === nodeState,
                 captured,
@@ -839,6 +839,8 @@ export function registerInteractiveSupervisor(
                 actorScope,
                 node.manifest,
               );
+              if (outcome?.status === "exited")
+                return "already-terminal" as const;
             },
           });
           updateRunningSubagentFooter(ctx.ui, owner());

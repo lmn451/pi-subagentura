@@ -437,7 +437,7 @@ export class InteractiveSupervisorComponent {
   }
 
   private cancelItem(item: AsyncSupervisorItem): void {
-    let cancelled: boolean | Promise<boolean>;
+    let cancelled: boolean | "exited" | Promise<boolean | "exited">;
     let label: string;
     switch (item.kind) {
       case "in-process":
@@ -453,8 +453,12 @@ export class InteractiveSupervisorComponent {
         const result = this.opts.cancelObserved
           ? this.opts.cancelObserved(item.state)
           : this.opts.cancel?.(item.state.id);
+        const outcome = (value: unknown) =>
+          value === item.state && item.state.status === "exited"
+            ? ("exited" as const)
+            : Boolean(value);
         cancelled =
-          result instanceof Promise ? result.then(Boolean) : Boolean(result);
+          result instanceof Promise ? result.then(outcome) : outcome(result);
         label = item.state.name;
         break;
       }
@@ -475,7 +479,15 @@ export class InteractiveSupervisorComponent {
     this.reportCancellation(label, cancelled);
   }
 
-  private reportCancellation(label: string, cancelled: boolean): void {
+  private reportCancellation(
+    label: string,
+    cancelled: boolean | "exited",
+  ): void {
+    if (cancelled === "exited") {
+      this.opts.notify?.(`${label} already exited.`, "info");
+      this.changed();
+      return;
+    }
     this.opts.notify?.(
       cancelled ? `Cancelled ${label}.` : `${label} is no longer running.`,
       cancelled ? "warning" : "error",

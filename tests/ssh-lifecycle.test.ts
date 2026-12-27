@@ -31,6 +31,15 @@ import {
   parseSpawnTreeContext,
 } from "../src/spawn-tree-context";
 import { poll } from "../src/ssh";
+import { registerChildProtocol } from "../src/child-protocol";
+import {
+  acquireRuntimeChildArtifactOwnership,
+  CHILD_ARTIFACT_BOOTSTRAP_ENV,
+  resetRuntimeChildArtifactOwnershipForTests,
+} from "../src/child-artifact-ownership";
+import { makeState } from "./subagent-rehydrate-helpers";
+import { __setTmuxMultiplexer, type Multiplexer } from "../src/multiplexer";
+import { registerInteractiveSubagentState } from "../src/interactive-tmux";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createTestSessionScope } from "./session-scope-fixture";
 
@@ -43,12 +52,24 @@ const online = 'test "$3" = dev || exit 255; exec sh -c "$4"';
 const offline = "exit 255";
 const lostReply = 'sh -c "$4"; exit 255';
 const cleanups: Array<() => void> = [];
+const pollers = globalThis as typeof globalThis & {
+  __piSubagenturaInteractivePollerHandle?: NodeJS.Timeout;
+};
+const initialPoller = pollers.__piSubagenturaInteractivePollerHandle;
 
 afterEach(() => {
+  // A simulated replacement can leave our original test scope registered.
+  const timer = pollers.__piSubagenturaInteractivePollerHandle;
+  if (timer && timer !== initialPoller) {
+    clearInterval(timer);
+    pollers.__piSubagenturaInteractivePollerHandle = initialPoller;
+  }
   for (const cleanup of cleanups.splice(0)) cleanup();
   clearSessionScopes();
   vi.unstubAllEnvs();
   vi.clearAllMocks();
+  __setTmuxMultiplexer(undefined);
+  resetRuntimeChildArtifactOwnershipForTests();
 });
 
 function fixture(maxNodes = 8) {
@@ -180,10 +201,703 @@ sleep 60`,
     sendMessage,
     executable,
     cwd,
+    home,
   };
 }
 
 describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
+  it("keeps a stopped group launch independent when its acknowledgement arrives late", async () => {
+    const f = fixture();
+    f.ssh(
+      'sh -c "$4"; touch "$HOME/waiting"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done',
+    );
+    const launch = f.launch({
+      completionPolicy: "group",
+      completionGroupId: "late",
+    });
+    try {
+      await vi.waitFor(
+        () => expect(fs.existsSync(join(f.home, "waiting"))).toBe(true),
+        { timeout: 5000 },
+      );
+      f.ssh(online);
+      expect((await cancelAllFlows(f.owner)).interactiveKilled).toBe(1);
+    } finally {
+      fs.writeFileSync(join(f.home, "release"), "");
+    }
+    expect((await launch).details.status).toBe("cancelled");
+    const [s] = f.scope.interactiveStates.values();
+    expect(loadInteractiveStates(f.cwd)?.states[s.id]).toMatchObject({
+      completionPolicy: "each",
+    });
+    expect(f.reload(s.id).completionGroupId).toBeUndefined();
+  });
+
+  it("preserves a drained SSH exit across an offline status refresh before retirement", async () => {
+    const f = fixture();
+    f.executable("pi", "sleep 60");
+    const s = await f.start();
+    await f.cancel(s.id);
+    const status = () =>
+      f.run("get_interactive_subagent_status", { jobId: s.id });
+    await status();
+    f.ssh(offline);
+    await status();
+    await f.tick();
+    expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeUndefined();
+    expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
+  });
+
+  it("reacquires a dead writer exclusively for the same live pane after both kill and probe fail", async () => {
+    const tmux = execFileSync("sh", ["-c", "command -v tmux"], {
+      encoding: "utf8",
+    }).trim();
+    const f = fixture();
+    f.executable("pi", "sleep 60");
+    const s = await f.start();
+    fs.symlinkSync(tmux, join(f.home, "real-tmux"));
+    f.executable(
+      "tmux",
+      `if [ "$3" = kill-pane ]; then touch "$HOME/offline"; exit 1; fi
+if [ "$3" = display-message ] && [ -e "$HOME/offline" ]; then exit 1; fi
+exec real-tmux "$@"`,
+    );
+    await expect(f.cancel(s.id)).rejects.toThrow(/unconfirmed/);
+    const claim = readPendingCancellationWriteId(s.artifactDir);
+    expect(claim).toBeTruthy();
+    const restored = f.reload(s.id);
+    fs.unlinkSync(join(f.home, "offline"));
+    const writer = join(f.dir(s.id), ".ssh-stop-writer");
+    const original = fs.readFileSync(writer, "utf8");
+    fs.writeFileSync(writer, JSON.stringify({ claim, pid: "unknown" }));
+    await expect(f.cancel(s.id)).rejects.toThrow(/unconfirmed/);
+    fs.writeFileSync(writer, original);
+    f.executable(
+      "tmux",
+      `if [ "$3" = kill-pane ]; then
+  echo kill >> "$HOME/retried"
+  while [ ! -e "$HOME/release" ]; do sleep 0.02; done
+fi
+exec real-tmux "$@"`,
+    );
+    expect(await poll(restored)).toBe("alive");
+    const contenders = [f.cancel(s.id), f.cancel(s.id)];
+    const retries = Promise.allSettled(contenders);
+    try {
+      await vi.waitFor(
+        () => expect(fs.existsSync(join(f.home, "retried"))).toBe(true),
+        { timeout: 3200 },
+      );
+      await expect(Promise.race(contenders)).rejects.toThrow(/unconfirmed/);
+      await expect(f.cancel(s.id)).rejects.toThrow(/unconfirmed/);
+    } finally {
+      fs.writeFileSync(join(f.home, "release"), "");
+    }
+    const replies = await retries;
+    expect(replies.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(fs.readFileSync(join(f.home, "retried"), "utf8")).toBe("kill\n");
+    expect(fs.readFileSync(join(f.dir(s.id), "confirmed"), "utf8")).toBe(claim);
+  }, 30000);
+
+  it.each(["before", "after"])(
+    "recovers writer interruption %s stop-begin when the wrapper exits",
+    async (stage) => {
+      const f = fixture();
+      fs.symlinkSync(process.execPath, join(f.home, "real-node"));
+      f.executable(
+        "node",
+        `if [ "$2" = stop-begin ]; then
+  ${stage === "after" ? 'real-node "$@" || exit 1' : ":"}
+  touch "$HOME/finish"
+  for n in $(seq 1 120); do grep -q '"process_exited"' "$ARTIFACT_DIR/events.ndjson" && break; sleep 0.02; done
+  exit 1
+fi
+exec real-node "$@"`,
+      );
+      f.executable(
+        "pi",
+        'while [ ! -e "$HOME/finish" ]; do sleep 0.02; done; exit 1',
+      );
+      const s = await f.start({
+        completionPolicy: "group",
+        completionGroupId: "interrupted",
+      });
+      await expect(f.cancel(s.id)).rejects.toThrow(/unconfirmed/);
+      const claim = readPendingCancellationWriteId(s.artifactDir);
+      expect(claim).toBeTruthy();
+      const dir = f.dir(s.id);
+      const pid = Number(
+        fs.readFileSync(join(dir, "started"), "utf8").trim().split(" ")[1],
+      );
+      await vi.waitFor(
+        () => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/),
+        { timeout: 5000 },
+      );
+      const restored = f.reload(s.id);
+      settleCompletionParentTurn(f.owner);
+      expect((await f.cancel(s.id)).details.status).toBe("exited");
+      await poll(restored);
+      await f.tick();
+      flushCompletionManifests(f.owner);
+      expect(restored.lifecycle?.completionOutcome).toBe("error");
+      expect(f.sendMessage).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(join(dir, "confirmed"))).toBe(false);
+      expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
+    },
+  );
+
+  it.each([false, true])(
+    "recovers a kill with no reply without claiming cancellation (prior terminal: %s)",
+    async (prior) => {
+      const tmux = execFileSync("sh", ["-c", "command -v tmux"], {
+        encoding: "utf8",
+      }).trim();
+      const f = fixture();
+      if (!prior) f.executable("pi", "sleep 60");
+      const s = await f.start({
+        completionPolicy: "group",
+        completionGroupId: "stop-loss",
+      });
+      const dir = f.dir(s.id);
+      const log = join(dir, "events.ndjson");
+      if (prior)
+        await vi.waitFor(
+          () => expect(fs.readFileSync(log, "utf8")).toContain('"completion"'),
+          { timeout: 5000 },
+        );
+      fs.symlinkSync(tmux, join(f.home, "real-tmux"));
+      f.executable(
+        "tmux",
+        `real-tmux "$@" || exit $?
+if [ "$3" = kill-pane ]; then echo killed >> "$HOME/kills"; exit 1; fi`,
+      );
+      await expect(f.cancel(s.id)).rejects.toThrow(/unconfirmed/);
+      const claim = readPendingCancellationWriteId(s.artifactDir);
+      expect(claim).toBeTruthy();
+      const pid = Number(
+        fs.readFileSync(join(dir, "started"), "utf8").trim().split(" ")[1],
+      );
+      await vi.waitFor(
+        () => {
+          expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+          expect(fs.readFileSync(log, "utf8")).toContain('"process_exited"');
+        },
+        { timeout: 5000 },
+      );
+      f.reload(s.id);
+      expect((await f.cancel(s.id)).details.status).toBe("exited");
+      expect.soft(readPendingCancellationWriteId(s.artifactDir)).toBe(claim);
+      // A fresh-session shutdown before the fold must preserve the original
+      // parent's recovery row and claim, not discard the pending result.
+      f.scope.interactiveStates.clear();
+      const hooks = new Map<string, Function>();
+      registerSessionHandlers({
+        on: (event: string, fn: Function) => hooks.set(event, fn),
+      } as unknown as typeof f.scope.pi);
+      const ctx = { cwd: f.cwd, sessionManager: f.scope.sessionManager };
+      await hooks.get("session_start")!({ reason: "resume" }, ctx);
+      await hooks.get("session_shutdown")!({ reason: "new" }, ctx);
+      expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeDefined();
+      expect(readPendingCancellationWriteId(s.artifactDir)).toBe(claim);
+      const restored = f.reload(s.id);
+      expect.soft(restored.status).toBe("exited");
+      settleCompletionParentTurn(f.owner);
+      expect((await f.cancel(s.id)).details.status).toBe("exited");
+      await poll(restored);
+      await f.tick();
+      flushCompletionManifests(f.owner);
+      expect(restored.lifecycle?.pendingStopAttemptId).toBeUndefined();
+      expect(restored.lifecycle?.completionOutcome).toBe(
+        prior ? "done" : "error",
+      );
+      const events = fs
+        .readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const completions = events.filter((e) => e.type === "completion");
+      expect(completions).toHaveLength(1);
+      if (!prior)
+        expect(completions[0]).toMatchObject({
+          eventId: claim,
+          source: "process_exit",
+          outcome: "error",
+          stopAttemptId: claim,
+        });
+      expect(fs.readFileSync(join(f.home, "kills"), "utf8")).toBe("killed\n");
+      expect(f.sendMessage).toHaveBeenCalledTimes(1);
+      expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
+      expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeUndefined();
+    },
+  );
+
+  it.each([false, true])(
+    "waits for the wrapper's final ledger after confirmed kill (fresh: %s)",
+    async (fresh) => {
+      const f = fixture();
+      fs.symlinkSync(process.execPath, join(f.home, "real-node"));
+      f.executable(
+        "node",
+        `if [ "$2" = process-exit ]; then
+  touch "$HOME/delayed"
+  while [ ! -e "$HOME/release" ]; do sleep 0.05; done
+fi
+exec real-node "$@"`,
+      );
+      f.executable("pi", "sleep 60");
+      const s = await f.start();
+      const dir = f.dir(s.id);
+      const pid = Number(
+        fs.readFileSync(join(dir, "started"), "utf8").trim().split(" ")[1],
+      );
+      try {
+        if (fresh) {
+          f.scope.interactiveStates.clear();
+          const handlers = new Map<string, Function>();
+          registerSessionHandlers({
+            on: (event: string, fn: Function) => handlers.set(event, fn),
+          } as unknown as typeof f.scope.pi);
+          const ctx = { cwd: f.cwd, sessionManager: f.scope.sessionManager };
+          await handlers.get("session_start")!({ reason: "resume" }, ctx);
+          await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
+        } else expect((await f.cancel(s.id)).details.status).toBe("cancelled");
+        await vi.waitFor(
+          () => expect(fs.existsSync(join(f.home, "delayed"))).toBe(true),
+          { timeout: 5000 },
+        );
+        expect(() => process.kill(pid, 0)).not.toThrow();
+        expect
+          .soft(fs.existsSync(join(s.artifactDir, ".ssh-exited")))
+          .toBe(false);
+        expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeDefined();
+        const restored = f.reload(s.id);
+        expect(restored.status).toBe("cancelled");
+        expect((await f.cancel(s.id)).details.status).toBe("cancelled");
+        expect(await poll(restored)).not.toBe("dead");
+        await f.tick();
+        expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeDefined();
+      } finally {
+        fs.writeFileSync(join(f.home, "release"), "");
+      }
+      settleCompletionParentTurn(f.owner);
+      await vi.waitFor(
+        async () => {
+          await f.tick();
+          flushCompletionManifests(f.owner);
+          expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeUndefined();
+        },
+        { timeout: 6000 },
+      );
+      const ids = (d: string) =>
+        fs
+          .readFileSync(join(d, "events.ndjson"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line).eventId);
+      expect(ids(s.artifactDir)).toEqual(ids(dir));
+      expect(ids(dir)).toHaveLength(2);
+      expect(fs.existsSync(join(s.artifactDir, ".ssh-exited"))).toBe(true);
+      expect(f.sendMessage).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not freeze the mirror between pane death and the stop receipt", async () => {
+    const tmux = execFileSync("sh", ["-c", "command -v tmux"], {
+      encoding: "utf8",
+    }).trim();
+    const f = fixture();
+    f.executable("pi", "sleep 60");
+    const s = await f.start();
+    const dir = f.dir(s.id);
+    const pid = Number(
+      fs.readFileSync(join(dir, "started"), "utf8").trim().split(" ")[1],
+    );
+    fs.symlinkSync(tmux, join(f.home, "real-tmux"));
+    f.executable(
+      "tmux",
+      `real-tmux "$@" || exit $?
+if [ "$3" = kill-pane ]; then
+  touch "$HOME/killed"
+  while [ ! -e "$HOME/release" ]; do sleep 0.02; done
+fi`,
+    );
+    const stop = f.cancel(s.id);
+    try {
+      await vi.waitFor(
+        () => {
+          expect(fs.existsSync(join(f.home, "killed"))).toBe(true);
+          expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+        },
+        { timeout: 3500 },
+      );
+      expect(await poll(s)).toBe("dead");
+      expect(fs.existsSync(join(dir, "confirmed"))).toBe(false);
+    } finally {
+      fs.writeFileSync(join(f.home, "release"), "");
+      await stop;
+    }
+    const claim = readPendingCancellationWriteId(s.artifactDir);
+    expect(claim).toBeTruthy();
+    await poll(s);
+    await f.tick();
+    expect(s.lifecycle?.parentCancellationEventId).toBe(claim);
+    expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
+  });
+
+  it("does not open a new claim for an already drained natural exit", async () => {
+    const f = fixture();
+    f.executable("pi", "exit 0");
+    const s = await f.start();
+    await vi.waitFor(async () => expect(await poll(s)).toBe("dead"), {
+      timeout: 5000,
+    });
+    f.ssh(offline);
+    expect((await f.cancel(s.id)).details.status).toBe("exited");
+    expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
+  });
+
+  it("preserves local round-robin progress through an SSH-only refresh", async () => {
+    const f = fixture();
+    const remote = await f.start();
+    await vi.waitFor(
+      () =>
+        expect(
+          fs.readFileSync(join(f.dir(remote.id), "events.ndjson"), "utf8"),
+        ).toContain('"completion"'),
+      { timeout: 5000 },
+    );
+    __setTmuxMultiplexer({
+      name: "tmux",
+      getPaneLivenessAsync: async () => "alive",
+    } as unknown as Multiplexer);
+    const states = Array.from({ length: 256 }, (_, index) => {
+      const local = makeState(f.cwd, "local-" + index);
+      delete local.parentSessionId;
+      registerInteractiveSubagentState(local, f.scope);
+      return local;
+    });
+    const tail = states.at(-1)!;
+    fs.mkdirSync(tail.artifactDir);
+    fs.writeFileSync(
+      join(tail.artifactDir, "events.ndjson"),
+      JSON.stringify({
+        version: 2,
+        type: "turn_started",
+        status: "running",
+        ts: 1,
+        turnId: "last",
+        eventId: "last-start",
+      }) + "\n",
+    );
+    await f.tick();
+    expect(tail.lifecycle?.currentTurnId).toBeUndefined();
+    await vi.waitFor(
+      () => expect(remote.lifecycle?.completionOutcome).toBe("done"),
+      { timeout: 5000 },
+    );
+    await f.tick();
+    expect(tail.lifecycle?.currentTurnId).toBe("last");
+  });
+
+  it.each([false, true])(
+    "mirrors real child hook snapshots once after reload (linked home: %s)",
+    async (linked) => {
+      const f = fixture();
+      vi.stubEnv("HOME", fs.realpathSync(f.home));
+      if (linked) {
+        fs.mkdirSync(join(f.home, "private"));
+        fs.symlinkSync(join(f.home, "private"), join(f.home, ".pi"));
+      }
+      f.executable("pi", "sleep 60");
+      const state = await f.start();
+      const remote = f.dir(state.id);
+      const bootstrap = fs
+        .readdirSync(remote)
+        .find((name) => name.startsWith(".child-artifact-bootstrap-"))!;
+      vi.stubEnv("ARTIFACT_DIR", remote);
+      vi.stubEnv(CHILD_ARTIFACT_BOOTSTRAP_ENV, join(remote, bootstrap));
+      const hooks = new Map<string, Function>();
+      registerChildProtocol(
+        {
+          on: (event: string, fn: Function) => hooks.set(event, fn),
+        } as unknown as typeof f.scope.pi,
+        acquireRuntimeChildArtifactOwnership()!,
+      );
+      const entries: object[] = [];
+      const ctx = { sessionManager: { getEntries: () => entries } };
+      hooks.get("before_agent_start")!({}, ctx);
+      entries.push({
+        type: "message",
+        id: "turn-a",
+        message: { role: "user" },
+      });
+      hooks.get("turn_start")!({ timestamp: Date.now() }, ctx);
+      fs.writeFileSync(join(remote, "output.md"), "draft");
+      await poll(state);
+      const draft = await f.run("read_subagent_artifact", { id: state.id });
+      expect.soft(draft.structuredContent.output).toBe("draft");
+      hooks.get("agent_end")!({ messages: [] }, ctx);
+      hooks.get("agent_settled")!({ aborted: false }, ctx);
+      const restored = f.reload(state.id);
+      settleCompletionParentTurn(f.owner);
+      expect(await poll(restored)).toBe("alive");
+      await f.tick();
+      flushCompletionManifests(f.owner);
+      expect(f.sendMessage).toHaveBeenCalledTimes(1);
+      const result = await f.run("read_subagent_artifact", {
+        id: state.id,
+        turnId: "turn-a",
+      });
+      expect(result.structuredContent.output).toBe("draft");
+      await f.tick();
+      expect(f.sendMessage).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("releases capacity when ssh exits 255 before the remote reader starts", async () => {
+    const f = fixture(1);
+    f.ssh(offline);
+    expect((await f.launch()).isError).toBe(true);
+    f.ssh(online);
+    f.scope.interactiveStates.clear();
+    rehydrateInteractiveSubagents(f.cwd, "parent", [], f.scope);
+    expect(f.scope.interactiveStates.size).toBe(0);
+    await f.start();
+  });
+
+  it.each(["before", "after", "lost"])(
+    "never publishes a launch aborted %s dispatch",
+    async (stage) => {
+      const f = fixture(1);
+      const barrier =
+        'touch "$HOME/waiting"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done';
+      f.ssh(
+        stage === "before"
+          ? barrier + '; exec sh -c "$4"'
+          : 'sh -c "$4"; ' + barrier + (stage === "lost" ? "; exit 255" : ""),
+      );
+      const controller = new AbortController();
+      const launched = f.launch({}, controller.signal);
+      try {
+        await vi.waitFor(
+          () => expect(fs.existsSync(join(f.home, "waiting"))).toBe(true),
+          { timeout: 5000 },
+        );
+        controller.abort();
+        f.ssh(online);
+      } finally {
+        fs.writeFileSync(join(f.home, "release"), "");
+      }
+      const result = await launched;
+      expect(result.details.status).toBe("cancelled");
+      const root = join(f.home, ".pi/ssh");
+      const ids = fs.existsSync(root) ? fs.readdirSync(root) : [];
+      if (stage === "before") expect(ids).toHaveLength(0);
+      else {
+        expect(ids).toHaveLength(1);
+        expect(fs.existsSync(join(f.dir(ids[0]), "confirmed"))).toBe(true);
+      }
+      expect(await poll(await f.start())).toBe("alive");
+    },
+  );
+
+  it("retains the same abort claim through an offline stop and reload", async () => {
+    const f = fixture(1);
+    f.ssh(
+      'sh -c "$4"; touch "$HOME/waiting"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done',
+    );
+    const controller = new AbortController();
+    const launch = f.launch(
+      { completionPolicy: "group", completionGroupId: "aborted" },
+      controller.signal,
+    );
+    try {
+      await vi.waitFor(
+        () => expect(fs.existsSync(join(f.home, "waiting"))).toBe(true),
+        { timeout: 5000 },
+      );
+      controller.abort();
+      f.ssh(offline);
+    } finally {
+      fs.writeFileSync(join(f.home, "release"), "");
+    }
+    const result = await launch;
+    expect(result.details.status).toBe("cancelled");
+    expect(result.details.error).toMatch(/unconfirmed/);
+    const [s] = f.scope.interactiveStates.values();
+    const claim = readPendingCancellationWriteId(s.artifactDir);
+    expect(claim).toBeTruthy();
+    const row = loadInteractiveStates(f.cwd)!.states[s.id];
+    expect.soft(row.completionGroupId).toBeUndefined();
+    expect((await f.launch()).details.error).toMatch(/max nodes/);
+    f.ssh(online);
+    const restored = f.reload(s.id);
+    expect(await poll(restored)).toBe("dead");
+    expect(fs.readFileSync(join(f.dir(s.id), "confirmed"), "utf8")).toBe(claim);
+    expect(restored.status).toBe("cancelled");
+    await f.start();
+  });
+
+  it("records remote cancellation snapshots and never loses a confirmed stop behind earlier events", async () => {
+    const f = fixture();
+    vi.stubEnv("SUBAGENT_CANCEL_SNAPSHOT", "full");
+    vi.stubEnv("SUBAGENT_CANCEL_SNAPSHOT_DIR", join(f.home, "snapshots"));
+    const s = await f.start();
+    await vi.waitFor(
+      () => expect(fs.existsSync(join(f.dir(s.id), "outputs"))).toBe(true),
+      { timeout: 4000 },
+    );
+    const cancelled = await f.cancel(s.id);
+    expect.soft(cancelled.details.cancellationSnapshot?.status).toBe("written");
+    await f.tick();
+    expect.soft(s.status).toBe("cancelled");
+    if (loadInteractiveStates(f.cwd)?.states[s.id])
+      expect(f.reload(s.id).status).toBe("cancelled");
+    expect(
+      JSON.parse(fs.readFileSync(s.cancellationSnapshot!.path!, "utf8")).files
+        .sessionFile,
+    ).toEqual({ path: s.sessionFile, remote: true });
+  });
+
+  it("mirrors 200 complete events without duplicates, even across offset replay", async () => {
+    const f = fixture();
+    f.executable("pi", "sleep 60");
+    const s = await f.start();
+    const lines = Array.from({ length: 201 }, (_, n) =>
+      JSON.stringify({
+        version: 2,
+        eventId: "id-" + n,
+        turnId: "turn",
+        ts: 300 - n,
+        type: "tool_activity",
+        status: "running",
+        phase: "start",
+        tool: "check",
+        summary: "é",
+      }),
+    );
+    const path = join(f.dir(s.id), "events.ndjson");
+    fs.writeFileSync(path, lines.join("\n"));
+    const local = join(s.artifactDir, "events.ndjson");
+    const ids = () =>
+      fs
+        .readFileSync(local, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).eventId);
+    expect(await poll(s)).toBe("alive");
+    expect(ids()).toHaveLength(200);
+    fs.unlinkSync(join(s.artifactDir, ".ssh-offset"));
+    fs.appendFileSync(path, "\n");
+    await poll(f.reload(s.id));
+    expect(ids()).toEqual(lines.map((line) => JSON.parse(line).eventId));
+  });
+
+  it("drains bounded batches promptly and does not publish an old generation's reply", async () => {
+    const f = fixture();
+    f.executable("pi", "sleep 60");
+    const s = await f.start();
+    const remote = join(f.dir(s.id), "events.ndjson");
+    const local = join(s.artifactDir, "events.ndjson");
+    const events = Array.from(
+      { length: 600 },
+      (_, n) =>
+        JSON.stringify({
+          version: 2,
+          eventId: "event-" + n,
+          turnId: "turn-" + n,
+          ts: 1,
+          type: "turn_started",
+          status: "running",
+        }) + "\n",
+    ).join("");
+    fs.writeFileSync(remote, events);
+    f.ssh(
+      'sh -c "$4"; touch "$HOME/waiting"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done',
+    );
+    const stale = poll(s);
+    let current;
+    try {
+      await vi.waitFor(
+        () => expect(fs.existsSync(join(f.home, "waiting"))).toBe(true),
+        { timeout: 4000 },
+      );
+      current = f.reload(s.id);
+      f.ssh(online);
+    } finally {
+      fs.writeFileSync(join(f.home, "release"), "");
+    }
+    expect(await stale).toBe("unknown");
+    expect(fs.existsSync(local) && fs.statSync(local).size > 0).toBe(false);
+    await f.tick();
+    await vi.waitFor(
+      () => expect(current.lifecycle?.currentTurnId).toBe("turn-599"),
+      { timeout: 6000 },
+    );
+    expect(fs.readFileSync(local, "utf8").trim().split("\n")).toHaveLength(600);
+    expect(loadInteractiveStates(f.cwd)?.states[s.id]?.eventByteCursor).toBe(
+      fs.statSync(local).size,
+    );
+  });
+
+  it("does not let a stalled SSH host block local or healthy remote events and coalesces polling", async () => {
+    const f = fixture();
+    f.ssh('exec sh -c "$4"');
+    const slow = await f.start({ host: "slow" });
+    const fast = await f.start();
+    await vi.waitFor(
+      () =>
+        expect(
+          fs.readFileSync(join(f.dir(fast.id), "events.ndjson"), "utf8"),
+        ).toContain('"completion"'),
+      { timeout: 5000 },
+    );
+    const local = makeState(f.cwd, "12345678");
+    delete local.parentSessionId;
+    fs.mkdirSync(local.artifactDir);
+    fs.writeFileSync(
+      join(local.artifactDir, "events.ndjson"),
+      JSON.stringify({
+        version: 2,
+        type: "turn_started",
+        status: "running",
+        ts: 1,
+        turnId: "local",
+        eventId: "local-start",
+      }) + "\n",
+    );
+    __setTmuxMultiplexer({
+      name: "tmux",
+      getPaneLivenessAsync: async () => "alive",
+    } as unknown as Multiplexer);
+    registerInteractiveSubagentState(local, f.scope);
+    const calls = join(f.home, "slow-calls");
+    f.ssh(
+      'if [ "$3" = slow ]; then echo call >> "$HOME/slow-calls"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done; exit 255; fi; exec sh -c "$4"',
+    );
+    const tick = f.tick();
+    try {
+      await vi.waitFor(
+        () => {
+          expect(fs.existsSync(calls)).toBe(true);
+          expect(local.lifecycle?.currentTurnId).toBe("local");
+          expect(fast.lifecycle?.completionOutcome).toBe("done");
+        },
+        { timeout: 4000 },
+      );
+      await f.tick();
+      expect(fs.readFileSync(calls, "utf8")).toBe("call\n");
+    } finally {
+      fs.writeFileSync(join(f.home, "release"), "");
+      await tick;
+    }
+    await poll(slow);
+    const count = fs.readFileSync(calls, "utf8");
+    await f.tick();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fs.readFileSync(calls, "utf8")).toBe(count);
+  });
+
   it("requires a user for each new destination before starting SSH", async () => {
     const f = fixture();
     f.ui.hasUI = false;
@@ -400,6 +1114,7 @@ describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
 
   it.each(["cancelObserved", "cancelSubtree"] as const)(
     "cancels the registered remote pane through the supervisor: %s",
+
     async (action) => {
       const f = fixture();
       const s = await f.start();
@@ -423,6 +1138,9 @@ describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
         ),
       ).toBe(true);
       await actions[action]!(s);
+      expect(s.cancellationSnapshot?.source).toBe(
+        "cancel_interactive_subagent",
+      );
       expect(await poll(s)).toBe("dead");
     },
   );

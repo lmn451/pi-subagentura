@@ -907,6 +907,9 @@ the returned `ssh -t` attach command to view one. The parent uses `ssh -T`
 with `BatchMode=yes` for launch, polling, messages and cancellation. Each call
 must complete within 15 seconds, including proxy setup. This is not a task
 timeout. A lost reply does not prove that a launch or cancellation failed.
+The parent waits for the remote reader before sending the task. After dispatch,
+it keeps an uncertain launch registered. If the launch was interrupted, the
+parent retries its stop with the same identifier when the route recovers.
 Restore the route, resume the same parent in the same project, then check
 status and artifacts before retrying. Model delivery is at least once. See the
 [SSH troubleshooting steps](skills/pi-subagentura-debug/SKILL.md#remote-ssh-agents).
@@ -1311,6 +1314,12 @@ the latest turn in physical event order. A completed turn returns its immutable
 snapshot; a running turn returns its current staging `output.md`, even when an
 earlier turn has completed. Empty or missing current staging never falls back to
 an earlier snapshot.
+
+For SSH agents, reads use the last synchronized local copy. The parent polls
+hosts independently, backs off on failure and fetches a backlog in batches.
+A running turn can return `pending` and `null` until a stable, bounded draft is
+available for that turn. A status request for one agent refreshes its mirror;
+listing all agents does not wait for unreachable hosts.
 
 For a selected terminal `error`, the model-facing response includes a separate
 status and explicitly untrusted diagnostic, even when the immutable snapshot is

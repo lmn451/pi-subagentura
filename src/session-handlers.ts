@@ -484,6 +484,7 @@ function cleanupScopeGeneration(
     }
     const pendingClaim = readPendingCancellationWriteId(state.artifactDir);
     const unresolvedStop =
+      (ssh.remote(state) && !ssh.mirrorDrained(state)) ||
       hasPendingStopFence(state.artifactDir) ||
       (pendingClaim !== undefined &&
         // Even after folding the SSH event, only the poller knows when its
@@ -1053,7 +1054,10 @@ export function registerSessionHandlers(
 }
 function exitedPaneStillNeedsStop(state: InteractiveSubagentState): boolean {
   if (state.status !== "exited") return false;
-  if (ssh.remote(state)) return getInteractivePaneLiveness(state) !== "dead";
+  if (ssh.remote(state))
+    return (
+      !ssh.recoveredExit(state) && getInteractivePaneLiveness(state) !== "dead"
+    );
   try {
     return (
       getMux({ preference: state.mux }).confirmsPaneStop === true &&

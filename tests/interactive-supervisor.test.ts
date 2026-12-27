@@ -823,6 +823,33 @@ describe("interactive supervisor", () => {
     expect(cancel).toHaveBeenCalledWith(selected.id);
   });
 
+  it("does not report a natural SSH exit as a supervisor cancellation", async () => {
+    const child = state("remote", { paneId: "ssh:dev:0123456789abcdef" });
+    const notify = vi.fn();
+    const component = new InteractiveSupervisorComponent({
+      done: vi.fn(),
+      notify,
+      items: () => [
+        { kind: "interactive", state: child, depth: 0, actionable: true },
+      ],
+      cancelObserved: async () => {
+        child.status = "exited";
+        return child;
+      },
+    });
+    try {
+      component.render(120);
+      component.handleInput("x");
+      await new Promise(setImmediate);
+      expect(notify).toHaveBeenCalledWith(
+        "agent-remote already exited.",
+        "info",
+      );
+    } finally {
+      component.dispose();
+    }
+  });
+
   it("dispatches cancellation according to async work type", () => {
     const processJob = inProcessJob("job-cancel");
     const workflow = workflowJob("wf-cancel");

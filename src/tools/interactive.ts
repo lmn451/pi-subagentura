@@ -371,7 +371,20 @@ function persistInteractiveRollbackTombstone(
   }
 }
 
-function rollbackInteractiveSpawn(state: InteractiveSubagentState): void {
+async function rollbackInteractiveSpawn(
+  state: InteractiveSubagentState,
+): Promise<void> {
+  if (ssh.remote(state)) {
+    // Never discard a remote recovery row on an unconfirmed rollback.
+    if (
+      resolveLiveSessionScope(state.sessionOwner)?.interactiveStates.get(
+        state.id,
+      ) !== state
+    )
+      return;
+    await ssh.stop(state, "signal");
+    return;
+  }
   state.completionPolicy = undefined;
   state.completionGroupId = undefined;
   try {
@@ -1021,9 +1034,13 @@ export function registerInteractiveSubagentTools(
             lastFailure = failure;
           },
         });
+        if (host && signal?.aborted) {
+          await rollbackInteractiveSpawn(state);
+          throw new InteractiveLaunchCancelledError();
+        }
         if (!resolveLiveSessionScope(launchOwner)) {
           reportSpawnFailure("parent_shutdown", state.mux);
-          rollbackInteractiveSpawn(state);
+          await rollbackInteractiveSpawn(state);
           throw new Error(
             "Interactive launch cancelled: its parent session is no longer live",
           );
@@ -1045,7 +1062,7 @@ export function registerInteractiveSubagentTools(
               "completion_registration",
             );
             releaseCompletionGroup(completionReservation);
-            rollbackInteractiveSpawn(state);
+            await rollbackInteractiveSpawn(state);
             return {
               content: [
                 {
@@ -1224,10 +1241,11 @@ export function registerInteractiveSubagentTools(
         };
       }
 
-      const targets = states.filter(ssh.remote);
-      if (targets.length) {
-        await Promise.all(targets.map(ssh.poll));
-        pruneDeadInteractiveSubagents(targets);
+      // A single explicit refresh can wait for its own host. A list must not
+      // wait for the slowest destination or start an unbounded SSH fan-out.
+      if (params.jobId && ssh.remote(states[0])) {
+        await ssh.poll(states[0]);
+        pruneDeadInteractiveSubagents(states);
       }
       const sections = states.map((state) => {
         return formatInteractiveState(state);
