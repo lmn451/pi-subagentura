@@ -108,10 +108,30 @@ import * as ssh from "./ssh";
 
 type PollerState = typeof globalThis & {
   __piSubagenturaInteractivePollerHandle?: ReturnType<typeof setInterval>;
+  __piSubagenturaSshWarnings?: Map<string, string[]>;
 };
 
 function getGlobalState(): PollerState {
   return typeof global !== "undefined" ? global : globalThis;
+}
+
+// Pi clears the outgoing TUI before binding the replacement extension.
+// Share warnings only across that exact persisted transition, never by cwd.
+function sshTransition(reason?: string, from?: string, to?: string) {
+  return (reason === "new" || reason === "fork") && from && to
+    ? JSON.stringify([reason, from, to])
+    : undefined;
+}
+
+function warnSshCleanup(ctx: ExtensionContext | undefined, ids: string[]) {
+  try {
+    ctx?.ui?.notify?.(
+      `SSH cleanup not confirmed for ${ids.join(", ")}. Resume the original session to check and retry.`,
+      "warning",
+    );
+  } catch {
+    /* A retired UI must not interrupt session replacement. */
+  }
 }
 
 function logSessionError(event: string, error: unknown): void {
@@ -376,7 +396,7 @@ function clearFreshChildLineage(
 function cleanupScopeGeneration(
   scope: SessionScope,
   owner: SessionOwnerToken,
-  event: { reason?: string } | undefined,
+  event: { reason?: string; targetSessionFile?: string } | undefined,
   lifecycleOrigin: "session_start" | "session_shutdown",
   ctx?: ExtensionContext,
 ): Promise<void> | undefined {
@@ -421,19 +441,25 @@ function cleanupScopeGeneration(
       );
       removeInteractiveSubagentState(state);
       retireLineageBootstraps(state.artifactDir);
+      const transition = sshTransition(
+        event?.reason,
+        ctx?.sessionManager?.getSessionFile?.(),
+        event?.targetSessionFile,
+      );
       remoteStops.push(
         stopped.then(
           () => undefined,
           (error) => {
             logSessionError("interactive_lifecycle_cancellation_failed", error);
-            try {
-              ctx?.ui?.notify?.(
-                `SSH cleanup not confirmed for ${state.id}. Resume the original session to check and retry.`,
-                "warning",
-              );
-            } catch {
-              /* The outgoing UI may already be unavailable. */
-            }
+            if (!transition) return warnSshCleanup(ctx, [state.id]);
+            const warnings = (getGlobalState().__piSubagenturaSshWarnings ??=
+              new Map());
+            warnings.set(transition, [
+              ...(warnings.get(transition) ?? []),
+              state.id,
+            ]);
+            if (warnings.size > 32)
+              warnings.delete(warnings.keys().next().value!);
           },
         ),
       );
@@ -697,6 +723,19 @@ export function registerSessionHandlers(
 
   pi.on("session_start", (event, ctx) => {
     let remoteCleanup: Promise<void> | undefined;
+    const warnings = globalState.__piSubagenturaSshWarnings;
+    if (warnings?.size) {
+      const transition = sshTransition(
+        event.reason,
+        event.previousSessionFile,
+        ctx.sessionManager?.getSessionFile?.(),
+      );
+      const ids = transition && warnings.get(transition);
+      if (transition && ids) {
+        warnings.delete(transition);
+        warnSshCleanup(ctx, ids);
+      }
+    }
     recoveryHint = undefined;
     startupMux?.retire();
     startupMux = undefined;

@@ -698,7 +698,10 @@ exec real-tmux "$@"`,
     const notify = vi.fn();
     const ctx = {
       cwd: f.cwd,
-      sessionManager: f.scope.sessionManager,
+      sessionManager: {
+        ...f.scope.sessionManager,
+        getSessionFile: () => join(f.cwd, "parent.jsonl"),
+      },
       ui: { notify },
     };
     const start = handlers.get("session_start")!;
@@ -712,7 +715,11 @@ exec real-tmux "$@"`,
       const reason =
         mode === "offline" || mode === "replacement" ? "new" : mode;
       const replace = mode === "replacement";
-      await (replace ? start : shutdown)({ reason }, ctx);
+      const target = join(f.cwd, "next.jsonl");
+      await (replace ? start : shutdown)(
+        { reason, targetSessionFile: target },
+        ctx,
+      );
       const dir = f.dir(s.id);
       const removed = ["new", "fork", "replacement"].includes(mode);
       expect(fs.existsSync(join(dir, "confirmed"))).toBe(removed);
@@ -729,7 +736,34 @@ exec real-tmux "$@"`,
           '"cancellationLifecycleReason":"' + reason + '"',
         );
       } else if (mode === "offline") {
-        expect(notify).toHaveBeenCalledWith(
+        // Pi clears the outgoing TUI and registers fresh extension handlers.
+        const bind = async (path: string) => {
+          const next = new Map<string, Function>();
+          registerSessionHandlers({
+            on: (event: string, fn: Function) => next.set(event, fn),
+          } as unknown as typeof f.scope.pi);
+          const ui = { notify: vi.fn() };
+          const context = {
+            ...ctx,
+            ui,
+            sessionManager: {
+              ...ctx.sessionManager,
+              getSessionId: () => "next",
+              getSessionFile: () => path,
+            },
+          };
+          await next.get("session_start")!(
+            {
+              reason: "new",
+              previousSessionFile: ctx.sessionManager.getSessionFile(),
+            },
+            context,
+          );
+          await next.get("session_shutdown")!({ reason: "quit" }, context);
+          return ui.notify;
+        };
+        expect(await bind(target + ".peer")).not.toHaveBeenCalled();
+        expect(await bind(target)).toHaveBeenCalledWith(
           expect.stringContaining(s.id),
           "warning",
         );
