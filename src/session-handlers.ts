@@ -422,18 +422,9 @@ function cleanupScopeGeneration(
       removeInteractiveSubagentState(state);
       retireLineageBootstraps(state.artifactDir);
       remoteStops.push(
-        stopped
-          .then(() => {
-            removeInteractiveState(
-              state.cwd,
-              state.id,
-              (entry) =>
-                entry.parentSessionId === state.parentSessionId &&
-                entry.paneId === state.paneId &&
-                entry.artifactDir === state.artifactDir,
-            );
-          })
-          .catch((error) => {
+        stopped.then(
+          () => undefined,
+          (error) => {
             logSessionError("interactive_lifecycle_cancellation_failed", error);
             try {
               ctx?.ui?.notify?.(
@@ -443,7 +434,8 @@ function cleanupScopeGeneration(
             } catch {
               /* The outgoing UI may already be unavailable. */
             }
-          }),
+          },
+        ),
       );
       continue;
     }

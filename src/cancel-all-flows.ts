@@ -143,8 +143,8 @@ export async function cancelAllFlows(
       if (ssh.remote(state)) {
         remoteStops.push(
           ssh.stop(state, "cancel_all").then(
-            () => {
-              result.interactiveKilled++;
+            (stopped) => {
+              if (stopped.status === "cancelled") result.interactiveKilled++;
             },
             () => {
               (result.unconfirmedStops ??= []).push(state.id);

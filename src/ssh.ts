@@ -95,8 +95,9 @@ const started=read("started").trim(), pane=started.split(" ")[0]
 check(/^%\d+ \d+$/.test(started))
 const live=()=>tm("display-message","-p","-t",pane,"#{pane_id} #{pane_pid}")===started
 const cli=(...a)=>run("node",["cli.mjs",...a],{env:{...process.env,ARTIFACT_DIR:dir}})
-if(stop&&!f.existsSync("confirmed")){
-  check(claim&&live())
+const probe=()=>{try{return live()}catch(e){check(e.status===1);return false}}
+if(stop&&!f.existsSync("confirmed")&&probe()){
+  check(claim)
   const marker=".cancellation-write-pending"
   if(f.existsSync(marker))check(read(marker)===claim)
   else put(marker,claim)
@@ -118,7 +119,7 @@ if(message){
 }
 let alive=false
 if(!f.existsSync("confirmed")){
-  try{alive=live()}catch(e){check(e.status===1)}
+  alive=probe()
   // A failed tmux query is not evidence of exit while the wrapper still runs.
   if(!alive){
     const pid=Number(started.split(" ")[1])
@@ -128,6 +129,11 @@ if(!f.existsSync("confirmed")){
     check(gone)
   }
 }
+// A normal exit before the first stop has no remote stop transaction.
+// An unresolved transaction is not proof of either outcome.
+const confirmed=f.existsSync("confirmed")?read("confirmed"):undefined
+const naturalExit=!alive&&!confirmed&&!f.existsSync(".pending-launch-stop")&&!f.existsSync(".cancellation-write-pending")?claim:undefined
+if(stop)check(claim&&(confirmed===claim||naturalExit===claim))
 const get=(p,o)=>{
   check(f.realpathSync(p)===f.realpathSync(dir)+"/"+p)
   const fd=f.openSync(p,"r"), b=Buffer.alloc(1048577)
@@ -147,7 +153,7 @@ if(offset!=null){
     }
   }
 }
-process.stdout.write(JSON.stringify({id,owner,alive,raw,data,sessionFile:dir+"/session.jsonl"}))`;
+process.stdout.write(JSON.stringify({id,owner,alive,raw,data,confirmed,naturalExit,sessionFile:dir+"/session.jsonl"}))`;
 
 export const last = new WeakMap<State, PaneLiveness>();
 const text = (p: string) => fs.readFileSync(p, "utf8");
@@ -245,11 +251,33 @@ async function call(s: State, args: object, onDispatch?: () => void) {
     });
     s.sessionFile = sessionFile;
   }
+  if ("stop" in args) {
+    assert(
+      !r.alive && claim && (r.confirmed === claim || r.naturalExit === claim),
+      "SSH stop not confirmed",
+    );
+  }
   if (!r.alive && !fs.existsSync(local + "/.ssh-exited"))
     fs.writeFileSync(local + "/.ssh-exited", paneId, {
       flag: "wx",
       mode: 0o600,
     });
+  if (retiring) {
+    const removed = art.removeInteractiveState(
+      s.cwd,
+      id,
+      (entry) =>
+        entry.parentSessionId === owner &&
+        entry.paneId === paneId &&
+        entry.artifactDir === local &&
+        art.readPendingCancellationWriteId(local) === claim,
+    );
+    assert(removed && claim, "SSH recovery row changed during teardown");
+    art.clearPendingCancellationWriteMarker(local, claim);
+  } else if (!r.alive && claim && r.naturalExit === claim && !r.confirmed) {
+    // No parent event will arrive. Let polling drain the natural exit.
+    art.clearPendingCancellationWriteMarker(local, claim);
+  }
   return r;
 }
 export async function start(s: State) {
@@ -289,14 +317,19 @@ export async function stop(
     origin,
     ...(lifecycleReason ? { lifecycleReason } : {}),
   });
-  assert(result.alive === false, "SSH stop not confirmed");
-  s.status = "cancelled";
+  s.status = result.naturalExit ? "exited" : "cancelled";
+  last.set(s, "dead");
   return s;
 }
 export async function poll(s: State): Promise<PaneLiveness> {
   if (starting.has(s)) return "unknown";
   let result: PaneLiveness = "unknown";
   try {
+    if (
+      last.get(s) === "dead" &&
+      !art.loadInteractiveStates(s.cwd)?.states[s.id]
+    )
+      return "dead";
     const d = s.artifactDir,
       cursor = d + "/.ssh-offset",
       a = art.artifactPath(d, "");

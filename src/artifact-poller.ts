@@ -16,6 +16,7 @@ import type {
 import {
   artifactPath,
   readPendingCancellationWriteId,
+  clearPendingCancellationWriteMarker,
   assertNever,
   isCompletionEvent,
   MAX_EVENT_BATCH_BYTES,
@@ -898,17 +899,25 @@ function retirePolledProjection(projection: PolledProjection): void {
     return;
   const art = artifactPath(dirname(scan.dir), basename(scan.dir));
   try {
-    removeInteractiveState(
+    const removed = removeInteractiveState(
       current.cwd,
       current.id,
       (entry) =>
         entry.artifactDir === scan.dir &&
+        (!current.paneId?.startsWith("ssh:") ||
+          (entry.paneId === current.paneId &&
+            entry.parentSessionId === current.parentSessionId)) &&
         entry.eventByteCursor === scan.cursor.offset &&
         (entry.pendingDeliveries?.length ?? 0) === 0 &&
         !hasUnresolvedCancellation(current) &&
         retirementLivenessCurrent?.() !== false &&
         artifactLogIsAtCommittedEnd(art, scan.cursor),
     );
+    // SSH needs the claim to validate and replay the remote parent event
+    // until its mirror and deliveries are durable and this exact row is gone.
+    const claim = current.lifecycle?.parentCancellationEventId;
+    if (removed && claim && current.paneId?.startsWith("ssh:"))
+      clearPendingCancellationWriteMarker(scan.dir, claim);
   } catch {
     // Retry cleanup on the next poll.
   }

@@ -621,7 +621,63 @@ exec real-tmux "$@"`,
     f.ssh(online);
     expect((await cancelAllFlows(f.owner)).interactiveKilled).toBe(1);
     expect(fs.readFileSync(join(f.dir(s.id), "confirmed"), "utf8")).toBe(claim);
+    expect(readPendingCancellationWriteId(s.artifactDir)).toBe(claim);
+    await poll(s);
+    f.reload(s.id);
+    await vi.waitFor(
+      async () => {
+        await f.tick();
+        expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeUndefined();
+      },
+      { timeout: 5000 },
+    );
+    expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
   });
+
+  it.each([false, true])(
+    "distinguishes exit before stop from a lost reply (retry: %s)",
+    async (retry) => {
+      const f = fixture();
+      f.executable("pi", "exit 0");
+      const s = await f.start();
+      const pid = Number(
+        fs
+          .readFileSync(join(f.dir(s.id), "started"), "utf8")
+          .trim()
+          .split(" ")[1],
+      );
+      await vi.waitFor(
+        () => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/),
+        { timeout: 5000 },
+      );
+      if (retry) {
+        f.ssh(offline);
+        expect((await cancelAllFlows(f.owner)).unconfirmedStops).toEqual([
+          s.id,
+        ]);
+        expect(readPendingCancellationWriteId(s.artifactDir)).toBeTruthy();
+        f.ssh(online);
+        f.reload(s.id);
+      } else {
+        const result = await cancelAllFlows(f.owner);
+        expect(result.interactiveKilled).toBe(0);
+        expect(result.unconfirmedStops).toBeUndefined();
+      }
+      const current = f.scope.interactiveStates.get(s.id)!;
+      expect(await poll(current)).toBe("dead");
+      expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
+      expect(fs.existsSync(join(f.dir(s.id), "confirmed"))).toBe(false);
+      await vi.waitFor(
+        async () => {
+          await f.tick();
+          expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeUndefined();
+        },
+        { timeout: 5000 },
+      );
+      await f.tick();
+      expect(await poll(current)).toBe("dead");
+    },
+  );
 
   it.each([
     "new",
@@ -662,6 +718,7 @@ exec real-tmux "$@"`,
       expect(fs.existsSync(join(dir, "confirmed"))).toBe(removed);
       expect(!!loadInteractiveStates(f.cwd)?.states[s.id]).toBe(!removed);
       if (removed) {
+        expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
         const events = fs.readFileSync(join(dir, "events.ndjson"), "utf8");
         expect(events).toContain(
           '"cancellationOrigin":"' +

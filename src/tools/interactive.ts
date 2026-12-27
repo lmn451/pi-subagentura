@@ -1318,6 +1318,17 @@ export function registerInteractiveSubagentTools(
         ctx.ui,
         registration?.scope ? sessionOwner(registration.scope) : undefined,
       );
+      if (ssh.remote(state) && state.status === "exited") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Interactive sub-agent ${state.id} already exited.`,
+            },
+          ],
+          details: { ...state },
+        };
+      }
       let snapshotText = "";
       if (state.cancellationSnapshot?.path) {
         snapshotText = ` Snapshot ${state.cancellationSnapshot.status}: ${state.cancellationSnapshot.path}`;
