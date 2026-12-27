@@ -12,31 +12,31 @@ PR, then tag the merged commit on `master`. The tag triggers
 ## Before merge: prepare and review the release PR
 
 From the repository root, replace the example version with the intended
-release version. If dependencies are not installed, run `npm ci` before the
+release version. If dependencies are not installed, run `pnpm install --frozen-lockfile` before the
 verification suite.
 
 ```bash
 VERSION=3.4.5
 git fetch origin master --tags
 git switch -c "release/v$VERSION" origin/master
-npm version "$VERSION" --no-git-tag-version
+npm pkg set version="$VERSION"
 ```
 
-This updates `package.json` and `package-lock.json` without creating a tag.
+This updates only `package.json` without creating a tag.
 Move the `Unreleased` entries in [CHANGELOG.md](../CHANGELOG.md) into a section
 for the same version. Run the full verification suite before you commit:
 
 ```bash
-npm run typecheck
-npm test
-npm run format:check
-npm run pack:check
+pnpm run typecheck
+pnpm test
+pnpm run format:check
+pnpm run pack:check
 ```
 
-After all four commands pass, commit the three release files and open the PR:
+After all four commands pass, commit the two release files and open the PR:
 
 ```bash
-git add package.json package-lock.json CHANGELOG.md
+git add package.json CHANGELOG.md
 git commit -m "chore(release): prepare v$VERSION"
 git push --set-upstream origin "release/v$VERSION"
 gh pr create --base master --head "release/v$VERSION" \

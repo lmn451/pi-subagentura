@@ -1404,12 +1404,12 @@ opted-in run left behind.
 
 ## Development
 
-This repo uses npm for local development.
+Use pnpm 12.31.0 for local development. See [worktree setup](docs/bun.md).
 
 ```bash
-npm install
-npm test
-npm run pack:check
+pnpm install --frozen-lockfile
+pnpm test
+pnpm run pack:check
 ```
 
 ### Testing the checkout in Pi
@@ -1508,11 +1508,11 @@ directory before creating a pane; create a requested worktree before spawning.
 
 Contributions are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-A pre-commit hook formats staged files (via `simple-git-hooks` + `lint-staged`). A pre-push hook runs `npm run format:check` across the repository.
+A pre-commit hook formats staged files (via `simple-git-hooks` + `lint-staged`). A pre-push hook runs `pnpm run format:check` across the repository.
 
-Install or refresh the hooks with `npm run hooks:install`. To skip a hook once, set `SKIP_SIMPLE_GIT_HOOKS=1`. To reformat the repository:
+Install or refresh the hooks with `pnpm run hooks:install`. To skip a hook once, set `SKIP_SIMPLE_GIT_HOOKS=1`. To reformat the repository:
 
-`npm run format`.
+`pnpm run format`.
 
 ## License
 

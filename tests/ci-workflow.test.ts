@@ -88,13 +88,13 @@ describe("CI workflow (.github/workflows/ci.yml)", () => {
     expect(minimumNode.name).toBe("Minimum Node 22.23.2");
     expect(minimumNode["runs-on"]).toBe("ubuntu-latest");
     expect(
-      minimumNode.steps.some(({ run }) => run === "npm run typecheck"),
+      minimumNode.steps.some(({ run }) => run === "pnpm run typecheck"),
     ).toBe(true);
     expect(
-      minimumNode.steps.some(({ run }) => run === "npm run test:property"),
+      minimumNode.steps.some(({ run }) => run === "pnpm run test:property"),
     ).toBe(true);
     expect(
-      minimumNode.steps.some(({ run }) => run === "npm run pack:check"),
+      minimumNode.steps.some(({ run }) => run === "pnpm run pack:check"),
     ).toBe(true);
 
     expect(test.name).toBe("Test (Pi ${{ matrix.pi-version }})");
@@ -139,10 +139,10 @@ describe("CI workflow (.github/workflows/ci.yml)", () => {
     const test = workflow.jobs.test!;
     const steps = allSteps();
     for (const command of [
-      "npm run format:check",
-      "npm run coverage:check",
-      "npm run pack:check",
-      "npm run test:property",
+      "pnpm run format:check",
+      "pnpm run coverage:check",
+      "pnpm run pack:check",
+      "pnpm run test:property",
     ]) {
       expect(steps.filter(({ run }) => run === command)).toHaveLength(1);
     }
@@ -182,7 +182,7 @@ describe("CI workflow (.github/workflows/ci.yml)", () => {
     expect(install.run).toContain("herdr-linux-x86_64");
     expect(install.run).toContain("sha256sum -c -");
     expect(step(test, "Run headless Herdr integration tests").run).toBe(
-      "npm run test:herdr:headless",
+      "pnpm run test:herdr:headless",
     );
     expect(step(test, "Upload Herdr diagnostics").if).toBe("failure()");
     expect(packageJson.scripts["test:herdr:headless"]).toBe(

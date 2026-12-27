@@ -68,11 +68,10 @@ function runInsidePane(root: string): void {
     // These values must be injected by the real server, not fabricated by CI.
     assertManagedHerdr(process.env);
     execFileSync(
-      "npm",
+      "pnpm",
       [
         "run",
         "test:herdr",
-        "--",
         "--reporter=default",
         "--reporter=json",
         `--outputFile.json=${join(root, "results.json")}`,

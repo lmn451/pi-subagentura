@@ -17,14 +17,14 @@ keywords:
 
 # Terminal E2E tests
 
-`npm run test:tui` drives the **real Pi CLI** inside an isolated tmux PTY and
+`pnpm run test:tui` drives the **real Pi CLI** inside an isolated tmux PTY and
 asserts on what it actually paints. It is the regression source of truth for
 extension registration, tool rendering, async notifications, workflow progress,
 the supervisor overlay, and keyboard interaction.
 
 ```bash
-npm run test:tui          # the terminal suite (needs tmux >= 3.2 and the Pi CLI)
-npm test                  # unit suite; includes the provider/network-guard contracts
+pnpm run test:tui          # the terminal suite (needs tmux >= 3.2 and the Pi CLI)
+pnpm test                  # unit suite; includes the provider/network-guard contracts
 ```
 
 ## How to run
@@ -77,7 +77,7 @@ for the kitty fake binary and the opt-in real kitty suite.
 | `../terminal-e2e-network-guard.test.ts`     | Network guard contract (no terminal needed).                    |
 
 The last two files need neither tmux nor Pi, so they live in `tests/` and run on
-every `npm test`. `test:tui` selects on the `tests/terminal-e2e/` path prefix
+every `pnpm test`. `test:tui` selects on the `tests/terminal-e2e/` path prefix
 rather than listing files, so a new test added to that directory runs
 automatically instead of being silently excluded everywhere.
 
@@ -132,8 +132,8 @@ The guards are **Node-level**, and this is a deliberate, documented limit:
 not exercised by `test:tui` and nothing in CI depends on it.
 
 ```bash
-npm run demo:tui [scenario]     # attach to a live deterministic scenario
-npm run record:tui [scenario]   # render a scenario to WebM
+pnpm run demo:tui [scenario]     # attach to a live deterministic scenario
+pnpm run record:tui [scenario]   # render a scenario to WebM
 ```
 
 `record:tui` additionally requires:

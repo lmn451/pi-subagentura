@@ -28,26 +28,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Reject npm lockfiles in the development checkout
+        run: test ! -e package-lock.json && test ! -e npm-shrinkwrap.json
+
       - name: Setup minimum Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 22.23.2
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
       - name: Type check
-        run: npm run typecheck
+        run: pnpm run typecheck
       - name: Run property tests
-        run: npm run test:property
+        run: pnpm run test:property
       # Pi can exit successfully on --help even when the extension is missing.
       - name: Verify extension loads
         shell: bash
         run: |
-          PI_OFFLINE=1 npx --no-install pi --offline --no-session --no-extensions \
+          PI_OFFLINE=1 pnpm exec pi --offline --no-session --no-extensions \
             -e ./src/subagent.ts --help | grep -E '^[[:space:]]*--orchestratorv2[[:space:]]'
       - name: Verify package can be packed
-        run: npm run pack:check
+        run: pnpm run pack:check
 
   test:
     name: Test (Pi ${{ matrix.pi-version }})
@@ -65,17 +71,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
       - name: Check formatting
         if: matrix.pi-version == '1.2.0'
-        run: npm run format:check
+        run: pnpm run format:check
 
       - name: Install selected Pi SDK
         env:
@@ -87,13 +96,18 @@ jobs:
             "@earendil-works/pi-coding-agent@${PI_VERSION}"
             "@earendil-works/pi-tui@${PI_VERSION}"
           )
-          npm install --no-save --package-lock=false "${pi_packages[@]}"
+          # Keep the declared pins for contract tests. Otherwise pnpm exec
+          # reinstalls the development SDK after we restore the manifest.
+          echo 'verifyDepsBeforeRun: false' >> pnpm-workspace.yaml
+          cp package.json pnpm-lock.yaml "$RUNNER_TEMP/"
+          pnpm add -D -E "${pi_packages[@]}"
+          cp "$RUNNER_TEMP"/{package.json,pnpm-lock.yaml} .
 
       - name: Verify extension loads in selected Pi
         shell: bash
         run: |
-          npx --no-install pi --version
-          PI_OFFLINE=1 npx --no-install pi --offline --no-session --no-extensions \
+          pnpm exec pi --version
+          PI_OFFLINE=1 pnpm exec pi --offline --no-session --no-extensions \
             -e ./src/subagent.ts --help | grep -E '^[[:space:]]*--orchestratorv2[[:space:]]'
 
       - name: Install tmux
@@ -128,24 +142,24 @@ jobs:
           zellij --version
 
       - name: Type check
-        run: npm run typecheck
+        run: pnpm run typecheck
 
       - name: Test cmux socket backend and tarball first turn
-        run: npm run test:cmux
+        run: pnpm run test:cmux
 
       # Coverage runs the same unit/property/Pi-session set on the pinned SDK.
       # The latest SDK leg runs that set normally, preserving SDK compatibility
       # without executing either set twice on the same leg.
       - name: Run unit tests
         if: matrix.pi-version == 'latest'
-        run: npm run test:unit
+        run: pnpm run test:unit
 
       - name: Run Pi session integration tests
         if: matrix.pi-version == 'latest'
-        run: npm run test:pi
+        run: pnpm run test:pi
       - name: Run unit and Pi session tests with coverage thresholds
         if: matrix.pi-version == '1.2.0'
-        run: npm run coverage:check
+        run: pnpm run coverage:check
 
       # Shuffle only on nightly/manual runs. The fixed script seed makes failures
       # replayable without adding a duplicate PR test pass.
@@ -154,7 +168,7 @@ jobs:
           matrix.pi-version == '1.2.0' &&
           (github.event_name == 'schedule' ||
           github.event_name == 'workflow_dispatch')
-        run: npm run test:random
+        run: pnpm run test:random
 
       # Mutation is exploratory: schedule/manual only, pinned SDK only, and never
       # a blocking signal. The script remains available for local investigation.
@@ -164,16 +178,16 @@ jobs:
           (github.event_name == 'schedule' ||
           github.event_name == 'workflow_dispatch')
         continue-on-error: true
-        run: npm run mutation:pilot
+        run: pnpm run mutation:pilot
 
       - name: Run tmux integration tests
-        run: npm run test:tmux
+        run: pnpm run test:tmux
         env:
           PI_SUBAGENTURA_TMUX_SOCKET: pi-subagentura-ci-${{ github.run_id }}-${{ github.run_attempt }}
           TERM: xterm-256color
 
       - name: Run zellij integration tests
-        run: npm run test:zellij
+        run: pnpm run test:zellij
         env:
           TERM: xterm-256color
 
@@ -191,7 +205,7 @@ jobs:
 
       - name: Run headless Herdr integration tests
         timeout-minutes: 6
-        run: npm run test:herdr:headless
+        run: pnpm run test:herdr:headless
         env:
           SUBAGENTURA_HERDR_DIAGNOSTICS: ${{ runner.temp }}/subagentura-herdr
 
@@ -214,7 +228,7 @@ jobs:
           # per-harness tmux socket (pid + random), so only the diagnostics
           # destination is worth setting here. Diagnostics are written on failure.
           SUBAGENTURA_E2E_DIAGNOSTICS: ${{ runner.temp }}/subagentura-e2e
-        run: npm run test:tui
+        run: pnpm run test:tui
       - name: Upload terminal E2E diagnostics
         if: failure() && matrix.pi-version == '1.2.0'
         uses: actions/upload-artifact@v6
@@ -226,4 +240,4 @@ jobs:
       # Packaging is SDK-independent, so run each packaging check once.
       - name: "Verify published tarball is loadable (regression: v2.0.0 missing helpers.ts)"
         if: matrix.pi-version == '1.2.0'
-        run: npx vitest run published-tarball.test.ts
+        run: pnpm exec vitest run published-tarball.test.ts

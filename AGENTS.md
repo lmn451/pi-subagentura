@@ -8,21 +8,23 @@ A public [Pi](https://pi.dev) extension that adds in-process and attachable sub-
 - **Pi extension** — single entry point: `./src/subagent.ts` (declared in `package.json#pi.extensions`).
 - **TypeScript, ESM, strict mode**, `target: ESNext`, Node ≥ 22.23.2, Pi SDK ≥ 1.2.0 (development pin 1.12.0). CI verifies the minimum Node runtime and both the minimum and latest published Pi SDKs.
 - **Runtime deps** are `@juanibiapina/pi-extension-settings`, `acorn`, and `is-path-inside`. Pi SDKs are peer dependencies.
-- **Tests** are Vitest suites under `tests/` as `*.test.ts`; the npm scripts define the unit, property, multiplexer, Pi-session, and terminal subsets.
+- **Tests** are Vitest suites under `tests/` as `*.test.ts`; the pnpm scripts define the unit, property, multiplexer, Pi-session, and terminal subsets.
 - **CI** has a minimum-Node job and a Pi SDK version matrix. See `.github/workflows/ci.yml` for the checks that run for each event and matrix entry.
 
 ## Build / test / verify
 
+Use pnpm 12.31.0. Run `pnpm run worktree:setup` in each new worktree. Never share `node_modules` or set a worktree-specific store. Use npm only for package and consumer checks and publishing.
+
 Always run all of these before committing:
 
 ```bash
-npm run typecheck   # source/test compilation plus scoped boundary checks
-npm test            # vitest run
-npm run format:check  # oxfmt --check
-npm run pack:check  # npm pack --dry-run, mirrors the publish step
+pnpm run typecheck   # source/test compilation plus scoped boundary checks
+pnpm test            # vitest run
+pnpm run format:check  # oxfmt --check
+pnpm run pack:check  # npm pack --dry-run, mirrors the publish step
 ```
 
-The pre-commit hook (`simple-git-hooks` → `lint-staged` → `oxfmt`) formats staged files. The pre-push hook runs the third command across the repository. Install or refresh both with `npm run hooks:install`. Skip either for emergencies with `SKIP_SIMPLE_GIT_HOOKS=1`.
+The pre-commit hook (`simple-git-hooks` → `lint-staged` → `oxfmt`) formats staged files. The pre-push hook runs the third command across the repository. Install or refresh both with `pnpm run hooks:install`. Skip either for emergencies with `SKIP_SIMPLE_GIT_HOOKS=1`.
 
 `tsconfig.core.json` incrementally enables `noUncheckedIndexedAccess` and
 `exactOptionalPropertyTypes` for dependency-light identifier and usage modules
@@ -299,7 +301,7 @@ When Pi exposes the repository's `pi-subagentura-debug` skill, explicitly load i
 - **Minimal changes.** Don't refactor unrelated code, don't rename for taste, don't reformat the file you're in. One concern per commit.
 - **Handle closed alternatives exhaustively.** When behavior depends on a parsed discriminated union, switch on its tag and use `default: return assertNever(value)` from `src/assert-never.ts`. Do not cast to `never`. Keep guards for independent conditions and keep safe fallback behavior for unknown inputs, external events, and partial observers.
 - **Parse external input at the boundary.** Treat decoded JSON as unknown. Return typed domain values from parsers; use the existing identifier brands only after validation. Represent related fields with discriminated unions when their combinations matter. Recheck live state and authority at the time of an action.
-- **Verify after every change.** `npm test` and `npm run typecheck` are fast. Run them. If your change is in a hot path (`subagent.ts`), also exercise the relevant test file in isolation.
+- **Verify after every change.** `pnpm test` and `pnpm run typecheck` are fast. Run them. If your change is in a hot path (`subagent.ts`), also exercise the relevant test file in isolation.
 - **Write the regression test first** for any bug fix. Watch it fail on the unfixed code, then fix, then watch it pass. No "I'll add the test later."
 - **When spawning sub-agents to review your work**, give them the exact diff/commit, a focused angle, and ask for a written report. Don't ask them to fix anything — they will, and you'll have a fight.
 

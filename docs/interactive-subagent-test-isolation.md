@@ -153,26 +153,26 @@ real child state in a shared fixture registry merely to inspect its status.
 
 ## Real multiplexer tests
 
-The ordinary `npm test` command excludes the real tmux, Zellij, Herdr, and kitty
+The ordinary `pnpm test` command excludes the real tmux, Zellij, Herdr, and kitty
 integration files. Rex CLI behavior is tested with mocked public-command
 contracts; any real Rex integration must be opt-in and use an isolated Rex
 session, never the user's working session. Use the backend-specific scripts when
 command and process behavior matters:
 
 ```bash
-npm run test:tmux
-npm run test:zellij
-npm run test:herdr
-npm run test:kitty
+pnpm run test:tmux
+pnpm run test:zellij
+pnpm run test:herdr
+pnpm run test:kitty
 ```
 
 `test:herdr` uses the current managed Herdr pane and skips when none is
-available. Use `npm run test:herdr:headless` to start an isolated temporary
+available. Use `pnpm run test:herdr:headless` to start an isolated temporary
 Herdr server on Linux or macOS, run the suite inside a real pane, and require
 zero skipped tests. CI uses this command on both SDK legs. See
 [Herdr CI setup and diagnostics](../CONTRIBUTING.md#real-herdr-integration-coverage).
 
-`npm run test:kitty` skips unless it is pointed at a disposable kitty instance,
+`pnpm run test:kitty` skips unless it is pointed at a disposable kitty instance,
 and it refuses the socket of the kitty that runs it. Ordinary tests use a fake
 `kitty` executable, and test setup removes every inherited `KITTY_*` variable.
 See [testing.md](./testing.md#kitty-fake-binary-scrubbed-markers-and-a-disposable-instance).
@@ -185,7 +185,7 @@ restores environment variables, and removes its temporary root. For a manual
 run, choose a unique socket name rather than the default tmux server:
 
 ```bash
-PI_SUBAGENTURA_TMUX_SOCKET=pi-subagentura-check-$$ npm run test:tmux
+PI_SUBAGENTURA_TMUX_SOCKET=pi-subagentura-check-$$ pnpm run test:tmux
 ```
 
 The socket setting is consumed by `src/multiplexer-tmux.ts`, which adds
@@ -193,7 +193,7 @@ The socket setting is consumed by `src/multiplexer-tmux.ts`, which adds
 and an abruptly terminated test process may skip hook cleanup; inspect the
 named server before reusing it.
 
-For full Pi and TUI behavior, use `npm run test:tui`. The terminal harness in
+For full Pi and TUI behavior, use `pnpm run test:tui`. The terminal harness in
 `tests/terminal-e2e/harness.mjs` creates a random per-harness tmux socket and
 session, uses deterministic provider fixtures, and tears down its process
 groups and tmux server. Its network guard and assertion rules are documented in
@@ -203,13 +203,13 @@ groups and tmux server. Its network guard and assertion rules are documented in
 
 Use the smallest command that covers the behavior under change:
 
-| Command                 | Coverage boundary                                                                                                                            |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm test`              | Vitest suite excluding real mux integration and `tests/terminal-e2e/**`; includes the provider and network-guard contract tests in `tests/`. |
-| `npm run test:unit`     | Unit-oriented suite; also excludes Pi-session delivery, property, published-tarball, real mux, and terminal suites.                          |
-| `npm run test:pi`       | Pi-session delivery integration tests using the faux provider and session harness.                                                           |
-| `npm run test:property` | Fast-check property suites.                                                                                                                  |
-| `npm run test:tui`      | Real Pi CLI inside the isolated terminal E2E harness; requires tmux and a resolvable Pi binary.                                              |
+| Command                  | Coverage boundary                                                                                                                            |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm test`              | Vitest suite excluding real mux integration and `tests/terminal-e2e/**`; includes the provider and network-guard contract tests in `tests/`. |
+| `pnpm run test:unit`     | Unit-oriented suite; also excludes Pi-session delivery, property, published-tarball, real mux, and terminal suites.                          |
+| `pnpm run test:pi`       | Pi-session delivery integration tests using the faux provider and session harness.                                                           |
+| `pnpm run test:property` | Fast-check property suites.                                                                                                                  |
+| `pnpm run test:tui`      | Real Pi CLI inside the isolated terminal E2E harness; requires tmux and a resolvable Pi binary.                                              |
 
 The Vitest environment and mux fakes isolate Node-side tests, but they do not
 provide OS-level isolation. `createPiSessionHarness` defaults to an in-memory

@@ -15,7 +15,7 @@
  * `pane send-text` delivery, liveness, and attach-command shape.
  *
  * Excluded from the default `test` script (see `package.json`); run via
- * `npm run test:herdr`. Skipped entirely when herdr is not installed or when
+ * `pnpm run test:herdr`. Skipped entirely when herdr is not installed or when
  * the process is not inside a Herdr-managed pane — Herdr control is
  * deliberately scoped to the session hosting this process, so unlike tmux and
  * zellij there is no relaxed-spawn path that can conjure a server.
