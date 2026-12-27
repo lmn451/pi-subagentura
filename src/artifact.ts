@@ -1397,6 +1397,8 @@ function cleanupRetiredArtifactPayload(dir: string, dryRun?: boolean): boolean {
   const payload = readdirSync(dir).filter(
     (name) =>
       !isPendingLaunchFenceMetadata(name) &&
+      name !== ".ssh" &&
+      name !== ".ssh-exited" &&
       name !== INTERACTIVE_ARTIFACT_OWNER_FILE,
   );
   if (!dryRun) {
@@ -1486,8 +1488,9 @@ function cleanupArtifactRoot(
         continue;
       }
 
-      if (retired) {
-        // A reader may still hold a pre-stop snapshot. Keep its fence in place.
+      if (retired || existsSync(join(candidate, ".ssh-exited"))) {
+        // Preserve local launch fences and the SSH exit proof. A later
+        // capacity sweep may still need it to retire the lineage manifest.
         if (!cleanupRetiredArtifactPayload(candidate, options?.dryRun))
           continue;
       } else if (!options?.dryRun) {

@@ -486,7 +486,10 @@ function cleanupScopeGeneration(
     const unresolvedStop =
       hasPendingStopFence(state.artifactDir) ||
       (pendingClaim !== undefined &&
-        pendingClaim !== state.lifecycle?.parentCancellationEventId);
+        // Even after folding the SSH event, only the poller knows when its
+        // delivery checkpoint and exact claim can safely retire together.
+        (ssh.remote(state) ||
+          pendingClaim !== state.lifecycle?.parentCancellationEventId));
     if (
       !cancellationFailed &&
       !unresolvedStop &&

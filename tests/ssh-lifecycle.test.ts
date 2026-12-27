@@ -6,6 +6,7 @@ import { pollArtifactChanges } from "../src/artifact-poller";
 import { cancelAllFlows } from "../src/cancel-all-flows";
 import { registerCancelAllFlows } from "../src/cancel-all-flows-registration";
 import { registerSessionHandlers } from "../src/session-handlers";
+import { cleanupOldArtifacts } from "../src/artifact";
 import {
   loadInteractiveStates,
   readPendingCancellationWriteId,
@@ -107,7 +108,8 @@ sleep 60`,
           spawnSync("tmux", ["-L", `pi-${id}`, "kill-server"]);
       }
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    // A terminating wrapper can append its final event after kill-server.
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 });
   });
   const tools = new Map();
   const sendMessage = vi.fn();
@@ -586,7 +588,7 @@ exec real-tmux "$@"`,
   });
 
   it("reports unconfirmed cancel-all stops and reuses the claim on retry", async () => {
-    const f = fixture();
+    const f = fixture(1);
     const s = await f.start();
     const { pi } = f.scope;
     const notify = vi.fn();
@@ -632,6 +634,14 @@ exec real-tmux "$@"`,
       { timeout: 5000 },
     );
     expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
+    f.scope.interactiveStates.clear();
+    const cleanup = cleanupOldArtifacts(join(f.cwd, "subagentura"), 60_000, {
+      now: Date.now() + 120_000,
+      ownerSessionId: "parent",
+    });
+    expect(cleanup).toMatchObject({ removed: 1, errors: [] });
+    expect(fs.existsSync(join(s.artifactDir, "events.ndjson"))).toBe(false);
+    expect((await f.start()).id).not.toBe(s.id);
   });
 
   it.each([false, true])(
@@ -687,9 +697,24 @@ exec real-tmux "$@"`,
     "resume",
     "offline",
     "replacement",
+    "pending notice",
   ])("handles SSH lifecycle teardown: %s", async (mode) => {
     const f = fixture();
     const s = await f.start();
+    if (mode === "pending notice") {
+      await f.cancel(s.id);
+      f.scope.pi.appendEntry = () => {
+        throw new Error("notice storage unavailable");
+      };
+      await vi.waitFor(
+        async () => {
+          await f.tick();
+          expect(s.lifecycle?.parentCancellationEventId).toBeTruthy();
+          expect(s.pendingDeliveries?.length).toBeGreaterThan(0);
+        },
+        { timeout: 5000 },
+      );
+    }
     f.scope.interactiveStates.clear();
     const handlers = new Map<string, Function>();
     const scope = registerSessionHandlers({
@@ -710,6 +735,15 @@ exec real-tmux "$@"`,
       await start({ reason: "resume" }, ctx);
       const restored = scope.interactiveStates.get(s.id)!;
       expect(restored).toBeDefined();
+      if (mode === "pending notice") {
+        expect(restored.status).toBe("cancelled");
+        const claim = readPendingCancellationWriteId(s.artifactDir);
+        expect(claim).toBe(restored.lifecycle?.parentCancellationEventId);
+        await shutdown({ reason: "new" }, ctx);
+        expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeDefined();
+        expect(readPendingCancellationWriteId(s.artifactDir)).toBe(claim);
+        return;
+      }
       restored.status = "idle";
       if (mode === "offline") f.ssh(offline);
       const reason =
