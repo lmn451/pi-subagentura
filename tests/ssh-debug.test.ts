@@ -134,8 +134,16 @@ exec /bin/sh -c "$3"`,
 
   it("rejects noisy stdout and SSH errors without printing remote data", () => {
     for (const status of [0, 255]) {
-      executable("ssh", `echo private; echo private >&2; exit ${status}`);
+      // Read the request before exiting, like the real remote probe. An early
+      // exit can fail the stdin write before stdout validation runs.
+      executable(
+        "ssh",
+        `IFS= read -r cwd || exit 1
+printf '%s' "$cwd" > received
+echo private; echo private >&2; exit ${status}`,
+      );
       const result = run("--probe", "dev", home);
+      expect(fs.readFileSync(join(home, "received"), "utf8")).toBe(home);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain(
         status === 0 ? "Unexpected stdout" : "SSH or remote version command",
