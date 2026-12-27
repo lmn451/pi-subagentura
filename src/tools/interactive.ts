@@ -1,4 +1,5 @@
 import * as ssh from "../ssh";
+import { abortableWait } from "../abortable-wait";
 import {
   CAPTURE_RESPONSE_FILE,
   resolveAgentLaunch,
@@ -370,7 +371,20 @@ function persistInteractiveRollbackTombstone(
   }
 }
 
-function rollbackInteractiveSpawn(state: InteractiveSubagentState): void {
+async function rollbackInteractiveSpawn(
+  state: InteractiveSubagentState,
+): Promise<void> {
+  if (ssh.remote(state)) {
+    // Never discard a remote recovery row on an unconfirmed rollback.
+    if (
+      resolveLiveSessionScope(state.sessionOwner)?.interactiveStates.get(
+        state.id,
+      ) !== state
+    )
+      return;
+    await ssh.stop(state, "signal");
+    return;
+  }
   state.completionPolicy = undefined;
   state.completionGroupId = undefined;
   try {
@@ -551,7 +565,7 @@ export function registerInteractiveSubagentTools(
 ): void {
   const sshApprovals = new WeakMap<
     SessionScope,
-    { generation: number; hosts: Set<string> }
+    { generation: number; hosts: Set<string>; tail: Promise<void> }
   >();
   const toolToken: SessionToolToken | undefined = registrationScope
     ? { id: registrationScope.id }
@@ -671,16 +685,20 @@ export function registerInteractiveSubagentTools(
           stage === "parent_shutdown" ? "cancelled" : "rejected",
         );
       };
-      if (signal?.aborted) {
+      const cancelledLaunch = () => {
         resolveFailedLaunch("cancelled");
         return {
           content: [
-            { type: "text", text: "Interactive sub-agent launch cancelled." },
+            {
+              type: "text" as const,
+              text: "Interactive sub-agent launch cancelled.",
+            },
           ],
           details: { status: "cancelled" },
           isError: true,
         };
-      }
+      };
+      if (signal?.aborted) return cancelledLaunch();
       if (!registration) {
         reportSpawnFailure(
           staleScope?.lifecycle === "shutdown"
@@ -835,13 +853,18 @@ export function registerInteractiveSubagentTools(
           ssh.validate(host, {
             cwd: targetCwd,
             parentCwd: ctx.cwd,
+            spawnTreeContext: registration.scope.spawnTreeContext,
             muxPreference: params.mux,
           });
           const scope = registration.scope;
+          const retirement = (scope.sshApprovalAbort ??= new AbortController());
+          const approvalSignal = signal
+            ? AbortSignal.any([signal, retirement.signal])
+            : retirement.signal;
           const check = () => {
             if (
               !ctx.hasUI ||
-              signal?.aborted ||
+              approvalSignal.aborted ||
               resolveLiveSessionScope(launchOwner) !== scope
             )
               throw new Error(
@@ -854,40 +877,52 @@ export function registerInteractiveSubagentTools(
             approvals = {
               generation: launchOwner.generation,
               hosts: new Set(),
+              tail: Promise.resolve(),
             };
             sshApprovals.set(scope, approvals);
           }
-          if (!approvals.hosts.has(host)) {
-            const allow = await ctx.ui.confirm(
-              "Allow SSH launches?",
-              "Allow remote agents on SSH destination " +
-                host +
-                " for this session? Tasks and launch instructions will be sent there. This does not approve sharing conversation history.",
-            );
+          const approval = approvals.tail.then(async () => {
             check();
-            if (allow !== true)
-              throw new Error("SSH destination not approved.");
-            approvals.hosts.add(host);
-          }
-          if (
-            includeContext === true ||
-            (includeContext === false && context !== undefined)
-          ) {
-            const share = await ctx.ui.confirm(
-              "Share context for this launch?",
-              "Send " +
-                (includeContext
-                  ? "the parent conversation"
-                  : "the supplied context") +
-                " to " +
-                host +
-                "? It may contain private information. Declining cancels this launch.",
-            );
-            check();
-            if (share !== true)
-              throw new Error("SSH context sharing not approved.");
-          }
+            if (!approvals.hosts.has(host)) {
+              const allow = await ctx.ui.confirm(
+                "Allow SSH launches?",
+                "Allow remote agents on SSH destination " +
+                  host +
+                  " for this session? Tasks and launch instructions will be sent there. This does not approve sharing conversation history.",
+                { signal: approvalSignal },
+              );
+              check();
+              if (allow !== true)
+                throw new Error("SSH destination not approved.");
+              approvals.hosts.add(host);
+            }
+            if (
+              includeContext === true ||
+              (includeContext === false && context !== undefined)
+            ) {
+              const share = await ctx.ui.confirm(
+                "Share context for this launch?",
+                "Send " +
+                  (includeContext
+                    ? "the parent conversation"
+                    : "the supplied context") +
+                  " to " +
+                  host +
+                  "? It may contain private information. Declining cancels this launch.",
+                { signal: approvalSignal },
+              );
+              check();
+              if (share !== true)
+                throw new Error("SSH context sharing not approved.");
+            }
+          });
+          // Pi 1.2 has one selector. Cancel the caller's wait, but advance
+          // the queue only when the actual dialog settles, even on denial.
+          approvals.tail = approval.catch(() => undefined);
+          await abortableWait(approval, approvalSignal);
+          check();
         } catch (error) {
+          if (signal?.aborted) return cancelledLaunch();
           reportSpawnFailure("context");
           const message =
             error instanceof Error ? error.message : "SSH approval failed.";
@@ -999,9 +1034,13 @@ export function registerInteractiveSubagentTools(
             lastFailure = failure;
           },
         });
+        if (host && signal?.aborted) {
+          await rollbackInteractiveSpawn(state);
+          throw new InteractiveLaunchCancelledError();
+        }
         if (!resolveLiveSessionScope(launchOwner)) {
           reportSpawnFailure("parent_shutdown", state.mux);
-          rollbackInteractiveSpawn(state);
+          await rollbackInteractiveSpawn(state);
           throw new Error(
             "Interactive launch cancelled: its parent session is no longer live",
           );
@@ -1023,7 +1062,7 @@ export function registerInteractiveSubagentTools(
               "completion_registration",
             );
             releaseCompletionGroup(completionReservation);
-            rollbackInteractiveSpawn(state);
+            await rollbackInteractiveSpawn(state);
             return {
               content: [
                 {
@@ -1202,10 +1241,11 @@ export function registerInteractiveSubagentTools(
         };
       }
 
-      const targets = states.filter(ssh.remote);
-      if (targets.length) {
-        await Promise.all(targets.map(ssh.poll));
-        pruneDeadInteractiveSubagents(targets);
+      // A single explicit refresh can wait for its own host. A list must not
+      // wait for the slowest destination or start an unbounded SSH fan-out.
+      if (params.jobId && ssh.remote(states[0])) {
+        await ssh.poll(states[0]);
+        pruneDeadInteractiveSubagents(states);
       }
       const sections = states.map((state) => {
         return formatInteractiveState(state);
@@ -1296,6 +1336,17 @@ export function registerInteractiveSubagentTools(
         ctx.ui,
         registration?.scope ? sessionOwner(registration.scope) : undefined,
       );
+      if (ssh.remote(state) && state.status === "exited") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Interactive sub-agent ${state.id} already exited.`,
+            },
+          ],
+          details: { ...state },
+        };
+      }
       let snapshotText = "";
       if (state.cancellationSnapshot?.path) {
         snapshotText = ` Snapshot ${state.cancellationSnapshot.status}: ${state.cancellationSnapshot.path}`;

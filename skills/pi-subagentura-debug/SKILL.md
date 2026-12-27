@@ -1,6 +1,6 @@
 ---
 name: pi-subagentura-debug
-description: Diagnose pi-subagentura sub-agent launches, tool calls, working-directory and multiplexer problems, and artifact delivery. Use when a tool call fails, an interactive child fails before or after pane creation, `.pi/subagentura-state.json` cannot be read or mutated, an unsupported interactive state schema or persistence errors are reported, or completion/artifacts are missing, including suspected nested-Pi artifact-identity contamination.
+description: Diagnose pi-subagentura sub-agent launches, SSH, tool calls, working-directory and multiplexer problems, and artifact delivery. Use when a tool call fails, an interactive child fails before or after pane creation, `.pi/subagentura-state.json` cannot be read or mutated, an unsupported interactive state schema or persistence errors are reported, or completion/artifacts are missing, including suspected nested-Pi artifact-identity contamination.
 level: beginner
 ---
 
@@ -43,6 +43,46 @@ jq -c 'select(.event == "extension_tool_call" or .event == "tool_start")' .pi-de
 ```
 
 Use each event's `event` and `timestamp` fields to follow a sequence.
+
+## Remote SSH agents
+
+For `subagent_interactive` with `host`, use the [SSH setup guide](https://github.com/lmn451/pi-subagentura#remote-agents-over-ssh)
+and the installed version's README. Local mux detection does not select the
+remote tmux server. Do not connect, change SSH settings or start a tunnel
+without permission.
+
+1. Check that the caller is the root Pi session, not a local or remote child.
+   Verify the alias, absolute remote `cwd`, and `mux` (omitted, `auto` or
+   `tmux`). Separate a refused destination or context prompt from a failed
+   connection. A branch read for local split planning is not a transmission.
+2. For trusted configs only, inspect `ssh -G -ToBatchMode=yes -- build`
+   privately. Substitute the approved alias. Check hostname, user, port,
+   host key alias and proxy. This does not connect to the server or test
+   access, but `Match exec` can run local commands. Check an existing SSM
+   listener separately from a per-connection `ProxyCommand`. A tailnet name
+   does not establish which SSH server or policy handles the connection.
+3. With permission, run this from the installed skill directory:
+
+   ```sh
+   node scripts/ssh-check.mjs --probe build /srv/project
+   ```
+
+   This makes a real batch SSH connection and can invoke a configured proxy.
+   It requires a known host key and sends only a fixed command and the path.
+   It checks directory access, Bash and version commands, not a Pi session.
+   Compare Node (≥ 22.23.2) and Pi (≥ 1.2.0). For unexpected stdout, check
+   shell banners and version formats. For a timeout or SSH error, check the
+   route, host key, noninteractive login and any SSM or Tailscale recheck.
+   Each automated SSH call has a 15-second timeout. Keep raw traces private.
+
+4. `Remote cwd, Pi or tmux unavailable` means remote preflight rejected the
+   launch. Check directory access and noninteractive `PATH`. For an existing
+   pane, check remote project trust, provider login and extension loading.
+   An unconfirmed operation or `unknown` status does not prove exit. Restore
+   access first. In the same parent session and project, check
+   `get_interactive_subagent_status` and `list_subagent_artifacts` before
+   repeating a launch, follow-up or cancellation. Status checks can use SSH.
+   Do not edit the local mirror or remote `~/.pi/ssh/<id>/` to force recovery.
 
 ## Interactive child launch triage
 

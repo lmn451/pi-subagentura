@@ -1148,9 +1148,11 @@ export async function launchInteractiveSubagent(params: {
     const systemPromptContent = params.persona
       ? `# Persona\n\n${params.persona}\n\n`
       : "";
-    const coordination = spawnTreeContext?.splitMode
-      ? `${CHILD_COORDINATION_PROMPT}\n\n`
-      : "";
+    const coordination = host
+      ? "SSH agents cannot launch interactive children. Report any delegation needs to the parent.\n\n"
+      : spawnTreeContext?.splitMode
+        ? `${CHILD_COORDINATION_PROMPT}\n\n`
+        : "";
     writeFileSync(
       paths.systemPromptFile,
       `${systemPromptContent}${coordination}${protocol}`,
@@ -1702,8 +1704,14 @@ export async function launchInteractiveSubagent(params: {
     pending?.release();
   }
   if (host) {
+    let acknowledged = false;
     try {
-      await ssh.start(state);
+      await ssh.start(state, assertCurrent);
+      acknowledged = true;
+      assertCurrent();
+      if (readPendingCancellationWriteId(state.artifactDir) !== undefined)
+        throw new InteractiveLaunchCancelledError();
+      ssh.publishGroup(state);
     } catch (error) {
       reportSpawnFailure("pane_launch", mux.name, "pane_launch");
       interactiveCreatedTelemetry.delete(state);
@@ -1713,7 +1721,19 @@ export async function launchInteractiveSubagent(params: {
       } else {
         state.completionPolicy = "each";
         delete state.completionGroupId;
-        state.status = "unknown";
+        if (state.status !== "cancelled") state.status = "unknown";
+        if (
+          (params.signal?.aborted || acknowledged) &&
+          state.status !== "cancelled" &&
+          resolveLiveSessionScope(liveOwner) === liveScope
+        ) {
+          try {
+            await ssh.stop(state, "signal");
+          } catch (stopError) {
+            throw new InteractiveLaunchCancelledError(stopError, true);
+          }
+          throw new InteractiveLaunchCancelledError(error);
+        }
       }
       throw error;
     }
