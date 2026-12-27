@@ -1148,9 +1148,11 @@ export async function launchInteractiveSubagent(params: {
     const systemPromptContent = params.persona
       ? `# Persona\n\n${params.persona}\n\n`
       : "";
-    const coordination = spawnTreeContext?.splitMode
-      ? `${CHILD_COORDINATION_PROMPT}\n\n`
-      : "";
+    const coordination = host
+      ? "SSH agents cannot launch interactive children. Report any delegation needs to the parent.\n\n"
+      : spawnTreeContext?.splitMode
+        ? `${CHILD_COORDINATION_PROMPT}\n\n`
+        : "";
     writeFileSync(
       paths.systemPromptFile,
       `${systemPromptContent}${coordination}${protocol}`,

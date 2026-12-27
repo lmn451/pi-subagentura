@@ -14,9 +14,19 @@ import { TmuxMultiplexer } from "./multiplexer-tmux";
 const alias = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export function validate(
   host: string,
-  p: { cwd: string; parentCwd?: string; muxPreference?: string },
+  p: {
+    cwd: string;
+    parentCwd?: string;
+    muxPreference?: string;
+    spawnTreeContext?: { role: string };
+  },
 ) {
   assert(typeof host === "string" && alias.test(host), "Invalid SSH host");
+  // An ancestor cannot stop a lineage-only SSH pane through a local mux.
+  assert(
+    p.spawnTreeContext?.role !== "descendant",
+    "SSH requires a root parent",
+  );
   assert(p.cwd.startsWith("/") && p.parentCwd, "Remote cwd required");
   assert([undefined, "auto", "tmux"].includes(p.muxPreference), "Need tmux");
 }
@@ -65,7 +75,12 @@ if(files){
       v='set -e\n(set -C; echo "$TMUX_PANE $$" > started)\n'+v.replaceAll(esc(local),()=>esc(dir)).replaceAll(esc(session),()=>esc(dir)+"/session.jsonl")
     }else if(p.endsWith(".json")){
       const b=JSON.parse(v); (b.context||b).artifactDir=dir
-      if(b.context)b.context.sessionRoot=dir
+      // A remote lineage store is not visible to the root's live-node cap.
+      if(b.context){
+        b.context.sessionRoot=dir
+        b.context.maxDepth=b.context.depth
+        delete b.context.splitMode
+      }
       v=JSON.stringify(b)
     }else if(p.endsWith("-system.md")) v=v.replaceAll(local,()=>dir)
     put(p,v)

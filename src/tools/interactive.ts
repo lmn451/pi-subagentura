@@ -840,6 +840,7 @@ export function registerInteractiveSubagentTools(
           ssh.validate(host, {
             cwd: targetCwd,
             parentCwd: ctx.cwd,
+            spawnTreeContext: registration.scope.spawnTreeContext,
             muxPreference: params.mux,
           });
           const scope = registration.scope;

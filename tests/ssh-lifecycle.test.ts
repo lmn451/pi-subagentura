@@ -533,6 +533,35 @@ exec real-tmux "$@"`,
     expect((await f.launch()).details.error).toMatch(/max nodes/);
   });
 
+  it("gives an SSH child a leaf bootstrap and denies nested SSH", async () => {
+    const f = fixture();
+    const s = await f.start();
+    const dir = f.dir(s.id);
+    const file = fs
+      .readdirSync(dir)
+      .find((name) => name.startsWith(".lineage-bootstrap-"))!;
+    const context = parseSpawnTreeContext(
+      JSON.parse(fs.readFileSync(join(dir, file), "utf8")).context,
+    );
+    expect(context.maxDepth).toBe(context.depth);
+    f.scope.spawnTreeContext = context;
+    expect(
+      (
+        await f.run("subagent_interactive", {
+          task: "nested",
+          cwd: f.cwd,
+          mux: "zellij",
+        })
+      ).details.error,
+    ).toMatch(/depth/);
+    f.scope.spawnTreeContext = parseSpawnTreeContext({
+      ...context,
+      maxDepth: 4,
+    });
+    expect((await f.launch()).isError).toBe(true);
+    expect(f.scope.interactiveStates.size).toBe(1);
+  });
+
   it("keeps unknown agents at the cap but frees capacity after exit", async () => {
     const f = fixture(1);
     f.executable(
