@@ -183,6 +183,7 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CANCEL]",
   "[E2E:ERROR]",
   "[E2E:CHILD_SMOKE]",
+  "[E2E:CHILD_HERDR_CORE]",
   "[E2E:CHILD_CMUX_PACKAGE]",
   "[E2E:CHILD_CMUX_PACKAGE_FOLLOWUP]",
   "[E2E:CHILD_SYNC_CONTEXT]",
@@ -525,7 +526,10 @@ async function runRequest(
 
   if (isChild) {
     const isCmuxPackage = marker.startsWith("[E2E:CHILD_CMUX_PACKAGE");
-    const isInteractive = marker.includes("CHILD_INTERACTIVE") || isCmuxPackage;
+    const settleAfterWrite =
+      isCmuxPackage || marker === "[E2E:CHILD_HERDR_CORE]";
+    const isInteractive =
+      marker.includes("CHILD_INTERACTIVE") || settleAfterWrite;
     const interactiveTurn = marker.includes("FOLLOWUP") ? "2" : "1";
     if (isInteractive && state.stage === "initial") {
       if (isCmuxPackage && interactiveTurn === "2") {
@@ -571,7 +575,7 @@ async function runRequest(
         diagnostic({ marker, requestSeq, afterStage: "staging", gate });
         await waitForGate(gate, options?.signal);
       }
-      if (isCmuxPackage) {
+      if (settleAfterWrite) {
         const final = message([
           { type: "text", text: `Child result for ${marker}.` },
         ]);
@@ -862,9 +866,8 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
   if (marker === "[E2E:HERDR_CORE_INTERACTIVE]") {
     return toolCall("e2e-core-interactive-1", "subagent_interactive", {
       name: "Core review child",
-      task: "[E2E:CHILD_SMOKE] Review the startup fixture.",
+      task: "[E2E:CHILD_HERDR_CORE] Review the startup fixture.",
       model: "subagentura-e2e/mock",
-      mux: "herdr-core",
       routingDescription: "Reviews the Core startup fixture.",
       splitPlan: ["Reviews the Core startup fixture."],
     });

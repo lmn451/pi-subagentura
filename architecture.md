@@ -586,7 +586,13 @@ In `auto` mode, current process-environment markers provide bounded candidate
 selectors only. The activation-time prompt/telemetry snapshot is not native mux
 authority. `multiplexer-current-context.ts` combines bounded live backend
 queries with the process ancestry/TTY snapshot from
-`multiplexer-process-context.ts`. cmux verifies the exact socket, workspace, and
+`multiplexer-process-context.ts`. For a valid Herdr Core candidate on macOS,
+Pi reads PID/PPID links, requests details for each PID in its ancestry
+separately, then checks every link again in a fresh snapshot. This avoids
+slow PID-list queries. Each attempt has one deadline. These checks are not
+atomic with pane creation and cannot rule out PID reuse with identical links.
+
+cmux verifies the exact socket, workspace, and
 surface with `system.identify` on Pi's controlling TTY. kitty is a candidate
 only when `KITTY_LISTEN_ON` is a `unix:` address; `KITTY_WINDOW_ID` alone is not
 host evidence and leaves detached tmux available. The kitty probe runs

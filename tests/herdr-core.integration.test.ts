@@ -53,8 +53,11 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
         "60",
       ).address;
       const parentPid = hc("get", "--json", parent).pid;
-      const context = readProcessContext(parentPid);
-      expect(context).toBeDefined();
+      let diagnostic: string | undefined;
+      const context = readProcessContext(parentPid, "ancestry", (failure) => {
+        diagnostic = JSON.stringify(failure);
+      });
+      expect(context, diagnostic).toBeDefined();
       if (!context) throw new Error("No process context for real hc terminal");
       process.env.HC_TERMINAL_ID = parent;
       const target = {
@@ -207,6 +210,9 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
     const poll = { timeout: 12_000, interval: 150 };
     try {
       setUpPiPackages(agentDir, cwd);
+      // An implicit macOS Core start can discard the isolated Pi profile,
+      // offline setting and network guard before the parent even starts.
+      hc("server", "start", "--json");
       const { address: parent } = JSON.parse(
         hc(
           "run",
@@ -291,8 +297,12 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
           source: "agent_settled",
         },
       ]);
+      const completion = events.find((event) => event.type === "completion");
+      expect(readFileSync(completion.output.path, "utf8")).toContain(
+        "[E2E:INTERACTIVE_OUTPUT_1]",
+      );
       expect(screen(child.address)).toContain(
-        "Child result for [E2E:CHILD_SMOKE].",
+        "Child result for [E2E:CHILD_HERDR_CORE].",
       );
 
       const network = readJsonLines(networkLog);

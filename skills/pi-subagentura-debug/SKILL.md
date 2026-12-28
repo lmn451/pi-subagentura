@@ -100,8 +100,9 @@ Herdr, or other terminal.
 2. **Prove process and terminal identity.** From read-only process inspection
    of the affected Pi PID and its ancestry, record PID, PPID, TTY, and command
    name. On macOS with a valid Herdr Core candidate, the selector first reads
-   `ps -axo pid=,ppid=`, then reads TTY and command names only for Pi and its
-   ancestors. Both snapshots must agree and share one budget per attempt.
+   `ps -axo pid=,ppid=`, then reads PID, PPID, TTY and command name for Pi and
+   each ancestor, one PID per command. It checks all PID/PPID links again
+   before probing the host. All reads must agree and share one deadline.
    Async Core inspections share two slots per Pi process. A retry keeps its
    slot and starts again from `links`. Other macOS and Linux paths use a
    single `ps -axo pid=,ppid=,tty=,comm=` read per attempt.
@@ -113,12 +114,17 @@ Herdr, or other terminal.
    the selector before host verification; it does not establish a host CLI
    failure. For any failed mux process read, save `stage`, `reason`, and
    `elapsed` from the tool result. `process_table` is the single full-table
-   read. On the two-read macOS Core path, `links` is the first read and
-   `details` is the second. Elapsed time excludes any queue wait. `ps_timeout` means
+   read. On macOS Core, `links` covers both PID/PPID snapshots and `details`
+   covers the individual reads. A `queue` rejection reports `queue_full` or
+   `queue_expired`. Elapsed time excludes the queue wait. `ps_timeout` means
    the command timed out; `deadline_elapsed` means the inspection used its
    budget without a command timeout. `invalid_table`, `invalid_chain`, and
    `chain_mismatch` identify rejected process evidence. `ps_failed` means a
    different command error. Do not infer a timeout from elapsed time alone.
+   For asynchronous macOS Core checks, the optional debug log records
+   `mux_core_inspection` with `purpose`, `attempt`, `queueMs`, `linksMs`,
+   `detailsMs`, `elapsedMs` and any failure stage and reason. Attempt 0 means
+   no admission. Attempt 2 reuses the slot and has no additional queue wait.
    Keep raw output private. Check optional host markers by presence only, not
    by value: for example `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`, `HERDR_ENV` /
    `HERDR_SOCKET_PATH` / `HERDR_PANE_ID`, `KITTY_WINDOW_ID` /

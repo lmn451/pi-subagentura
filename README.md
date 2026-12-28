@@ -971,7 +971,10 @@ ownership in the background, without Intercom. The agent's startup guidance
 distinguishes detected candidates from a verified mux and pane. This check does
 not measure focus and does not select a launch target. If automatic selection
 fails before creating a pane, use `get_current_pane_activity` for a fresh check
-instead of forcing a backend or repeating the failed launch.
+instead of forcing a backend or repeating the failed launch. If the check
+cannot verify a detected host, the tool text explains whether process
+inspection failed or host ownership could not be verified. A verified pane
+can still have `unknown` focus.
 
 **Example inside cmux.** In the parent Pi, ask: “Start an interactive child to
 review the diff against `master`. Report findings only.” Leave `mux` unset. If

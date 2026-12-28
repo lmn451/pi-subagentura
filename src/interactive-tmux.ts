@@ -1767,9 +1767,14 @@ export interface CurrentPaneActivity {
 }
 
 /** Probe whether the current Pi process's mux pane is active for the user. */
-export async function getCurrentPaneActivity(): Promise<CurrentPaneActivity> {
+export async function getCurrentPaneActivity(
+  reportUnavailable?: (message: string) => void,
+): Promise<CurrentPaneActivity> {
   const context = await resolveCurrentMuxContextAsync();
-  if (context.kind !== "ready") return { status: "unknown" };
+  if (context.kind !== "ready") {
+    if (context.kind === "unavailable") reportUnavailable?.(context.message);
+    return { status: "unknown" };
+  }
   const target = context.target;
   const location = {
     mux: target.mux,
