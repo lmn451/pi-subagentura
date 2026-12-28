@@ -64,6 +64,8 @@ let server: string;
 let trace: string;
 
 beforeEach(() => {
+  // The fake ps below returns a Linux full-table snapshot.
+  vi.spyOn(process, "platform", "get").mockReturnValue("linux");
   clearSessionScopes();
   prepareInProcess.mockReset();
   startInProcess.mockClear();
@@ -148,6 +150,7 @@ process.stdin.on('end', () => setTimeout(finish, Math.max(0, Number(process.env.
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   clearSessionScopes();
   vi.unstubAllEnvs();
   rmSync(cwd, { recursive: true, force: true });

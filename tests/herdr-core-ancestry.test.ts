@@ -8,6 +8,14 @@ import {
   resolveCurrentMuxContextAsync,
 } from "../src/multiplexer-current-context";
 
+vi.mock("node:fs", async (original) => ({
+  ...(await original<typeof import("node:fs")>()),
+  lstatSync: (path: string) => ({
+    isCharacterDevice: () => true,
+    rdev: path === "/dev/ttys001" ? 0x10000001 : 0x10000002,
+  }),
+}));
+
 type Query = (
   file: string,
   args: string[],
@@ -46,7 +54,7 @@ const shell = self + 1;
 const server = self + 2;
 const pids = [self, shell, server, 1].map(String);
 const links = `${self} ${shell}\n${shell} ${server}\n${server} 1\n1 0\n`;
-const details = `${self} ${shell} ttys001 pi\n${shell} ${server} ttys001 sh\n${server} 1 ?? hc\n1 0 ?? launchd\n`;
+const details = `${self} ${shell} 16/1 pi\n${shell} ${server} 16/1 sh\n${server} 1 ?? hc\n1 0 ?? launchd\n`;
 const ancestryFailure = (stage: string, reason: string, elapsedMs = 0) => ({
   kind: "unavailable",
   candidates: ["herdr-core"],
@@ -85,7 +93,7 @@ beforeEach(() => {
     }
     if (
       file === "ps" &&
-      args.join(" ") === `-p ${args[1]} -o pid=,ppid=,tty=,comm=`
+      args.join(" ") === `-p ${args[1]} -o pid=,ppid=,tdev=,comm=`
     ) {
       if (args[1]!.includes(",")) return timeout();
       now += detailTime;
@@ -144,10 +152,10 @@ describe("automatic Herdr Core launch on macOS", () => {
   it("restarts from fresh links after a partial details timeout", async () => {
     query
       .mockReturnValueOnce(graph)
-      .mockReturnValueOnce(`${self} ${shell} ttys001 pi\n`)
+      .mockReturnValueOnce(`${self} ${shell} 16/1 pi\n`)
       .mockImplementationOnce(timeout);
     graph = `${self} ${server}\n${server} 1\n1 0\n`;
-    snapshot = `${self} ${server} ttys001 pi\n${server} 1 ?? sh\n1 0 ?? launchd\n`;
+    snapshot = `${self} ${server} 16/1 pi\n${server} 1 ?? sh\n1 0 ?? launchd\n`;
     reportPid = server;
     linkTime = 1600;
     detailTime = 599;
@@ -286,7 +294,7 @@ describe("automatic Herdr Core launch on macOS", () => {
     const controller = new AbortController();
     query.mockReturnValueOnce(graph).mockImplementationOnce(() => {
       controller.abort(new Error("cancel launch"));
-      return `${self} ${shell} ttys001 pi\n`;
+      return `${self} ${shell} 16/1 pi\n`;
     });
     await expect(resolveMuxForLaunch({}, controller.signal)).rejects.toThrow(
       /cancel launch/,
@@ -314,10 +322,7 @@ describe("automatic Herdr Core launch on macOS", () => {
   });
 
   it("keeps the details byte bound across single PID reads", async () => {
-    snapshot = details.replaceAll(
-      "ttys001",
-      "ttys001 " + "x".repeat(512 * 1024),
-    );
+    snapshot = details.replaceAll("16/1", "16/1 " + "x".repeat(512 * 1024));
     await expect(resolveMuxForLaunch()).rejects.toThrow(
       /stage=details, reason=invalid_table/,
     );
@@ -401,16 +406,19 @@ for (const resolve of [
     ],
     [
       "same PIDs with different parents",
-      `${self} ${server} ttys001 pi\n${server} ${shell} ttys001 sh\n${shell} 1 ?? hc\n1 0 ?? launchd\n`,
+      `${self} ${server} 16/1 pi\n${server} ${shell} 16/1 sh\n${shell} 1 ?? hc\n1 0 ?? launchd\n`,
     ],
-    ["missing detail", details.replace(`${shell} ${server} ttys001 sh\n`, "")],
-    ["malformed tty", details.replace("ttys001", "../tty")],
+    ["missing detail", details.replace(`${shell} ${server} 16/1 sh\n`, "")],
+    ["unverified device", details.replace("16/1", "17/1")],
+    ["malformed tty", details.replace("16/1", "../tty")],
   ])(
     `${resolve.name}: rejects %s before any host check`,
     async (_label, invalid) => {
       snapshot = invalid;
       const reason =
-        _label === "missing detail" || _label === "malformed tty"
+        _label === "missing detail" ||
+        _label === "malformed tty" ||
+        _label === "unverified device"
           ? "invalid_table"
           : "chain_mismatch";
       expect(await resolve(env)).toEqual(ancestryFailure("details", reason));
@@ -419,7 +427,7 @@ for (const resolve of [
   );
 
   it.each([
-    ["wrong PID", `${self + 3} ${shell} ttys001 pi\n`],
+    ["wrong PID", `${self + 3} ${shell} 16/1 pi\n`],
     ["extra row", details],
   ])(
     `${resolve.name}: rejects a %s in a single PID result`,
@@ -439,8 +447,8 @@ for (const resolve of [
   });
   it(`${resolve.name}: refuses an outer shell beyond a nearer mux`, async () => {
     snapshot = details
-      .replace("ttys001 sh", "ttys001 tmux")
-      .replace("?? hc", "ttys002 sh");
+      .replace("16/1 sh", "16/1 tmux")
+      .replace("?? hc", "16/2 sh");
     reportPid = server;
     expect(await resolve(env)).toEqual(ownershipFailure);
   });

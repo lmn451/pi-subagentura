@@ -68,6 +68,8 @@ const block = ${JSON.stringify(child)};
 `;
 
 beforeEach(() => {
+  // The fake ps below returns a Linux full-table snapshot.
+  vi.spyOn(process, "platform", "get").mockReturnValue("linux");
   clearSessionScopes();
   cwd = mkdtempSync(join(tmpdir(), "rex-heartbeat-"));
   trace = join(cwd, "trace.ndjson");
@@ -125,6 +127,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(cwd, { recursive: true, force: true });
   clearSessionScopes();
