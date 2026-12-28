@@ -46,6 +46,7 @@ import {
 import { registerNamedAgents } from "./named-agents";
 import { detectEnvironment } from "./environment";
 import { registerSessionHandlers } from "./session-handlers";
+import { registerOwnedReset } from "./owned-reset";
 import {
   acquireRuntimeChildArtifactOwnership,
   CHILD_ARTIFACT_BOOTSTRAP_ENV,
@@ -321,6 +322,7 @@ export default function (pi: ExtensionAPI) {
       undefined,
       environment,
     );
+    registerOwnedReset(pi, sessionScope, childArtifactOwnership);
     registerInteractiveSubagentTools(pi, sessionScope, true);
     registerSubagentArtifactsCleanupTool(pi, sessionScope);
     registerSubagentModelListTool(pi);

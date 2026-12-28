@@ -105,10 +105,16 @@ import {
 import { hasPendingStopFence } from "./pending-stop-fence";
 import { getMux } from "./multiplexer";
 import * as ssh from "./ssh";
+import {
+  resetOwnedChild,
+  settleLaunches,
+  unresolvedLaunches,
+} from "./owned-reset";
 
 type PollerState = typeof globalThis & {
   __piSubagenturaInteractivePollerHandle?: ReturnType<typeof setInterval>;
   __piSubagenturaSshWarnings?: Map<string, string[]>;
+  __piSubagenturaResetWarnings?: Map<string, string[]>;
 };
 
 function getGlobalState(): PollerState {
@@ -131,6 +137,17 @@ function warnSshCleanup(ctx: ExtensionContext | undefined, ids: string[]) {
     );
   } catch {
     /* A retired UI must not interrupt session replacement. */
+  }
+}
+
+function warnReset(ctx: ExtensionContext | undefined, ids: string[]) {
+  try {
+    ctx?.ui?.notify?.(
+      `Interactive cleanup not confirmed for ${ids.join(", ")}. Resume the original session to check and retry.`,
+      "warning",
+    );
+  } catch {
+    debugLog("warn", "owned_reset_warning_failed");
   }
 }
 
@@ -402,6 +419,19 @@ function cleanupScopeGeneration(
 ): Promise<void> | undefined {
   const remoteStops: Promise<void>[] = [];
   const sessionId = sessionIdForScope(scope, ctx?.sessionManager);
+  const localWarnings: string[] = [];
+  const reset = event?.reason === "new";
+  if (reset) scope.drainingChildren = true;
+  if (
+    reset &&
+    (scope.launching?.size || unresolvedLaunches(scope.cwd, sessionId))
+  ) {
+    remoteStops.push(
+      settleLaunches(scope).catch(() => {
+        localWarnings.push("pending launch");
+      }),
+    );
+  }
   const reason = `${lifecycleOrigin} (${event?.reason ?? "unknown"})`;
   snapshotOwnedJobs(scope, sessionId, ctx?.cwd, reason);
   cleanupWorkflowJobsForOwner(
@@ -415,6 +445,31 @@ function cleanupScopeGeneration(
   const destroysStandalonePanes =
     event?.reason === "new" || event?.reason === "fork";
   for (const state of [...scope.interactiveStates.values()]) {
+    if (
+      reset &&
+      state.mux === "herdr-core" &&
+      !ssh.remote(state) &&
+      !isInMemoryWorkflowPane(state)
+    ) {
+      removeInteractiveSubagentState(state);
+      remoteStops.push(
+        resetOwnedChild(state, sessionId).then(
+          () => {
+            captureInteractiveLifecycleCancellation(
+              scope,
+              state,
+              lifecycleOrigin,
+              event.reason,
+            );
+          },
+          (error) => {
+            logSessionError("owned_reset_incomplete", error);
+            localWarnings.push(state.id);
+          },
+        ),
+      );
+      continue;
+    }
     const destroysPane =
       destroysStandalonePanes || isInMemoryWorkflowPane(state);
     const cancelsActivePane =
@@ -521,7 +576,20 @@ function cleanupScopeGeneration(
     removeInProcessJob(jobId, owner);
   }
   if (scope.ui) clearSessionScopeUiContributions(scope.ui, owner);
-  if (remoteStops.length) return Promise.all(remoteStops).then(() => {});
+  if (remoteStops.length)
+    return Promise.all(remoteStops).then(() => {
+      if (!localWarnings.length) return;
+      const transition = sshTransition(
+        event?.reason,
+        ctx?.sessionManager?.getSessionFile?.(),
+        event?.targetSessionFile,
+      );
+      if (!transition) return warnReset(ctx, localWarnings);
+      const warnings = (getGlobalState().__piSubagenturaResetWarnings ??=
+        new Map());
+      warnings.set(transition, localWarnings);
+      if (warnings.size > 32) warnings.delete(warnings.keys().next().value!);
+    });
 }
 
 const STARTUP_MUX_PREFIX =
@@ -727,6 +795,19 @@ export function registerSessionHandlers(
 
   pi.on("session_start", (event, ctx) => {
     let remoteCleanup: Promise<void> | undefined;
+    const resetWarnings = globalState.__piSubagenturaResetWarnings;
+    if (resetWarnings?.size) {
+      const transition = sshTransition(
+        event.reason,
+        event.previousSessionFile,
+        ctx.sessionManager?.getSessionFile?.(),
+      );
+      const ids = transition && resetWarnings.get(transition);
+      if (transition && ids) {
+        resetWarnings.delete(transition);
+        warnReset(ctx, ids);
+      }
+    }
     const warnings = globalState.__piSubagenturaSshWarnings;
     if (warnings?.size) {
       const transition = sshTransition(
@@ -775,6 +856,8 @@ export function registerSessionHandlers(
 
     advanceSessionScopeGeneration(scope.id);
     scope.lifecycle = "started";
+    scope.drainingChildren = false;
+    scope.launching = undefined;
     scope.uiPromptActive = false;
     scope.ui = ctx.ui;
     scope.cwd = ctx.cwd;
