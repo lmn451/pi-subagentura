@@ -174,6 +174,8 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CHILD_INTERACTIVE_READ]",
   "[E2E:CHILD_INTERACTIVE_READ_FOLLOWUP]",
   "[E2E:INTERACTIVE]",
+  "[E2E:CORE_OWNER_INTERACTIVE]",
+  "[E2E:CORE_TREE_INTERACTIVE]",
   "[E2E:HERDR_CORE_INTERACTIVE]",
   "[E2E:CMUX_INTERACTIVE]",
   "[E2E:CMUX_INTERACTIVE_FOLLOWUP_PARENT]",
@@ -861,6 +863,21 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       name: "cmux package child",
       task: "[E2E:CHILD_CMUX_PACKAGE] Complete the cmux package fixture.",
       model: "subagentura-e2e/mock",
+    });
+  }
+  if (
+    marker === "[E2E:CORE_TREE_INTERACTIVE]" ||
+    marker === "[E2E:CORE_OWNER_INTERACTIVE]"
+  ) {
+    const root = marker === "[E2E:CORE_TREE_INTERACTIVE]";
+    return toolCall("e2e-core-tree", "subagent_interactive", {
+      name: root ? "Core owner" : "Core nested child",
+      task: root
+        ? "[E2E:CORE_OWNER_INTERACTIVE] Start one nested child."
+        : "[E2E:CHILD_SMOKE] Complete the fixture.",
+      model: "subagentura-e2e/mock",
+      mux: "herdr-core",
+      includeContext: false,
     });
   }
   if (marker === "[E2E:HERDR_CORE_INTERACTIVE]") {

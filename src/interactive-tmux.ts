@@ -158,6 +158,7 @@ import { persistAllocationUncertainty } from "./allocation-uncertain";
 import {
   clearPendingLaunchFence,
   hasPendingLaunchFence,
+  indexCoreAllocation,
   isRetiredPendingLaunch,
   retirePendingLaunchFence,
   writePendingLaunchFence,
@@ -299,6 +300,8 @@ export interface InteractiveSubagentState {
   parentSessionId?: string;
   /** Runtime-only proof that this target has a recovery-file row. */
   recoveryStatePersisted?: boolean;
+  /** Only set on this state object after the poller removed its terminal row. */
+  retiredByPoller?: boolean;
   /** Live supervisor owner; intentionally not persisted for workflow children. */
   supervisorOwner?: SessionOwnerToken;
   /** Exact runtime session generation that owns this state; never persisted. */
@@ -670,7 +673,10 @@ export function captureInteractiveSubagentCreatedTelemetry(
 }
 
 export class InteractiveLaunchCancelledError extends Error {
-  constructor(cause?: unknown, unconfirmedStop = false) {
+  constructor(
+    cause?: unknown,
+    readonly unconfirmedStop = false,
+  ) {
     const suffix = unconfirmedStop
       ? ": pane stop unconfirmed; tracking retained"
       : "";
@@ -799,7 +805,7 @@ function holdPendingSubmission(
   };
 }
 
-export async function launchInteractiveSubagent(params: {
+interface InteractiveLaunchParams {
   host?: string;
   name: string;
   task: string;
@@ -862,7 +868,36 @@ export async function launchInteractiveSubagent(params: {
   /** Caller-observed attempt start; direct callers default to launcher entry. */
   spawnRequestedAt?: number;
   signal?: AbortSignal;
-}): Promise<InteractiveSubagentState> {
+}
+
+export function launchInteractiveSubagent(
+  params: InteractiveLaunchParams,
+): Promise<InteractiveSubagentState> {
+  const scope =
+    params.sessionScope ?? resolveLiveSessionScope(params.supervisorOwner);
+  const launch = launchInteractive(params);
+  if (scope && !params.host) {
+    const launching = (scope.launching ??= new Set());
+    const settled = launch.then(
+      () => true,
+      (error: unknown) =>
+        !(
+          error instanceof InteractiveLaunchRollbackError ||
+          error instanceof InteractiveLaunchPublicationError ||
+          error instanceof UnconfirmedPaneAllocationError ||
+          (error instanceof InteractiveLaunchCancelledError &&
+            error.unconfirmedStop)
+        ),
+    );
+    launching.add(settled);
+    void settled.then(() => launching.delete(settled));
+  }
+  return launch;
+}
+
+async function launchInteractive(
+  params: InteractiveLaunchParams,
+): Promise<InteractiveSubagentState> {
   const completionPolicy = params.completionPolicy ?? "each";
   const spawnStartedAt = params.spawnRequestedAt ?? Date.now();
   let spawnFailureReported = false;
@@ -1021,7 +1056,19 @@ export async function launchInteractiveSubagent(params: {
   }
 
   const assertLaunchCurrent = (mux?: MuxName) => {
-    if (resolveLiveSessionScope(liveOwner) !== liveScope) {
+    // The parent's mux send may have reached us before acknowledgement.
+    // During rollback our own pane can still be closed by its launch owner.
+    if (
+      spawnTreeContext?.role === "descendant" &&
+      hasPendingLaunchFence(spawnTreeContext.artifactDir)
+    ) {
+      reportSpawnFailure("parent_shutdown", mux);
+      throw new Error("Interactive parent launch is not acknowledged");
+    }
+    if (
+      liveScope.drainingChildren ||
+      resolveLiveSessionScope(liveOwner) !== liveScope
+    ) {
       reportSpawnFailure("parent_shutdown", mux);
       throw new Error(
         "Interactive launch cancelled: its parent session is no longer live",
@@ -1246,6 +1293,10 @@ export async function launchInteractiveSubagent(params: {
   });
   let waitedForAllocation = false;
   let notDispatched: Error | undefined;
+  const releaseAllocation =
+    mux.name === "herdr-core" && params.parentSessionId
+      ? indexCoreAllocation(stateCwd, params.parentSessionId, id)
+      : undefined;
   try {
     const allocation = mux.createPane({
       name: params.name,
@@ -1273,6 +1324,7 @@ export async function launchInteractiveSubagent(params: {
   } catch (error) {
     reportSpawnFailure("pane_launch", mux.name, "pane_launch");
     if (notDispatched && error === notDispatched) {
+      releaseAllocation?.();
       const reason = notDispatched.cause;
       await retireFence();
       throw reason;
@@ -1285,6 +1337,16 @@ export async function launchInteractiveSubagent(params: {
           error: String(evidenceError),
         });
       }
+    }
+    if (
+      mux.name === "herdr-core" &&
+      (liveScope.drainingChildren ||
+        resolveLiveSessionScope(liveOwner) !== liveScope)
+    ) {
+      throw new UnconfirmedPaneAllocationError(
+        "Core allocation not confirmed during shutdown",
+        { cause: error },
+      );
     }
     throw error;
   }
@@ -1316,16 +1378,53 @@ export async function launchInteractiveSubagent(params: {
   const stopAfterLaunchFailure = async (error: unknown) => {
     try {
       await closeAllocatedPane();
+      releaseAllocation?.();
     } catch (closeError) {
       throw new InteractiveLaunchRollbackError(error, closeError);
     }
+  };
+  const persistPane = (parentSessionId: string) => {
+    appendInteractiveState(stateCwd, {
+      id,
+      paneId,
+      ...(muxTerminalId ? { muxTerminalId } : {}),
+      windowName,
+      mux: mux.name,
+      muxSession,
+      ...(muxServer === undefined ? {} : { muxServer }),
+      artifactDir: paths.artifactDir,
+      sessionFile: paths.sessionFile,
+      workingCwd: cwd,
+      // Until SSH confirms launch, recover a possible child independently.
+      // A failed attempt must not hold the group's completion barrier.
+      completionPolicy: host ? "each" : completionPolicy,
+      completionGroupId: host ? undefined : params.completionGroupId,
+      parentSessionId,
+      eventByteCursor: 0,
+      pendingDeliveries: [],
+      deliveryReceipts: [],
+      ...(telemetryMetadata ? { telemetry: telemetryMetadata } : {}),
+    });
   };
   if (waitedForAllocation) {
     try {
       assertLaunchCurrent(mux.name);
       ensureLineageCapacity();
     } catch (error) {
-      await stopAfterLaunchFailure(error);
+      try {
+        await stopAfterLaunchFailure(error);
+      } catch (rollbackError) {
+        // A late allocation has no registry entry. Keep its exact route behind
+        // the launch fence for diagnosis, never as authority to repeat a stop.
+        if (mux.name === "herdr-core" && params.parentSessionId) {
+          try {
+            persistPane(params.parentSessionId);
+          } catch {
+            debugLog("warn", "late_core_allocation_persistence_failed");
+          }
+        }
+        throw rollbackError;
+      }
       throw error;
     }
   }
@@ -1338,28 +1437,9 @@ export async function launchInteractiveSubagent(params: {
   // pane; otherwise the child would be invisible to rehydrate after a restart.
   if (params.parentSessionId) {
     try {
-      appendInteractiveState(stateCwd, {
-        id,
-        paneId,
-        ...(muxTerminalId ? { muxTerminalId } : {}),
-        windowName,
-        mux: mux.name,
-        muxSession,
-        ...(muxServer === undefined ? {} : { muxServer }),
-        artifactDir: paths.artifactDir,
-        sessionFile: paths.sessionFile,
-        workingCwd: cwd,
-        // Until SSH confirms launch, recover a possible child independently.
-        // A failed attempt must not hold the group's completion barrier.
-        completionPolicy: host ? "each" : completionPolicy,
-        completionGroupId: host ? undefined : params.completionGroupId,
-        parentSessionId: params.parentSessionId,
-        eventByteCursor: 0,
-        pendingDeliveries: [],
-        deliveryReceipts: [],
-        ...(telemetryMetadata ? { telemetry: telemetryMetadata } : {}),
-      });
+      persistPane(params.parentSessionId);
       persistedState = true;
+      releaseAllocation?.();
     } catch (err) {
       reportSpawnFailure(
         "state_persistence",
@@ -2011,6 +2091,24 @@ interface ParentCancellationContext {
   lifecycleReason?: ParentCancellationLifecycleReason;
 }
 
+export function sameInteractiveAttempt(
+  state: InteractiveSubagentState,
+  entry: import("./artifact").InteractiveSubagentPersistedStateV2 | undefined,
+): boolean {
+  return (
+    !!entry &&
+    entry.parentSessionId === state.parentSessionId &&
+    entry.artifactDir === state.artifactDir &&
+    entry.mux === state.mux &&
+    entry.muxTerminalId === state.muxTerminalId &&
+    entry.windowName === state.windowName &&
+    entry.paneId === state.paneId &&
+    entry.muxSession === state.muxSession &&
+    entry.muxServer === state.muxServer &&
+    entry.sessionFile === state.sessionFile
+  );
+}
+
 function claimCancellationWriteMarker(
   state: InteractiveSubagentState,
   attemptId: string,
@@ -2018,20 +2116,7 @@ function claimCancellationWriteMarker(
   const claim = () => {
     if (state.recoveryStatePersisted === true) {
       const entry = loadInteractiveStates(state.cwd)?.states[state.id];
-      if (
-        !entry ||
-        entry.parentSessionId !== state.parentSessionId ||
-        entry.artifactDir !== state.artifactDir ||
-        entry.mux !== state.mux ||
-        entry.muxTerminalId !== state.muxTerminalId ||
-        entry.windowName !== state.windowName ||
-        entry.paneId !== state.paneId ||
-        entry.muxSession !== state.muxSession ||
-        entry.muxServer !== state.muxServer ||
-        entry.sessionFile !== state.sessionFile
-      ) {
-        return false;
-      }
+      if (!sameInteractiveAttempt(state, entry)) return false;
     }
     const marker = join(state.artifactDir, PENDING_CANCELLATION_WRITE_FILE);
     try {
@@ -2288,6 +2373,56 @@ export function cancelInteractiveDescendantByState(
   return state;
 }
 
+/** The child stops itself only after draining its own generation. Its wrapper
+ * may exit before confirmation, so reuse the correlated close transaction. */
+export function beginOwnedReset(state: InteractiveSubagentState) {
+  const attempt = newEventId();
+  if (
+    hasPendingStopFence(state.artifactDir) ||
+    !claimCancellationWriteMarker(state, attempt)
+  )
+    throw new Error("Interactive reset could not claim this attempt");
+  const context = {
+    origin: "session_shutdown",
+    lifecycleReason: "new",
+  } as const;
+  try {
+    state.cancellationSnapshot = lifecycleSnapshot(state, context);
+    prepareCorrelatedStopHelper(state.artifactDir, attempt);
+    runPendingStopProtocol(state.artifactDir, "stop-begin", attempt, context);
+  } catch (error) {
+    if (!hasPendingStopFence(state.artifactDir))
+      clearPendingCancellationWriteMarker(state.artifactDir, attempt);
+    throw error;
+  }
+  return attempt;
+}
+
+export function finishOwnedReset(
+  state: InteractiveSubagentState,
+  attempt: string,
+) {
+  const context = {
+    origin: "session_shutdown",
+    lifecycleReason: "new",
+  } as const;
+  if (readPendingCancellationWriteId(state.artifactDir) !== attempt)
+    throw new Error("Interactive reset claim changed");
+  const { ownsResult } = runPendingStopProtocol(
+    state.artifactDir,
+    "stop-settle",
+    attempt,
+    context,
+    "confirmed",
+  );
+  if (!ownsResult && !appendCancellation(state, context, attempt))
+    throw new Error("Interactive reset was not published");
+  if (!clearPendingCancellationWriteMarker(state.artifactDir, attempt))
+    throw new Error("Interactive reset was not released");
+  retireLineageBootstraps(state.artifactDir);
+  state.status = "cancelled";
+}
+
 /**
  * Stop a detached state snapshot during lifecycle teardown. Confirmed-stop
  * backends use the direct cancellation transaction: acknowledge the stop before
@@ -2303,18 +2438,7 @@ export function cancelInteractiveSubagentByState(
     throw new Error(
       "Refusing to stop the pane without an attempt-specific durable cancellation marker: a correlated pane close remains fenced",
     );
-  const snapshot = snapshotInteractiveContext({
-    kind: "interactive",
-    id: state.id,
-    parentSessionId: state.parentSessionId,
-    cwd: state.cwd,
-    sessionFile: state.sessionFile,
-    artifactDir: state.artifactDir,
-    startedAt: state.startedAt,
-    source: "session_shutdown",
-    cancellationOrigin: context.origin,
-    cancellationLifecycleReason: context.lifecycleReason,
-  });
+  const snapshot = lifecycleSnapshot(state, context);
 
   // Confirmed backends share the direct stop transaction: no terminal event
   // or permanent child cancellation until the backend acknowledges the stop.
@@ -2551,6 +2675,24 @@ export function formatInteractiveState(
   lines.push(`Session: ${state.sessionFile}`);
   return lines.join("\n");
 }
+function lifecycleSnapshot(
+  state: InteractiveSubagentState,
+  context: ParentCancellationContext,
+) {
+  return snapshotInteractiveContext({
+    kind: "interactive",
+    id: state.id,
+    parentSessionId: state.parentSessionId,
+    cwd: state.cwd,
+    sessionFile: state.sessionFile,
+    artifactDir: state.artifactDir,
+    startedAt: state.startedAt,
+    source: "session_shutdown",
+    cancellationOrigin: context.origin,
+    cancellationLifecycleReason: context.lifecycleReason,
+  });
+}
+
 function prepareCorrelatedStopHelper(
   artifactDir: string,
   attemptId: string,

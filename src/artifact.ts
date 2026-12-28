@@ -1859,7 +1859,7 @@ function hasRemovedInteractiveStateFields(
   return false;
 }
 
-function loadInteractiveStatesResult(cwd: string): StateLoadResult {
+export function loadInteractiveStatesResult(cwd: string): StateLoadResult {
   const file = stateFilePath(cwd);
   const read = readStateFileSnapshot(file);
   if (read.kind !== "ok") {

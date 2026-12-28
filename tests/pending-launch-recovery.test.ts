@@ -33,6 +33,7 @@ import {
   UnconfirmedPaneAllocationError,
 } from "../src/multiplexer-contracts";
 import { clearSessionScopes } from "../src/session-scope";
+import { parseSpawnTreeContext } from "../src/spawn-tree-context";
 import { createTestSessionScope } from "./session-scope-fixture";
 
 const { fenceWriteFailure, afterFenceWrite } = vi.hoisted(() => ({
@@ -133,6 +134,46 @@ function freshOwner() {
   });
   return scope;
 }
+
+it("does not let an unacknowledged owner create an orphan during rollback", async () => {
+  const launch = makePersistedPendingState();
+  const createPane = vi.fn(() => {
+    throw new Error("nested allocation");
+  });
+  __setTmuxMultiplexer({
+    name: "tmux",
+    isAvailable: () => true,
+    createPane,
+  } as unknown as Multiplexer);
+  const spawnTreeContext = parseSpawnTreeContext({
+    schemaVersion: 1,
+    role: "descendant",
+    rootId: OWNER_SESSION,
+    sessionRoot: dir,
+    currentAgentId: launch.id,
+    artifactDir: launch.artifactDir,
+    depth: 1,
+    maxDepth: 2,
+    maxNodes: 32,
+  });
+  const scope = freshOwner();
+  scope.spawnTreeContext = spawnTreeContext;
+  const spawn = () =>
+    launchInteractiveSubagent({
+      name: "nested",
+      task: "nested",
+      cwd: dir,
+      parentSessionId: OWNER_SESSION,
+      sessionScope: scope,
+      spawnTreeContext,
+      muxPreference: "tmux",
+    });
+  await expect(spawn()).rejects.toThrow("parent launch is not acknowledged");
+  expect(createPane).not.toHaveBeenCalled();
+  rmSync(join(launch.artifactDir, FENCE));
+  await expect(spawn()).rejects.toThrow("nested allocation");
+  expect(createPane).toHaveBeenCalledOnce();
+});
 
 it("producer exits during pending ack after the real launch path persists state", async () => {
   if (!PRODUCER_MODE) return;

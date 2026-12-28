@@ -1004,24 +1004,22 @@ a per-(cwd) state file is written to `<cwd>/.pi/subagentura-state.json`.
 
 Standalone interactive registry state and panes behave across these lifecycle actions as follows:
 
-| Action                                            | State file                   | Panes                   | Rehydrated next start?                       |
-| ------------------------------------------------- | ---------------------------- | ----------------------- | -------------------------------------------- |
-| **Ctrl+D (quit) → restart with `--session`/`-r`** | Kept                         | Preserved               | ✅ Same session, parentSessionId matches     |
-| **Ctrl+D → fresh `pi` (no session)**              | Kept                         | Preserved               | ❌ Different session, no match               |
-| **`/reload`**                                     | Kept                         | Preserved               | ✅ Same session                              |
-| **`/resume`** (switch to another session)         | Kept                         | Preserved               | ✅ If parentSessionId matches                |
-| **`/new`**                                        | **Deleted***                 | Tracked panes targeted* | ❌ Clean slate                               |
-| **`/fork`**                                       | Kept (owned entries removed) | Tracked panes targeted  | ❌ Fresh fork does not rehydrate prior state |
+| Action                                            | State file                   | Panes                  | Rehydrated next start?                       |
+| ------------------------------------------------- | ---------------------------- | ---------------------- | -------------------------------------------- |
+| **Ctrl+D (quit) → restart with `--session`/`-r`** | Kept                         | Preserved              | ✅ Same session, parentSessionId matches     |
+| **Ctrl+D → fresh `pi` (no session)**              | Kept                         | Preserved              | ❌ Different session, no match               |
+| **`/reload`**                                     | Kept                         | Preserved              | ✅ Same session                              |
+| **`/resume`** (switch to another session)         | Kept                         | Preserved              | ✅ If parentSessionId matches                |
+| **`/new`**                                        | Removed if empty             | Tracked panes targeted | ❌ Clean slate                               |
+| **`/fork`**                                       | Kept (owned entries removed) | Tracked panes targeted | ❌ Fresh fork does not rehydrate prior state |
 
-> **Note:** `/new` can delete the shared state file if the outgoing session is
-> the only active session in that Pi process. A parent in another process does
-> not prevent this deletion. That parent can lose its child list after `/reload`
-> even if its children stay open.
+> **Note:** `/new` keeps recovery records for other sessions. For standalone
+> Herdr Core children, each live owner stops its children before exiting.
+> An unconfirmed stop produces a warning and keeps the record. Reopen the
+> original saved parent to check that tree. See [reset recovery](docs/ownership.md#herdr-core-reset-recovery).
 >
-> `/fork` removes records for the outgoing parent's tracked children. It does
-> not delete the shared state file. `/new` and `/fork` can stop only panes in
-> the active registry. For example, a child can stay open if Pi cannot read
-> its record.
+> `/fork` targets the outgoing parent's own tracked panes. Neither operation
+> can reliably stop a child whose recovery record cannot be read.
 >
 > Do not use `/new` or `/fork` to recover a child. Use `/reload` or reopen the
 > same saved parent to recover supported records that still exist.

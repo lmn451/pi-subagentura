@@ -91,6 +91,7 @@ import {
   runtimeFailureDedupeKey,
 } from "./telemetry-runtime";
 import { hasPendingStopFence } from "./pending-stop-fence";
+import { mayHaveOwnedChildren } from "./owned-reset";
 
 // ── Footer / Widget Status Keys ────────────────────────────────────────
 
@@ -911,6 +912,7 @@ function retirePolledProjection(projection: PolledProjection): void {
     return;
   const art = artifactPath(dirname(scan.dir), basename(scan.dir));
   try {
+    if (mayHaveOwnedChildren(current)) return;
     const removed = removeInteractiveState(
       current.cwd,
       current.id,
@@ -925,6 +927,7 @@ function retirePolledProjection(projection: PolledProjection): void {
         retirementLivenessCurrent?.() !== false &&
         artifactLogIsAtCommittedEnd(art, scan.cursor),
     );
+    if (removed) current.retiredByPoller = true;
     // SSH needs the claim to validate and replay the remote parent event
     // until its mirror and deliveries are durable and this exact row is gone.
     const claim =

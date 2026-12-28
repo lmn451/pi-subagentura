@@ -23,6 +23,7 @@ import {
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
 import { HerdrCoreMultiplexer } from "../src/multiplexer-herdr-core";
+import { settleLaunches } from "../src/owned-reset";
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
@@ -481,7 +482,11 @@ it.each(["abort", "generation"] as const)(
     create.reply(null, JSON.stringify({ address: child }), "");
     const close = await takeCommand("hc", "kill");
     expect(close.args).toEqual(["kill", "--json", child]);
-    close.reply(null, "", "");
+    close.reply(
+      null,
+      JSON.stringify({ address: child, state: "finished" }),
+      "",
+    );
     await expect(launch).resolves.toMatchObject({
       isError: true,
       details: {
@@ -493,6 +498,52 @@ it.each(["abort", "generation"] as const)(
     expect(existsSync(join(cwd, ".pi/subagentura-state.json"))).toBe(false);
   },
 );
+
+it("keeps a late Core allocation fenced if the close reply is still live", async () => {
+  const { launch, scope } = startLaunch("herdr-core");
+  const create = await takeCommand("hc", "run");
+  scope.generation++;
+  create.reply(null, JSON.stringify({ address: child }), "");
+  const close = await takeCommand("hc", "kill");
+  close.reply(null, JSON.stringify({ address: child, state: "live" }), "");
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: {
+      error: expect.stringContaining("pane close could not be confirmed"),
+    },
+  });
+  const [state] = Object.values(loadInteractiveStates(cwd)?.states ?? {});
+  expect(state?.paneId).toBe(child);
+  expect(existsSync(join(state!.artifactDir, ".pending-launch"))).toBe(true);
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(pending).toEqual([]);
+});
+
+it("keeps a lost Core allocation unresolved on retry and owner recovery", async () => {
+  const { launch, scope } = startLaunch("herdr-core");
+  const create = await takeCommand("hc", "run");
+  scope.cwd = cwd;
+  scope.sessionManager = { getSessionId: () => parent };
+  scope.drainingChildren = true;
+  const drain = settleLaunches(scope);
+  create.reply(
+    Object.assign(new Error("reply lost"), { code: "ETIMEDOUT" }),
+    "",
+    "",
+  );
+  await expect(drain).rejects.toThrow();
+  await expect(launch).resolves.toMatchObject({ isError: true });
+  await expect(settleLaunches(scope)).rejects.toThrow();
+  const restored = createTestSessionScope({
+    cwd,
+    sessionManager: { getSessionId: () => parent },
+  });
+  await expect(settleLaunches(restored)).rejects.toThrow();
+  await expect(
+    settleLaunches(createTestSessionScope({ cwd })),
+  ).resolves.toBeUndefined();
+  expect(pending).toEqual([]);
+});
 
 it("keeps the Core allocation error diagnostics without spawning or killing a pane", async () => {
   const { launch, scope } = startLaunch("herdr-core");
@@ -583,7 +634,11 @@ it("does not submit a whole Core command after the supervisor starts a close", a
   } finally {
     release.resolve();
     for (const send of takePending("hc", "send")) send.reply(null, "", "");
-    close?.reply(null, "", "");
+    close?.reply(
+      null,
+      JSON.stringify({ address: child, state: "finished" }),
+      "",
+    );
     await Promise.all([stopping, launch]);
   }
   expect(scope.interactiveStates.size).toBe(0);
@@ -641,7 +696,11 @@ it.each([
         launchScriptFile: "",
       });
       const close = await takeCommand("hc", "kill");
-      close.reply(null, "", "");
+      close.reply(
+        null,
+        JSON.stringify({ address: child, state: "finished" }),
+        "",
+      );
       await cancel;
       rmSync(join(record!.artifactDir, ".cancelled"));
     }
@@ -674,7 +733,11 @@ it.each([
       change !== "supervisor cancel without marker"
     ) {
       const close = await takeCommand("hc", "kill");
-      close.reply(null, "", "");
+      close.reply(
+        null,
+        JSON.stringify({ address: child, state: "finished" }),
+        "",
+      );
     }
     await expect(launch).resolves.toMatchObject({
       isError: true,
