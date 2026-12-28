@@ -41,7 +41,10 @@ import {
   getInteractivePaneLivenessDiagnosticAsync,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
-import type { PaneLivenessFailureReason } from "./multiplexer-contracts";
+import type {
+  PaneLivenessDiagnostic,
+  PaneLivenessFailureReason,
+} from "./multiplexer-contracts";
 import { isOrchestratorMode, isOrchestratorV2Enabled } from "./completion-turn";
 import { shouldNotify } from "./notifications";
 import {
@@ -695,10 +698,13 @@ const nextMirrorIndex = new WeakMap<
   Map<string, InteractiveSubagentState>,
   number
 >();
-const eventScans = new WeakMap<
-  InteractiveSubagentState,
-  { dir: string; cursor: ArtifactEventCursor }
->();
+const IDLE_CORE_PROBE_INTERVAL_MS = 30_000;
+interface EventScan {
+  dir: string;
+  cursor: ArtifactEventCursor;
+  idleCoreProbe?: { owner: string; due: number };
+}
+const eventScans = new WeakMap<InteractiveSubagentState, EventScan>();
 interface PollPass {
   mirrorsOnly: boolean;
   next?: "all" | "mirrors";
@@ -711,9 +717,25 @@ function pollOwnerKey(owner: SessionOwnerToken | undefined): string {
   return owner ? `${owner.id}:${owner.generation}` : "unscoped";
 }
 
+async function probePolledPane(
+  state: InteractiveSubagentState,
+): Promise<PaneLivenessDiagnostic> {
+  try {
+    if (ssh.remote(state))
+      return { liveness: ssh.last.get(state) ?? "unknown" };
+    return await getInteractivePaneLivenessDiagnosticAsync(state);
+  } catch (err) {
+    debugLog("error", "poller_liveness_error", {
+      stateId: state.id,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { liveness: "unknown" };
+  }
+}
+
 type PollLiveness = readonly [
   InteractiveSubagentState,
-  Awaited<ReturnType<typeof getInteractivePaneLivenessDiagnosticAsync>>,
+  PaneLivenessDiagnostic | undefined,
 ];
 
 async function readPolledArtifactBatch(
@@ -732,6 +754,15 @@ async function readPolledArtifactBatch(
       ? cached.cursor
       : { offset: cursor },
   );
+  // A deferred probe with no new data needs no new projection. Delivery
+  // retries run independently, including for panes with an unchanged log.
+  if (
+    !livenessDiagnostic &&
+    !batch.readBytes &&
+    !batch.issues.length &&
+    !batch.reset
+  )
+    return null;
   return {
     state,
     livenessDiagnostic,
@@ -781,6 +812,19 @@ async function readPolledArtifactBatches(
     }
     visited += waveSize;
   }
+  // Start all wake-up probes together so one slow pane cannot block later
+  // read waves. Even a turn that already finished gets a fresh check.
+  const wakeups = batches.filter(
+    ({ state, livenessDiagnostic }) =>
+      !livenessDiagnostic && stateMap.get(state.id) === state,
+  );
+  if (wakeups.length) {
+    await Promise.all(
+      wakeups.map(async (item) => {
+        item.livenessDiagnostic = await probePolledPane(item.state);
+      }),
+    );
+  }
   return { batches, nextIndex: (start + visited) % count };
 }
 
@@ -823,7 +867,7 @@ function persistPolledState(
 type PolledProjection = {
   current: InteractiveSubagentState;
   draft: InteractiveSubagentState;
-  scan?: { dir: string; cursor: ArtifactEventCursor };
+  scan?: EventScan;
   retirementCandidate: boolean;
   retirementLivenessCurrent?: () => boolean;
   telemetry: Parameters<typeof captureTelemetry>[];
@@ -1036,25 +1080,25 @@ async function runPollArtifactChanges(
     const states = [...stateMap.values()].filter(
       (state) => !mirrorsOnly || ssh.remote(state),
     );
+    const ownerKey = pollOwnerKey(owner);
+    const pollStarted = performance.now();
     const liveness = await Promise.all(
-      states.map(async (state) => {
-        try {
-          if (ssh.remote(state))
-            return [
-              state,
-              { liveness: ssh.last.get(state) ?? "unknown" },
-            ] as const;
-          return [
-            state,
-            await getInteractivePaneLivenessDiagnosticAsync(state),
-          ] as const;
-        } catch (err) {
-          debugLog("error", "poller_liveness_error", {
-            stateId: state.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-          return [state, { liveness: "unknown" as const }] as const;
+      states.map(async (state): Promise<PollLiveness> => {
+        if (
+          state.mux === "herdr-core" &&
+          state.status === "idle" &&
+          !ssh.remote(state)
+        ) {
+          const scan = eventScans.get(state);
+          if (
+            scan?.idleCoreProbe?.owner === ownerKey &&
+            scan.idleCoreProbe.due > pollStarted &&
+            scan.dir === state.artifactDir &&
+            scan.cursor.offset === state.eventByteCursor
+          )
+            return [state, undefined];
         }
+        return [state, await probePolledPane(state)];
       }),
     );
     const isCurrentOwner = () =>
@@ -1083,6 +1127,7 @@ async function runPollArtifactChanges(
       batch,
     } of prefetch.batches) {
       if (
+        !livenessDiagnostic ||
         stateMap.get(current.id) !== current ||
         current.artifactDir !== artifactDir ||
         (current.eventByteCursor ?? 0) !== cursor ||
@@ -1356,6 +1401,18 @@ async function runPollArtifactChanges(
                 paneLiveness,
               );
       state.status = next;
+      if (
+        next === "idle" &&
+        state.mux === "herdr-core" &&
+        projection.scan &&
+        !batch.issues.length &&
+        !batch.moreAvailable
+      ) {
+        projection.scan.idleCoreProbe = {
+          owner: ownerKey,
+          due: pollStarted + IDLE_CORE_PROBE_INTERVAL_MS,
+        };
+      }
       if (next === "exited") {
         if (lifecycle.processExitCode !== undefined) {
           state.exitCode = lifecycle.processExitCode;
