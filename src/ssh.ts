@@ -10,7 +10,6 @@ import { retireLineageBootstraps } from "./spawn-tree-context";
 import { shellEscape, type PaneLiveness } from "./multiplexer-contracts";
 import type { InteractiveSubagentState as State } from "./interactive-tmux";
 import type { LineageManifest } from "./interactive-lineage";
-import { TmuxMultiplexer } from "./multiplexer-tmux";
 
 const alias = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export function validate(
@@ -33,13 +32,22 @@ export function validate(
 }
 export const remote = (s: { paneId: string }) => s.paneId?.startsWith("ssh:");
 export function stage(host: string, id: string) {
-  const paneId = `ssh:${host}:${id}`;
-  const adapter = Object.assign(new TmuxMultiplexer(), {
-    createPane: () => ({ paneId, windowName: id }),
-    buildAttachCommands: () => attach(paneId),
-  });
-  return { adapter, context: { kind: "detached", mux: "tmux" } as const };
+  // Reserve only an identity. The remote pane starts after local registration.
+  return {
+    name: "tmux",
+    pane: { paneId: `ssh:${host}:${id}`, windowName: id },
+    start,
+    stop,
+  } as const;
 }
+
+export function paneStatus(state: State) {
+  return {
+    getPaneLiveness: () => last.get(state) ?? "unknown",
+    getPaneLivenessAsync: () => poll(state),
+  };
+}
+
 export function attach(pane: string) {
   const [, host, id] = pane.split(":");
   assert(alias.test(host) && /^[a-f0-9]{16}$/.test(id));

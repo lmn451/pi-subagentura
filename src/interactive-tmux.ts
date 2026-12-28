@@ -1037,18 +1037,20 @@ export async function launchInteractiveSubagent(params: {
 
   // Wait for live mux evidence before mutating launch state. Recheck the
   // owning generation and tree admission before using that evidence.
-  let mux: Multiplexer;
-  let muxContext: MuxLaunchContext;
+  let mux: Multiplexer | ReturnType<typeof ssh.stage>;
+  let muxContext: MuxLaunchContext | undefined;
   try {
-    const dispatch = host ? () => ssh.stage(host, id) : resolveMuxForLaunch;
-    const resolution = dispatch(
-      { preference: params.muxPreference },
-      params.signal,
-    );
-    const resolved =
-      resolution instanceof Promise ? await resolution : resolution;
-    mux = resolved.adapter;
-    muxContext = resolved.context;
+    if (host) mux = ssh.stage(host, id);
+    else {
+      const resolution = resolveMuxForLaunch(
+        { preference: params.muxPreference },
+        params.signal,
+      );
+      const resolved =
+        resolution instanceof Promise ? await resolution : resolution;
+      mux = resolved.adapter;
+      muxContext = resolved.context;
+    }
   } catch (err) {
     assertLaunchCurrent();
     reportSpawnFailure("mux_resolution", undefined, "mux_resolution");
@@ -1202,7 +1204,8 @@ export async function launchInteractiveSubagent(params: {
     }
   }
 
-  const usesPendingFence = mux.sendLaunchCommand !== undefined;
+  const local = "pane" in mux ? undefined : mux;
+  const usesPendingFence = local?.sendLaunchCommand !== undefined;
   const retireFence = async (): Promise<void> => {
     if (!usesPendingFence) return;
     try {
@@ -1247,22 +1250,25 @@ export async function launchInteractiveSubagent(params: {
   let waitedForAllocation = false;
   let notDispatched: Error | undefined;
   try {
-    const allocation = mux.createPane({
-      name: params.name,
-      cwd,
-      background,
-      context: muxContext,
-      signal: params.signal,
-      assertCurrent: () => assertLaunchCurrent(mux.name),
-      allocationNotDispatched: (reason) => {
-        notDispatched = new Error("Pane allocation was not dispatched", {
-          cause: reason,
-        });
-        throw notDispatched;
-      },
-      windowName: safeSegment(params.name),
-      id,
-    });
+    const allocation =
+      "pane" in mux
+        ? mux.pane
+        : mux.createPane({
+            name: params.name,
+            cwd,
+            background,
+            context: muxContext,
+            signal: params.signal,
+            assertCurrent: () => assertLaunchCurrent(mux.name),
+            allocationNotDispatched: (reason) => {
+              notDispatched = new Error("Pane allocation was not dispatched", {
+                cause: reason,
+              });
+              throw notDispatched;
+            },
+            windowName: safeSegment(params.name),
+            id,
+          });
     waitedForAllocation = allocation instanceof Promise;
     created = allocation instanceof Promise ? await allocation : allocation;
     paneId = created.paneId;
@@ -1296,18 +1302,18 @@ export async function launchInteractiveSubagent(params: {
   const closeAllocatedPane = (assertCurrent?: () => void): Promise<void> =>
     (paneClose ??= (async () => {
       assertCurrent?.();
-      if (host) return; // Remote dispatch follows registration.
-      if (mux.closeLaunchPane) {
-        await mux.closeLaunchPane(created, assertCurrent);
+      if (!local) return; // Remote dispatch follows registration.
+      if (local.closeLaunchPane) {
+        await local.closeLaunchPane(created, assertCurrent);
         await retireFence();
-      } else if (mux.killPaneAsync) {
-        await mux.killPaneAsync(
+      } else if (local.killPaneAsync) {
+        await local.killPaneAsync(
           paneId,
           muxSession,
           ...muxServerArgs(muxServer),
         );
       } else {
-        mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
+        local.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
       }
     })().catch((error: unknown) => {
       if (!(error instanceof UnconfirmedPaneStopError)) paneClose = undefined;
@@ -1535,7 +1541,7 @@ export async function launchInteractiveSubagent(params: {
     await cleanupFailedSpawn(err);
     throw err;
   }
-  const pending = mux.sendLaunchCommand
+  const pending = local?.sendLaunchCommand
     ? holdPendingSubmission(
         id,
         paths,
@@ -1565,11 +1571,11 @@ export async function launchInteractiveSubagent(params: {
     const bash = needsShellPath ? "/bin/bash" : "bash";
     const launchCommand = `exec ${bash} ${escape(paths.launchScriptFile)}`;
     params.processJournal?.submit();
-    if (mux.sendLaunchCommand) {
+    if (local?.sendLaunchCommand) {
       // Wait for the reply even if cancelled: the command might have reached
       // the terminal. Never resubmit it.
       assertCurrent();
-      await mux.sendLaunchCommand(
+      await local.sendLaunchCommand(
         paneId,
         launchCommand,
         muxServer,
@@ -1578,22 +1584,24 @@ export async function launchInteractiveSubagent(params: {
         { pane: created, signal: params.signal },
       );
       assertCurrent();
-    } else if (!host) {
+    } else if (local) {
       submitMuxCommand(
-        mux,
+        local,
         paneId,
         launchCommand,
         muxSession,
         ...muxServerArgs(muxServer),
       );
     }
-    attach = mux.buildAttachCommands({
-      paneId,
-      terminalId: muxTerminalId,
-      windowName,
-      session: muxSession,
-      ...(muxServer === undefined ? {} : { server: muxServer }),
-    });
+    attach = local
+      ? local.buildAttachCommands({
+          paneId,
+          terminalId: muxTerminalId,
+          windowName,
+          session: muxSession,
+          ...(muxServer === undefined ? {} : { server: muxServer }),
+        })
+      : ssh.attach(paneId);
     if (pending) assertCurrent();
     readyToRegister = true;
   } catch (err) {
@@ -1703,10 +1711,10 @@ export async function launchInteractiveSubagent(params: {
   } finally {
     pending?.release();
   }
-  if (host) {
+  if ("pane" in mux) {
     let acknowledged = false;
     try {
-      await ssh.start(state, assertCurrent);
+      await mux.start(state, assertCurrent);
       acknowledged = true;
       assertCurrent();
       if (readPendingCancellationWriteId(state.artifactDir) !== undefined)
@@ -1728,7 +1736,7 @@ export async function launchInteractiveSubagent(params: {
           resolveLiveSessionScope(liveOwner) === liveScope
         ) {
           try {
-            await ssh.stop(state, "signal");
+            await mux.stop(state, "signal");
           } catch (stopError) {
             throw new InteractiveLaunchCancelledError(stopError, true);
           }
@@ -1821,12 +1829,23 @@ export function showInteractiveSubagentNativeViewer(
   return getMuxForState(state).showNativeViewer(state.name, content);
 }
 
-/** Probe pane liveness using the mux that created it. */
+function paneStatus(
+  state: InteractiveSubagentState,
+): Pick<
+  Multiplexer,
+  | "getPaneLiveness"
+  | "getPaneLivenessAsync"
+  | "capturePaneLivenessFence"
+  | "getPaneLivenessDiagnosticAsync"
+> {
+  return ssh.remote(state) ? ssh.paneStatus(state) : getMuxForState(state);
+}
+
+/** Remote reads use the last synchronized status, never a new SSH connection. */
 export function getInteractivePaneLiveness(
   state: InteractiveSubagentState,
 ): PaneLiveness {
-  if (ssh.remote(state)) return ssh.last.get(state) ?? "unknown";
-  return getMuxForState(state).getPaneLiveness(
+  return paneStatus(state).getPaneLiveness(
     state.paneId,
     state.muxSession,
     ...muxServerArgs(state.muxServer),
@@ -1842,8 +1861,7 @@ export function isPaneAlive(state: InteractiveSubagentState): boolean {
 export function getInteractivePaneLivenessAsync(
   state: InteractiveSubagentState,
 ): Promise<PaneLiveness> {
-  if (ssh.remote(state)) return ssh.poll(state);
-  return getMuxForState(state).getPaneLivenessAsync(
+  return paneStatus(state).getPaneLivenessAsync(
     state.paneId,
     state.muxSession,
     ...muxServerArgs(state.muxServer),
@@ -1854,8 +1872,7 @@ export function getInteractivePaneLivenessAsync(
 export async function getInteractivePaneLivenessDiagnosticAsync(
   state: InteractiveSubagentState,
 ): Promise<PaneLivenessDiagnostic> {
-  if (ssh.remote(state)) return { liveness: await ssh.poll(state) };
-  const mux = getMuxForState(state);
+  const mux = paneStatus(state);
   const isCurrent = mux.capturePaneLivenessFence?.(state.muxServer);
   const args: Parameters<typeof mux.getPaneLivenessAsync> = [
     state.paneId,
