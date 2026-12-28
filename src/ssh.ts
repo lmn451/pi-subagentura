@@ -34,6 +34,7 @@ export const remote = (s: { paneId: string }) => s.paneId?.startsWith("ssh:");
 export function stage(host: string, id: string) {
   // Reserve only an identity. The remote pane starts after local registration.
   return {
+    kind: "ssh",
     name: "tmux",
     pane: { paneId: `ssh:${host}:${id}`, windowName: id },
     start,

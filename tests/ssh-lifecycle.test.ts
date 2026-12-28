@@ -206,6 +206,14 @@ sleep 60`,
 }
 
 describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
+  it("returns remote attach and focus commands before recovery", async () => {
+    const f = fixture();
+    const s = await f.start();
+    const command = `ssh -t -- dev tmux -L pi-${s.id} attach -t pi-${s.id}`;
+    expect(s.attachCommand).toBe(command);
+    expect(s.selectPaneCommand).toBe(command);
+  });
+
   it("keeps a stopped group launch independent when its acknowledgement arrives late", async () => {
     const f = fixture();
     f.ssh(
