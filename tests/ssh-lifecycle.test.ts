@@ -88,7 +88,6 @@ function fixture(maxNodes = 8) {
     if (/^(TMUX|HERDR_|HC_|WEZTERM_|KITTY_|ZELLIJ|CMUX_|REX_|SSH_)/.test(key))
       vi.stubEnv(key, undefined);
   }
-  vi.stubEnv("HOME", home);
   const dispose = installTmuxFixture(home, home);
   vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", cwd);
   vi.stubEnv("PATH", `${home}:${process.env.PATH}`);

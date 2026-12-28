@@ -74,6 +74,12 @@ exec /bin/bash --noprofile --norc "$@"`,
 esac
 exec /bin/bash "$@"`,
   );
+  // --noprofile --norc still permits inherited prompt commands and Readline.
+  vi.stubEnv("HOME", root);
+  vi.stubEnv("HISTFILE", "/dev/null");
+  vi.stubEnv("INPUTRC", "/dev/null");
+  for (const key of ["PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4"])
+    vi.stubEnv(key, undefined);
   vi.stubEnv("SHELL", join(bin, "fixture-shell"));
   vi.stubEnv("TMUX_TMPDIR", root);
   vi.stubEnv("XDG_CONFIG_HOME", root);

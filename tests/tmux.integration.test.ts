@@ -124,6 +124,7 @@ beforeEach(() => {
     if (/^(TMUX|HERDR_|HC_|WEZTERM_|KITTY_|ZELLIJ|CMUX_|REX_)/.test(key))
       vi.stubEnv(key, undefined);
   }
+  vi.stubEnv("PROMPT_COMMAND", ': > "$TMUX_TMPDIR/prompt-ran"');
   installFakePiBin(tempRoot);
   vi.stubEnv("PI_SUBAGENTURA_TMUX_SOCKET", socket);
   vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", join(tempRoot, "sessions"));
@@ -194,6 +195,7 @@ test("launches an interactive subagent in an isolated tmux session", async () =>
     );
   }, "timed out waiting for fake pi to finish initial turn");
 
+  expect(existsSync(join(tempRoot, "prompt-ran"))).toBe(false);
   expect(readFileSync(join(state.artifactDir, "output.md"), "utf8")).toContain(
     "fake initial result",
   );
