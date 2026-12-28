@@ -103,7 +103,11 @@ Add `--recursive-split` to any launch on paths 6–8. For example, `pi --orchest
 ```mermaid
 flowchart TD
     P[Assess whole request] -->|match or no_match| O[Resolve owner from advice and current authority]
-    P -->|split_uncertain| Q[Ask whether to split and wait]
+    P -->|split_uncertain| U{Recursive split enabled?}
+    U -->|No| Q[Ask whether to split and wait]
+    U -->|Yes| D{Parent finds independent parts?}
+    D -->|Yes| B
+    D -->|No| T[Reassess that scope once with a clearer description or report a blocker]
     P -->|split_needed| S{Recursive split enabled?}
     S -->|No| N[Check only the owner candidates for each part]
     N --> O
@@ -111,7 +115,7 @@ flowchart TD
     B -->|No| X[Stop this branch without dispatch]
     B -->|Yes| A[Assess each smaller part even with no eligible children]
     A -->|split_needed| B
-    A -->|split_uncertain| Q
+    A -->|split_uncertain| D
     A -->|match or no_match| O
     P & N & A -->|error or unavailable| E[Ask a specific question or report the problem]
     P & N & A -->|cancelled| C[Stop routing the request]
@@ -142,7 +146,7 @@ This table applies to a **parent v2 session** with a clear request and no explic
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Off (default)                           | Use confirmed responsibility, access, and liveness to select the owner. No classifier call.                                                                                            | The parent identifies independent parts and applies the same ownership rules to each.                                                                                                                                                     |
 | Optional (`PI_ORCHESTRATOR_ROUTER=jev`) | Use the advisor when the choice is not clear. If the advisor is not available, use the usual owner rules.                                                                              | If no advisor is registered, plan the split without the classifier. Otherwise, assess the whole request first. If that assessment fails, ask a specific question or report the problem. Do not switch to planning without the classifier. |
-| Forced (`--force-jev`)                  | Assess a choice even if only one native child is eligible. Do not assess if the registry is complete and no child is eligible. Report the problem if required advice is not available. | Assess the whole request even if no child is eligible. Assess each part only after `split_needed`. If an assessment fails, ask a specific question or report the problem. Do not use another classifier.                                  |
+| Forced (`--force-jev`)                  | Assess a choice even if only one native child is eligible. Do not assess if the registry is complete and no child is eligible. Report the problem if required advice is not available. | Assess the whole request even if no child is eligible. Assess each part when splitting. If an assessment fails, ask a specific question or report the problem. Do not use another classifier.                                             |
 
 For example, use `pi --orchestratorv2 --split --force-jev` for required whole-request assessment. Forced mode does not need the environment switch. Both advisor modes need a configured, supported classifier. Send only a minimal safe description of the action, scope, deliverable, and access. Do not send transcripts, secrets, code excerpts, or the worker's full message. See [classifier setup and the no-call path](docs/jev-routing.md).
 
@@ -155,7 +159,7 @@ After `split_needed`, use `part: true` with `--split` to check only the owner. I
 | `match`              | Check current authority and send the assessed work to that child. Advice does not send or reserve anything.                                                                                                                                |
 | `no_match`           | No owner was selected. Reuse an exact authorized owner if current records establish one. Ask if multiple plausible owners remain. Create one specialist only when complete discovery shows no suitable owner.                              |
 | `split_needed`       | Identify independent authorized parts. Resolve each part's owner in ordinary split mode. Only recursive mode assesses each part for another split.                                                                                         |
-| `split_uncertain`    | Evidence for a split is weak. Ask whether to split and wait. If only the owner choice is uncertain, use the `no_match` rule instead.                                                                                                       |
+| `split_uncertain`    | With ordinary `--split`, ask whether to split and wait. In recursive mode the parent decides at each level. Clarify unclear scope or permissions. Never dispatch an uncertain scope.                                                       |
 | `state_changed`      | Refresh the relevant ownership and runtime evidence before deciding. Do not act on stale advice.                                                                                                                                           |
 | Unavailable or error | For a split assessment or required advice, do not guess how to split or where to send work. Ask a specific question or report the problem. For optional advice without `--split`, use current authority records and the usual owner rules. |
 | `cancelled`          | Stop routing the request.                                                                                                                                                                                                                  |

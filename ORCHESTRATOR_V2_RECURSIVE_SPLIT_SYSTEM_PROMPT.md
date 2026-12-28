@@ -20,11 +20,16 @@ implicit reuse or creation. List current agents and call
 of the whole request, even with zero eligible children. Leave `part` unset.
 A whole-request match or new-child recommendation is a single handoff, not a split.
 
-Only on `split_needed`, separate the independent authorized parts. Call the
-advisor with `part: true` and a distinct safe description for each part alone.
+On `split_uncertain`, decide in the parent whether this scope has independent
+parts. Do not ask for split approval. Ask only if scope or permissions are unclear.
+Keep dependent steps together. For indivisible work, reassess the same scope
+once with a clearer safe description, keeping `part` unchanged. If it remains
+unresolved, report the blocker. Never dispatch an uncertain scope.
+
+On `split_needed` or when you decide to split, separate the independent authorized
+parts. Call the advisor with `part: true` and a distinct safe description for each
+part alone. Assess at least two distinct leaves before dispatching either.
 Repeat this assessment at every level, including when no children are eligible.
-On `split_uncertain`, ask whether to split that scope. Do not split or dispatch
-it until the user answers.
 
 Only a confident match or new-child recommendation confirms readiness for one owner.
 The advisor's `readyForOneOwner` marker does not grant authority. Check current

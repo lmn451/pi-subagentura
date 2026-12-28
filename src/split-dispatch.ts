@@ -6,7 +6,10 @@ import {
   MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
   MAX_ORCHESTRATOR_ROUTING_RECORDS,
 } from "./orchestrator-routing";
-import { isOrchestratorSplitEnabled } from "./settings";
+import {
+  isOrchestratorRecursiveSplitEnabled,
+  isOrchestratorSplitEnabled,
+} from "./settings";
 
 const advisors = new WeakSet<ExtensionAPI>();
 const plans = new WeakMap<SessionScope, Plan>();
@@ -93,7 +96,7 @@ export function beginSplitAssessment(
   if (!key) return "invalid_input";
   const slot: Assessment = {};
   if (!part) plan.assessment = slot;
-  else if (plan.assessment.decision?.kind === "split_needed") {
+  else if (canAssessParts(scope, plan.assessment.decision)) {
     if (key === plan.whole) return "invalid_input";
     if (
       !plan.parts.has(key) &&
@@ -106,6 +109,14 @@ export function beginSplitAssessment(
     if (decision.kind === "cancelled") retirePlan(plan);
     else slot.decision = decision;
   };
+}
+
+function canAssessParts(scope: SessionScope, decision?: RoutingDecision) {
+  return (
+    decision?.kind === "split_needed" ||
+    (decision?.kind === "split_uncertain" &&
+      isOrchestratorRecursiveSplitEnabled(scope.pi))
+  );
 }
 
 function isLeaf(assessment: Assessment): boolean {
@@ -223,8 +234,9 @@ function splitDispatchError(
     case "error":
       return "The assessment failed or was cancelled. Stop and report the blocker. Do not dispatch.";
     case "split_uncertain":
-      return "Ask the user whether to split before dispatch.";
     case "split_needed": {
+      if (!canAssessParts(scope, decision))
+        return "Ask the user whether to split before dispatch.";
       const part = plan.parts.get(key);
       if (
         !part ||

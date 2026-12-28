@@ -75,7 +75,7 @@ const splitParams = Type.Object(
     part: Type.Optional(
       Type.Boolean({
         description:
-          "Set true only for one independent part after split_needed.",
+          "Set true for one independent part after split_needed or a parent-selected recursive split after split_uncertain.",
       }),
     ),
   },
@@ -111,7 +111,7 @@ function routeParameters(split: boolean, forced: boolean) {
 }
 
 const routeCorrection =
-  'For the whole request, use only {"routingDescription":"<safe description>"}. Omit task, part and scopeCheckChildId. For a separate scope check, add only an existing scopeCheckChildId. In split mode, add part=true only for a distinct part after split_needed, never with a child ID.';
+  'For the whole request, use only {"routingDescription":"<safe description>"}. Omit task, part and scopeCheckChildId. For a separate scope check, add only an existing scopeCheckChildId. In split mode, add part=true only for a distinct part when the split policy permits decomposition, never with a child ID.';
 
 interface RouteInput {
   scopeCheckChildId?: string;
@@ -232,7 +232,7 @@ export function registerOrchestratorRouterTool(
     name: "resolve_orchestrator_route",
     label: "Resolve Orchestrator Route",
     description:
-      "For a whole request, supply only routingDescription. Use a classifier-safe description, not a worker handoff. In split mode, assess the whole request first. After split_needed assess at least two distinct parts with part=true before dispatch, then repeat the exact leaf routingDescription on each send or spawn. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
+      "For a whole request, supply only routingDescription. Use a classifier-safe description, not a worker handoff. In split mode, assess the whole request first. For any split assess at least two distinct parts with part=true before dispatch, then repeat the exact leaf routingDescription on each send or spawn. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
     parameters,
     // Parallel Pi batches prepare every call before executing the first one.
     // Keep rejected replacements in order with successful assessments.
@@ -1079,7 +1079,9 @@ function adviceText(
 ): string {
   switch (decision.kind) {
     case "split_uncertain":
-      return "Ask the user whether to split the request. Do not split, send, or create a child until the user answers.";
+      return recursiveSplit
+        ? "Decide in the parent. Ask only if scope or permissions are unclear. For independent work, assess at least two smaller parts with part=true. For indivisible work, reassess that scope with a clearer safe description. Stop if no progress. Do not dispatch this uncertain scope."
+        : "Ask the user whether to split the request. Do not split, send, or create a child until the user answers.";
     case "split_needed":
       return recursiveSplit
         ? "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. Do not dispatch intermediate tasks."
