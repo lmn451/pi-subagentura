@@ -61,6 +61,7 @@ import {
   captureInteractiveSubagentCreatedTelemetry,
   captureInteractiveSpawnFailure,
   getCurrentPaneActivity,
+  getInteractivePaneLivenessAsync,
   removeInteractiveSubagentState,
   formatInteractiveState,
   InteractiveLaunchCancelledError,
@@ -1502,7 +1503,7 @@ export function registerInteractiveSubagentTools(
       }
       const registration = resolveInteractiveToolStates(toolToken);
       const state = registration?.states.get(params.id);
-      if (!state) {
+      if (!registration || !state) {
         return {
           content: [
             {
@@ -1577,11 +1578,32 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
-      // sendCommandToPane uses send-keys + Enter; it throws synchronously if the
-      // pane is gone (e.g. the child exited between the status check and now).
-      // Wrap so the parent gets a structured error instead of an exception trace.
-      const startsNewTurn = state.status === "idle";
+      let startsNewTurn: boolean;
       try {
+        // Split already checked this recipient. Other Core sends must not
+        // treat an idle status from a previous poll as permission to send.
+        if (
+          state.mux === "herdr-core" &&
+          !plan?.assertCurrent &&
+          !ssh.remote(state)
+        ) {
+          const owner = sessionOwner(registration.scope);
+          const { paneId, muxServer } = state;
+          if (
+            (await getInteractivePaneLivenessAsync(state)) !== "alive" ||
+            signal?.aborted ||
+            resolveLiveSessionScope(owner) !== registration.scope ||
+            registration.scope.interactiveStates.get(params.id) !== state ||
+            state.mux !== "herdr-core" ||
+            state.paneId !== paneId ||
+            state.muxServer !== muxServer ||
+            (state.status !== "idle" && state.status !== "running") ||
+            isWorkflowOwnedRuntimeBlocked(state)
+          ) {
+            throw new Error("Cannot verify the current Herdr Core recipient");
+          }
+        }
+        startsNewTurn = state.status === "idle";
         const reminder =
           state.artifactDir &&
           existsSync(join(state.artifactDir, CAPTURE_RESPONSE_FILE))

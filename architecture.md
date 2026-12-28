@@ -809,9 +809,10 @@ sequenceDiagram
   S->>P: tick(owner id + generation)
   P->>P: coalesce same-owner overlap
   P->>P: resolve live owner and owned states
-  P->>M: probe all pane liveness in parallel
+  P->>M: probe due panes in parallel
   M-->>P: complete liveness batch
   P->>A: async bounded v2 event read by byte cursor
+  P->>M: probe deferred Core panes with changed or unreadable artifacts
   P->>P: verify owner, state identity, and cursor
   loop physical records
     P->>P: fold lifecycle in file order
@@ -829,10 +830,24 @@ It processes only states whose `parentSessionId` matches that live owner.
 It also checks that the live registry still contains the exact same state object before mutation.
 These guards prevent a tick captured before shutdown or rehydrate from touching a replacement.
 
-Pane liveness is probed in parallel and is only a lifecycle input.
-Dead without a terminal artifact becomes `unknown`.
+Pane liveness is a lifecycle input, not a completion signal.
+An explicit dead result normally sets the status to `exited`. An inconclusive probe does not prove exit.
 A v2 done/error completion with a live pane becomes `idle`; with a dead pane, terminal outcomes are `exited`.
 Parent cancellation dominates the fold.
+
+After a live Herdr Core pane becomes idle, the committed in-memory scan sets a
+30-second deadline for that state and owner generation. Every ordinary tick
+still reads artifacts within the normal round-robin budget and retries pending
+deliveries. New bytes or a read error trigger a fresh probe on that tick.
+Running and unknown panes still get a probe every tick. A silent idle exit is
+visible at the first eligible poll at or after the deadline, subject to timer,
+read-budget and backend delays. Reload discards the deadline. Status requests
+and follow-ups use fresh checks, not the background schedule.
+
+In the controlled test in `tests/performance-regression.test.ts`, 12 idle Core
+panes over 12 simulated five-second ticks required 24 probes instead of 144.
+The active control still required 12. These are mock call counts, not CPU or
+live latency measurements.
 
 ### 8.4 Coordinated readiness, consumption, and dispatch
 
