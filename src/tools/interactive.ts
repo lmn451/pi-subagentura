@@ -580,12 +580,15 @@ export function registerInteractiveSubagentTools(
     parameters: Type.Object({}),
     outputSchema: CurrentPaneActivityOutputSchema,
     async execute() {
-      const activity = await getCurrentPaneActivity();
+      let diagnostic = "";
+      const activity = await getCurrentPaneActivity((message) => {
+        diagnostic = ` ${message}`;
+      });
       return {
         content: [
           {
             type: "text",
-            text: formatCurrentPaneActivity(activity),
+            text: formatCurrentPaneActivity(activity) + diagnostic,
           },
         ],
         details: activity,

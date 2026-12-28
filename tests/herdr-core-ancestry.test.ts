@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveMuxForLaunch } from "../src/multiplexer";
+import { withCoreInspectionSlot } from "../src/multiplexer-core-inspection-queue";
+import { debugLog } from "../src/helpers";
 import { muxEnvironmentKeys } from "./helpers/mux-environment";
 import {
   resolveCurrentMuxContext,
@@ -12,6 +14,7 @@ type Query = (
   options: { timeout: number },
 ) => string;
 const { query } = vi.hoisted(() => ({ query: vi.fn<Query>() }));
+vi.mock("../src/helpers", () => ({ debugLog: vi.fn() }));
 vi.mock("node:child_process", () => ({
   execFileSync: query,
   execFile: (
@@ -41,7 +44,7 @@ const env = {
 const self = process.pid;
 const shell = self + 1;
 const server = self + 2;
-const pids = `${self},${shell},${server},1`;
+const pids = [self, shell, server, 1].map(String);
 const links = `${self} ${shell}\n${shell} ${server}\n${server} 1\n1 0\n`;
 const details = `${self} ${shell} ttys001 pi\n${shell} ${server} ttys001 sh\n${server} 1 ?? hc\n1 0 ?? launchd\n`;
 const ancestryFailure = (stage: string, reason: string, elapsedMs = 0) => ({
@@ -82,58 +85,147 @@ beforeEach(() => {
     }
     if (
       file === "ps" &&
-      args.join(" ") === `-p ${pids} -o pid=,ppid=,tty=,comm=`
+      args.join(" ") === `-p ${args[1]} -o pid=,ppid=,tty=,comm=`
     ) {
+      if (args[1]!.includes(",")) return timeout();
       now += detailTime;
-      return snapshot;
+      return snapshot
+        .split("\n")
+        .filter((row) => row.startsWith(`${args[1]} `))
+        .map((row) => row + "\n")
+        .join("");
     }
     throw new Error("private subprocess diagnostic");
   });
 });
 afterEach(() => vi.restoreAllMocks());
 
+function timeout(): never {
+  now += query.mock.lastCall![2].timeout + 119;
+  throw Object.assign(new Error("timed out"), {
+    code: null,
+    killed: true,
+    signal: "SIGKILL",
+  });
+}
+
 describe("automatic Herdr Core launch on macOS", () => {
   beforeEach(() => {
     for (const key of muxEnvironmentKeys) vi.stubEnv(key, undefined);
     for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
   });
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.mocked(debugLog).mockClear();
+  });
 
-  function timeout(): never {
-    now += query.mock.lastCall![2].timeout + 119;
-    throw Object.assign(new Error("timed out"), {
-      code: null,
-      killed: true,
-      signal: "SIGKILL",
-    });
-  }
+  it("launches when a PID list times out but single PID reads are fast", async () => {
+    linkTime = 40;
+    detailTime = 10;
+    const launch = await resolveMuxForLaunch();
+    expect(launch.context).toMatchObject({ mux: "herdr-core", paneId: "t1" });
+    expect(
+      query.mock.calls.map(([, args]) =>
+        args[0] === "-p" ? args[1] : args[0],
+      ),
+    ).toEqual(["-axo", ...pids, "-axo", "get"]);
+  });
 
-  it("shares three seconds across both reads before checking the host", async () => {
-    linkTime = 1619;
-    detailTime = 1380;
+  it("shares three seconds across all reads before checking the host", async () => {
+    linkTime = 499;
+    detailTime = 500;
     const launch = await resolveMuxForLaunch();
     expect(launch.context.mux).toBe("herdr-core");
     expect(query.mock.calls.map(([, , options]) => options.timeout)).toEqual([
-      3000, 1381, 1500,
+      3000, 2501, 2001, 1501, 1001, 501, 1500,
     ]);
   });
 
-  it("restarts both reads after a details timeout, then verifies the host", async () => {
-    query.mockReturnValueOnce(graph).mockImplementationOnce(timeout);
-    linkTime = 3200;
-    detailTime = 1799;
+  it("restarts from fresh links after a partial details timeout", async () => {
+    query
+      .mockReturnValueOnce(graph)
+      .mockReturnValueOnce(`${self} ${shell} ttys001 pi\n`)
+      .mockImplementationOnce(timeout);
+    graph = `${self} ${server}\n${server} 1\n1 0\n`;
+    snapshot = `${self} ${server} ttys001 pi\n${server} 1 ?? sh\n1 0 ?? launchd\n`;
+    reportPid = server;
+    linkTime = 1600;
+    detailTime = 599;
     const launch = await resolveMuxForLaunch();
     expect(launch.context).toMatchObject({ mux: "herdr-core", paneId: "t1" });
-    expect(query.mock.calls.map(([file, args]) => [file, args[0]])).toEqual([
-      ["ps", "-axo"],
-      ["ps", "-p"],
-      ["ps", "-axo"],
-      ["ps", "-p"],
-      ["hc", "get"],
+    expect(
+      query.mock.calls.map(([, args]) =>
+        args[0] === "-p" ? args[1] : args[0],
+      ),
+    ).toEqual([
+      "-axo",
+      String(self),
+      String(shell),
+      "-axo",
+      String(self),
+      String(server),
+      "1",
+      "-axo",
+      "get",
     ]);
     expect(query.mock.calls.map(([, , options]) => options.timeout)).toEqual([
-      3000, 3000, 5000, 1800, 1500,
+      3000, 3000, 3000, 5000, 3400, 2801, 2202, 1603, 1500,
     ]);
+    expect(vi.mocked(debugLog).mock.calls).toEqual([
+      [
+        "info",
+        "mux_core_inspection",
+        {
+          purpose: "launch",
+          attempt: 1,
+          queueMs: 0,
+          linksMs: 0,
+          detailsMs: 3119,
+          elapsedMs: 3119,
+          stage: "details",
+          reason: "ps_timeout",
+        },
+      ],
+      [
+        "info",
+        "mux_core_inspection",
+        {
+          purpose: "launch",
+          attempt: 2,
+          queueMs: 0,
+          linksMs: 3200,
+          detailsMs: 1797,
+          elapsedMs: 4997,
+        },
+      ],
+    ]);
+  });
+
+  it("reports a full queue and separates wait time from the admitted deadline", async () => {
+    const gate = Promise.withResolvers<void>();
+    const active = [
+      withCoreInspectionSlot(() => gate.promise),
+      withCoreInspectionSlot(() => gate.promise),
+    ];
+    const queued = resolveMuxForLaunch();
+    const rest = Array.from({ length: 15 }, () =>
+      withCoreInspectionSlot(async () => true),
+    );
+    try {
+      await expect(resolveMuxForLaunch()).rejects.toThrow(
+        /stage=queue, reason=queue_full.*No pane was created/,
+      );
+      expect(query).not.toHaveBeenCalled();
+      now = 4300;
+    } finally {
+      gate.resolve();
+      await Promise.all([...active, ...rest, queued]);
+    }
+    expect(query.mock.calls[0]![2].timeout).toBe(3000);
+    expect(vi.mocked(debugLog).mock.lastCall?.[2]).toMatchObject({
+      queueMs: 4300,
+      elapsedMs: 0,
+    });
   });
 
   it("stops after one retry and reports the final failure", async () => {
@@ -166,12 +258,8 @@ describe("automatic Herdr Core launch on macOS", () => {
     await expect(resolveMuxForLaunch()).rejects.toThrow(
       /host ownership not verified/,
     );
-    expect(query.mock.calls.map(([file]) => file)).toEqual([
-      "ps",
-      "ps",
-      "ps",
-      "hc",
-    ]);
+    expect(query.mock.calls.at(-1)?.[0]).toBe("hc");
+    expect(query).toHaveBeenCalledTimes(8);
   });
 
   it("retries the full process table on Linux before verifying Core", async () => {
@@ -194,6 +282,48 @@ describe("automatic Herdr Core launch on macOS", () => {
     expect(query).toHaveBeenCalledTimes(1);
   });
 
+  it("stops between detail reads when cancelled", async () => {
+    const controller = new AbortController();
+    query.mockReturnValueOnce(graph).mockImplementationOnce(() => {
+      controller.abort(new Error("cancel launch"));
+      return `${self} ${shell} ttys001 pi\n`;
+    });
+    await expect(resolveMuxForLaunch({}, controller.signal)).rejects.toThrow(
+      /cancel launch/,
+    );
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects a chain that changed after the first PID was checked", async () => {
+    query.mockReturnValueOnce(graph);
+    graph = graph.replace(`${self} ${shell}`, `${self} ${server}`);
+    await expect(resolveMuxForLaunch()).rejects.toThrow(
+      /stage=links, reason=chain_mismatch.*No pane was created/,
+    );
+    expect(query).toHaveBeenCalledTimes(6);
+    expect(query.mock.calls.every(([file]) => file === "ps")).toBe(true);
+  });
+
+  it("rejects a late final links check without retrying", async () => {
+    linkTime = 500;
+    detailTime = 500;
+    await expect(resolveMuxForLaunch()).rejects.toThrow(
+      /stage=links, reason=deadline_elapsed.*No pane was created/,
+    );
+    expect(query).toHaveBeenCalledTimes(6);
+  });
+
+  it("keeps the details byte bound across single PID reads", async () => {
+    snapshot = details.replaceAll(
+      "ttys001",
+      "ttys001 " + "x".repeat(512 * 1024),
+    );
+    await expect(resolveMuxForLaunch()).rejects.toThrow(
+      /stage=details, reason=invalid_table/,
+    );
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+
   it("does not retry after cancellation", async () => {
     const controller = new AbortController();
     query.mockImplementationOnce(() => {
@@ -212,13 +342,16 @@ for (const resolve of [
   resolveCurrentMuxContextAsync,
 ]) {
   it(`${resolve.name}: queries details only for the validated chain and verifies the host`, async () => {
-    // ps does not have to return selected rows in ancestry order.
-    snapshot = details.trimEnd().split("\n").reverse().join("\n") + "\n";
+    graph = graph.trimEnd().split("\n").reverse().join("\n") + "\n";
     expect(await resolve(env)).toMatchObject({
       kind: "ready",
       target: { mux: "herdr-core", paneId: "t1" },
     });
-    expect(query.mock.calls.map(([file]) => file)).toEqual(["ps", "ps", "hc"]);
+    expect(
+      query.mock.calls.map(([, args]) =>
+        args[0] === "-p" ? args[1] : args[0],
+      ),
+    ).toEqual(["-axo", ...pids, "-axo", "get"]);
   });
 
   it.each([
@@ -272,18 +405,29 @@ for (const resolve of [
     ],
     ["missing detail", details.replace(`${shell} ${server} ttys001 sh\n`, "")],
     ["malformed tty", details.replace("ttys001", "../tty")],
-    ["unexpected row", details + `${self + 3} 1 ?? sh\n`],
   ])(
     `${resolve.name}: rejects %s before any host check`,
     async (_label, invalid) => {
       snapshot = invalid;
       const reason =
-        _label === "missing detail"
-          ? "invalid_chain"
-          : _label === "malformed tty"
-            ? "invalid_table"
-            : "chain_mismatch";
+        _label === "missing detail" || _label === "malformed tty"
+          ? "invalid_table"
+          : "chain_mismatch";
       expect(await resolve(env)).toEqual(ancestryFailure("details", reason));
+      expect(query.mock.calls.every(([file]) => file === "ps")).toBe(true);
+    },
+  );
+
+  it.each([
+    ["wrong PID", `${self + 3} ${shell} ttys001 pi\n`],
+    ["extra row", details],
+  ])(
+    `${resolve.name}: rejects a %s in a single PID result`,
+    async (_label, invalid) => {
+      query.mockReturnValueOnce(graph).mockReturnValueOnce(invalid);
+      expect(await resolve(env)).toEqual(
+        ancestryFailure("details", "chain_mismatch"),
+      );
       expect(query).toHaveBeenCalledTimes(2);
     },
   );
@@ -344,11 +488,11 @@ for (const resolve of [
     },
   );
   it(`${resolve.name}: deducts time spent in the first read`, async () => {
-    linkTime = 1211;
+    linkTime = 605;
     expect((await resolve(env)).kind).toBe("ready");
     expect(
       query.mock.calls.slice(0, 2).map(([, , options]) => options.timeout),
-    ).toEqual([1500, 289]);
+    ).toEqual([1500, 895]);
   });
   it.each([
     [1500, 0, 1],

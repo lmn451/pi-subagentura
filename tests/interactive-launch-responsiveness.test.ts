@@ -169,7 +169,6 @@ it.each(["clean", "polluted"] as const)(
     }
     const start = createLauncher();
     const batch = Array.from({ length: 10 }, () => start());
-    const outstanding: Command[] = [];
     let nextChild = 0;
     let settled = 0;
     const results = Promise.all(
@@ -180,15 +179,19 @@ it.each(["clean", "polluted"] as const)(
       }),
     );
     for (let wave = 0; wave < 5; wave++) {
-      // The synthetic process table can serve two selected reads per wave.
-      await delay(0);
-      for (const command of takePending("ps", "-axo"))
-        command.reply(null, `${process.pid} 1\n1 0\n`, "");
-      await delay(0);
-      outstanding.push(...takePending("ps", "-p"));
-      now += 850;
-      for (const command of outstanding.splice(0, 2))
-        command.reply(null, `${process.pid} 1 ttys1 node\n1 0 ? init\n`, "");
+      // A slot covers links, both per-PID reads and the final links check.
+      for (const [operation, output] of [
+        ["-axo", `${process.pid} 1\n1 0\n`],
+        ["-p", `${process.pid} 1 ttys1 node\n`],
+        ["-p", "1 0 ? init\n"],
+        ["-axo", `${process.pid} 1\n1 0\n`],
+      ] as const) {
+        await delay(0);
+        const reads = takePending("ps", operation);
+        expect(reads).toHaveLength(2);
+        now += 210;
+        for (const read of reads) read.reply(null, output, "");
+      }
       nextChild = answerBatchHostCommands(nextChild);
     }
     await vi.waitFor(() => {
@@ -202,7 +205,7 @@ it.each(["clean", "polluted"] as const)(
         .mock.calls.filter(
           ([file, args]) => file === "ps" && args?.[0] === "-axo",
         ),
-    ).toHaveLength(10);
+    ).toHaveLength(20);
     expect(
       vi.mocked(execFile).mock.calls.filter(([file]) => file === "kitty"),
     ).toHaveLength(markers === "polluted" ? 10 : 0);
@@ -296,14 +299,35 @@ async function takeCommand(file: string, operation?: string) {
   return invocation!;
 }
 
-async function answerProcessInspection() {
+it("does not allocate if the final ancestry check loses the caller", async () => {
+  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+  const { launch, scope } = startLaunch();
+  await answerProcessInspection("1 0\n");
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: {
+      error: expect.stringMatching(/chain_mismatch.*No pane was created/),
+    },
+  });
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(pending).toEqual([]);
+  expect(vi.mocked(execFile).mock.calls.every(([file]) => file === "ps")).toBe(
+    true,
+  );
+});
+
+async function answerProcessInspection(finalLinks = `${process.pid} 1\n1 0\n`) {
   const inspection = await takeCommand("ps");
   if (process.platform === "darwin") {
     expect(inspection.args).toEqual(["-axo", "pid=,ppid="]);
     inspection.reply(null, `${process.pid} 1\n1 0\n`, "");
     const details = await takeCommand("ps");
-    expect(details.args.slice(0, 2)).toEqual(["-p", `${process.pid},1`]);
-    details.reply(null, `${process.pid} 1 ttys1 node\n1 0 ? init\n`, "");
+    expect(details.args.slice(0, 2)).toEqual(["-p", String(process.pid)]);
+    details.reply(null, `${process.pid} 1 ttys1 node\n`, "");
+    const init = await takeCommand("ps", "-p");
+    expect(init.args[1]).toBe("1");
+    init.reply(null, "1 0 ? init\n", "");
+    (await takeCommand("ps", "-axo")).reply(null, finalLinks, "");
   } else {
     inspection.reply(null, `${process.pid} 1 pts/1 node\n1 0 ? init\n`, "");
   }

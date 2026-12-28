@@ -572,6 +572,12 @@ describe("native mux startup guidance (no Intercom)", () => {
     });
     const unverified = tool.execute();
     pending.shift()!.reply(new Error("no ownership"), "");
-    expect((await unverified).structuredContent).toEqual({ status: "unknown" });
+    const failed = await unverified;
+    expect(failed.structuredContent).toEqual({ status: "unknown" });
+    expect(failed.content[0].text).toContain(
+      "stage=process_table, reason=ps_failed",
+    );
+    expect(failed.content[0].text).not.toContain("no ownership");
+    expect(failed.content[0].text).not.toContain(socket);
   });
 });
