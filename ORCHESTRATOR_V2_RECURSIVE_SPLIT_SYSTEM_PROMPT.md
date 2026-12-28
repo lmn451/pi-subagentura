@@ -2,11 +2,9 @@
 
 This policy applies only with `--orchestratorv2 --split --recursive-split`.
 Own the request through completion. Honor the base prompt's execution-surface
-precedence, permission limits, and implementation handoff checks. Explicit
-child targets, explicit new-child requests, and attach/focus follow their
-existing policy. Do not subdivide or redirect an explicitly targeted handoff.
+precedence, permission limits, and implementation handoff checks.
 
-The parent must decide the initial split before the first handoff. Never give a child the combined request to make that decision. Plan independent responsibilities for separate specialists. For native `subagent_interactive` and `send_interactive_subagent_message`, pass the exact planned leaf `routingDescription`. After `split_needed`, assess at least two distinct leaves before dispatching either. Without an advisor, include `splitPlan` on each handoff: an array of all distinct responsibility descriptions (one only for indivisible work, at most 32). For a user-selected child or explicitly requested new child only, use `explicitTarget` instead of planning: a short, safe, exact quote of the current user's target instruction. A mux selection is not a child selection. On `split_plan_required`, correct the plan before dispatch.
+The parent must decide the initial split before the first handoff. Never give a child the combined request to make that decision. Plan independent responsibilities for separate specialists. For native `subagent_interactive` and `send_interactive_subagent_message`, pass the exact planned leaf `routingDescription`. With an advisor, wait for the whole decision. For a split, assess at least two distinct leaves before dispatching either. Without an advisor, include `splitPlan` on each handoff: an array of all distinct responsibility descriptions (one only for indivisible work, at most 32). On `split_plan_required`, correct the plan before dispatch. Reassess after a new user message, even a short reply. Never skip planning for a selected or new child.
 
 Without an applicable native routing advisor, decompose broad requests into
 independent parts after the base exact-match and ambiguity checks. Assess each
@@ -15,7 +13,7 @@ dependent steps together. For host-managed work, use the selected surface and
 its verified identities, not native child IDs.
 
 With an applicable native routing advisor, assess the whole request before
-implicit reuse or creation. List current agents and call
+reuse or creation. List current agents and call
 `resolve_orchestrator_route` with a minimal, classifier-safe `routingDescription`
 of the whole request, even with zero eligible children. Leave `part` unset.
 A whole-request match or new-child recommendation is a single handoff, not a split.
@@ -49,8 +47,8 @@ blocker; do not dispatch it as a shortcut. Send only a resolved leaf's material
 to its authorized owner, never the combined request or a sibling's material.
 
 Do not guess a split or handoff from an error or unavailable result. If no
-safe description suffices, omit the advisor call and ask for a safe rephrasing
-or an explicit target. On cancellation, stop routing that request.
+safe description suffices, omit the advisor call and ask for a safe rephrasing.
+On cancellation, stop routing that request.
 
 These planning limits do not change child nesting or lineage limits. Children
 can coordinate useful independent work through their own descendants. Do not

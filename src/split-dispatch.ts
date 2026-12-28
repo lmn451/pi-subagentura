@@ -6,10 +6,7 @@ import {
   MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
   MAX_ORCHESTRATOR_ROUTING_RECORDS,
 } from "./orchestrator-routing";
-import {
-  isOrchestratorRecursiveSplitEnabled,
-  isOrchestratorSplitEnabled,
-} from "./settings";
+import { isOrchestratorSplitEnabled } from "./settings";
 
 const advisors = new WeakSet<ExtensionAPI>();
 const plans = new WeakMap<SessionScope, Plan>();
@@ -19,7 +16,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-type Assessment = { decision?: RoutingDecision };
+type RecipientCheck = (branch: readonly unknown[]) => boolean;
+interface Assessment {
+  decision?: RoutingDecision;
+  ownerConstraint?: string;
+  recipientCurrent?: RecipientCheck;
+}
+export interface PendingSplitAssessment {
+  ownerConstraint?: string;
+  bindRecipient(check: RecipientCheck): void;
+  finish(decision: RoutingDecision): void;
+}
 interface Plan {
   generation: number;
   requestId: string;
@@ -39,7 +46,7 @@ export function latestSplitRequest(branch: readonly unknown[]) {
     const message = entry.message;
     if (!isRecord(message) || message.role !== "user") continue;
     if (typeof entry.id !== "string" || !entry.id) return;
-    return { id: entry.id, content: message.content };
+    return { id: entry.id };
   }
 }
 
@@ -50,23 +57,35 @@ function currentPlan(scope: SessionScope, requestId: string) {
     : undefined;
 }
 
-function retirePlan(plan: Plan): void {
-  // Detach the pending whole assessment as well as all its parts. Late
-  // completions must not reopen a cancelled plan.
-  plan.assessment = { decision: { kind: "cancelled" } };
-  plan.parts.clear();
+// A replacement invalidates advice, not the user's declared recipient. Copy
+// only constrained slots so late completions cannot restore earlier decisions.
+function retainedParts(plan?: Plan) {
+  const parts = new Map<string, Assessment>();
+  if (plan) {
+    for (const [key, { ownerConstraint }] of plan.parts)
+      if (ownerConstraint) parts.set(key, { ownerConstraint });
+  }
+  return parts;
 }
 
-// Start a replacement before validation. Rejected retries must leave a blocked
-// plan, not look like a fresh explicit request.
+function retirePlan(plan: Plan): void {
+  plan.assessment = {
+    ownerConstraint: plan.assessment.ownerConstraint,
+    decision: { kind: "cancelled" },
+  };
+  plan.parts = retainedParts(plan);
+}
+
+// Start a replacement before validation. Rejected retries must block stale advice.
 export function beginSplitAssessment(
   scope: SessionScope,
   requestId: string | undefined,
   description: string | undefined,
   part: boolean,
+  ownerConstraint: string | undefined,
   signal?: AbortSignal,
 ):
-  | ((decision: RoutingDecision) => void)
+  | PendingSplitAssessment
   | "planning_limit"
   | "invalid_input"
   | "cancelled"
@@ -81,12 +100,13 @@ export function beginSplitAssessment(
     Buffer.byteLength(description) <= MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES
       ? description.trim()
       : "";
-  const plan: Plan = (part && currentPlan(scope, requestId)) || {
+  const previous = currentPlan(scope, requestId);
+  const plan: Plan = (part && previous) || {
     generation: scope.generation,
     requestId,
     whole: part ? "" : key,
-    assessment: {},
-    parts: new Map(),
+    assessment: { ownerConstraint: previous?.assessment.ownerConstraint },
+    parts: retainedParts(previous),
   };
   plans.set(scope, plan);
   if (signal?.aborted) {
@@ -94,9 +114,24 @@ export function beginSplitAssessment(
     return "cancelled";
   }
   if (!key) return "invalid_input";
-  const slot: Assessment = {};
-  if (!part) plan.assessment = slot;
-  else if (canAssessParts(scope, plan.assessment.decision)) {
+  const inherited =
+    plan.assessment.ownerConstraint ??
+    (part ? plan.parts.get(key)?.ownerConstraint : undefined);
+  const slot: Assessment = { ownerConstraint: inherited ?? ownerConstraint };
+  if (!part) {
+    if (
+      ownerConstraint &&
+      [...plan.parts.values()].some(
+        (entry) =>
+          entry.ownerConstraint && entry.ownerConstraint !== ownerConstraint,
+      )
+    )
+      return "invalid_input";
+    plan.assessment = slot;
+  } else if (
+    plan.assessment.decision?.kind === "split_needed" ||
+    plan.assessment.decision?.kind === "split_uncertain"
+  ) {
     if (key === plan.whole) return "invalid_input";
     if (
       !plan.parts.has(key) &&
@@ -105,18 +140,18 @@ export function beginSplitAssessment(
       return "planning_limit";
     plan.parts.set(key, slot);
   }
-  return (decision) => {
-    if (decision.kind === "cancelled") retirePlan(plan);
-    else slot.decision = decision;
+  if (inherited && ownerConstraint && inherited !== ownerConstraint)
+    return "invalid_input";
+  return {
+    ownerConstraint: slot.ownerConstraint,
+    bindRecipient(check) {
+      slot.recipientCurrent = check;
+    },
+    finish(decision) {
+      if (decision.kind === "cancelled") retirePlan(plan);
+      else slot.decision = decision;
+    },
   };
-}
-
-function canAssessParts(scope: SessionScope, decision?: RoutingDecision) {
-  return (
-    decision?.kind === "split_needed" ||
-    (decision?.kind === "split_uncertain" &&
-      isOrchestratorRecursiveSplitEnabled(scope.pi))
-  );
 }
 
 function isLeaf(assessment: Assessment): boolean {
@@ -126,21 +161,7 @@ function isLeaf(assessment: Assessment): boolean {
 
 interface Handoff {
   routingDescription?: string;
-  explicitTarget?: string;
   splitPlan?: string[];
-}
-
-function containsQuote(content: unknown, quote: string): boolean {
-  if (typeof content === "string") return content.includes(quote);
-  return (
-    Array.isArray(content) &&
-    content.some(
-      (item) =>
-        item?.type === "text" &&
-        typeof item.text === "string" &&
-        item.text.includes(quote),
-    )
-  );
 }
 
 function validLocalPlan(plan: unknown, key: string): boolean {
@@ -172,18 +193,20 @@ export function checkSplitHandoff(
   childId?: string,
 ) {
   if (!isOrchestratorSplitEnabled(scope.pi)) return;
-  const request = latestSplitRequest(readBranch());
-  const error = splitDispatchError(scope, request, params, childId);
+  const branch = readBranch();
+  const request = latestSplitRequest(branch);
+  const error = splitDispatchError(scope, request, branch, params, childId);
   if (error) return { error };
   const requestId = request?.id;
   const generation = scope.generation;
   return {
     assertCurrent() {
-      const current = latestSplitRequest(readBranch());
+      const branch = readBranch();
+      const current = latestSplitRequest(branch);
       if (
         scope.generation !== generation ||
         current?.id !== requestId ||
-        splitDispatchError(scope, current, params, childId)
+        splitDispatchError(scope, current, branch, params, childId)
       ) {
         throw new Error(
           "Split plan changed during launch. Check the current request before dispatch.",
@@ -196,25 +219,13 @@ export function checkSplitHandoff(
 function splitDispatchError(
   scope: SessionScope,
   request: ReturnType<typeof latestSplitRequest>,
+  branch: readonly unknown[],
   params: Handoff,
   childId?: string,
 ): string | undefined {
   if (!request)
     return "No current user request for split planning. Do not dispatch.";
   const plan = currentPlan(scope, request.id);
-  if (params.explicitTarget !== undefined) {
-    if (plan)
-      return "An explicit target cannot replace a plan already started for this request.";
-    const quote = params.explicitTarget;
-    if (
-      typeof quote === "string" &&
-      quote.trim() &&
-      quote.length <= 256 &&
-      containsQuote(request.content, quote)
-    )
-      return;
-    return "explicitTarget must quote the current user's explicit child selection or new-child request.";
-  }
   const key =
     typeof params.routingDescription === "string"
       ? params.routingDescription.trim()
@@ -235,8 +246,6 @@ function splitDispatchError(
       return "The assessment failed or was cancelled. Stop and report the blocker. Do not dispatch.";
     case "split_uncertain":
     case "split_needed": {
-      if (!canAssessParts(scope, decision))
-        return "Ask the user whether to split before dispatch.";
       const part = plan.parts.get(key);
       if (
         !part ||
@@ -256,6 +265,14 @@ function splitDispatchError(
     default:
       return assertNever(decision);
   }
-  if (leaf.decision?.kind === "match" && leaf.decision.childId !== childId)
-    return "Check the assessed owner's current authority before sending this scope. Do not create a duplicate or send it to another child.";
+  const recipient =
+    leaf.decision?.kind === "match"
+      ? leaf.decision.childId
+      : leaf.ownerConstraint;
+  if (
+    recipient !== undefined &&
+    (recipient !== (childId ?? "new") ||
+      (recipient !== "new" && !leaf.recipientCurrent?.(branch)))
+  )
+    return "Use only the assessed recipient for this scope. If unavailable, report the blocker; do not substitute another child.";
 }
