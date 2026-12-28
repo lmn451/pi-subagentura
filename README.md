@@ -334,8 +334,8 @@ pi --orchestratorv2 --split
 ```
 
 With an applicable classifier advisor, the parent assesses the whole request
-first, even if no children are eligible. In ordinary `--split`, only `split_needed`
-starts planning for separate parts. Each part gets an **owner decision**,
+first, even if no children are eligible. In ordinary `--split`, each independent
+part gets an **owner decision**,
 not another split decision. A complete registry with no eligible owners for
 that part needs no classifier request.
 
@@ -362,9 +362,10 @@ The prompt tells the parent to stop after four levels of decomposition or if
 a part is not strictly smaller than its parent. These are planning limits,
 not child-process depth settings.
 
-On `split_uncertain`, ordinary `--split` asks whether to split. In recursive
-mode, the parent decides for the whole request and each part without asking
-for split approval. It still clarifies unclear scope or permissions. If only
+On `split_uncertain`, the parent decides whether to split, in both modes.
+It assesses independent parts separately. For indivisible work it reassesses
+once or reports a blocker. It never dispatches an uncertain scope or asks for
+split approval. It still clarifies unclear scope or permissions. If only
 ownership is uncertain, consult current authority and ask “Which owner?” if
 the choice remains unresolved. The advisor never dispatches work. The parent
 makes each authorized handoff, reads the reports, and combines the results.
@@ -606,17 +607,17 @@ login can take precedence over `OPENAI_API_KEY`. Catalog/auth configuration is
 not a live provider health check. Provider/model settings select the
 classifier, not a child agent. Give the advisor a minimal safe
 `routingDescription`, not the full request or work material. If no safe
-description is sufficient, do not call it; ask for safe rephrasing or an
-explicit target. See [Jev routing](docs/jev-routing.md) for payload disclosure
-and failure behavior.
+description is sufficient, do not call it; ask for safe rephrasing.
+See [Jev routing](docs/jev-routing.md) for payload disclosure and failure behavior.
 
-To require advice from the configured classifier for implicit native owner
-decisions, start Pi with `pi --orchestratorv2 --force-jev`. This does not need
-`PI_ORCHESTRATOR_ROUTER=jev` or change your classifier settings. It applies even
-when only one child is eligible, but not to explicit child targets, explicit
-new-child requests, attach/focus, or host-managed routing. Outside split mode
+To require advice from the configured classifier for native owner decisions,
+start Pi with `pi --orchestratorv2 --force-jev`. This does not need
+`PI_ORCHESTRATOR_ROUTER=jev` or change your classifier settings. It applies
+even when only one child is eligible. A requested child or fresh start
+constrains candidate selection before assessment; it never skips planning.
+Attach, focus, and host-managed routing stay separate. Outside split mode
 this requirement remains prompt policy. See the
-[launch examples and failure behavior](docs/jev-routing.md#require-classifier-advice-for-implicit-native-routing).
+[launch examples and failure behavior](docs/jev-routing.md#require-classifier-advice-for-native-routing).
 
 ## Cancellation context snapshots (opt-in)
 

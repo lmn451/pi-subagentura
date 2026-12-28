@@ -147,15 +147,22 @@ is not safe to send, do not call the advisor.
 If no safe description is sufficient, do not call the advisor. This applies
 to the whole assessment and each part, even with zero eligible children. Do
 not substitute the raw request in any field or infer a route from the omitted
-call. Report the blocker and ask for a safe rephrasing or an explicit target.
+call. Report the blocker and ask for a safe rephrasing.
 Keep any authorized work material in a separate handoff to the worker who
 needs it, limited to that worker's assigned scope.
+
+Apply the user's constraints before owner selection. On resolve_orchestrator_route,
+set ownerConstraint only for the affected work: the verified child ID for a
+selected recipient, or "new" for a fresh specialist. A whole-request constraint
+also applies to its parts. Repeat applicable constraints on retries, especially
+when rephrasing a part. Otherwise omit it. Neither choice waives assessment.
+A separate scopeCheckChildId check is not an assessment. Attach and focus are not task dispatch.
 `.trim();
 
 const ORCHESTRATOR_V2_ROUTING_GUIDANCE = `
 ## Optional routing advisor
 
-In split mode, follow the whole-first split policy before any implicit reuse or
+In split mode, follow the whole-first split policy before any reuse or
 creation, then follow it for each part. Outside split mode, when the user's
 action, target/scope, deliverable, and access are clear and only ownership is
 uncertain, call list_orchestrator_agents first and use resolve_orchestrator_route.
@@ -179,9 +186,8 @@ clear, create one specialist without a redundant approval prompt. Never let
 an error or recommendation override authority. On kind="cancelled", stop
 routing that request; do not send a task or ask a follow-up about it.
 
-Explicit child identity, explicit new-child instructions, and attach/focus
-requests bypass the advisor and follow the existing policy. Outside split mode,
-a clear exact continuation may still route directly. Clarify unclear action,
+Outside split mode, a clear exact continuation may still route directly.
+Clarify unclear action,
 scope, deliverable, or access; uncertainty only about which current owner fits
 is a routing question, not unclear user scope. Aliases alone never authorize
 reuse. Treat the advisor as a bounded selection aid; sending, creation, and
@@ -191,19 +197,14 @@ lifecycle control remain with the parent.
 const ORCHESTRATOR_V2_FORCE_JEV_GUIDANCE = `
 ## Required native routing advice
 
-This rule replaces optional advice and requires an assessment before implicit
-native reuse or creation, except as specified below. Respect the execution
-surface precedence above.
-Explicit child identity, explicit new-child instructions, and attach/focus
-requests bypass the advisor and follow existing policy. Clarify unclear action,
-scope, deliverable, or access before routing.
-
-For a clear task with no explicit target, call list_orchestrator_agents first.
+This rule replaces optional advice. Respect the execution surface precedence
+above. Clarify unclear action, scope, deliverable, or access before routing.
+For a clear task, call list_orchestrator_agents first.
 In split mode, follow the whole-first split policy for both the whole request
 and each part. Outside split mode, a complete registry with no eligible children
 needs no classifier call; do not infer absence from stale or incomplete state.
 Outside split mode with eligible children, call resolve_orchestrator_route
-before implicit native reuse or creation, even when exactly one child is eligible.
+before native reuse or creation, even when exactly one child is eligible.
 
 On a match, send only the authorized handoff for the assessed whole request or
 part, and only if the child's confirmed responsibility, scope, and access cover
@@ -344,7 +345,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerFlag(FORCE_JEV_FLAG, {
     description:
-      "Require configured classifier advice for implicit Orchestratorv2 owner decisions",
+      "Require configured classifier advice for native Orchestratorv2 owner decisions",
     type: "boolean",
     default: false,
   });

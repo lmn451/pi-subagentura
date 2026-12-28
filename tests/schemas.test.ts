@@ -580,7 +580,6 @@ describe("InteractiveParams", () => {
         "completionPolicy",
         "context",
         "cwd",
-        "explicitTarget",
         "host",
         "includeContext",
         "model",
@@ -602,7 +601,7 @@ describe("InteractiveParams", () => {
     );
   });
 
-  it("bounds parent split plans and target quotes", () => {
+  it("bounds parent split plans and rejects obsolete target quotes", () => {
     const valid = check(InteractiveParams);
     expect(valid({ task: "t", splitPlan: ["API", "release"] })).toBe(true);
     for (const splitPlan of [
@@ -613,8 +612,7 @@ describe("InteractiveParams", () => {
     ]) {
       expect(valid({ task: "t", splitPlan })).toBe(false);
     }
-    expect(valid({ task: "t", explicitTarget: "new reviewer" })).toBe(true);
-    expect(valid({ task: "t", explicitTarget: "a".repeat(257) })).toBe(false);
+    expect(valid({ task: "t", explicitTarget: "yes" })).toBe(false);
   });
 
   /* ---------- optional initial routing metadata ---------- */

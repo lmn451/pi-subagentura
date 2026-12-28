@@ -180,10 +180,6 @@ export function isOrchestratorSplitEnabled(pi: ExtensionAPI): boolean {
   return readOrchestratorSplitMode(pi) !== "off";
 }
 
-export function isOrchestratorRecursiveSplitEnabled(pi: ExtensionAPI): boolean {
-  return readOrchestratorSplitMode(pi) === "recursive";
-}
-
 function readBooleanFlag(pi: ExtensionAPI, name: string): boolean {
   const value = readFlag(pi, name);
   if (value === undefined || value === false) return false;

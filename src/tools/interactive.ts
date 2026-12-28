@@ -90,6 +90,7 @@ import {
   SplitHandoffFields,
 } from "../schemas";
 import { checkSplitHandoff } from "../split-dispatch";
+import { isCurrentSplitRecipient } from "./orchestrator-router";
 import { registerToolWithDefaultGuidance } from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
@@ -1402,30 +1403,33 @@ export function registerInteractiveSubagentTools(
       "system prompt to report completion. Use",
       "get_interactive_subagent_status to check the pane state first if you're not sure it's still alive.",
     ].join("\n"),
-    parameters: Type.Object({
-      id: Type.String({
-        description:
-          "Interactive sub-agent ID returned by subagent_interactive",
-      }),
-      ...SplitHandoffFields,
-      routingDescription: Type.Optional(
-        Type.String({
-          minLength: 1,
-          maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+    parameters: Type.Object(
+      {
+        id: Type.String({
           description:
-            "For an implicit split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
+            "Interactive sub-agent ID returned by subagent_interactive",
         }),
-      ),
-      message: Type.String({
-        description:
-          "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
-      }),
-    }),
+        ...SplitHandoffFields,
+        routingDescription: Type.Optional(
+          Type.String({
+            minLength: 1,
+            maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+            description:
+              "For every split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
+          }),
+        ),
+        message: Type.String({
+          description:
+            "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
+        }),
+      },
+      { additionalProperties: false },
+    ),
 
     async execute(
       _toolCallId,
       params,
-      _signal,
+      signal,
       _onUpdate,
       ctx,
     ): Promise<
@@ -1546,9 +1550,29 @@ export function registerInteractiveSubagentTools(
               params.id,
             )
           : undefined;
-      if (plan?.error) {
+      let planError = plan?.error;
+      if (plan?.assertCurrent && registration) {
+        try {
+          if (
+            !(await isCurrentSplitRecipient(
+              registration.scope,
+              state,
+              ctx,
+              signal,
+            ))
+          ) {
+            planError =
+              "The selected owner is no longer eligible. Recheck current authority; do not substitute another child.";
+          }
+          plan.assertCurrent();
+        } catch {
+          planError =
+            "Cannot verify the current plan and owner. Do not dispatch.";
+        }
+      }
+      if (planError) {
         return {
-          content: [{ type: "text", text: plan.error }],
+          content: [{ type: "text", text: planError }],
           details: { id: params.id, status: "split_plan_required" },
           isError: true,
         };

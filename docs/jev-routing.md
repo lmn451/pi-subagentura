@@ -33,7 +33,7 @@ owner. Rex is a native mux backend, so a Rex child may be recommended only when
 it is already an eligible, live, authorized native child. Orca host-managed
 agents are outside this registry and cannot be selected by the advisor.
 
-## Require classifier advice for implicit native routing
+## Require classifier advice for native routing
 
 To use the default `openrouter/~typesafe/jev-latest` classifier, configure
 OpenRouter authentication in Pi (for example, `/login openrouter`). This
@@ -62,13 +62,13 @@ selected pair must be an authenticated Pi classifier that supports the typed
 choice request. Compatible non-Jev classifiers are supported. The flag does
 not change the parent or worker chat model.
 
-List current native owners first. For a clear implicit owner decision, give
+List current native owners first. For a clear owner decision, give
 `resolve_orchestrator_route` a safe `routingDescription` before reusing or
 creating a child, even when there is only one eligible child. An owner-only
 decision needs no classifier request if the registry is complete and no child
 is eligible. A split assessment still needs classification in that case.
-Explicit child targets, explicit new-child requests, attach/focus, unclear
-requests, and host-managed routing follow existing policy.
+This includes user-selected children and requests for a new specialist.
+Attach and focus are not task dispatch. Host-managed routing is separate.
 
 In forced mode, the advisor stays registered even if Pi cannot use the
 configured classifier. If a decision needs classification and the classifier
@@ -202,13 +202,13 @@ assessment, follow the stricter call and error rules for that mode.
 
 ### Whole-first flow with `--split`
 
-With an applicable advisor (optional or forced), assess a clear implicit
+With an applicable advisor (optional or forced), assess a clear
 native request **before splitting or dispatching**. Call with a safe
 `routingDescription` of the whole request and leave `part` unset. Even with
 zero eligible children, this assessment offers `split` and `none`. A
 whole-request match gives one handoff to an authorized owner. On `no_match`,
-apply the owner-selection rule to the whole request: if reliable discovery
-establishes no suitable owner, create one specialist, not a split.
+apply the owner-selection rule and any user constraint to the whole request.
+Do not infer a split from an uncertain owner.
 
 **Native planning checks.** On both `subagent_interactive` and
 `send_interactive_subagent_message`, repeat the exact `routingDescription`
@@ -224,8 +224,8 @@ parts. The next distinct part returns `planning_limit` instead of a recommendati
 Reassessing a part replaces it in place. Recursive mode keeps its smaller
 assessment budget. Cancellation retires the current plan, including siblings.
 Stop routing on cancellation, even when the cancelled input was invalid.
-Before the first whole assessment, no implicit handoff is ready. A rejected
-retry must not restore earlier advice or reopen the explicit-target exception.
+Before the first whole assessment, no handoff is ready. A rejected retry
+must not restore earlier advice.
 If the user asks to resume, assess the whole request again before dispatch.
 
 A missing plan returns `split_plan_required` before dispatch. A named-child
@@ -233,15 +233,40 @@ scope check does not count. Reassess after a new user request, session change,
 or reload. Plans are local to the live parent, not saved routing authority.
 Without an advisor, include `splitPlan` on each call: an array of 1–32 distinct
 responsibility descriptions, with `routingDescription` equal to one entry.
-Use one entry only for indivisible work. For explicit child selections or an
-explicit new-child request only, supply `explicitTarget` instead: a short,
-non-sensitive exact quote of the instruction from the latest user message.
-This quote is checked locally before planning. It cannot override an assessment
-already started for this request. The runtime checks that the quote exists,
-not its meaning. A backend preference does not select a child. Never supply
-private text. Host-managed work and nested children do not use this check.
+Use one entry only for indivisible work. A user-selected or fresh child still
+needs the same plan. Nested children and host-managed work use their own rules.
 
-**Ordinary `--split`: one level.** Only `split_needed` starts decomposition.
+**Constraints before selection.** Interpret the conversation, not a phrase in
+isolation. For example, ask “Branch A, branch B, or both?” if the scope is
+unclear. After “both”, plan the independent reviews and combine the results.
+Do not ask whether to split. A short reply can resume agreed work but does not
+add scope, permissions, or a recipient preference. The parent model interprets
+intent; the runtime checks the plan and the action, not the user's wording.
+
+For any owner assessment, use `ownerConstraint` only if the user constrained the
+selection for that work. For “use Sam”, supply Sam's verified eligible child ID,
+not a name. If two eligible children are named Sam, ask which one. For “start
+fresh”, use `"new"` to exclude reuse. Otherwise omit the field. The advisor
+narrows eligible candidates locally before classification. A whole-request
+constraint also applies to its parts. For a constraint on just one part, set it
+on that assessment. Split plans keep the whole constraint and same-description
+part constraints across retries, even when a retry fails. A conflicting retry
+is invalid. A new user request or session generation starts a new plan. Repeat
+any applicable constraint when describing a part differently. Do not combine
+this field with `scopeCheckChildId` or legacy `task`. A constraint never replaces
+assessment, authorizes work, or overrides an existing match at dispatch.
+Even on `no_match`, check the requested owner's authority. If the owner is
+unavailable or ineligible, report the blocker rather than substituting.
+Without an advisor, apply the same constraints when planning locally.
+
+**Both split modes.** On `split_needed`, separate independent work. On
+`split_uncertain`, the parent decides whether the assessed work has independent
+parts. Clarify unclear scope or permissions, not split approval. Assess each
+independent part separately. For indivisible work, retry once with a clearer
+safe description of the same scope and the same `part` setting. If it remains
+unresolved, stop and report the blocker. Never dispatch an uncertain scope.
+
+**Ordinary `--split`: one level.**
 For each independent part, call the advisor with `part: true` and that part's
 own safe description. It resolves ownership only; `split` is not a choice.
 A complete registry with no eligible children for the part needs no classifier
@@ -252,22 +277,13 @@ request. Do not split the part again.
 `pi --orchestratorv2 --split --recursive-split`. Both `--orchestratorv2` and
 `--split` are required. Neither split flag enables Jev. With an applicable
 advisor, assess every part with `part: true`, even with zero eligible children.
-On `split_needed`, separate independent work. On `split_uncertain`, the parent
-decides whether to split the whole request or the affected part. Do not ask
-for split approval. Clarify unclear scope or permissions. Assess independent
-parts separately. For indivisible work, retry once with a clearer safe
-description of the same scope and the same `part` setting. If the scope is
-still unresolved, stop and report the blocker. Uncertainty alone never
-permits dispatch.
-
-The engine permits up to **32
-assessments per user request** across the whole request and all its parts.
+The engine permits up to **32 assessments per user request** across the
+whole request and all its parts.
 The prompt requires strictly smaller scopes and at most four levels of
 decomposition. Stop at a limit or if the scope does not shrink; do not send
 unassessed or intermediate work. Extra assessments can incur provider charges.
 
-**Ask the right question.** Only ordinary `--split` asks whether to split
-and waits on `split_uncertain`. An uncertain owner (`no_match` with
+**Ask the right question.** An uncertain owner (`no_match` with
 `low_confidence` or `ambiguous`) does not mean the work needs a split. Check
 current authority: reuse an exact authorized owner, ask **which owner** if
 the choice remains unresolved, or create one specialist if complete discovery
@@ -286,7 +302,8 @@ internal compatibility matrix and draft release notes. With
 }
 ```
 
-Only after `split_needed`, the parent calls the advisor for the API review:
+If the decision is `split_needed`, or the parent identifies independent work
+after `split_uncertain`, it calls the advisor for the API review:
 
 ```json
 {
@@ -311,8 +328,7 @@ notes review.
 
 Without an applicable advisor, use the base scope, authority, and ambiguity
 rules to decompose broad requests into independent handoffs. The advisor never
-applies to explicitly selected targets, explicit new-child requests, attach
-or focus, or host-managed routing.
+applies to attach, focus, or host-managed routing.
 
 Apart from the owner-selection and privacy rules, ask for clarification only
 when a substantive request requirement or permission remains unclear, such as
@@ -364,8 +380,8 @@ For a part, omit other parts' instructions and materials.
 
 If no safe description is sufficient at either stage, **do not call** the
 advisor, even with zero eligible children. Report the blocker and ask for a
-safe rephrasing or an explicit target. Do not infer a route from the omitted
-call. Older optional non-split callers may still supply `task` alone
+safe rephrasing. Do not infer a route from the omitted call. Older optional
+non-split callers may still supply `task` alone
 without `part`; these callers have the same duty to send only safe routing
 text. Forced mode and split mode require `routingDescription`. The tool
 rejects missing, blank, oversized, or conflicting input rather than using a
