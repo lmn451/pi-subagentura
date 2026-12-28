@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import { fileURLToPath } from "node:url";
 import { inspectCheckpoint } from "../src/workflow-checkpoint";
 import { runWorkflow } from "../src/workflow-worker";
@@ -10,10 +17,9 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { installTmuxFixture } from "./helpers/tmux-fixture";
 import { artifactPath, readOutputForTurnId } from "../src/artifact";
 import { basename, dirname, join } from "node:path";
 import {
@@ -41,37 +47,14 @@ import { shellEscape } from "../src/multiplexer-contracts";
 import { clearSessionScopes } from "../src/session-scope";
 import { createTestSessionScope } from "./session-scope-fixture";
 
-const socketPrefix =
-  process.env.PI_SUBAGENTURA_TMUX_SOCKET ??
-  `pi-subagentura-test-${process.pid}`;
-let socket: string;
-let socketSequence = 0;
-
-const savedEnv = {
-  PATH: process.env.PATH,
-  TMUX: process.env.TMUX,
-  TMUX_PANE: process.env.TMUX_PANE,
-  ZELLIJ_SESSION_NAME: process.env.ZELLIJ_SESSION_NAME,
-  PI_SUBAGENTURA_TMUX_SOCKET: process.env.PI_SUBAGENTURA_TMUX_SOCKET,
-  PI_CODING_AGENT_SESSION_DIR: process.env.PI_CODING_AGENT_SESSION_DIR,
-  PI_SUBAGENTURA_AGENT_ID: process.env.PI_SUBAGENTURA_AGENT_ID,
-  PI_SUBAGENTURA_ROOT_ID: process.env.PI_SUBAGENTURA_ROOT_ID,
-  PI_SUBAGENTURA_DEPTH: process.env.PI_SUBAGENTURA_DEPTH,
-  ZDOTDIR: process.env.ZDOTDIR,
-};
-
+const socket = "fixture";
 let tempRoot: string;
+let dispose: (() => Promise<void>) | undefined;
 
 function tmux(args: readonly string[]): string {
   return execFileSync("tmux", ["-L", socket, ...args], {
     encoding: "utf8",
   });
-}
-
-function restoreEnv(name: keyof typeof savedEnv): void {
-  const value = savedEnv[name];
-  if (value === undefined) delete process.env[name];
-  else process.env[name] = value;
 }
 
 function installFakePiBin(root: string): void {
@@ -94,14 +77,19 @@ if [[ -f "$ARTIFACT_DIR/.workflow-started" ]]; then
     echo '{"type":"message","message":{"role":"assistant","usage":{"input":1,"output":7,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}}}' >> "$2"
     kill -KILL "$$"
   fi
-  while [[ -f wait-for-adoption && ! -f adopted ]]; do sleep 0.1; done
+  while [[ -f wait-for-adoption && ! -f adopted ]]; do
+    [[ -d "$TMUX_TMPDIR/launches" && $SECONDS -lt 60 ]] || exit 1
+    sleep 0.1
+  done
 fi
 echo "fake initial result" > "$ARTIFACT_DIR/output.md"
 echo "terminal initial result"
 "$ARTIFACT_DIR/cli.mjs" done 0
 
 # Stay alive like a REPL so sendCommandToPane can deliver follow-up turns.
-while IFS= read -r line; do
+while [[ -d "$TMUX_TMPDIR/launches" && $SECONDS -lt 60 ]]; do
+  # macOS Bash 3.2 accepts only whole seconds and returns 1 on timeout.
+  IFS= read -r -t 1 line || { sleep 0.05; continue; }
   echo "followup: $line" >> "$ARTIFACT_DIR/followups.log"
   echo "fake followup result: $line" > "$ARTIFACT_DIR/output.md"
   echo "terminal followup: $line"
@@ -110,22 +98,8 @@ done
 `,
   );
   chmodSync(piPath, 0o700);
-  writeFileSync(join(root, ".zshenv"), `export PATH=${binDir}:$PATH\n`);
-
-  // A private -L socket does not isolate startup hooks. Cover the parent,
-  // helper processes and backend invocations, not just the test's tmux().
-  const binary = execFileSync("/bin/sh", ["-c", "command -v tmux"], {
-    encoding: "utf8",
-  }).trim();
-  if (!binary.startsWith("/"))
-    throw new Error("Expected an absolute tmux executable");
-  writeFileSync(
-    join(binDir, "tmux"),
-    `#!/bin/sh\nexec ${shellEscape(binary)} -f /dev/null "$@"\n`,
-    { mode: 0o700 },
-  );
-  process.env.PATH = `${binDir}:${process.env.PATH ?? ""}`;
-  process.env.ZDOTDIR = root;
+  dispose = installTmuxFixture(root, binDir);
+  vi.stubEnv("PATH", `${binDir}:${process.env.PATH ?? ""}`);
 }
 
 async function waitFor(
@@ -144,54 +118,28 @@ async function waitFor(
 }
 
 beforeEach(() => {
-  // Never reuse a preceding test's server identity during its shutdown.
-  socket = `${socketPrefix}-${++socketSequence}`;
-  tempRoot = mkdtempSync(join(tmpdir(), "pi-subagentura-tmux-"));
+  // Keep the private socket path below the Unix limit, even on macOS.
+  tempRoot = mkdtempSync("/tmp/pi-subagentura-tmux-");
+  for (const key of Object.keys(process.env)) {
+    if (/^(TMUX|HERDR_|HC_|WEZTERM_|KITTY_|ZELLIJ|CMUX_|REX_)/.test(key))
+      vi.stubEnv(key, undefined);
+  }
   installFakePiBin(tempRoot);
-
-  process.env.PI_SUBAGENTURA_TMUX_SOCKET = socket;
-  process.env.PI_CODING_AGENT_SESSION_DIR = join(tempRoot, "sessions");
-
-  // Force the relaxed tmux path that creates a detached session. Without this,
-  // running the test locally inside tmux would try to target the developer's
-  // real parent pane from the isolated CI socket.
-  delete process.env.TMUX;
-  delete process.env.TMUX_PANE;
-  delete process.env.ZELLIJ_SESSION_NAME;
-
+  vi.stubEnv("PI_SUBAGENTURA_TMUX_SOCKET", socket);
+  vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", join(tempRoot, "sessions"));
   clearSessionScopes();
   __resetMuxInstances();
 });
 
-afterEach(() => {
+afterEach(async () => {
   try {
-    execFileSync("tmux", ["-L", socket, "kill-server"], {
-      stdio: "ignore",
-    });
-  } catch {
-    // The server may already be gone if a test failed before creating it.
+    await dispose?.();
+  } finally {
+    dispose = undefined;
+    clearSessionScopes();
+    __resetMuxInstances();
+    vi.unstubAllEnvs();
   }
-
-  clearSessionScopes();
-  __resetMuxInstances();
-
-  restoreEnv("PATH");
-  restoreEnv("TMUX");
-  restoreEnv("TMUX_PANE");
-  restoreEnv("ZELLIJ_SESSION_NAME");
-  restoreEnv("PI_SUBAGENTURA_TMUX_SOCKET");
-  restoreEnv("PI_CODING_AGENT_SESSION_DIR");
-  restoreEnv("PI_SUBAGENTURA_AGENT_ID");
-  restoreEnv("PI_SUBAGENTURA_ROOT_ID");
-  restoreEnv("PI_SUBAGENTURA_DEPTH");
-  restoreEnv("ZDOTDIR");
-
-  rmSync(tempRoot, {
-    recursive: true,
-    force: true,
-    maxRetries: 5,
-    retryDelay: 100,
-  });
 });
 
 test("detached servers ignore inherited startup commands", () => {
@@ -202,17 +150,13 @@ test("detached servers ignore inherited startup commands", () => {
     "set-option -g @fixture-leak inherited\n",
   );
   vi.stubEnv("HOME", home);
-  try {
-    new TmuxMultiplexer().createPane({
-      name: "isolated",
-      cwd: home,
-      background: true,
-      id: "isolated",
-    });
-    expect(tmux(["show-options", "-gqv", "@fixture-leak"]).trim()).toBe("");
-  } finally {
-    vi.unstubAllEnvs();
-  }
+  new TmuxMultiplexer().createPane({
+    name: "isolated",
+    cwd: home,
+    background: true,
+    id: "isolated",
+  });
+  expect(tmux(["show-options", "-gqv", "@fixture-leak"]).trim()).toBe("");
 });
 
 test("launches an interactive subagent in an isolated tmux session", async () => {
@@ -430,6 +374,15 @@ test("cancel writes the cancellation marker and kills the tmux pane", async () =
     sessionScope: scope,
   });
 
+  const group = Number(
+    tmux(["display-message", "-p", "-t", state.paneId, "#{pane_pid}"]),
+  );
+  expect(group).toBeGreaterThan(1);
+  onTestFinished(() => {
+    expect(existsSync(tempRoot)).toBe(false);
+    expect(() => process.kill(-group, 0)).toThrow(/ESRCH/);
+  });
+
   const cancelled = cancelInteractiveSubagent(
     state.id,
     "cancel_interactive_subagent",
@@ -560,7 +513,7 @@ test("buildAttachCommands emits window targets real tmux resolves unambiguously"
   // 2. The attachCommand's `attach \; select-window` chain also has to work,
   //    and it needs a real terminal to attach to — so run it inside a tmux pane
   //    (which owns a pty) with $TMUX unset, the situation a user pasting into a
-  //    plain shell is in. `sleep` keeps the client alive long enough to observe.
+  //    plain shell is in. The tmux client blocks until detach.
   tmux(["select-window", "-t", "attach-a:home"]);
   expect(activeWindow("attach-a")).toBe("home");
   tmux([
@@ -568,7 +521,7 @@ test("buildAttachCommands emits window targets real tmux resolves unambiguously"
     "-d",
     "-s",
     "attach-driver",
-    `unset TMUX; ${cmds.attachCommand}; sleep 60`,
+    `unset TMUX; ${cmds.attachCommand}`,
   ]);
 
   await waitFor(
