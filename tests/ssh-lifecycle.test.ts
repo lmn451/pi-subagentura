@@ -125,8 +125,11 @@ sleep 60`,
     const root = join(home, ".pi/ssh");
     if (fs.existsSync(root)) {
       for (const id of fs.readdirSync(root)) {
-        if (/^[a-f0-9]{16}$/.test(id))
-          spawnSync("tmux", ["-L", `pi-${id}`, "kill-server"]);
+        if (/^[a-f0-9]{16}$/.test(id)) {
+          if (fs.existsSync(join(root, id, ".zellij-launch")))
+            spawnSync("zellij", ["kill-session", `pi-${id}`]);
+          else spawnSync("tmux", ["-L", `pi-${id}`, "kill-server"]);
+        }
       }
     }
     // A terminating wrapper can append its final event after kill-server.
@@ -204,6 +207,34 @@ sleep 60`,
     home,
   };
 }
+
+it.skipIf(
+  !commandExists("zellij") ||
+    !spawnSync("zellij", ["attach", "--help"], {
+      encoding: "utf8",
+    }).stdout?.includes("--close-on-exit"),
+)(
+  "runs, recovers, messages and stops a remote Zellij pane",
+  async () => {
+    const f = fixture();
+    vi.stubEnv("ZELLIJ_SOCKET_DIR", f.home);
+    vi.stubEnv("TERM", undefined);
+    const s = await f.start({ mux: "zellij" });
+    expect(s.mux).toBe("zellij");
+    expect(s.attachCommand).toBe(`ssh -t -- dev zellij attach pi-${s.id}`);
+    const restored = f.reload(s.id);
+    expect(restored.attachCommand).toBe(s.attachCommand);
+    expect(await poll(restored)).toBe("alive");
+    const sent = await f.run("send_interactive_subagent_message", {
+      id: s.id,
+      message: "hello",
+    });
+    expect(sent.details.status).toBe("sent");
+    await f.cancel(s.id);
+    expect(fs.existsSync(join(f.dir(s.id), "confirmed"))).toBe(true);
+  },
+  20000,
+);
 
 describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
   it("returns remote attach and focus commands before recovery", async () => {
