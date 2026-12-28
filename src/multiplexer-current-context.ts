@@ -182,8 +182,11 @@ function contextCandidates(env: NodeJS.ProcessEnv): {
   return { names, targets, cmux: cmuxCandidate(env) };
 }
 
-function inspectionScope(targets: LiveMuxTarget[]) {
-  return targets.some((target) => target.mux === "herdr-core")
+function inspectionScope(
+  targets: LiveMuxTarget[],
+  cmux: CmuxTarget | undefined,
+) {
+  return cmux || targets.some((target) => target.mux === "herdr-core")
     ? "ancestry"
     : "all";
 }
@@ -237,7 +240,7 @@ export function resolveCurrentMuxContext(
   };
   const context = readProcessContext(
     process.pid,
-    inspectionScope(targets),
+    inspectionScope(targets, cmux),
     recordFailure,
   );
   if (!context)
@@ -265,7 +268,7 @@ export async function resolveCurrentMuxContextAsync(
   };
   const context = await readProcessContextAsync(
     process.pid,
-    inspectionScope(targets),
+    inspectionScope(targets, cmux),
     signal,
     recordFailure,
     purpose,
