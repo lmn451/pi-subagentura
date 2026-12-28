@@ -23,6 +23,7 @@ const table = `${process.pid} 101 pts/2 node\n101 100 pts/2 sh\n100 1 ? tmux\n1 
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.spyOn(process, "platform", "get").mockReturnValue("linux");
   pending = [];
   vi.mocked(execFileSync).mockImplementation(() => {
     throw new Error("sync discovery blocks Pi");
@@ -162,41 +163,48 @@ it.each(candidates)(
   },
 );
 
-it("limits macOS cmux details to ancestors and rejects a changed parent before probing", async () => {
-  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-  const result = resolveCurrentMuxContextAsync(
+it.each([
+  [
+    "cmux",
     {
       CMUX_SOCKET_PATH: "/tmp/test-cmux.sock",
       CMUX_WORKSPACE_ID: "11111111-1111-4111-8111-111111111111",
       CMUX_SURFACE_ID: "22222222-2222-4222-8222-222222222222",
     },
-    undefined,
-    "launch",
-  );
-  const links = `${process.pid} 1\n1 0\n999999 1\n`;
-  const respond = async (args: string[], output: string) => {
-    const read = pending.shift()!;
-    expect(read.file).toBe("ps");
-    expect(read.args.slice(0, args.length)).toEqual(args);
-    read.reply(null, output, "");
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  };
-  await respond(["-axo", "pid=,ppid="], links);
-  await respond(
-    ["-p", String(process.pid), "-o"],
-    `${process.pid} 1 ttys002 node\n`,
-  );
-  await respond(["-p", "1", "-o"], "1 0 ?? launchd\n");
-  await respond(
-    ["-axo", "pid=,ppid="],
-    `${process.pid} 999999\n1 0\n999999 1\n`,
-  );
-  await expect(result).resolves.toMatchObject({
-    kind: "unavailable",
-    message: expect.stringContaining("process ancestry unavailable"),
-  });
-  expect(pending).toEqual([]);
-});
+  ],
+  ["tmux", { TMUX: env.TMUX, TMUX_PANE: env.TMUX_PANE }],
+  ["kitty", { KITTY_LISTEN_ON: "unix:/tmp/k.sock", KITTY_WINDOW_ID: "2" }],
+  ["zellij", { ZELLIJ_SESSION_NAME: "demo", ZELLIJ_PANE_ID: "2" }],
+] as const)(
+  "limits macOS %s details to ancestors and rejects a changed parent before probing",
+  async (_mux, markers) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const result = resolveCurrentMuxContextAsync(markers, undefined, "launch");
+    const links = `${process.pid} 1\n1 0\n999999 1\n`;
+    const respond = async (args: string[], output: string) => {
+      const read = pending.shift()!;
+      expect(read.file).toBe("ps");
+      expect(read.args.slice(0, args.length)).toEqual(args);
+      read.reply(null, output, "");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    await respond(["-axo", "pid=,ppid="], links);
+    await respond(
+      ["-p", String(process.pid), "-o", "pid=,ppid=,tdev=,comm="],
+      `${process.pid} 1 ?? node\n`,
+    );
+    await respond(["-p", "1", "-o"], "1 0 ?? launchd\n");
+    await respond(
+      ["-axo", "pid=,ppid="],
+      `${process.pid} 999999\n1 0\n999999 1\n`,
+    );
+    await expect(result).resolves.toMatchObject({
+      kind: "unavailable",
+      message: expect.stringContaining("process ancestry unavailable"),
+    });
+    expect(pending).toEqual([]);
+  },
+);
 
 it("rejects a late full process table for an incomplete macOS cmux marker", async () => {
   vi.spyOn(process, "platform", "get").mockReturnValue("darwin");

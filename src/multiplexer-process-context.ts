@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { lstatSync } from "node:fs";
 import { basename } from "node:path";
 import type { MuxName } from "./multiplexer-contracts";
 import { withCoreInspectionSlot } from "./multiplexer-core-inspection-queue";
@@ -117,6 +118,30 @@ function parseIdentity(line: string): ProcessIdentity | undefined {
   return { pid: Number(match[1]), parentPid: Number(match[2]), tty, command };
 }
 
+// Darwin ps resolves tty names by scanning devices. On hosts with many PTYs
+// even a single lookup can consume the inspection deadline. Use numeric tdev
+// and confirm the device node before allowing its name into ownership checks.
+function parseDarwinIdentity(line: string): ProcessIdentity | undefined {
+  const row = parseIdentity(line);
+  if (!row || !row.tty) return row;
+  const device = /^(\d{1,3})\/(\d{1,8})$/.exec(row.tty);
+  if (!device) return undefined;
+  const major = Number(device[1]);
+  const minor = Number(device[2]);
+  if (major > 255 || minor > 0xffffff) return undefined;
+  const expected = major * 0x1000000 + minor;
+  for (const tty of [`ttys${String(minor).padStart(3, "0")}`, "console"]) {
+    try {
+      const node = lstatSync(`/dev/${tty}`);
+      if (node.isCharacterDevice() && node.rdev === expected)
+        return { ...row, tty };
+    } catch {
+      // A missing or inaccessible node is not evidence of ownership.
+    }
+  }
+  return undefined;
+}
+
 function supportedProcessPid(pid: number): boolean {
   return (
     Number.isSafeInteger(pid) &&
@@ -220,13 +245,13 @@ function* inspectAncestry(
     if (timeout <= 0)
       return reject(processes.size ? "details" : "links", "deadline_elapsed");
     const output = yield {
-      args: ["-p", String(link.pid), "-o", DETAIL_FIELDS],
+      args: ["-p", String(link.pid), "-o", "pid=,ppid=,tdev=,comm="],
       timeout,
     };
     if (typeof output !== "string") return reject("details", output.reason);
     bytes += Buffer.byteLength(output);
     if (bytes > MAX_PROCESS_BYTES) return reject("details", "invalid_table");
-    const rows = parseTable(output, parseIdentity);
+    const rows = parseTable(output, parseDarwinIdentity);
     if (!rows) return reject("details", "invalid_table");
     const row = rows.get(link.pid);
     if (rows.size !== 1 || !row || row.parentPid !== link.parentPid)

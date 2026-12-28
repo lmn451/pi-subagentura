@@ -182,7 +182,7 @@ it.each(["clean", "polluted"] as const)(
       // A slot covers links, both per-PID reads and the final links check.
       for (const [operation, output] of [
         ["-axo", `${process.pid} 1\n1 0\n`],
-        ["-p", `${process.pid} 1 ttys1 node\n`],
+        ["-p", `${process.pid} 1 ?? node\n`],
         ["-p", "1 0 ? init\n"],
         ["-axo", `${process.pid} 1\n1 0\n`],
       ] as const) {
@@ -323,7 +323,7 @@ async function answerProcessInspection(finalLinks = `${process.pid} 1\n1 0\n`) {
     inspection.reply(null, `${process.pid} 1\n1 0\n`, "");
     const details = await takeCommand("ps");
     expect(details.args.slice(0, 2)).toEqual(["-p", String(process.pid)]);
-    details.reply(null, `${process.pid} 1 ttys1 node\n`, "");
+    details.reply(null, `${process.pid} 1 ?? node\n`, "");
     const init = await takeCommand("ps", "-p");
     expect(init.args[1]).toBe("1");
     init.reply(null, "1 0 ? init\n", "");

@@ -186,9 +186,7 @@ function inspectionScope(
   targets: LiveMuxTarget[],
   cmux: CmuxTarget | undefined,
 ) {
-  return cmux || targets.some((target) => target.mux === "herdr-core")
-    ? "ancestry"
-    : "all";
+  return cmux || targets.length > 0 ? "ancestry" : "all";
 }
 
 function cmuxMatch(target: CmuxTarget): LiveMuxProbe {
@@ -273,7 +271,13 @@ export async function resolveCurrentMuxContextAsync(
     recordFailure,
     purpose,
     (attempt) =>
-      debugLog("info", "mux_core_inspection", { purpose, ...attempt }),
+      debugLog(
+        "info",
+        targets.some((target) => target.mux === "herdr-core")
+          ? "mux_core_inspection"
+          : "mux_ancestry_inspection",
+        { purpose, ...attempt },
+      ),
   );
   signal?.throwIfAborted();
   if (!context)
