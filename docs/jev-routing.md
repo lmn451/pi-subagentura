@@ -213,7 +213,7 @@ establishes no suitable owner, create one specialist, not a split.
 **Native planning checks.** On both `subagent_interactive` and
 `send_interactive_subagent_message`, repeat the exact `routingDescription`
 for the assessed scope. A match requires that recipient. A `no_match` still
-requires the normal ownership checks. After `split_needed`, the parent must
+requires the normal ownership checks. For any split, the parent must
 assess at least two distinct parts before the first handoff. The combined
 request and intermediate split decisions cannot serve as parts. Only the
 assigned part's material belongs in `task`, `context`, or `message`.
@@ -252,14 +252,22 @@ request. Do not split the part again.
 `pi --orchestratorv2 --split --recursive-split`. Both `--orchestratorv2` and
 `--split` are required. Neither split flag enables Jev. With an applicable
 advisor, assess every part with `part: true`, even with zero eligible children.
-Only `split_needed` leads to another level. The engine permits up to **32
+On `split_needed`, separate independent work. On `split_uncertain`, the parent
+decides whether to split the whole request or the affected part. Do not ask
+for split approval. Clarify unclear scope or permissions. Assess independent
+parts separately. For indivisible work, retry once with a clearer safe
+description of the same scope and the same `part` setting. If the scope is
+still unresolved, stop and report the blocker. Uncertainty alone never
+permits dispatch.
+
+The engine permits up to **32
 assessments per user request** across the whole request and all its parts.
 The prompt requires strictly smaller scopes and at most four levels of
 decomposition. Stop at a limit or if the scope does not shrink; do not send
 unassessed or intermediate work. Extra assessments can incur provider charges.
 
-**Ask the right question.** Weak evidence for a split (`split_uncertain`)
-means ask whether to split and wait. An uncertain owner (`no_match` with
+**Ask the right question.** Only ordinary `--split` asks whether to split
+and waits on `split_uncertain`. An uncertain owner (`no_match` with
 `low_confidence` or `ambiguous`) does not mean the work needs a split. Check
 current authority: reuse an exact authorized owner, ask **which owner** if
 the choice remains unresolved, or create one specialist if complete discovery

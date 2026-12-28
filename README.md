@@ -334,14 +334,14 @@ pi --orchestratorv2 --split
 ```
 
 With an applicable classifier advisor, the parent assesses the whole request
-first, even if no children are eligible. Only `split_needed` starts planning
-for separate parts. In ordinary `--split`, each part gets an **owner decision**,
+first, even if no children are eligible. In ordinary `--split`, only `split_needed`
+starts planning for separate parts. Each part gets an **owner decision**,
 not another split decision. A complete registry with no eligible owners for
 that part needs no classifier request.
 
 The native parent checks the plan before `subagent_interactive` and
-`send_interactive_subagent_message`. After `split_needed`, assess at least
-two distinct parts before dispatching either. Repeat the exact assessed
+`send_interactive_subagent_message`. When splitting, assess at least two
+distinct parts before dispatching either. Repeat the exact assessed
 `routingDescription` on each handoff. Without an advisor, include a `splitPlan`
 array of 1–32 distinct responsibility descriptions, with one entry only for
 indivisible work. The parent assigns the independent parts, keeps dependent
@@ -362,7 +362,9 @@ The prompt tells the parent to stop after four levels of decomposition or if
 a part is not strictly smaller than its parent. These are planning limits,
 not child-process depth settings.
 
-A weak split recommendation calls for “Should this work be split?” If only
+On `split_uncertain`, ordinary `--split` asks whether to split. In recursive
+mode, the parent decides for the whole request and each part without asking
+for split approval. It still clarifies unclear scope or permissions. If only
 ownership is uncertain, consult current authority and ask “Which owner?” if
 the choice remains unresolved. The advisor never dispatches work. The parent
 makes each authorized handoff, reads the reports, and combines the results.

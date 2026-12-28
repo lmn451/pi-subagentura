@@ -201,7 +201,11 @@ describe("composed native split and privacy guidance", () => {
       expect(prompt).not.toContain(
         "Every broad user-originated request must be decomposed",
       );
-      expect(prompt).toContain("Only on `split_needed`");
+      expect(prompt).toContain("On `split_uncertain`, decide in the parent");
+      expect(prompt).toContain("Ask only if scope or permissions are unclear");
+      expect(prompt).not.toContain("ask whether to split that scope");
+      expect(prompt).toContain("Stop if a split makes no progress");
+      expect(prompt).toContain("four times or exceed 32 assessments");
       expect(prompt).toContain("even with zero eligible children");
       expect(prompt).toContain("a single handoff, not a split");
       expect(prompt).toContain("Repeat this assessment at every level");
@@ -655,6 +659,128 @@ describe("parent split planning before native dispatch", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it.each(["optional", "forced"] as const)(
+    "resolves an uncertain recursive split with fresh leaves before %s launch and send",
+    async (mode) => {
+      const s = await setup(mode, true, true);
+      addOwner(s, apiId, apiWork);
+      const assess = (routingDescription: string) =>
+        s.call(advisor, { routingDescription, part: true });
+      const handoff = {
+        id: apiId,
+        routingDescription: apiWork,
+        message: apiMaterial,
+      };
+      const release = {
+        task: releaseMaterial,
+        routingDescription: releaseWork,
+      };
+      const owner = classifierResult("candidate_0", {
+        candidate_0: 1,
+        split: 0,
+        none: 0,
+      });
+      const none = classifierResult("none", {
+        candidate_0: 0,
+        split: 0,
+        none: 1,
+      });
+      s.modelRegistry.classify
+        .mockResolvedValueOnce(none)
+        .mockResolvedValueOnce(
+          classifierResult("split", {
+            candidate_0: 0,
+            split: 0.51,
+            none: 0.49,
+          }),
+        )
+        .mockResolvedValueOnce(owner)
+        .mockResolvedValueOnce(owner)
+        .mockResolvedValueOnce(none);
+      await assess(releaseWork);
+      const result = await s.call(advisor, { routingDescription: whole });
+      expect(result.details.decision.kind).toBe("split_uncertain");
+      expect(result.details).not.toHaveProperty("readyForOneOwner");
+      await assess(apiWork);
+      await assess(apiWork);
+      expect(await s.call(follow, handoff)).toMatchObject(blocked);
+      await assess(releaseWork);
+      expect(
+        await s.call(spawn, { ...release, routingDescription: whole }),
+      ).toMatchObject(blocked);
+      expect(await s.call(spawn, assignment)).toMatchObject(blocked);
+      expect(launch).not.toHaveBeenCalled();
+      launch.mockRejectedValueOnce(new Error("stub allocation stopped"));
+      await s.call(spawn, release);
+      expect(launch).toHaveBeenCalledOnce();
+      expect((await s.call(follow, handoff)).details.status).toBe("sent");
+      expect(send).toHaveBeenCalledOnce();
+      expect(result.content[0].text).toContain("part=true");
+      expect(result.content[0].text).not.toContain(
+        "Ask the user whether to split",
+      );
+      s.branch.push({
+        type: "message",
+        id: "next",
+        message: { role: "user", content: "Stop" },
+      });
+      expect(await s.call(follow, handoff)).toMatchObject(blocked);
+      expect(launch.mock.calls[0][0].assertSplitPlanCurrent).toThrow(
+        /Split plan changed/,
+      );
+    },
+  );
+
+  it("requires fresh advice for indivisible work after recursive uncertainty", async () => {
+    const s = await setup("forced", true, true);
+    s.modelRegistry.classify
+      .mockResolvedValueOnce(
+        classifierResult("split", { split: 0.51, none: 0.49 }),
+      )
+      .mockResolvedValueOnce(classifierResult("none", { split: 0, none: 1 }));
+    await s.call(advisor, { routingDescription: apiWork });
+    expect(await s.call(spawn, assignment)).toMatchObject(blocked);
+    const routingDescription =
+      "Read-only review of the API compatibility contract; report findings";
+    await s.call(advisor, { routingDescription });
+    expect(await s.call(spawn, assignment)).toMatchObject(blocked);
+    launch.mockRejectedValueOnce(new Error("stub allocation stopped"));
+    await s.call(spawn, { ...assignment, routingDescription });
+    expect(launch).toHaveBeenCalledOnce();
+  });
+
+  it("keeps uncertain recursive parts intermediate and retires failed or cancelled advice", async () => {
+    const s = await setup("forced", true, true);
+    const assess = (routingDescription: string, signal?: AbortSignal) =>
+      s.call(advisor, { routingDescription, part: true }, signal);
+    const uncertain = classifierResult("split", { split: 0.51, none: 0.49 });
+    const none = classifierResult("none", { split: 0, none: 1 });
+    s.modelRegistry.classify
+      .mockResolvedValueOnce(uncertain)
+      .mockResolvedValueOnce(uncertain)
+      .mockResolvedValue(none);
+    await s.call(advisor, { routingDescription: whole });
+    const part = await assess(apiWork);
+    expect(part.details.decision.kind).toBe("split_uncertain");
+    expect(part.content[0].text).toContain("part=true");
+    await assess(releaseWork);
+    const release = { task: releaseMaterial, routingDescription: releaseWork };
+    expect(await s.call(spawn, release)).toMatchObject(blocked);
+    const signature = "Review API signatures";
+    await assess(signature);
+    await assess("Review API exceptions");
+    expect(await s.call(spawn, assignment)).toMatchObject(blocked);
+    const leaf = { ...assignment, routingDescription: signature };
+    launch.mockRejectedValueOnce(new Error("stub allocation stopped"));
+    await s.call(spawn, leaf);
+    expect(launch).toHaveBeenCalledOnce();
+    s.modelRegistry.classify.mockRejectedValueOnce(new Error("unavailable"));
+    expect((await assess(signature)).details.decision.kind).toBe("error");
+    expect(await s.call(spawn, leaf)).toMatchObject(blocked);
+    await assess(signature, AbortSignal.abort());
+    expect(await s.call(spawn, release)).toMatchObject(blocked);
+  });
+
   it("does not accept a local plan instead of an uncertain advisor result", async () => {
     const s = await setup("forced");
     s.modelRegistry.classify.mockResolvedValueOnce(
@@ -664,6 +790,8 @@ describe("parent split planning before native dispatch", () => {
       (await s.call(advisor, { routingDescription: whole })).details.decision
         .kind,
     ).toBe("split_uncertain");
+    for (const routingDescription of [apiWork, releaseWork])
+      await s.call(advisor, { routingDescription, part: true });
     expect(
       await s.call(spawn, { ...assignment, splitPlan: [apiWork, releaseWork] }),
     ).toMatchObject(blocked);
@@ -933,9 +1061,13 @@ describe("registered split advisor with a stub classifier", () => {
 
   it("stops recursive assessments at the request budget", async () => {
     const s = await setup("forced", true, true);
-    s.modelRegistry.classify.mockResolvedValue(
-      classifierResult("split", { split: 0.95, none: 0.05 }),
-    );
+    s.modelRegistry.classify
+      .mockResolvedValueOnce(
+        classifierResult("split", { split: 0.95, none: 0.05 }),
+      )
+      .mockResolvedValue(
+        classifierResult("split", { split: 0.51, none: 0.49 }),
+      );
     for (let i = 0; i < 32; i++)
       expect(
         (
@@ -944,12 +1076,19 @@ describe("registered split advisor with a stub classifier", () => {
             part: i > 0,
           })
         ).details.decision.kind,
-      ).toBe("split_needed");
+      ).toBe(i === 0 ? "split_needed" : "split_uncertain");
     expect(
       (await s.call(advisor, { routingDescription: apiWork, part: true }))
         .details.decision,
     ).toEqual({ kind: "error", reason: "planning_limit" });
     expect(s.modelRegistry.classify).toHaveBeenCalledTimes(32);
+    expect(
+      await s.call("subagent_interactive", {
+        task: apiMaterial,
+        routingDescription: apiWork,
+      }),
+    ).toMatchObject({ details: { status: "split_plan_required" } });
+    expect(launch).not.toHaveBeenCalled();
     // A named-child scope check is not a split-planning assessment.
     addOwner(s, apiId, "Review the API, read-only");
     s.modelRegistry.classify.mockResolvedValueOnce(
