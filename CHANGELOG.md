@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Expose the optional `pi-subagentura/flow-host` API for Flow extensions. The host saves workflow checkpoints and runs agents. Standard workflows do not require the extension.
 
+### Fixed
+
+- On `/new`, ask each standalone Herdr Core child to stop its own children
+  before it exits. Warn and keep recovery records if a stop is not confirmed.
+
 ## [4.8.0] - 2026-12-26
 
 ### Added

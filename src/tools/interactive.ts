@@ -61,6 +61,7 @@ import {
   captureInteractiveSubagentCreatedTelemetry,
   captureInteractiveSpawnFailure,
   getCurrentPaneActivity,
+  getInteractivePaneLivenessAsync,
   removeInteractiveSubagentState,
   formatInteractiveState,
   InteractiveLaunchCancelledError,
@@ -90,6 +91,7 @@ import {
   SplitHandoffFields,
 } from "../schemas";
 import { checkSplitHandoff } from "../split-dispatch";
+import { isCurrentSplitRecipient } from "./orchestrator-router";
 import { registerToolWithDefaultGuidance } from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
@@ -579,12 +581,15 @@ export function registerInteractiveSubagentTools(
     parameters: Type.Object({}),
     outputSchema: CurrentPaneActivityOutputSchema,
     async execute() {
-      const activity = await getCurrentPaneActivity();
+      let diagnostic = "";
+      const activity = await getCurrentPaneActivity((message) => {
+        diagnostic = ` ${message}`;
+      });
       return {
         content: [
           {
             type: "text",
-            text: formatCurrentPaneActivity(activity),
+            text: formatCurrentPaneActivity(activity) + diagnostic,
           },
         ],
         details: activity,
@@ -1402,30 +1407,33 @@ export function registerInteractiveSubagentTools(
       "system prompt to report completion. Use",
       "get_interactive_subagent_status to check the pane state first if you're not sure it's still alive.",
     ].join("\n"),
-    parameters: Type.Object({
-      id: Type.String({
-        description:
-          "Interactive sub-agent ID returned by subagent_interactive",
-      }),
-      ...SplitHandoffFields,
-      routingDescription: Type.Optional(
-        Type.String({
-          minLength: 1,
-          maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+    parameters: Type.Object(
+      {
+        id: Type.String({
           description:
-            "For an implicit split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
+            "Interactive sub-agent ID returned by subagent_interactive",
         }),
-      ),
-      message: Type.String({
-        description:
-          "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
-      }),
-    }),
+        ...SplitHandoffFields,
+        routingDescription: Type.Optional(
+          Type.String({
+            minLength: 1,
+            maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+            description:
+              "For every split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
+          }),
+        ),
+        message: Type.String({
+          description:
+            "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
+        }),
+      },
+      { additionalProperties: false },
+    ),
 
     async execute(
       _toolCallId,
       params,
-      _signal,
+      signal,
       _onUpdate,
       ctx,
     ): Promise<
@@ -1498,7 +1506,7 @@ export function registerInteractiveSubagentTools(
       }
       const registration = resolveInteractiveToolStates(toolToken);
       const state = registration?.states.get(params.id);
-      if (!state) {
+      if (!registration || !state) {
         return {
           content: [
             {
@@ -1546,18 +1554,59 @@ export function registerInteractiveSubagentTools(
               params.id,
             )
           : undefined;
-      if (plan?.error) {
+      let planError = plan?.error;
+      if (plan?.assertCurrent && registration) {
+        try {
+          if (
+            !(await isCurrentSplitRecipient(
+              registration.scope,
+              state,
+              ctx,
+              signal,
+            ))
+          ) {
+            planError =
+              "The selected owner is no longer eligible. Recheck current authority; do not substitute another child.";
+          }
+          plan.assertCurrent();
+        } catch {
+          planError =
+            "Cannot verify the current plan and owner. Do not dispatch.";
+        }
+      }
+      if (planError) {
         return {
-          content: [{ type: "text", text: plan.error }],
+          content: [{ type: "text", text: planError }],
           details: { id: params.id, status: "split_plan_required" },
           isError: true,
         };
       }
-      // sendCommandToPane uses send-keys + Enter; it throws synchronously if the
-      // pane is gone (e.g. the child exited between the status check and now).
-      // Wrap so the parent gets a structured error instead of an exception trace.
-      const startsNewTurn = state.status === "idle";
+      let startsNewTurn: boolean;
       try {
+        // Split already checked this recipient. Other Core sends must not
+        // treat an idle status from a previous poll as permission to send.
+        if (
+          state.mux === "herdr-core" &&
+          !plan?.assertCurrent &&
+          !ssh.remote(state)
+        ) {
+          const owner = sessionOwner(registration.scope);
+          const { paneId, muxServer } = state;
+          if (
+            (await getInteractivePaneLivenessAsync(state)) !== "alive" ||
+            signal?.aborted ||
+            resolveLiveSessionScope(owner) !== registration.scope ||
+            registration.scope.interactiveStates.get(params.id) !== state ||
+            state.mux !== "herdr-core" ||
+            state.paneId !== paneId ||
+            state.muxServer !== muxServer ||
+            (state.status !== "idle" && state.status !== "running") ||
+            isWorkflowOwnedRuntimeBlocked(state)
+          ) {
+            throw new Error("Cannot verify the current Herdr Core recipient");
+          }
+        }
+        startsNewTurn = state.status === "idle";
         const reminder =
           state.artifactDir &&
           existsSync(join(state.artifactDir, CAPTURE_RESPONSE_FILE))

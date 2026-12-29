@@ -174,6 +174,8 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CHILD_INTERACTIVE_READ]",
   "[E2E:CHILD_INTERACTIVE_READ_FOLLOWUP]",
   "[E2E:INTERACTIVE]",
+  "[E2E:CORE_OWNER_INTERACTIVE]",
+  "[E2E:CORE_TREE_INTERACTIVE]",
   "[E2E:HERDR_CORE_INTERACTIVE]",
   "[E2E:CMUX_INTERACTIVE]",
   "[E2E:CMUX_INTERACTIVE_FOLLOWUP_PARENT]",
@@ -183,6 +185,7 @@ const KNOWN_MARKERS = new Set([
   "[E2E:CANCEL]",
   "[E2E:ERROR]",
   "[E2E:CHILD_SMOKE]",
+  "[E2E:CHILD_HERDR_CORE]",
   "[E2E:CHILD_CMUX_PACKAGE]",
   "[E2E:CHILD_CMUX_PACKAGE_FOLLOWUP]",
   "[E2E:CHILD_SYNC_CONTEXT]",
@@ -525,7 +528,10 @@ async function runRequest(
 
   if (isChild) {
     const isCmuxPackage = marker.startsWith("[E2E:CHILD_CMUX_PACKAGE");
-    const isInteractive = marker.includes("CHILD_INTERACTIVE") || isCmuxPackage;
+    const settleAfterWrite =
+      isCmuxPackage || marker === "[E2E:CHILD_HERDR_CORE]";
+    const isInteractive =
+      marker.includes("CHILD_INTERACTIVE") || settleAfterWrite;
     const interactiveTurn = marker.includes("FOLLOWUP") ? "2" : "1";
     if (isInteractive && state.stage === "initial") {
       if (isCmuxPackage && interactiveTurn === "2") {
@@ -571,7 +577,7 @@ async function runRequest(
         diagnostic({ marker, requestSeq, afterStage: "staging", gate });
         await waitForGate(gate, options?.signal);
       }
-      if (isCmuxPackage) {
+      if (settleAfterWrite) {
         const final = message([
           { type: "text", text: `Child result for ${marker}.` },
         ]);
@@ -859,12 +865,26 @@ function parentTool(marker: string, context: TranscriptContext): ToolCall {
       model: "subagentura-e2e/mock",
     });
   }
+  if (
+    marker === "[E2E:CORE_TREE_INTERACTIVE]" ||
+    marker === "[E2E:CORE_OWNER_INTERACTIVE]"
+  ) {
+    const root = marker === "[E2E:CORE_TREE_INTERACTIVE]";
+    return toolCall("e2e-core-tree", "subagent_interactive", {
+      name: root ? "Core owner" : "Core nested child",
+      task: root
+        ? "[E2E:CORE_OWNER_INTERACTIVE] Start one nested child."
+        : "[E2E:CHILD_SMOKE] Complete the fixture.",
+      model: "subagentura-e2e/mock",
+      mux: "herdr-core",
+      includeContext: false,
+    });
+  }
   if (marker === "[E2E:HERDR_CORE_INTERACTIVE]") {
     return toolCall("e2e-core-interactive-1", "subagent_interactive", {
       name: "Core review child",
-      task: "[E2E:CHILD_SMOKE] Review the startup fixture.",
+      task: "[E2E:CHILD_HERDR_CORE] Review the startup fixture.",
       model: "subagentura-e2e/mock",
-      mux: "herdr-core",
       routingDescription: "Reviews the Core startup fixture.",
       splitPlan: ["Reviews the Core startup fixture."],
     });

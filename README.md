@@ -334,8 +334,8 @@ pi --orchestratorv2 --split
 ```
 
 With an applicable classifier advisor, the parent assesses the whole request
-first, even if no children are eligible. In ordinary `--split`, only `split_needed`
-starts planning for separate parts. Each part gets an **owner decision**,
+first, even if no children are eligible. In ordinary `--split`, each independent
+part gets an **owner decision**,
 not another split decision. A complete registry with no eligible owners for
 that part needs no classifier request.
 
@@ -362,9 +362,10 @@ The prompt tells the parent to stop after four levels of decomposition or if
 a part is not strictly smaller than its parent. These are planning limits,
 not child-process depth settings.
 
-On `split_uncertain`, ordinary `--split` asks whether to split. In recursive
-mode, the parent decides for the whole request and each part without asking
-for split approval. It still clarifies unclear scope or permissions. If only
+On `split_uncertain`, the parent decides whether to split, in both modes.
+It assesses independent parts separately. For indivisible work it reassesses
+once or reports a blocker. It never dispatches an uncertain scope or asks for
+split approval. It still clarifies unclear scope or permissions. If only
 ownership is uncertain, consult current authority and ask “Which owner?” if
 the choice remains unresolved. The advisor never dispatches work. The parent
 makes each authorized handoff, reads the reports, and combines the results.
@@ -606,17 +607,17 @@ login can take precedence over `OPENAI_API_KEY`. Catalog/auth configuration is
 not a live provider health check. Provider/model settings select the
 classifier, not a child agent. Give the advisor a minimal safe
 `routingDescription`, not the full request or work material. If no safe
-description is sufficient, do not call it; ask for safe rephrasing or an
-explicit target. See [Jev routing](docs/jev-routing.md) for payload disclosure
-and failure behavior.
+description is sufficient, do not call it; ask for safe rephrasing.
+See [Jev routing](docs/jev-routing.md) for payload disclosure and failure behavior.
 
-To require advice from the configured classifier for implicit native owner
-decisions, start Pi with `pi --orchestratorv2 --force-jev`. This does not need
-`PI_ORCHESTRATOR_ROUTER=jev` or change your classifier settings. It applies even
-when only one child is eligible, but not to explicit child targets, explicit
-new-child requests, attach/focus, or host-managed routing. Outside split mode
+To require advice from the configured classifier for native owner decisions,
+start Pi with `pi --orchestratorv2 --force-jev`. This does not need
+`PI_ORCHESTRATOR_ROUTER=jev` or change your classifier settings. It applies
+even when only one child is eligible. A requested child or fresh start
+constrains candidate selection before assessment; it never skips planning.
+Attach, focus, and host-managed routing stay separate. Outside split mode
 this requirement remains prompt policy. See the
-[launch examples and failure behavior](docs/jev-routing.md#require-classifier-advice-for-implicit-native-routing).
+[launch examples and failure behavior](docs/jev-routing.md#require-classifier-advice-for-native-routing).
 
 ## Cancellation context snapshots (opt-in)
 
@@ -948,6 +949,7 @@ Parameters:
 
   - **Herdr (`herdr`)** uses the `herdr` CLI. Start Pi in a Herdr pane. A child opens in a background tab by default, or to the right of the parent pane with `background: false`.
   - **[Herdr Core](https://github.com/herdrdev/herdr-core) (`herdr-core`)** uses the `hc` CLI. On macOS or Linux, start Pi with `hc run --bg pi`, then `hc attach <id>`. The extension verifies `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` and saves the child terminal ID and socket for reattachment. Each child gets an independent terminal, even with `background: false`. Use the returned `hc attach` command to view it and Ctrl+\ to detach. There is no pane split, native focus, or overlay.
+    - The parent checks artifacts every five seconds. For idle Core terminals, it normally checks liveness every 30 seconds. A silent exit can therefore take longer to appear. New artifact data triggers a check on the same poll. Status requests and follow-ups check the terminal directly.
   - **cmux (`cmux`)** on macOS requires a local v2 Unix socket with caller TTY lookup and terminal paste. Auto and explicit selection both require cmux to resolve this Pi process's controlling TTY to the workspace and surface named by its `CMUX_*` markers. Background launches create a non-focused surface; `background: false` creates a focused split. Follow-ups, focus, and cancellation target the persisted socket, workspace, and surface. Bounded capture and current-client activity are not supported.
   - **kitty (`kitty`)** uses kitty remote control (`kitty @`) through the socket named by `KITTY_LISTEN_ON`. Enable remote control on a Unix socket in `kitty.conf`, for example `allow_remote_control socket-only` with `listen_on unix:/tmp/kitty`, and start Pi in a kitty window. pi-subagentura is tested with kitty 0.51.1; the runtime does not check kitty versions. Only `unix:/absolute/path` and Linux abstract `unix:@name` addresses are accepted; `tcp:` and other forms are not.
     - **Auto selection.** Auto selects kitty when `KITTY_WINDOW_ID` and a `unix:` `KITTY_LISTEN_ON` are set and `kitty @ ls` over that socket lists the window with a process that is Pi or one of its ancestors. `KITTY_WINDOW_ID` without a usable `KITTY_LISTEN_ON` is not host evidence, so auto uses detached tmux. A usable `KITTY_LISTEN_ON` with a missing or invalid window ID, or a window that cannot be verified, blocks the launch. When Pi runs in tmux inside a kitty window, the tmux pane is the nearer verified owner and auto selects tmux. Earlier releases used detached tmux in kitty windows; to keep that, pass `mux: "tmux"` or unset `KITTY_LISTEN_ON` for Pi.
@@ -971,7 +973,10 @@ ownership in the background, without Intercom. The agent's startup guidance
 distinguishes detected candidates from a verified mux and pane. This check does
 not measure focus and does not select a launch target. If automatic selection
 fails before creating a pane, use `get_current_pane_activity` for a fresh check
-instead of forcing a backend or repeating the failed launch.
+instead of forcing a backend or repeating the failed launch. If the check
+cannot verify a detected host, the tool text explains whether process
+inspection failed or host ownership could not be verified. A verified pane
+can still have `unknown` focus.
 
 **Example inside cmux.** In the parent Pi, ask: “Start an interactive child to
 review the diff against `master`. Report findings only.” Leave `mux` unset. If
@@ -1001,24 +1006,22 @@ a per-(cwd) state file is written to `<cwd>/.pi/subagentura-state.json`.
 
 Standalone interactive registry state and panes behave across these lifecycle actions as follows:
 
-| Action                                            | State file                   | Panes                   | Rehydrated next start?                       |
-| ------------------------------------------------- | ---------------------------- | ----------------------- | -------------------------------------------- |
-| **Ctrl+D (quit) → restart with `--session`/`-r`** | Kept                         | Preserved               | ✅ Same session, parentSessionId matches     |
-| **Ctrl+D → fresh `pi` (no session)**              | Kept                         | Preserved               | ❌ Different session, no match               |
-| **`/reload`**                                     | Kept                         | Preserved               | ✅ Same session                              |
-| **`/resume`** (switch to another session)         | Kept                         | Preserved               | ✅ If parentSessionId matches                |
-| **`/new`**                                        | **Deleted***                 | Tracked panes targeted* | ❌ Clean slate                               |
-| **`/fork`**                                       | Kept (owned entries removed) | Tracked panes targeted  | ❌ Fresh fork does not rehydrate prior state |
+| Action                                            | State file                   | Panes                  | Rehydrated next start?                       |
+| ------------------------------------------------- | ---------------------------- | ---------------------- | -------------------------------------------- |
+| **Ctrl+D (quit) → restart with `--session`/`-r`** | Kept                         | Preserved              | ✅ Same session, parentSessionId matches     |
+| **Ctrl+D → fresh `pi` (no session)**              | Kept                         | Preserved              | ❌ Different session, no match               |
+| **`/reload`**                                     | Kept                         | Preserved              | ✅ Same session                              |
+| **`/resume`** (switch to another session)         | Kept                         | Preserved              | ✅ If parentSessionId matches                |
+| **`/new`**                                        | Removed if empty             | Tracked panes targeted | ❌ Clean slate                               |
+| **`/fork`**                                       | Kept (owned entries removed) | Tracked panes targeted | ❌ Fresh fork does not rehydrate prior state |
 
-> **Note:** `/new` can delete the shared state file if the outgoing session is
-> the only active session in that Pi process. A parent in another process does
-> not prevent this deletion. That parent can lose its child list after `/reload`
-> even if its children stay open.
+> **Note:** `/new` keeps recovery records for other sessions. For standalone
+> Herdr Core children, each live owner stops its children before exiting.
+> An unconfirmed stop produces a warning and keeps the record. Reopen the
+> original saved parent to check that tree. See [reset recovery](docs/ownership.md#herdr-core-reset-recovery).
 >
-> `/fork` removes records for the outgoing parent's tracked children. It does
-> not delete the shared state file. `/new` and `/fork` can stop only panes in
-> the active registry. For example, a child can stay open if Pi cannot read
-> its record.
+> `/fork` targets the outgoing parent's own tracked panes. Neither operation
+> can reliably stop a child whose recovery record cannot be read.
 >
 > Do not use `/new` or `/fork` to recover a child. Use `/reload` or reopen the
 > same saved parent to recover supported records that still exist.
@@ -1553,7 +1556,7 @@ The normal and mutation test configurations clear an inherited
 Logging tests explicitly opt into temporary test-owned destinations; see
 [test isolation](docs/interactive-subagent-test-isolation.md#vitest-worker-quarantine).
 
-Unknown interactive mux liveness probes also write one `interactive_mux_probe_unknown` event per tracked pane per outage. Herdr includes the closed `failureReason` values `timeout`, `command_error`, or `malformed_response`; the event omits pane and session identifiers, raw errors, and command output. This local diagnostic is separate from anonymous telemetry; see the [telemetry reference](docs/telemetry.md) for runtime-failure attribution. Probe timeout and polling behavior are unchanged.
+Unknown interactive mux liveness probes also write one `interactive_mux_probe_unknown` event per tracked pane per outage. Herdr includes the closed `failureReason` values `timeout`, `command_error`, or `malformed_response`; the event omits pane and session identifiers, raw errors, and command output. This local diagnostic is separate from anonymous telemetry; see the [telemetry reference](docs/telemetry.md) for runtime-failure attribution.
 
 ```bash
 mkdir -p .pi-debug

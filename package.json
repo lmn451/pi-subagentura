@@ -136,6 +136,7 @@
     "src/multiplexer-wezterm.ts",
     "src/rehydrate.ts",
     "src/session-handlers.ts",
+    "src/owned-reset.ts",
     "src/environment.ts",
     "src/session-scope.ts",
     "src/settings.ts",
