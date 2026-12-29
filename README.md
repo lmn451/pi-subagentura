@@ -104,6 +104,25 @@ pi --orchestrator
 workflow. `/workflows` runs saved workflows, and `/workflow-tree` shows live
 phases, agents, and cancellation controls.
 
+### Resume a session with or without orchestration
+
+`pi --session <ID>` restores the conversation, not the orchestration mode.
+Even if you started the session with `--orchestrator`, Pi does not add those
+instructions to the system prompt unless you specify the flag again.
+
+| Command                              | Mode for the resumed conversation       |
+| ------------------------------------ | --------------------------------------- |
+| `pi --session <ID>`                  | Straight (no orchestrator instructions) |
+| `pi --session <ID> --orchestrator`   | Orchestrator (workflows)                |
+| `pi --session <ID> --orchestratorv2` | Orchestratorv2 (routing)                |
+
+Repeat any optional flags you still need, such as `--split` with Orchestratorv2.
+
+Within the same Pi process, `/resume`, `/new`, `/fork`, and `/reload` keep the
+mode you selected at launch. For example, if you start Pi with
+`--orchestratorv2` and use `/resume` to open a Straight session, the next
+request uses Orchestratorv2 instructions.
+
 ## Reusable workflows
 
 Workflow files are ordinary `.mjs` scripts with static metadata and a small set
@@ -315,7 +334,7 @@ pi --orchestratorv2
 
 This flag adds `ORCHESTRATOR_V2_SYSTEM_PROMPT.md` to the parent prompt. Select
 the parent model separately. Do not use `--orchestrator` and
-`--orchestratorv2` in the same Pi session.
+`--orchestratorv2` in the same command.
 
 The prompt tells the parent to use interactive specialists, not workflows or
 in-process sub-agents. The flag does not remove those tools. If no verified
