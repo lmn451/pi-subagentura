@@ -208,7 +208,80 @@ ${idlePi}`,
     run("cancel_interactive_subagent", { jobId });
   const tick = () => pollArtifactChanges(pi, owner);
   const dir = (id: string) => join(home, ".pi/ssh", id);
+  type State = Awaited<ReturnType<typeof start>>;
+  const wrapperPid = (id: string) => {
+    const started = fs.readFileSync(join(dir(id), "started"), "utf8");
+    const pid = Number(started.trim().split(" ")[1]);
+    expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+    return pid;
+  };
+  const waitForExit = async (id: string) => {
+    const pid = wrapperPid(id);
+    await vi.waitFor(
+      () => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/),
+      { timeout: 5000 },
+    );
+  };
+  const confirmedClaim = (s: State) => {
+    const claim = readPendingCancellationWriteId(s.artifactDir);
+    expect(claim).toBeTruthy();
+    expect(s.status).toBe("cancelled");
+    expect(fs.readFileSync(join(dir(s.id), "confirmed"), "utf8")).toBe(claim);
+    return claim;
+  };
+  // A stop receipt can precede the EXIT trap. Fold the final ledger before
+  // checking retirement: an earlier batch may already contain the receipt.
+  const drainStops = async (...states: State[]) => {
+    const claims = states.map(confirmedClaim);
+    for (const state of states) {
+      await waitForExit(state.id);
+      expect(await poll(state)).toBe("dead");
+    }
+    await vi.waitFor(
+      async () => {
+        await tick();
+        for (const state of states)
+          expect(loadInteractiveStates(cwd)?.states[state.id]).toBeUndefined();
+      },
+      { timeout: 5000 },
+    );
+    for (const [i, s] of states.entries()) {
+      expect(s.lifecycle?.parentCancellationEventId).toBe(claims[i]);
+      expect(fs.readFileSync(join(s.artifactDir, ".ssh-exited"), "utf8")).toBe(
+        s.paneId,
+      );
+      expect(readPendingCancellationWriteId(s.artifactDir)).toBeUndefined();
+    }
+  };
+  const holdKillReply = (id: string) => {
+    const pid = wrapperPid(id);
+    fs.renameSync(join(home, "tmux"), join(home, "real-tmux"));
+    executable(
+      "tmux",
+      `real-tmux "$@" || exit $?
+if [ "$3" = kill-pane ]; then
+  touch "$HOME/killed"
+  wait_for "$HOME/release"
+fi`,
+    );
+    return {
+      wait: () =>
+        vi.waitFor(
+          () => {
+            expect(fs.existsSync(join(home, "killed"))).toBe(true);
+            expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+          },
+          { timeout: 3500 },
+        ),
+      release: () => fs.writeFileSync(join(home, "release"), ""),
+    };
+  };
   return {
+    holdKillReply,
+    wrapperPid,
+    waitForExit,
+    confirmedClaim,
+    drainStops,
     confirm,
     ui,
     scope,
@@ -327,6 +400,8 @@ exec real-node "$@"`,
     f.executable("pi", idlePi);
     const s = await f.start();
     await f.cancel(s.id);
+    f.confirmedClaim(s);
+    await f.waitForExit(s.id);
     const status = () =>
       f.run("get_interactive_subagent_status", { jobId: s.id });
     await status();
@@ -520,7 +595,7 @@ if [ "$3" = kill-pane ]; then echo killed >> "$HOME/kills"; exit 1; fi`,
   it.each([false, true])(
     "waits for the wrapper's final ledger after confirmed kill (fresh: %s)",
     async (fresh) => {
-      const f = fixture();
+      const f = fixture(1);
       fs.symlinkSync(process.execPath, join(f.home, "real-node"));
       f.executable(
         "node",
@@ -533,9 +608,7 @@ exec real-node "$@"`,
       f.executable("pi", idlePi);
       const s = await f.start();
       const dir = f.dir(s.id);
-      const pid = Number(
-        fs.readFileSync(join(dir, "started"), "utf8").trim().split(" ")[1],
-      );
+      let claim;
       try {
         if (fresh) {
           f.scope.interactiveStates.clear();
@@ -547,79 +620,64 @@ exec real-node "$@"`,
           await handlers.get("session_start")!({ reason: "resume" }, ctx);
           await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
         } else expect((await f.cancel(s.id)).details.status).toBe("cancelled");
+        const restored = f.reload(s.id);
+        claim = f.confirmedClaim(restored);
         await vi.waitFor(
           () => expect(fs.existsSync(join(f.home, "delayed"))).toBe(true),
           { timeout: 5000 },
         );
-        expect(() => process.kill(pid, 0)).not.toThrow();
+        expect(() => process.kill(f.wrapperPid(s.id), 0)).not.toThrow();
         expect
           .soft(fs.existsSync(join(s.artifactDir, ".ssh-exited")))
           .toBe(false);
         expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeDefined();
-        const restored = f.reload(s.id);
-        expect(restored.status).toBe("cancelled");
         expect((await f.cancel(s.id)).details.status).toBe("cancelled");
-        expect(await poll(restored)).not.toBe("dead");
+        expect(await poll(restored)).toBe("alive");
         await f.tick();
         expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeDefined();
+        expect(readPendingCancellationWriteId(s.artifactDir)).toBe(claim);
+        expect((await f.launch()).details.error).toMatch(/max nodes/);
       } finally {
         fs.writeFileSync(join(f.home, "release"), "");
       }
+      const recovered = f.reload(s.id);
+      expect(f.confirmedClaim(recovered)).toBe(claim);
       settleCompletionParentTurn(f.owner);
-      await vi.waitFor(
-        async () => {
-          await f.tick();
-          flushCompletionManifests(f.owner);
-          expect(loadInteractiveStates(f.cwd)?.states[s.id]).toBeUndefined();
-        },
-        { timeout: 6000 },
-      );
-      const ids = (d: string) =>
+      await f.drainStops(recovered);
+      flushCompletionManifests(f.owner);
+      const events = (d: string) =>
         fs
           .readFileSync(join(d, "events.ndjson"), "utf8")
           .trim()
           .split("\n")
-          .map((line) => JSON.parse(line).eventId);
-      expect(ids(s.artifactDir)).toEqual(ids(dir));
-      expect(ids(dir)).toHaveLength(2);
-      expect(fs.existsSync(join(s.artifactDir, ".ssh-exited"))).toBe(true);
+          .map((line) => JSON.parse(line));
+      const remote = events(dir);
+      expect(events(s.artifactDir).map((e) => e.eventId)).toEqual(
+        remote.map((e) => e.eventId),
+      );
+      expect(remote).toHaveLength(2);
+      expect(remote.some((e) => e.type === "process_exited")).toBe(true);
+      expect(remote.filter((e) => e.source === "parent")).toEqual([
+        expect.objectContaining({ eventId: claim, outcome: "cancelled" }),
+      ]);
       expect(f.sendMessage).toHaveBeenCalledTimes(1);
+      expect((await f.start()).id).not.toBe(s.id);
     },
   );
 
   it("does not freeze the mirror between pane death and the stop receipt", async () => {
-    const tmux = execFileSync("sh", ["-c", "command -v tmux"], {
-      encoding: "utf8",
-    }).trim();
     const f = fixture();
     f.executable("pi", idlePi);
     const s = await f.start();
     const dir = f.dir(s.id);
-    const pid = Number(
-      fs.readFileSync(join(dir, "started"), "utf8").trim().split(" ")[1],
-    );
-    fs.symlinkSync(tmux, join(f.home, "real-tmux"));
-    f.executable(
-      "tmux",
-      `real-tmux "$@" || exit $?
-if [ "$3" = kill-pane ]; then
-  touch "$HOME/killed"
-  wait_for "$HOME/release"
-fi`,
-    );
+    const gate = f.holdKillReply(s.id);
     const stop = f.cancel(s.id);
     try {
-      await vi.waitFor(
-        () => {
-          expect(fs.existsSync(join(f.home, "killed"))).toBe(true);
-          expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
-        },
-        { timeout: 3500 },
-      );
+      await gate.wait();
       expect(await poll(s)).toBe("dead");
       expect(fs.existsSync(join(dir, "confirmed"))).toBe(false);
     } finally {
-      fs.writeFileSync(join(f.home, "release"), "");
+      gate.release();
       await stop;
     }
     const claim = readPendingCancellationWriteId(s.artifactDir);
@@ -780,7 +838,7 @@ fi`,
       if (stage === "before") expect(ids).toHaveLength(0);
       else {
         expect(ids).toHaveLength(1);
-        expect(fs.existsSync(join(f.dir(ids[0]), "confirmed"))).toBe(true);
+        await f.drainStops(f.scope.interactiveStates.get(ids[0])!);
       }
       expect(await poll(await f.start())).toBe("alive");
     },
@@ -815,9 +873,10 @@ fi`,
     expect((await f.launch()).details.error).toMatch(/max nodes/);
     f.ssh(online);
     const restored = f.reload(s.id);
-    expect(await poll(restored)).toBe("dead");
-    expect(fs.readFileSync(join(f.dir(s.id), "confirmed"), "utf8")).toBe(claim);
-    expect(restored.status).toBe("cancelled");
+    // The first online poll resumes the pending abort, not necessarily its exit.
+    expect(await poll(restored)).not.toBe("unknown");
+    expect(f.confirmedClaim(restored)).toBe(claim);
+    await f.drainStops(restored);
     await f.start();
   });
 
@@ -1170,10 +1229,8 @@ fi`,
       f.ssh(online);
       expect(await poll(s)).toBe("alive");
       expect((await f.cancel(s.id)).isError).not.toBe(true);
-      expect(await poll(s)).toBe("dead");
-      expect(fs.readFileSync(join(f.dir(s.id), "confirmed"), "utf8")).toBe(
-        attempt,
-      );
+      expect(f.confirmedClaim(s)).toBe(attempt);
+      await f.drainStops(s);
     },
   );
 
@@ -1222,7 +1279,7 @@ fi`,
       expect(s.cancellationSnapshot?.source).toBe(
         "cancel_interactive_subagent",
       );
-      expect(await poll(s)).toBe("dead");
+      await f.drainStops(s);
     },
   );
 
@@ -1378,11 +1435,11 @@ exec real-tmux "$@"`,
       interactivePreserved: 1,
     });
     for (const state of [running, unknown]) {
-      expect(await poll(state)).toBe("dead");
       expect(
         fs.readFileSync(join(f.dir(state.id), "events.ndjson"), "utf8"),
       ).toContain('"cancellationOrigin":"cancel_all"');
     }
+    await f.drainStops(running, unknown);
     expect(await poll(idle)).toBe("alive");
   });
 
@@ -1549,12 +1606,21 @@ exec real-tmux "$@"`,
         mode === "offline" || mode === "replacement" ? "new" : mode;
       const replace = mode === "replacement";
       const target = join(f.cwd, "next.jsonl");
-      await (replace ? start : shutdown)(
+      // The detached owner gets one batch. Hold the real kill's successful
+      // reply until the wrapper is gone for the immediate-retirement cases.
+      const removed = ["new", "fork", "replacement"].includes(mode);
+      const gate = removed ? f.holdKillReply(s.id) : undefined;
+      const teardown = (replace ? start : shutdown)(
         { reason, targetSessionFile: target },
         ctx,
       );
+      try {
+        await gate?.wait();
+      } finally {
+        gate?.release();
+        await teardown;
+      }
       const dir = f.dir(s.id);
-      const removed = ["new", "fork", "replacement"].includes(mode);
       expect(fs.existsSync(join(dir, "confirmed"))).toBe(removed);
       expect(!!loadInteractiveStates(f.cwd)?.states[s.id]).toBe(!removed);
       if (removed) {
