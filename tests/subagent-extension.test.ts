@@ -232,6 +232,49 @@ describe("extension registration", () => {
     );
   });
 
+  // This checks the emitted instruction, not a model's interpretation of it.
+  it.each([
+    { mode: "base", flags: [], router: undefined },
+    { mode: "split with advice", flags: ["split"], router: "jev" },
+    {
+      mode: "recursive with required advice",
+      flags: ["split", "recursive-split", "force-jev"],
+      router: undefined,
+    },
+  ])(
+    "puts intent before owner selection in $mode",
+    async ({ flags, router }) => {
+      vi.stubEnv("PI_ORCHESTRATOR_ROUTER", router);
+      const api = mockApi({
+        getFlag: (name: string) =>
+          name === "orchestratorv2" || flags.includes(name),
+      });
+      registerExtension(api as any);
+      const hook = api.on.mock.calls.find(
+        ([event]) => event === "before_agent_start",
+      )![1];
+      const sections: Record<string, string> = {};
+      await hook(
+        { systemPrompt: "base", systemPromptOptions: { sections } },
+        { modelRegistry: nativeClassifierRegistry() },
+      );
+      const prompt = sections.pi_subagentura.replace(/\s+/g, " ");
+      for (const instruction of [
+        "Distinguish a continuation from a broader request or a change of topic",
+        "Set the full scope before choosing an owner",
+        "Keep applicable standing instructions, explicit limits, permissions, requested methods, and recipient choices",
+        "Do not treat examples as limits",
+        "Do not turn a previous topic or an available specialist’s focus into a requirement or priority",
+        "Preserve that scope in classifier-safe routing descriptions and handoffs",
+        "preserve each part’s own scope",
+        "covers the entire assignment, even after an advisor match",
+        "Answer the current request with evidence for that scope",
+      ]) {
+        expect(prompt).toContain(instruction);
+      }
+    },
+  );
+
   it("appends the V2 prompt when --orchestratorv2 is enabled", async () => {
     const api = mockApi({
       getFlag: vi.fn((name: string) => name === "orchestratorv2"),
