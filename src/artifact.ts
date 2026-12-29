@@ -181,6 +181,7 @@ export type SubagentEventV2 =
       turnId: string;
       ts: number;
       type: "turn_started";
+      splitHandoffId?: string;
       status: "running";
       message?: string;
     }
@@ -817,7 +818,18 @@ function normalizeEvent(value: unknown): SubagentEvent | null {
   if (!eventId || !turnId) return null;
   const base = { version: 2 as const, eventId, turnId, ts: obj.ts };
   if (obj.type === "turn_started") {
-    return { ...base, type: "turn_started", status: "running", message };
+    const splitHandoffId =
+      typeof obj.splitHandoffId === "string" &&
+      /^[a-f0-9]{64}$/.test(obj.splitHandoffId)
+        ? obj.splitHandoffId
+        : undefined;
+    return {
+      ...base,
+      type: "turn_started",
+      status: "running",
+      message,
+      ...(splitHandoffId ? { splitHandoffId } : {}),
+    };
   }
   if (
     obj.type === "tool_activity" &&

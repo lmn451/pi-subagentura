@@ -5,11 +5,34 @@ import {
   fauxToolCall,
   validateToolArguments,
 } from "@earendil-works/pi-ai";
+import { Editor } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import registerExtension from "../src/subagent";
+import {
+  appendCompletionEvent,
+  appendInteractiveState,
+  artifactPath,
+  writeOutput,
+} from "../src/artifact";
+import { pollArtifactChanges } from "../src/artifact-poller";
+import { registerChildProtocol } from "../src/child-protocol";
+import {
+  acquireRuntimeChildArtifactOwnership,
+  CHILD_ARTIFACT_BOOTSTRAP_ENV,
+  resetRuntimeChildArtifactOwnershipForTests,
+  writeChildArtifactBootstrap,
+} from "../src/child-artifact-ownership";
+import {
+  clearCompletionTurnWake,
+  recoverCompletionTurnWakes,
+} from "../src/completion-turn";
+import { clearCompletionCoordinator } from "../src/completion-coordinator";
+import { buildInteractivePrompt } from "../src/interactive-tmux";
+import * as ssh from "../src/ssh";
+import { importFresh } from "./test-utils";
 import { __resetMuxInstances, __setTmuxMultiplexer } from "../src/multiplexer";
 import {
   createOrchestratorRoutingAuthorityEntry,
@@ -52,9 +75,15 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const scope of getSessionScopes()) {
+    clearCompletionTurnWake(scope.pi);
+    clearCompletionCoordinator(sessionOwner(scope));
+  }
+  resetRuntimeChildArtifactOwnershipForTests();
   clearSessionScopes();
   __resetMuxInstances();
   vi.clearAllMocks();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
@@ -73,6 +102,13 @@ async function setup(
     ...(mode === "forced" ? ["force-jev"] : []),
   ];
   const pi = {
+    appendEntry: vi.fn((customType: string, data: unknown) => {
+      branch.push({ type: "custom", customType, data });
+    }),
+    sendMessage: vi.fn((message, options) => {
+      if (!options.triggerTurn)
+        branch.push({ type: "custom_message", ...message });
+    }),
     registerTool: vi.fn(),
     registerFlag: vi.fn(),
     registerCommand: vi.fn(),
@@ -94,8 +130,11 @@ async function setup(
   const ctx = {
     cwd: root,
     modelRegistry,
+    ui: { setStatus: vi.fn(), setWidget: vi.fn() },
     sessionManager: {
       getBranch: () => branch,
+      getEntries: () => branch,
+      getSessionDir: () => root,
       getSessionId: () => "split-parent",
     },
   };
@@ -124,6 +163,18 @@ async function setup(
     modelRegistry,
     scope,
     branch,
+    pi,
+    async emit(name: string, event: Record<string, unknown> = {}) {
+      for (const [type, handler] of pi.on.mock.calls) {
+        if (type !== name) continue;
+        const result = await handler(
+          { systemPrompt: "base prompt", ...event },
+          ctx,
+        );
+        if (result?.message)
+          branch.push({ type: "custom_message", ...result.message });
+      }
+    },
     tool,
     call,
   };
@@ -452,6 +503,545 @@ describe("routing argument validation", () => {
       expect(result.content[0].text).toContain("routingDescription");
       expect(result.content[0].text).not.toContain(apiMaterial);
     }
+  });
+});
+
+describe("split planning on a completion wake", () => {
+  const follow = "send_interactive_subagent_message";
+  const handoff = {
+    id: apiId,
+    message: apiMaterial,
+    routingDescription: apiWork,
+  };
+  const blocked = { isError: true, details: { status: "split_plan_required" } };
+  const candidate = classifierResult("candidate_0", {
+    candidate_0: 1,
+    none: 0,
+    split: 0,
+  });
+  const fresh = classifierResult("none", { none: 1, split: 0 });
+
+  async function assigned(recursive = false) {
+    const s = await setup("forced", true, recursive);
+    addOwner(s, apiId, apiWork);
+    addOwner(s, releaseId, releaseWork);
+    s.modelRegistry.classify.mockResolvedValue(candidate);
+    await s.call(advisor, {
+      routingDescription: apiWork,
+      ownerConstraint: apiId,
+    });
+    expect((await s.call(follow, handoff)).details.status).toBe("sent");
+    return s;
+  }
+
+  async function laterRequest(s: Scenario, steering = false) {
+    if (!steering) await s.emit("before_agent_start", { messageType: "user" });
+    s.branch.push({
+      type: "message",
+      id: "later",
+      message: { role: "user", content: "Use a fresh reviewer" },
+    });
+    s.modelRegistry.classify.mockResolvedValueOnce(fresh);
+    await s.call(advisor, {
+      routingDescription: releaseWork,
+      ownerConstraint: "new",
+    });
+    expect(
+      choices(s.modelRegistry, s.modelRegistry.classify.mock.calls.length - 1),
+    ).toEqual(["split", "none"]);
+  }
+
+  // Exercise child user-entry binding, protocol events, polling, manifest and
+  // wake hooks. Pi event transport, the classifier and the mux are simulated.
+  async function complete(
+    s: Scenario,
+    id: string,
+    text: string,
+    batch: "batched" | "delayed" | "steering" | undefined = undefined,
+    poll = pollArtifactChanges,
+  ) {
+    const state = s.scope.interactiveStates.get(id)!;
+    const { paneId, mux, artifactDir, sessionFile, parentSessionId } = state;
+    appendInteractiveState(root, {
+      id,
+      paneId,
+      mux,
+      artifactDir,
+      sessionFile,
+      parentSessionId,
+    });
+    resetRuntimeChildArtifactOwnershipForTests();
+    vi.stubEnv("ARTIFACT_DIR", artifactDir);
+    vi.stubEnv(
+      CHILD_ARTIFACT_BOOTSTRAP_ENV,
+      writeChildArtifactBootstrap(artifactDir),
+    );
+    const handlers = new Map<string, Function>();
+    registerChildProtocol(
+      {
+        on: (name: string, handler: Function) => handlers.set(name, handler),
+      } as never,
+      acquireRuntimeChildArtifactOwnership()!,
+    );
+    const entries: unknown[] = [];
+    const ctx = { sessionManager: { getEntries: () => entries } };
+    handlers.get("before_agent_start")!({}, ctx);
+    const turnId = "child-turn";
+    if (batch) {
+      entries.push({
+        type: "message",
+        id: "prior",
+        message: { role: "user", content: "prior request" },
+      });
+      handlers.get("before_provider_request")!({}, ctx);
+      handlers.get("turn_start")!({ timestamp: Date.now() }, ctx);
+    }
+    if (batch === "batched" || batch === "delayed")
+      entries.push({
+        type: "message",
+        id: "other",
+        message: { role: "user", content: "more work" },
+      });
+    if (batch === "delayed")
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    entries.push({
+      type: "message",
+      id: turnId,
+      message: { role: "user", content: [{ type: "text", text }] },
+    });
+    handlers.get("before_provider_request")!({}, ctx);
+    writeOutput(artifactPath(root, id), "review report");
+    appendCompletionEvent(artifactPath(root, id), {
+      turnId,
+      outcome: "done",
+      source: "explicit",
+    });
+    await poll(s.scope.pi, sessionOwner(s.scope));
+    expect(state.status).toBe("idle");
+  }
+
+  async function readReport(s: Scenario, id: string) {
+    const result = await s.call("read_subagent_artifact", {
+      id,
+      turnId: "child-turn",
+    });
+    expect(result.structuredContent).toMatchObject({
+      status: "done",
+      turnId: "child-turn",
+      output: "review report",
+    });
+  }
+
+  async function wake(s: Scenario, count = 1) {
+    await s.emit("agent_settled");
+    const messages = s.pi.sendMessage.mock.calls;
+    expect(messages.at(-2)?.[0]).toMatchObject({
+      customType: "subagent-manifest",
+    });
+    expect(messages.at(-2)?.[0].details.completionIds).toHaveLength(count);
+    const message = messages.at(-1)?.[0];
+    expect(message.customType).toBe("orchestratorv2-completion-wakeup");
+    await s.emit("before_agent_start", { messageType: "custom", message });
+    s.branch.push({ type: "custom_message", ...message });
+  }
+
+  it("resumes the original recipient, not a later fresh request, and requires new advice", async () => {
+    const s = await assigned();
+    await laterRequest(s);
+    await complete(s, apiId, send.mock.calls[0][1]);
+    await wake(s);
+    expect(await s.call(follow, handoff)).toMatchObject(blocked);
+    const retry = { routingDescription: apiWork };
+    const result = await s.call(advisor, retry);
+    expect(choices(s.modelRegistry, 2)).toEqual([
+      "candidate_0",
+      "split",
+      "none",
+    ]);
+    expect(result.details.decision).toMatchObject({
+      kind: "match",
+      childId: apiId,
+    });
+    expect(await s.call(follow, { ...handoff, id: releaseId })).toMatchObject(
+      blocked,
+    );
+    expect(
+      (await s.call(advisor, { ...retry, ownerConstraint: "new" })).details
+        .decision.reason,
+    ).toBe("invalid_input");
+    expect(await s.call(follow, handoff)).toMatchObject(blocked);
+    await s.call(advisor, retry);
+    expect((await s.call(follow, handoff)).details.status).toBe("sent");
+    s.branch.push({
+      type: "message",
+      id: "steering",
+      message: { role: "user", content: "Stop reviewing" },
+    });
+    expect(await s.call(follow, handoff)).toMatchObject(blocked);
+  });
+
+  it.each(["recovered", "wrong wake", "missing request"])(
+    "preserves retrieval and requires a new instruction on %s",
+    async (kind) => {
+      const s = await assigned();
+      await laterRequest(s);
+      await complete(s, apiId, send.mock.calls[0][1]);
+      await s.emit("agent_settled");
+      if (kind === "recovered") {
+        clearCompletionTurnWake(s.scope.pi);
+        expect(recoverCompletionTurnWakes(s.scope.pi, s.branch)).toBe(true);
+      }
+      if (kind === "missing request") s.branch.shift();
+      const message = s.pi.sendMessage.mock.calls.at(-1)?.[0];
+      expect(message.customType).toBe("orchestratorv2-completion-wakeup");
+      await s.emit("before_agent_start", {
+        messageType: "custom",
+        message: kind === "wrong wake" ? { ...message, details: {} } : message,
+      });
+      await readReport(s, apiId);
+      expect(
+        (await s.call(advisor, { routingDescription: apiWork })).details
+          .decision.kind,
+      ).toBe("error");
+      expect(await s.call(follow, handoff)).toMatchObject(blocked);
+      await s.emit("agent_settled");
+      await s.emit("before_agent_start", { messageType: "user" });
+      s.branch.push({
+        type: "message",
+        id: "resume",
+        message: {
+          role: "user",
+          content: "Continue the API review with the same reviewer",
+        },
+      });
+      await s.call(advisor, {
+        routingDescription: apiWork,
+        ownerConstraint: apiId,
+      });
+      expect((await s.call(follow, handoff)).details.status).toBe("sent");
+    },
+  );
+
+  it("does not infer ownership from a child id or from a mixed wake", async () => {
+    const s = await assigned();
+    await laterRequest(s);
+    await complete(s, apiId, send.mock.calls[0][1]);
+    await complete(s, releaseId, send.mock.calls[0][1]);
+    await wake(s, 2);
+    await readReport(s, apiId);
+    await readReport(s, releaseId);
+    const result = await s.call(advisor, { routingDescription: releaseWork });
+    expect(result.details.decision.kind).toBe("error");
+    expect(s.modelRegistry.classify).toHaveBeenCalledTimes(2);
+    expect(await s.call(follow, handoff)).toMatchObject(blocked);
+    expect(
+      await s.call("subagent_interactive", {
+        task: releaseMaterial,
+        routingDescription: releaseWork,
+      }),
+    ).toMatchObject(blocked);
+  });
+
+  it("does not migrate a delayed turn to the latest assignment of the same child", async () => {
+    const s = await assigned();
+    s.branch.push({
+      type: "message",
+      id: "second",
+      message: { role: "user", content: "Another review" },
+    });
+    const both = classifierResult("candidate_0", {
+      candidate_0: 1,
+      candidate_1: 0,
+      split: 0,
+      none: 0,
+    });
+    s.modelRegistry.classify.mockResolvedValueOnce(both);
+    await s.call(advisor, { routingDescription: apiWork });
+    expect((await s.call(follow, handoff)).details.status).toBe("sent");
+    await complete(s, apiId, send.mock.calls[0][1]);
+    await wake(s);
+    await s.call(advisor, { routingDescription: apiWork });
+    expect(choices(s.modelRegistry, 2)).toEqual([
+      "candidate_0",
+      "split",
+      "none",
+    ]);
+  });
+
+  it.each([false, true])(
+    "coalesces only compatible verified requests (different requests: %s)",
+    async (different) => {
+      const s = await setup("forced");
+      addOwner(s, apiId, apiWork);
+      addOwner(s, releaseId, releaseWork);
+      for (const [id, choice, routingDescription] of [
+        [apiId, "candidate_0", apiWork],
+        [releaseId, "candidate_1", releaseWork],
+      ]) {
+        if (id === releaseId && different)
+          s.branch.push({
+            type: "message",
+            id: "second",
+            message: { role: "user", content: releaseWork },
+          });
+        s.modelRegistry.classify.mockResolvedValueOnce(
+          classifierResult(choice, {
+            candidate_0: 0,
+            candidate_1: 0,
+            split: 0,
+            none: 0,
+            [choice]: 1,
+          }),
+        );
+        await s.call(advisor, { routingDescription });
+        expect(
+          (await s.call(follow, { ...handoff, id, routingDescription })).details
+            .status,
+        ).toBe("sent");
+      }
+      await laterRequest(s);
+      await complete(s, apiId, send.mock.calls[0][1]);
+      await complete(s, releaseId, send.mock.calls[1][1]);
+      await wake(s, 2);
+      s.modelRegistry.classify.mockResolvedValueOnce(
+        classifierResult("candidate_0", {
+          candidate_0: 1,
+          candidate_1: 0,
+          split: 0,
+          none: 0,
+        }),
+      );
+      const result = await s.call(advisor, { routingDescription: apiWork });
+      expect(result.details.decision.kind).toBe(different ? "error" : "match");
+      expect(s.modelRegistry.classify).toHaveBeenCalledTimes(different ? 3 : 4);
+      if (different) {
+        await readReport(s, apiId);
+        await readReport(s, releaseId);
+      }
+    },
+  );
+
+  it("preserves the original recursive budget across a later user request", async () => {
+    const s = await assigned(true);
+    for (let i = 1; i < 32; i++)
+      await s.call(advisor, { routingDescription: apiWork });
+    await laterRequest(s);
+    await complete(s, apiId, send.mock.calls[0][1]);
+    await wake(s);
+    expect(
+      (await s.call(advisor, { routingDescription: apiWork })).details.decision
+        .reason,
+    ).toBe("planning_limit");
+    expect(s.modelRegistry.classify).toHaveBeenCalledTimes(33);
+  });
+
+  it("retains a fresh-only constraint from a wrapped launch prompt", async () => {
+    const s = await setup("forced");
+    s.modelRegistry.classify.mockResolvedValueOnce(fresh);
+    await s.call(advisor, {
+      routingDescription: apiWork,
+      ownerConstraint: "new",
+    });
+    let prompt = "";
+    launch.mockImplementationOnce(async (params) => {
+      prompt = params.prepareSplitHandoff(buildInteractivePrompt(params));
+      addOwner({ ...s, branch: [] }, apiId, apiWork);
+      return s.scope.interactiveStates.get(apiId);
+    });
+    const result = await s.call("subagent_interactive", {
+      task: apiMaterial,
+      routingDescription: apiWork,
+    });
+    expect(result.details).toMatchObject({ status: "started" });
+    s.branch.push({
+      type: "message",
+      id: "second",
+      message: { role: "user", content: "A different review" },
+    });
+    s.modelRegistry.classify.mockResolvedValueOnce(candidate);
+    await s.call(advisor, {
+      routingDescription: apiWork,
+      ownerConstraint: apiId,
+    });
+    await complete(
+      s,
+      apiId,
+      '<file name="prompt.md">\n' + prompt + "\n</file>\n",
+    );
+    await wake(s);
+    s.modelRegistry.classify.mockResolvedValueOnce(fresh);
+    await s.call(advisor, { routingDescription: apiWork });
+    expect(choices(s.modelRegistry, 2)).toEqual(["split", "none"]);
+    expect(await s.call(follow, handoff)).toMatchObject(blocked);
+  });
+
+  it.each(["constrained", "sibling", "both"])(
+    "preserves whole and separate part constraints after a %s wake",
+    async (which) => {
+      const s = await setup("forced");
+      addOwner(s, apiId, apiWork);
+      addOwner(s, releaseId, releaseWork);
+      const split = classifierResult("split", {
+        split: 1,
+        none: 0,
+        candidate_0: 0,
+        candidate_1: 0,
+      });
+      const api = classifierResult("candidate_0", { candidate_0: 1, none: 0 });
+      const release = classifierResult("candidate_1", {
+        candidate_0: 0,
+        candidate_1: 1,
+        none: 0,
+      });
+      const part = { routingDescription: apiWork, part: true };
+      const sibling = { routingDescription: releaseWork, part: true };
+      s.modelRegistry.classify
+        .mockResolvedValueOnce(split)
+        .mockResolvedValueOnce(api)
+        .mockResolvedValueOnce(release);
+      await s.call(advisor, { routingDescription: whole });
+      await s.call(advisor, { ...part, ownerConstraint: apiId });
+      await s.call(advisor, sibling);
+      expect((await s.call(follow, handoff)).details.status).toBe("sent");
+      const second = {
+        id: releaseId,
+        routingDescription: releaseWork,
+        message: releaseMaterial,
+      };
+      expect((await s.call(follow, second)).details.status).toBe("sent");
+      if (which !== "sibling") await complete(s, apiId, send.mock.calls[0][1]);
+      if (which !== "constrained")
+        await complete(s, releaseId, send.mock.calls[1][1]);
+      await wake(s, which === "both" ? 2 : 1);
+      s.modelRegistry.classify
+        .mockResolvedValueOnce(split)
+        .mockResolvedValueOnce(api)
+        .mockResolvedValueOnce(release);
+      expect(
+        (await s.call(advisor, { routingDescription: whole })).details.decision
+          .kind,
+      ).toBe("split_needed");
+      expect(
+        (await s.call(advisor, { ...part, ownerConstraint: releaseId })).details
+          .decision.reason,
+      ).toBe("invalid_input");
+      await s.call(advisor, part);
+      expect(await s.call(follow, handoff)).toMatchObject(blocked);
+      await s.call(advisor, sibling);
+      expect((await s.call(follow, second)).details.status).toBe("sent");
+      expect((await s.call(follow, handoff)).details.status).toBe("sent");
+    },
+  );
+
+  it("matches a single steering entry after the Pi editor normalizes paste whitespace", async () => {
+    const s = await assigned();
+    await s.call(follow, { ...handoff, message: "  review\tAPI\r\ncontract" });
+    expect(send.mock.calls[1][1]).toContain("  review\tAPI\r\ncontract");
+    const editor = new Editor({ requestRender: vi.fn() } as never, {} as never);
+    const submit = vi.fn();
+    editor.onSubmit = submit;
+    editor.handleInput("\x1b[200~" + send.mock.calls[1][1] + "\x1b[201~");
+    editor.handleInput("\r");
+    const text = submit.mock.calls[0][0];
+    expect(text).toMatch(/^review    API\ncontract/);
+    await complete(s, apiId, text, "steering");
+    await wake(s);
+    expect(
+      (await s.call(advisor, { routingDescription: apiWork })).details.decision
+        .kind,
+    ).toBe("match");
+  });
+
+  it.each(["edited", "joined", "batched", "delayed"] as const)(
+    "rejects %s child input even with a pending handoff suffix",
+    async (mode) => {
+      const s = await assigned();
+      const text = send.mock.calls[0][1];
+      await complete(
+        s,
+        apiId,
+        mode === "batched" || mode === "delayed"
+          ? text
+          : mode === "joined"
+            ? text + "\n\n" + text
+            : "changed " + text,
+        mode === "batched" || mode === "delayed" ? mode : undefined,
+      );
+      await wake(s);
+      const retry = await s.call(advisor, { routingDescription: apiWork });
+      expect(retry.details.decision.kind).toBe("error");
+      expect(s.modelRegistry.classify).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([true, false])(
+    "binds early SSH turn evidence only after a successful acknowledgement (%s)",
+    async (success) => {
+      const s = await setup("forced");
+      addOwner(s, apiId, apiWork);
+      const remote = vi.spyOn(ssh, "remote").mockReturnValue(true);
+      vi.spyOn(ssh, "schedule").mockImplementation(() => {});
+      vi.spyOn(ssh, "paneStatus").mockReturnValue({
+        getPaneLiveness: () => "alive",
+        getPaneLivenessAsync: async () => "alive",
+      });
+      vi.spyOn(ssh, "send").mockImplementation(async (_state, message) => {
+        remote.mockRestore();
+        await complete(s, apiId, message);
+        if (!success) throw new Error("no acknowledgement");
+      });
+      s.modelRegistry.classify.mockResolvedValue(candidate);
+      await s.call(advisor, {
+        routingDescription: apiWork,
+        ownerConstraint: apiId,
+      });
+      const result = await s.call(follow, handoff);
+      expect(result.details.status, result.content[0].text).toBe(
+        success ? "sent" : "send_failed",
+      );
+      await laterRequest(s, true);
+      await wake(s);
+      expect(
+        (await s.call(advisor, { routingDescription: apiWork })).details
+          .decision.kind,
+      ).toBe(success ? "match" : "error");
+      expect(s.modelRegistry.classify).toHaveBeenCalledTimes(success ? 3 : 2);
+    },
+  );
+
+  it("shares live request identity between the poller and tool module graphs", async () => {
+    const s = await assigned();
+    await laterRequest(s);
+    const fresh = await importFresh<typeof import("../src/artifact-poller")>(
+      "../src/artifact-poller",
+    );
+    await complete(
+      s,
+      apiId,
+      send.mock.calls[0][1],
+      undefined,
+      fresh.pollArtifactChanges,
+    );
+    await wake(s);
+    expect(
+      (await s.call(advisor, { routingDescription: apiWork })).details.decision
+        .kind,
+    ).toBe("match");
+  });
+
+  it("leaves a manifest attached to human input on the human request", async () => {
+    const s = await assigned();
+    await s.emit("input", { source: "interactive" });
+    await complete(s, apiId, send.mock.calls[0][1]);
+    await laterRequest(s);
+    expect(s.pi.sendMessage).not.toHaveBeenCalled();
+    expect(s.branch).toContainEqual(
+      expect.objectContaining({ customType: "subagent-manifest" }),
+    );
+    s.modelRegistry.classify.mockResolvedValueOnce(fresh);
+    await s.call(advisor, { routingDescription: apiWork });
+    expect(choices(s.modelRegistry, 2)).toEqual(["split", "none"]);
+    expect(await s.call(follow, handoff)).toMatchObject(blocked);
   });
 });
 

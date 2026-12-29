@@ -236,6 +236,32 @@ responsibility descriptions, with `routingDescription` equal to one entry.
 Use one entry only for indivisible work. A user-selected or fresh child still
 needs the same plan. Nested children and host-managed work use their own rules.
 
+**Completion-only turns.** A native wake is not a new user request. Reassess
+the work before dispatch. The parent can resume only one verified request on
+the current branch. Its recipient constraints and recursive assessment count
+still apply. A retry never gains a new recipient or restores old advice.
+A natural user turn, including one with an attached manifest, uses the user's
+request instead. A later user message takes priority over an active wake.
+
+The parent checks the complete handoff, including a random correlation ID,
+against the exact child runtime, Pi turn and completion IDs in the live wake.
+The ID gives no authority. Multiple completions can resume one request. Each
+part keeps its own recipient constraint. The parent keeps up to 128 pending
+handoffs and 128 turn bindings in memory. Older bindings can expire.
+
+One provider request must have one new handoff. Pi can save queued messages
+one at a time. A timer that observes only part of that batch cannot change
+the request boundary. Retries use the same check. The parent accounts for
+Pi's normal paste handling of tabs, line endings and leading space on
+follow-ups. File-based launch prompts use their original text.
+
+If a wake mixes requests or lacks a verified binding, the parent can still
+retrieve and report each result. It must not dispatch more work. This includes
+reloads, older children, edited or combined inputs, and missing branch records.
+Give a new instruction that names the work and any required recipient, for
+example, “Continue the API review with the same reviewer.” The parent must
+check current authority, reassess the request and verify liveness before sending.
+
 **Constraints before selection.** Interpret the conversation, not a phrase in
 isolation. For example, ask “Branch A, branch B, or both?” if the scope is
 unclear. After “both”, plan the independent reviews and combine the results.

@@ -66,10 +66,12 @@ import {
   registerSessionScope,
   removeSessionScope,
   resolveLiveSessionScope,
+  parentBranchEntries,
   sessionOwner,
   type SessionOwnerToken,
   type SessionScope,
 } from "./session-scope";
+import { startSplitTurn } from "./split-request";
 import { closeActiveInteractiveSupervisor } from "./interactive-supervisor-ui";
 import {
   clearCompletionTurnWake,
@@ -715,12 +717,27 @@ export function registerSessionHandlers(
   pi.on("before_agent_start", (event) => {
     if (scope.lifecycle !== "started") return;
     const owner = sessionOwner(scope);
+    let completionIds: readonly string[] | undefined;
     if (event.messageType === "custom") {
       if (recoveryHint) recoveryHint.armed = false;
-      markCompletionTurnWakeStarted(pi, event.message);
+      markCompletionTurnWakeStarted(pi, event.message, (ids) => {
+        completionIds = ids;
+      });
     }
     markCompletionTurnStarting(owner);
     const message = prepareCompletionManifest(owner);
+    if (allowRootLineage && isOrchestratorSplitEnabled(pi)) {
+      if (event.messageType === "custom") {
+        const ids = message?.details.completionIds;
+        startSplitTurn(
+          scope,
+          parentBranchEntries(scope),
+          completionIds?.length && (!ids || ids.length)
+            ? [...completionIds, ...(ids ?? [])]
+            : undefined,
+        );
+      } else startSplitTurn(scope);
+    }
     if (message) recordPreparedManifest(scope, message);
     return message ? { message } : undefined;
   });

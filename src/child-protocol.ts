@@ -35,6 +35,7 @@ import {
 } from "./artifact";
 import { CAPTURE_RESPONSE_FILE } from "./named-agent-launch";
 import { parseJsonValue } from "./json-input";
+import { splitHandoffDigest } from "./split-request";
 
 interface ActiveTool {
   name: string;
@@ -222,7 +223,7 @@ export function readActiveTurn(
   }
 }
 
-function latestUserEntryId(ctx: ChildTurnContext): string | undefined {
+function latestUserEntry(ctx: ChildTurnContext) {
   const entries =
     ctx.sessionManager?.getEntries?.() ??
     ctx.sessionManager?.getBranch?.() ??
@@ -230,10 +231,43 @@ function latestUserEntryId(ctx: ChildTurnContext): string | undefined {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry?.type === "message" && entry.message?.role === "user") {
-      return String(entry.id);
+      return {
+        id: String(entry.id),
+        content: entry.message.content,
+        entries,
+        index: i,
+      };
     }
   }
   return undefined;
+}
+
+// Pi wraps the initial @file prompt; later handoffs arrive as plain text.
+function splitHandoffId(
+  entry: NonNullable<ReturnType<typeof latestUserEntry>>,
+  previousUserEntryId?: string,
+) {
+  const { content, entries, index } = entry;
+  const text =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content) &&
+          content.length === 1 &&
+          content[0]?.type === "text"
+        ? content[0].text
+        : undefined;
+  if (typeof text !== "string") return;
+  const payload =
+    /^<file name="[^"\r\n]+">\n([\s\S]*)\n<\/file>\s*$/.exec(text)?.[1] ?? text;
+  if (!/\n\n\[pi-split-handoff:[a-f0-9-]{36}\]$/.test(payload)) return;
+  // A batch of steering entries is one provider input. The last entry alone
+  // cannot prove which work the eventual completion covers.
+  const previous = entries.findLast(
+    (item, i) =>
+      i < index && item.type === "message" && item.message.role === "user",
+  );
+  if (previous?.id !== previousUserEntryId) return;
+  return splitHandoffDigest(payload);
 }
 
 function lastActiveToolIndex(
@@ -347,6 +381,9 @@ export function registerChildProtocol(
       return { action: "handled" };
     });
   }
+  // A deferred bind can see only the first of several steering entries.
+  // Keep the provider boundary independent of active-turn rotation.
+  let lastProviderUserId: string | undefined;
   let deferredBind: ReturnType<typeof setTimeout> | undefined;
   const cancelDeferredBind = () => {
     clearTimeout(deferredBind);
@@ -424,12 +461,12 @@ export function registerChildProtocol(
       });
   });
   const startPersistedTurn = (
-    turnId: string,
+    entry: NonNullable<ReturnType<typeof latestUserEntry>>,
     timestamp: number,
     previousUserEntryId?: string,
   ): ActiveTurn => {
     const turn: ActiveTurn = {
-      turnId,
+      turnId: entry.id,
       startedAt: timestamp,
       started: true,
       previousUserEntryId,
@@ -443,6 +480,7 @@ export function registerChildProtocol(
       turnId: turn.turnId,
       ts: turn.startedAt,
       type: "turn_started",
+      splitHandoffId: splitHandoffId(entry, lastProviderUserId),
       status: "running",
     });
     return turn;
@@ -453,31 +491,27 @@ export function registerChildProtocol(
   ): ActiveTurn | null => {
     const active = readActiveTurn(art);
     if (!active) return null;
-    const persistedId = latestUserEntryId(ctx);
+    const entry = latestUserEntry(ctx);
+    if (!entry) return active;
     if (active.started) {
-      if (!persistedId || persistedId === active.turnId) return active;
+      if (entry.id === active.turnId) return active;
       // Pi handles Enter during streaming as a steering message inside the
       // existing agent run, so it emits no before_agent_start. The persisted
       // user entry is the authoritative boundary for that new child turn.
-      return startPersistedTurn(persistedId, timestamp, active.turnId);
+      return startPersistedTurn(entry, timestamp, active.turnId);
     }
-    if (!persistedId || persistedId === active.previousUserEntryId) {
-      return active;
-    }
-    return startPersistedTurn(
-      persistedId,
-      timestamp,
-      active.previousUserEntryId,
-    );
+    if (entry.id === active.previousUserEntryId) return active;
+    return startPersistedTurn(entry, timestamp, active.previousUserEntryId);
   };
   pi.on("before_agent_start", (_event, ctx) => {
     cancelDeferredBind();
     startupAgentStarted = true;
+    lastProviderUserId = latestUserEntry(ctx)?.id;
     const turn: ActiveTurn = {
       turnId: `turn-${newEventId()}`,
       startedAt: Date.now(),
       started: false,
-      previousUserEntryId: latestUserEntryId(ctx),
+      previousUserEntryId: lastProviderUserId,
     };
     latestAgentMessages = [];
     writeOutput(art, "");
@@ -496,7 +530,8 @@ export function registerChildProtocol(
   // The first turn_start can precede persistence of the user message.
   // before_provider_request is the earliest guaranteed pre-model fallback.
   pi.on("before_provider_request", (_event, ctx) => {
-    bindPersistedTurn(ctx, Date.now());
+    const active = bindPersistedTurn(ctx, Date.now());
+    if (active?.started) lastProviderUserId = active.turnId;
   });
 
   pi.on("tool_execution_start", (event, ctx) => {

@@ -8,13 +8,21 @@ import {
   type Model,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createPiSessionHarness,
   type PiSessionHarness,
   withIsolatedPiRuntime,
 } from "./helpers/pi-session-harness";
-import { clearSessionScopes, getSessionScopes } from "../src/session-scope";
+import {
+  clearSessionScopes,
+  getSessionScopes,
+  sessionOwner,
+} from "../src/session-scope";
+import {
+  publishCompletion,
+  flushCompletionManifests,
+} from "../src/completion-coordinator";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const disposedHarnesses: PiSessionHarness[] = [];
@@ -205,6 +213,74 @@ const noOrchestration = {
 };
 
 describe("split configuration at the Pi launch boundary", () => {
+  it("delivers an unbound wake through Pi without adopting the previous user request", async () => {
+    await withIsolatedPiRuntime(async ({ cwd }) => {
+      const harness = await createPiSessionHarness(cwd, {
+        extensionRoot: repoRoot,
+        extensionFlags: {
+          orchestratorv2: true,
+          split: true,
+          "force-jev": true,
+        },
+        bindExtensionLifecycle: true,
+        includeTools: true,
+      });
+      disposedHarnesses.push(harness);
+      const seed = harness.session.prompt("Start a fresh review.");
+      await vi.waitFor(() => expect(harness.contexts).toHaveLength(1));
+      harness.completeNext();
+      await seed;
+      const scope = getSessionScopes().find((s) => s.cwd === cwd)!;
+      const owner = sessionOwner(scope);
+      publishCompletion(
+        {
+          schemaVersion: 1,
+          completionId: "older-result",
+          source: "interactive",
+          sourceId: "0123456789abcdef",
+          turnId: "older-turn",
+          status: "done",
+          label: "Prior assignment",
+          references: [{ label: "output", value: "outputs/older-result.md" }],
+          policy: "each",
+          completedAt: 1,
+        },
+        owner,
+      );
+      flushCompletionManifests(owner);
+      await vi.waitFor(() => expect(harness.contexts).toHaveLength(2));
+      try {
+        const branch = harness.sessionManager.getBranch();
+        expect(
+          branch.filter(
+            (e) => e.type === "message" && e.message.role === "user",
+          ),
+        ).toHaveLength(1);
+        expect(branch).toContainEqual(
+          expect.objectContaining({
+            type: "custom_message",
+            customType: "orchestratorv2-completion-wakeup",
+          }),
+        );
+        const runner = harness.session.extensionRunner;
+        const route = runner.getToolDefinition("resolve_orchestrator_route")!;
+        const result = await route.execute(
+          "route",
+          { routingDescription: "Continue prior assignment" },
+          undefined,
+          undefined,
+          runner.createToolContext("route", undefined),
+        );
+        expect(result.details).toMatchObject({
+          decision: { kind: "error", reason: "state_changed" },
+        });
+      } finally {
+        harness.completeNext();
+        await harness.session.waitForIdle();
+      }
+    });
+  });
+
   it("blocks an unplanned first handoff before resolving a worker in a real recursive Pi session", async () => {
     await withIsolatedPiRuntime(async ({ cwd }) => {
       const harness = await createPiSessionHarness(cwd, {

@@ -2097,6 +2097,7 @@ export function flushCompletionManifests(owner?: SessionOwnerToken): void {
   const actualParentStreaming = resolveActualStreamingFlag(state.owner);
   try {
     sendCompletionTurn(state.pi, message, {
+      completionIds: message.details.completionIds,
       deliverAs: "followUp",
       triggerTurn: true,
       parentStreaming: actualParentStreaming,
