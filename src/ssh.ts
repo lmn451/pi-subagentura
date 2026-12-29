@@ -11,7 +11,13 @@ import { shellEscape, type PaneLiveness } from "./multiplexer-contracts";
 import type { InteractiveSubagentState as State } from "./interactive-tmux";
 import type { LineageManifest } from "./interactive-lineage";
 
-const alias = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+import {
+  alias,
+  remoteMux,
+  remotePane,
+  remoteTarget,
+  remoteDrivers,
+} from "./ssh-mux";
 export function validate(
   host: string,
   p: {
@@ -28,15 +34,16 @@ export function validate(
     "SSH requires a root parent",
   );
   assert(p.cwd.startsWith("/") && p.parentCwd, "Remote cwd required");
-  assert([undefined, "auto", "tmux"].includes(p.muxPreference), "Need tmux");
+  remoteMux(p.muxPreference);
 }
 export const remote = (s: { paneId: string }) => s.paneId?.startsWith("ssh:");
-export function stage(host: string, id: string) {
+export function stage(host: string, id: string, preference?: string) {
+  const name = remoteMux(preference);
   // Reserve only an identity. The remote pane starts after local registration.
   return {
     kind: "ssh",
-    name: "tmux",
-    pane: { paneId: `ssh:${host}:${id}`, windowName: id },
+    name,
+    pane: { paneId: remotePane(host, id, name), windowName: id },
     start,
     stop,
   } as const;
@@ -50,27 +57,24 @@ export function paneStatus(state: State) {
 }
 
 export function attach(pane: string) {
-  const [, host, id] = pane.split(":");
-  assert(alias.test(host) && /^[a-f0-9]{16}$/.test(id));
-  assert(pane === `ssh:${host}:${id}`);
-  const cmd = `ssh -t -- ${host} tmux -L pi-${id} attach -t pi-${id}`;
-  return { attachCommand: cmd, focusCommand: cmd };
+  const { command } = remoteTarget(pane);
+  return { attachCommand: command, focusCommand: command };
 }
 
 export class LaunchRejected extends Error {}
 
 // Only fixed code crosses the shell. Data uses stdin.
-const program = String.raw`
+const program = (driver: string) => String.raw`
 const f=require("fs"), run=require("child_process").execFileSync, check=require("assert")
 const {owner,id,files,cwd,session,local,offset,message,stop,paneId,claim,origin,lifecycleReason}=JSON.parse(f.readFileSync(0))
 const name="pi-"+id, dir=require("os").homedir()+"/.pi/ssh/"+id
-const tm=(...a)=>run("tmux",["-L",name,...a],{encoding:"utf8",timeout:5000}).trim()
+${driver}
 const read=p=>f.readFileSync(p,"utf8"), put=(p,v)=>f.writeFileSync(p,v,{flag:"wx",mode:p==="cli.mjs"?0o700:0o600})
 process.umask(0o077)
 if(files){
   try {
     process.chdir(cwd)
-    run("sh",["-c","command -v pi && command -v tmux"])
+    preflight()
   } catch {
     process.stdout.write(JSON.stringify({id,owner,rejected:true}))
     process.exit(0)
@@ -82,7 +86,7 @@ if(files){
   for(let [p,v] of files){
     if(p.endsWith("-launch.sh")){
       launch=p
-      v='set -e\n(set -C; echo "$TMUX_PANE $$" > started)\n'+v.replaceAll(esc(local),()=>esc(dir)).replaceAll(esc(session),()=>esc(dir)+"/session.jsonl")
+      v='set -e\n(set -C; echo "'+paneVariable+' $$" > started)\n'+v.replaceAll(esc(local),()=>esc(dir)).replaceAll(esc(session),()=>esc(dir)+"/session.jsonl")
     }else if(p.endsWith(".json")){
       const b=JSON.parse(v); (b.context||b).artifactDir=dir
       // A remote lineage store is not visible to the root's live-node cap.
@@ -96,17 +100,16 @@ if(files){
     put(p,v)
   }
   put("events.ndjson","")
-  tm("new-session","-d","-s",name,"-c",dir,"bash",launch)
-  for(let i=0;i<100&&!f.existsSync("started");i++)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)
+  launchPane(launch)
+  for(let i=0;i<250&&!f.existsSync("started");i++)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)
 }
 process.chdir(dir)
 check(f.realpathSync(dir)===f.realpathSync(require("path").dirname(dir))+"/"+id)
 check(read(".parent-session-id")===owner&&read(".ssh")===paneId)
 const started=read("started").trim(), pane=started.split(" ")[0]
-check(/^%\d+ \d+$/.test(started))
-const live=()=>tm("display-message","-p","-t",pane,"#{pane_id} #{pane_pid}")===started
+check(identity.test(started))
+const pid=Number(started.split(" ")[1])
 const cli=(...a)=>run("node",["cli.mjs",...a],{env:{...process.env,ARTIFACT_DIR:dir}})
-const probe=()=>{try{return live()}catch(e){check(e.status===1);return false}}
 const gone=pid=>{
   check(Number.isSafeInteger(pid)&&pid>0)
   try{process.kill(pid,0);return false}catch(e){check(e.code==="ESRCH");return true}
@@ -141,7 +144,7 @@ if(stop&&!f.existsSync("confirmed")&&probe()){
   check(pending.version===1&&pending.attemptId===claim&&pending.outcome==="pending"&&pending.nativeClaim===true)
   check(read(".parent-session-id")===owner&&read(".ssh")===paneId&&read(marker)===claim)
   check(writers().last.pid===process.pid&&!f.existsSync("confirmed")&&live())
-  tm("kill-pane","-t",pane);put("confirmed",claim)
+  closePane();put("confirmed",claim)
 }
 if(f.existsSync("confirmed")){
   check(read("confirmed")===claim)
@@ -149,11 +152,9 @@ if(f.existsSync("confirmed")){
 }
 if(message){
   check(live()&&!claim)
-  tm("send-keys","-t",pane,"-l","--",message)
-  tm("send-keys","-t",pane,"Enter")
+  sendText(message)
 }
 const confirmed=f.existsSync("confirmed")?read("confirmed"):undefined
-const pid=Number(started.split(" ")[1])
 // A successful kill acknowledges cancellation, not completion of the EXIT trap.
 // Give a short-lived wrapper a chance to finish; never infer death from time.
 if(stop&&confirmed)for(let i=0;i<20&&!gone(pid);i++)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)
@@ -241,7 +242,8 @@ export function lineageLiveness(manifest: LineageManifest): PaneLiveness {
 }
 async function call(s: State, args: object, onDispatch?: () => void) {
   const { id, paneId, artifactDir: local, parentSessionId: owner } = s;
-  attach(paneId);
+  const { host, mux } = remoteTarget(paneId);
+  assert(s.mux === mux);
   const retiring = "lifecycleReason" in args && "stop" in args;
   const check = (reply = false) => {
     const entry = art.loadInteractiveStates(s.cwd)?.states[id];
@@ -287,12 +289,12 @@ async function call(s: State, args: object, onDispatch?: () => void) {
   }
   const input = JSON.stringify({ id, owner, local, paneId, claim, ...args });
   assert(input.length <= 4 << 20, "SSH request too large");
-  const host = paneId.split(":")[1];
+  const script = program(remoteDrivers[mux]);
   const raw = await new Promise<string>((resolve, reject) => {
     const ready = onDispatch ? "pi-ssh-reader-v1\n" : "";
     const source = ready
-      ? 'require("fs").writeSync(1,"pi-ssh-reader-v1\\n");' + program
-      : program;
+      ? 'require("fs").writeSync(1,"pi-ssh-reader-v1\\n");' + script
+      : script;
     let sent = false;
     const fail = () => reject(Error(`SSH operation unconfirmed for ${id}`));
     const child = execFile(
@@ -334,7 +336,7 @@ async function call(s: State, args: object, onDispatch?: () => void) {
   assert(r && r.owner === owner && r.id === id);
   const launching = "files" in args;
   if (launching && r.rejected === true)
-    throw new LaunchRejected("Remote cwd, Pi or tmux unavailable");
+    throw new LaunchRejected(`Remote cwd, Pi or ${mux} unavailable`);
   const { sessionFile } = r;
   assert(typeof r.alive === "boolean");
   assert(

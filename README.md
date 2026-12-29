@@ -852,7 +852,7 @@ directory. The extension does not copy your checkout.
 1. Install Node.js ≥ 22.23.2, Pi ≥ 1.2.0 and the same SSH-capable version of
    pi-subagentura on both machines. On the remote account, enable the extension,
    configure Pi provider access and check project trust. Make `sh`, `bash`,
-   `node`, `tmux` and `pi` available on the **noninteractive** `PATH`. Keep
+   `node`, `pi` and the selected multiplexer available on the **noninteractive** `PATH`. Keep
    shell startup output off stdout. The account needs a writable home directory.
 2. Configure the local OpenSSH client in `~/.ssh/config`. Use a trusted alias,
    not `user@host`, `host:port` or SSH flags. Verify the server key out of band
@@ -904,8 +904,9 @@ Tailscale client. The offline tests verify OpenSSH configuration only.
   handles tailnet port 22 instead. Both network and SSH policy must permit
   the connection and user. A required interactive recheck can block automation.
 
-**Operation and recovery.** Leave `mux` unset or use `auto` or `tmux`. Remote
-children run in detached tmux and cannot spawn interactive descendants. Use
+**Operation and recovery.** Omit `mux` or use `auto` for remote tmux. To use
+Zellij instead, specify `"mux": "zellij"` with `host` (tested with Zellij 0.46.2).
+The SSH check above checks tmux only. Remote children run in a detached session and cannot spawn interactive descendants. Use
 the returned `ssh -t` attach command to view one. The parent uses `ssh -T`
 with `BatchMode=yes` for launch, polling, messages and cancellation. Each call
 must complete within 15 seconds, including proxy setup. This is not a task
@@ -942,7 +943,7 @@ Parameters:
 - `context` — optional explicit handoff when `includeContext: false`; capped at 64 KiB and never concatenated with the parent branch
 - `routingDescription` — bounded responsibility persisted for top-level Orchestratorv2 routing; required by Orchestratorv2 policy and rejected outside that top-level mode
 - `routingAliases` — optional bounded exact aliases for the responsibility; requires `routingDescription`
-- `mux`: optional backend: `"auto"` (default), `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-core"`, `"rex"`, `"wezterm"`, `"cmux"`, or `"kitty"`. In `auto` mode, environment markers identify candidates. Pi checks the live backend and this process's ancestry or controlling TTY to verify ownership. It uses the nearest verified terminal, not the focused tab. Detached tmux is the fallback only when there is no recognized host evidence. A conflict or unverified ownership blocks the launch. Auto does not switch to an unrelated backend or skip an unverified nearer mux for a verified outer one. An explicit choice overrides auto detection but retains that backend's launch checks. WezTerm requires `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` from an attached pane and persists the socket for later operations. Rex requires a live Rex block and persists its server endpoint, session ID, and block ID for reload/rehydration. kitty requires `KITTY_WINDOW_ID` and a `unix:` `KITTY_LISTEN_ON` from the parent window and persists the remote-control address and a per-child nonce. See [Rex multiplexer support](docs/rex-multiplexer.md) for capability limits.
+- `mux`: optional backend: `"auto"` (default), `"tmux"`, `"zellij"`, `"herdr"`, `"herdr-core"`, `"rex"`, `"wezterm"`, `"cmux"`, or `"kitty"`. For local launches in `auto` mode, environment markers identify candidates. Pi checks the live backend and this process's ancestry or controlling TTY to verify ownership. It uses the nearest verified terminal, not the focused tab. Detached tmux is the fallback only when there is no recognized host evidence. A conflict or unverified ownership blocks the launch. Auto does not switch to an unrelated backend or skip an unverified nearer mux for a verified outer one. An explicit choice overrides auto detection but retains that backend's launch checks. WezTerm requires `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` from an attached pane and persists the socket for later operations. Rex requires a live Rex block and persists its server endpoint, session ID, and block ID for reload/rehydration. kitty requires `KITTY_WINDOW_ID` and a `unix:` `KITTY_LISTEN_ON` from the parent window and persists the remote-control address and a per-child nonce. See [Rex multiplexer support](docs/rex-multiplexer.md) for capability limits.
 
   **Herdr and Herdr Core use different backends.**
 

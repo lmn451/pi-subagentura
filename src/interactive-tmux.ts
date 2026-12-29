@@ -1093,7 +1093,7 @@ async function launchInteractive(
       }
     | ReturnType<typeof ssh.stage>;
   try {
-    if (host) mux = ssh.stage(host, id);
+    if (host) mux = ssh.stage(host, id, params.muxPreference);
     else {
       const resolution = resolveMuxForLaunch(
         { preference: params.muxPreference },

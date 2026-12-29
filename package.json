@@ -74,6 +74,7 @@
     "src/notifications.ts",
     "src/rendering.ts",
     "src/schemas.ts",
+    "src/ssh-mux.ts",
     "src/ssh.ts",
     "src/tool-guidance.ts",
     "src/allocation-uncertain.ts",

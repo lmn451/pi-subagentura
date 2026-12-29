@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -140,7 +140,20 @@ ${idlePi}`,
   const owner = sessionOwner(scope);
   cleanups.push(async () => {
     clearCompletionCoordinator(owner);
-    await dispose();
+    try {
+      const root = join(home, ".pi/ssh");
+      if (fs.existsSync(root)) {
+        for (const id of fs.readdirSync(root)) {
+          if (
+            /^[a-f0-9]{16}$/.test(id) &&
+            fs.existsSync(join(root, id, ".zellij-launch"))
+          )
+            spawnSync("zellij", ["kill-session", `pi-${id}`]);
+        }
+      }
+    } finally {
+      await dispose();
+    }
   });
   const tools = new Map();
   const sendMessage = vi.fn();
@@ -214,6 +227,34 @@ ${idlePi}`,
     home,
   };
 }
+
+it.skipIf(
+  !commandExists("zellij") ||
+    !spawnSync("zellij", ["attach", "--help"], {
+      encoding: "utf8",
+    }).stdout?.includes("--close-on-exit"),
+)(
+  "runs, recovers, messages and stops a remote Zellij pane",
+  async () => {
+    const f = fixture();
+    vi.stubEnv("ZELLIJ_SOCKET_DIR", f.home);
+    vi.stubEnv("TERM", undefined);
+    const s = await f.start({ mux: "zellij" });
+    expect(s.mux).toBe("zellij");
+    expect(s.attachCommand).toBe(`ssh -t -- dev zellij attach pi-${s.id}`);
+    const restored = f.reload(s.id);
+    expect(restored.attachCommand).toBe(s.attachCommand);
+    expect(await poll(restored)).toBe("alive");
+    const sent = await f.run("send_interactive_subagent_message", {
+      id: s.id,
+      message: "hello",
+    });
+    expect(sent.details.status).toBe("sent");
+    await f.cancel(s.id);
+    expect(fs.existsSync(join(f.dir(s.id), "confirmed"))).toBe(true);
+  },
+  20000,
+);
 
 describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
   it("returns remote attach and focus commands before recovery", async () => {
