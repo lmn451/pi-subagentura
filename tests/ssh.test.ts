@@ -5,6 +5,10 @@ import { createTestSessionScope } from "./session-scope-fixture";
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { commandExists } from "../src/multiplexer-contracts";
+import {
+  getInteractivePaneLiveness,
+  getInteractivePaneLivenessDiagnosticAsync,
+} from "../src/interactive-tmux";
 import { poll } from "../src/ssh";
 
 it.skipIf(!commandExists("tmux"))("recovers SSH", async () => {
@@ -40,14 +44,19 @@ it.skipIf(!commandExists("tmux"))("recovers SSH", async () => {
     scope.interactiveStates.clear();
     rehydrateInteractiveSubagents(cwd, "p", [], scope);
     const [s] = scope.interactiveStates.values();
-    expect(s.attachCommand).toContain("dev");
-    expect(await poll(s)).toBe("unknown");
+    expect(s.attachCommand).toBe(
+      `ssh -t -- dev tmux -L pi-${s.id} attach -t pi-${s.id}`,
+    );
+    expect(await getInteractivePaneLivenessDiagnosticAsync(s)).toEqual({
+      liveness: "unknown",
+    });
     file("ssh", 'exec sh -c "$4"');
     const marker = `${cwd}/.pi/ssh/${s.id}/.parent-session-id`;
     fs.writeFileSync(marker, "peer");
     expect(await poll(s)).toBe("unknown");
     fs.writeFileSync(marker, "p");
     expect(await poll(s)).toBe("alive");
+    expect(getInteractivePaneLiveness(s)).toBe("alive");
     const sent = await run("send_interactive_subagent_message", {
       id: s.id,
       message: "'",
