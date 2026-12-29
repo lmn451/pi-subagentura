@@ -1,6 +1,6 @@
 ---
 name: pi-subagentura-debug
-description: Diagnose pi-subagentura sub-agent launches, tool calls, working-directory and multiplexer problems, and artifact delivery. Use when a tool call fails, an interactive child fails before or after pane creation, `.pi/subagentura-state.json` cannot be read or mutated, an unsupported interactive state schema or persistence errors are reported, or completion/artifacts are missing, including suspected nested-Pi artifact-identity contamination.
+description: Diagnose pi-subagentura sub-agent launches, SSH, tool calls, working-directory and multiplexer problems, and artifact delivery. Use when a tool call fails, an interactive child fails before or after pane creation, `.pi/subagentura-state.json` cannot be read or mutated, an unsupported interactive state schema or persistence errors are reported, or completion/artifacts are missing, including suspected nested-Pi artifact-identity contamination.
 level: beginner
 ---
 
@@ -44,6 +44,46 @@ jq -c 'select(.event == "extension_tool_call" or .event == "tool_start")' .pi-de
 
 Use each event's `event` and `timestamp` fields to follow a sequence.
 
+## Remote SSH agents
+
+For `subagent_interactive` with `host`, use the [SSH setup guide](https://github.com/lmn451/pi-subagentura#remote-agents-over-ssh)
+and the installed version's README. Local mux detection does not select the
+remote tmux server. Do not connect, change SSH settings or start a tunnel
+without permission.
+
+1. Check that the caller is the root Pi session, not a local or remote child.
+   Verify the alias, absolute remote `cwd`, and `mux` (omitted, `auto` or
+   `tmux`). Separate a refused destination or context prompt from a failed
+   connection. A branch read for local split planning is not a transmission.
+2. For trusted configs only, inspect `ssh -G -ToBatchMode=yes -- build`
+   privately. Substitute the approved alias. Check hostname, user, port,
+   host key alias and proxy. This does not connect to the server or test
+   access, but `Match exec` can run local commands. Check an existing SSM
+   listener separately from a per-connection `ProxyCommand`. A tailnet name
+   does not establish which SSH server or policy handles the connection.
+3. With permission, run this from the installed skill directory:
+
+   ```sh
+   node scripts/ssh-check.mjs --probe build /srv/project
+   ```
+
+   This makes a real batch SSH connection and can invoke a configured proxy.
+   It requires a known host key and sends only a fixed command and the path.
+   It checks directory access, Bash and version commands, not a Pi session.
+   Compare Node (≥ 22.23.2) and Pi (≥ 1.2.0). For unexpected stdout, check
+   shell banners and version formats. For a timeout or SSH error, check the
+   route, host key, noninteractive login and any SSM or Tailscale recheck.
+   Each automated SSH call has a 15-second timeout. Keep raw traces private.
+
+4. `Remote cwd, Pi or tmux unavailable` means remote preflight rejected the
+   launch. Check directory access and noninteractive `PATH`. For an existing
+   pane, check remote project trust, provider login and extension loading.
+   An unconfirmed operation or `unknown` status does not prove exit. Restore
+   access first. In the same parent session and project, check
+   `get_interactive_subagent_status` and `list_subagent_artifacts` before
+   repeating a launch, follow-up or cancellation. Status checks can use SSH.
+   Do not edit the local mirror or remote `~/.pi/ssh/<id>/` to force recovery.
+
 ## Interactive child launch triage
 
 Do not blame the host/backend or ask for a restart before locating the failure
@@ -60,8 +100,9 @@ Herdr, or other terminal.
 2. **Prove process and terminal identity.** From read-only process inspection
    of the affected Pi PID and its ancestry, record PID, PPID, TTY, and command
    name. On macOS with a valid Herdr Core candidate, the selector first reads
-   `ps -axo pid=,ppid=`, then reads TTY and command names only for Pi and its
-   ancestors. Both snapshots must agree and share one budget per attempt.
+   `ps -axo pid=,ppid=`, then reads PID, PPID, TTY and command name for Pi and
+   each ancestor, one PID per command. It checks all PID/PPID links again
+   before probing the host. All reads must agree and share one deadline.
    Async Core inspections share two slots per Pi process. A retry keeps its
    slot and starts again from `links`. Other macOS and Linux paths use a
    single `ps -axo pid=,ppid=,tty=,comm=` read per attempt.
@@ -73,12 +114,17 @@ Herdr, or other terminal.
    the selector before host verification; it does not establish a host CLI
    failure. For any failed mux process read, save `stage`, `reason`, and
    `elapsed` from the tool result. `process_table` is the single full-table
-   read. On the two-read macOS Core path, `links` is the first read and
-   `details` is the second. Elapsed time excludes any queue wait. `ps_timeout` means
+   read. On macOS Core, `links` covers both PID/PPID snapshots and `details`
+   covers the individual reads. A `queue` rejection reports `queue_full` or
+   `queue_expired`. Elapsed time excludes the queue wait. `ps_timeout` means
    the command timed out; `deadline_elapsed` means the inspection used its
    budget without a command timeout. `invalid_table`, `invalid_chain`, and
    `chain_mismatch` identify rejected process evidence. `ps_failed` means a
    different command error. Do not infer a timeout from elapsed time alone.
+   For asynchronous macOS Core checks, the optional debug log records
+   `mux_core_inspection` with `purpose`, `attempt`, `queueMs`, `linksMs`,
+   `detailsMs`, `elapsedMs` and any failure stage and reason. Attempt 0 means
+   no admission. Attempt 2 reuses the slot and has no additional queue wait.
    Keep raw output private. Check optional host markers by presence only, not
    by value: for example `HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`, `HERDR_ENV` /
    `HERDR_SOCKET_PATH` / `HERDR_PANE_ID`, `KITTY_WINDOW_ID` /

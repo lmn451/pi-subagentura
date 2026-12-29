@@ -660,9 +660,7 @@ describe("Orchestratorv2 thin-router scenarios", () => {
     expect(systemPrompt.replace(/\s+/g, " ")).toContain(
       'On kind="no_match", including low_confidence or ambiguous, apply the base owner-selection policy after the required assessment.',
     );
-    expect(systemPrompt).toContain(
-      "Explicit child identity, explicit new-child instructions, and attach/focus",
-    );
+    expect(systemPrompt).toContain("before native reuse or creation");
     expect(systemPrompt).not.toContain("## Optional routing advisor");
     for (const handler of startHandlers) await handler(prompt, toolCtx);
     const route = () =>

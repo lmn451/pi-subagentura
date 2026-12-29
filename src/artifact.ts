@@ -1397,6 +1397,8 @@ function cleanupRetiredArtifactPayload(dir: string, dryRun?: boolean): boolean {
   const payload = readdirSync(dir).filter(
     (name) =>
       !isPendingLaunchFenceMetadata(name) &&
+      name !== ".ssh" &&
+      name !== ".ssh-exited" &&
       name !== INTERACTIVE_ARTIFACT_OWNER_FILE,
   );
   if (!dryRun) {
@@ -1486,8 +1488,9 @@ function cleanupArtifactRoot(
         continue;
       }
 
-      if (retired) {
-        // A reader may still hold a pre-stop snapshot. Keep its fence in place.
+      if (retired || existsSync(join(candidate, ".ssh-exited"))) {
+        // Preserve local launch fences and the SSH exit proof. A later
+        // capacity sweep may still need it to retire the lineage manifest.
         if (!cleanupRetiredArtifactPayload(candidate, options?.dryRun))
           continue;
       } else if (!options?.dryRun) {
@@ -1856,7 +1859,7 @@ function hasRemovedInteractiveStateFields(
   return false;
 }
 
-function loadInteractiveStatesResult(cwd: string): StateLoadResult {
+export function loadInteractiveStatesResult(cwd: string): StateLoadResult {
   const file = stateFilePath(cwd);
   const read = readStateFileSnapshot(file);
   if (read.kind !== "ok") {
@@ -2818,16 +2821,17 @@ export function removeInteractiveState(
   cwd: string,
   id: string,
   shouldRemove?: (entry: InteractiveSubagentPersistedStateV2) => boolean,
-): void {
-  withInteractiveStateLock(cwd, () => {
+): boolean {
+  return withInteractiveStateLock(cwd, () => {
     const result = loadInteractiveStatesResult(cwd);
-    if (result.kind === "missing") return;
+    if (result.kind === "missing") return false;
     if (result.kind === "invalid") throw stateLoadError(cwd, result);
     const current = result.payload;
     const entry = current.states[id];
-    if (!entry || (shouldRemove && !shouldRemove(entry))) return;
+    if (!entry || (shouldRemove && !shouldRemove(entry))) return false;
     delete current.states[id];
     writeInteractiveStatesUnlocked(cwd, current);
+    return true;
   });
 }
 /**

@@ -1,4 +1,11 @@
-import { lstatSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  lstatSync,
+  rmSync,
+  mkdirSync,
+  opendirSync,
+  writeFileSync,
+} from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -7,6 +14,38 @@ const RETIRED_FILE = ".pending-launch-retired";
 
 function missing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+}
+
+function coreAllocations(cwd: string, sessionId: string) {
+  const owner = createHash("sha256").update(sessionId).digest("hex");
+  return join(cwd, ".pi", "subagentura-core-allocations", owner);
+}
+
+/** A lost Core allocation reply has no pane ID and cannot have a state row.
+ * Index the attempt before dispatch. This is evidence, never a stop route. */
+export function indexCoreAllocation(
+  cwd: string,
+  sessionId: string,
+  id: string,
+) {
+  const dir = coreAllocations(cwd, sessionId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const marker = join(dir, id);
+  writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+  return () => rmSync(marker, { force: true });
+}
+
+export function hasUnresolvedCoreAllocation(cwd: string, sessionId: string) {
+  try {
+    const dir = opendirSync(coreAllocations(cwd, sessionId), { bufferSize: 1 });
+    try {
+      return dir.readSync() !== null;
+    } finally {
+      dir.closeSync();
+    }
+  } catch (error) {
+    return !missing(error);
+  }
 }
 
 async function syncNewMarker(artifactDir: string, name: string): Promise<void> {

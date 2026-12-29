@@ -286,9 +286,15 @@ export class HerdrCoreMultiplexer implements Multiplexer {
     assertLaunchCurrent?: () => void,
   ): Promise<void> {
     try {
-      await runAsync(["kill", "--json", requireTerminal(paneId)], server, {
-        assertLaunchCurrent,
-      });
+      const output = await runAsync(
+        ["kill", "--json", requireTerminal(paneId)],
+        server,
+        {
+          assertLaunchCurrent,
+        },
+      );
+      if (liveness(output, paneId) !== "dead")
+        throw new Error("Core launch pane is not confirmed dead");
     } catch (error) {
       if (failedLiveness(error) !== "dead")
         throw new UnconfirmedPaneStopError(

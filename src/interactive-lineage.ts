@@ -191,7 +191,7 @@ export interface CancelSubtreeResult {
 export interface CancelSubtreeCallbacks {
   isTerminal(node: ProjectedLineageNode): boolean | Promise<boolean>;
   isStale(node: ProjectedLineageNode): boolean | Promise<boolean>;
-  cancel(node: ProjectedLineageNode): void | Promise<void>;
+  cancel(node: ProjectedLineageNode): void | Promise<void | "already-terminal">;
   /**
    * Raw manifests for the whole tree. When supplied, the subtree is derived
    * from parent links instead of the depth-capped projection, so descendants
@@ -818,6 +818,7 @@ export async function projectManifests(
     }
     if (
       manifest.pane.backend !== "tmux" &&
+      manifest.pane.backend !== "ssh" &&
       manifest.pane.backend !== "zellij" &&
       manifest.pane.backend !== "herdr" &&
       manifest.pane.backend !== "rex" &&
@@ -1053,8 +1054,11 @@ export async function cancelLineageSubtreeBestEffort(
         attempted.push({ agentId, status: "already-terminal" });
         continue;
       }
-      await callbacks.cancel(node);
-      attempted.push({ agentId, status: "cancelled" });
+      const outcome = await callbacks.cancel(node);
+      attempted.push({
+        agentId,
+        status: outcome === "already-terminal" ? outcome : "cancelled",
+      });
     } catch (error) {
       attempted.push({ agentId, status: "failed", error: errorMessage(error) });
     }

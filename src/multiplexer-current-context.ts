@@ -1,3 +1,4 @@
+import { debugLog } from "./helpers";
 import {
   isRexBlockId,
   isRexServerAddress,
@@ -268,6 +269,8 @@ export async function resolveCurrentMuxContextAsync(
     signal,
     recordFailure,
     purpose,
+    (attempt) =>
+      debugLog("info", "mux_core_inspection", { purpose, ...attempt }),
   );
   signal?.throwIfAborted();
   if (!context)

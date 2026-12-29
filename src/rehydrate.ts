@@ -13,6 +13,7 @@
 
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { confirmedStop, recoveredExit } from "./ssh";
 import {
   INTERACTIVE_ARTIFACT_OWNER_FILE,
   loadInteractiveStates,
@@ -326,11 +327,16 @@ export function rehydrateInteractiveSubagents(
       telemetryModel: entry.telemetry?.model,
     };
 
+    const stopped = confirmedStop(rehydrated);
     const paneAlive = isPaneAlive(rehydrated);
-    const next = deriveInteractiveSubagentStatusFromLifecycle(
-      rehydrated.lifecycle ?? {},
-      paneAlive,
-    );
+    const next = stopped
+      ? "cancelled"
+      : recoveredExit(rehydrated)
+        ? "exited"
+        : deriveInteractiveSubagentStatusFromLifecycle(
+            rehydrated.lifecycle ?? {},
+            paneAlive,
+          );
     rehydrated.status = next;
     recoveredStates.push({ entry, state: rehydrated });
     if (recovered < MAX_RECOVERY_COUNTS) {

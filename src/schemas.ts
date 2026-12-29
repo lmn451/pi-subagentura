@@ -149,17 +149,15 @@ export const SplitHandoffFields = {
       },
     ),
   ),
-  explicitTarget: Type.Optional(
-    Type.String({
-      minLength: 1,
-      maxLength: 256,
-      description:
-        "Only for a user-selected child or explicit new-child request in split mode: short exact quote of that instruction from the current user. Never quote private material.",
-    }),
-  ),
 };
 
 const InteractiveSpawnFields = Type.Object({
+  host: Type.Optional(
+    Type.String({
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      description: "SSH alias; set absolute remote cwd.",
+    }),
+  ),
   ...SplitHandoffFields,
   agent: agentProfile,
   name: Type.Optional(

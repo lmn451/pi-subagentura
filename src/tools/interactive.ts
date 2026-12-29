@@ -1,3 +1,5 @@
+import * as ssh from "../ssh";
+import { abortableWait } from "../abortable-wait";
 import {
   CAPTURE_RESPONSE_FILE,
   resolveAgentLaunch,
@@ -59,6 +61,7 @@ import {
   captureInteractiveSubagentCreatedTelemetry,
   captureInteractiveSpawnFailure,
   getCurrentPaneActivity,
+  getInteractivePaneLivenessAsync,
   removeInteractiveSubagentState,
   formatInteractiveState,
   InteractiveLaunchCancelledError,
@@ -88,6 +91,7 @@ import {
   SplitHandoffFields,
 } from "../schemas";
 import { checkSplitHandoff } from "../split-dispatch";
+import { isCurrentSplitRecipient } from "./orchestrator-router";
 import { registerToolWithDefaultGuidance } from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
@@ -369,7 +373,20 @@ function persistInteractiveRollbackTombstone(
   }
 }
 
-function rollbackInteractiveSpawn(state: InteractiveSubagentState): void {
+async function rollbackInteractiveSpawn(
+  state: InteractiveSubagentState,
+): Promise<void> {
+  if (ssh.remote(state)) {
+    // Never discard a remote recovery row on an unconfirmed rollback.
+    if (
+      resolveLiveSessionScope(state.sessionOwner)?.interactiveStates.get(
+        state.id,
+      ) !== state
+    )
+      return;
+    await ssh.stop(state, "signal");
+    return;
+  }
   state.completionPolicy = undefined;
   state.completionGroupId = undefined;
   try {
@@ -548,6 +565,10 @@ export function registerInteractiveSubagentTools(
   registrationScope?: SessionScope,
   isChild = false,
 ): void {
+  const sshApprovals = new WeakMap<
+    SessionScope,
+    { generation: number; hosts: Set<string>; tail: Promise<void> }
+  >();
   const toolToken: SessionToolToken | undefined = registrationScope
     ? { id: registrationScope.id }
     : undefined;
@@ -560,12 +581,15 @@ export function registerInteractiveSubagentTools(
     parameters: Type.Object({}),
     outputSchema: CurrentPaneActivityOutputSchema,
     async execute() {
-      const activity = await getCurrentPaneActivity();
+      let diagnostic = "";
+      const activity = await getCurrentPaneActivity((message) => {
+        diagnostic = ` ${message}`;
+      });
       return {
         content: [
           {
             type: "text",
-            text: formatCurrentPaneActivity(activity),
+            text: formatCurrentPaneActivity(activity) + diagnostic,
           },
         ],
         details: activity,
@@ -666,16 +690,20 @@ export function registerInteractiveSubagentTools(
           stage === "parent_shutdown" ? "cancelled" : "rejected",
         );
       };
-      if (signal?.aborted) {
+      const cancelledLaunch = () => {
         resolveFailedLaunch("cancelled");
         return {
           content: [
-            { type: "text", text: "Interactive sub-agent launch cancelled." },
+            {
+              type: "text" as const,
+              text: "Interactive sub-agent launch cancelled.",
+            },
           ],
           details: { status: "cancelled" },
           isError: true,
         };
-      }
+      };
+      if (signal?.aborted) return cancelledLaunch();
       if (!registration) {
         reportSpawnFailure(
           staleScope?.lifecycle === "shutdown"
@@ -822,6 +850,96 @@ export function registerInteractiveSubagentTools(
         };
       }
       const launchOwner = sessionOwner(registration.scope!);
+      const { host } = params;
+      const targetCwd = params.cwd ?? (host === undefined ? ctx.cwd : "");
+      const { includeContext, context } = contextParams;
+      if (host !== undefined) {
+        try {
+          ssh.validate(host, {
+            cwd: targetCwd,
+            parentCwd: ctx.cwd,
+            spawnTreeContext: registration.scope.spawnTreeContext,
+            muxPreference: params.mux,
+          });
+          const scope = registration.scope;
+          const retirement = (scope.sshApprovalAbort ??= new AbortController());
+          const approvalSignal = signal
+            ? AbortSignal.any([signal, retirement.signal])
+            : retirement.signal;
+          const check = () => {
+            if (
+              !ctx.hasUI ||
+              approvalSignal.aborted ||
+              resolveLiveSessionScope(launchOwner) !== scope
+            )
+              throw new Error(
+                "SSH requires approval in the active interactive session.",
+              );
+          };
+          check();
+          let approvals = sshApprovals.get(scope);
+          if (approvals?.generation !== launchOwner.generation) {
+            approvals = {
+              generation: launchOwner.generation,
+              hosts: new Set(),
+              tail: Promise.resolve(),
+            };
+            sshApprovals.set(scope, approvals);
+          }
+          const approval = approvals.tail.then(async () => {
+            check();
+            if (!approvals.hosts.has(host)) {
+              const allow = await ctx.ui.confirm(
+                "Allow SSH launches?",
+                "Allow remote agents on SSH destination " +
+                  host +
+                  " for this session? Tasks and launch instructions will be sent there. This does not approve sharing conversation history.",
+                { signal: approvalSignal },
+              );
+              check();
+              if (allow !== true)
+                throw new Error("SSH destination not approved.");
+              approvals.hosts.add(host);
+            }
+            if (
+              includeContext === true ||
+              (includeContext === false && context !== undefined)
+            ) {
+              const share = await ctx.ui.confirm(
+                "Share context for this launch?",
+                "Send " +
+                  (includeContext
+                    ? "the parent conversation"
+                    : "the supplied context") +
+                  " to " +
+                  host +
+                  "? It may contain private information. Declining cancels this launch.",
+                { signal: approvalSignal },
+              );
+              check();
+              if (share !== true)
+                throw new Error("SSH context sharing not approved.");
+            }
+          });
+          // Pi 1.2 has one selector. Cancel the caller's wait, but advance
+          // the queue only when the actual dialog settles, even on denial.
+          approvals.tail = approval.catch(() => undefined);
+          await abortableWait(approval, approvalSignal);
+          check();
+        } catch (error) {
+          if (signal?.aborted) return cancelledLaunch();
+          reportSpawnFailure("context");
+          const message =
+            error instanceof Error ? error.message : "SSH approval failed.";
+          return {
+            content: [
+              { type: "text", text: "Sub-agent not started: " + message },
+            ],
+            details: { status: "error", error: message },
+            isError: true,
+          };
+        }
+      }
       let completionReservation: CompletionGroupReservation | undefined;
       try {
         completionReservation = reserveCompletionGroup(
@@ -848,18 +966,16 @@ export function registerInteractiveSubagentTools(
         taskLength: params.task?.length ?? 0,
         model: params.model ?? null,
         cwd: params.cwd ?? ctx.cwd,
-        includeContext: contextParams.includeContext ?? false,
+        includeContext: includeContext ?? false,
         completionPolicy: completion.policy,
         completionGroupId: completion.groupId ?? null,
       });
 
       let contextText: string | null =
-        contextParams.includeContext === false
-          ? (contextParams.context ?? null)
-          : null;
+        includeContext === false ? (context ?? null) : null;
       let authorityEntries: readonly unknown[] | undefined;
       try {
-        if (contextParams.includeContext === true) {
+        if (includeContext === true) {
           const routingAuthorityEntries =
             params.routingDescription !== undefined
               ? ctx.sessionManager.getBranch()
@@ -891,10 +1007,10 @@ export function registerInteractiveSubagentTools(
         params.name ??
         params.agent ??
         `Subagent: ${taskPreview || "interactive"}`;
-      const targetCwd = params.cwd ?? ctx.cwd;
 
       try {
         const state = await launchInteractiveSubagent({
+          host,
           signal,
           name,
           task: params.task,
@@ -923,9 +1039,13 @@ export function registerInteractiveSubagentTools(
             lastFailure = failure;
           },
         });
+        if (host && signal?.aborted) {
+          await rollbackInteractiveSpawn(state);
+          throw new InteractiveLaunchCancelledError();
+        }
         if (!resolveLiveSessionScope(launchOwner)) {
           reportSpawnFailure("parent_shutdown", state.mux);
-          rollbackInteractiveSpawn(state);
+          await rollbackInteractiveSpawn(state);
           throw new Error(
             "Interactive launch cancelled: its parent session is no longer live",
           );
@@ -947,7 +1067,7 @@ export function registerInteractiveSubagentTools(
               "completion_registration",
             );
             releaseCompletionGroup(completionReservation);
-            rollbackInteractiveSpawn(state);
+            await rollbackInteractiveSpawn(state);
             return {
               content: [
                 {
@@ -981,7 +1101,7 @@ export function registerInteractiveSubagentTools(
           ? "background (new window/tab)"
           : "visible split";
         const locationLines = [`Artifact: ${state.artifactDir}`];
-        if (!(state.mux === "tmux" && process.env.TMUX)) {
+        if (host || !(state.mux === "tmux" && process.env.TMUX)) {
           locationLines.push(`Attach: ${state.attachCommand}`);
         }
         locationLines.push(`Focus: ${state.selectPaneCommand}`);
@@ -1126,6 +1246,12 @@ export function registerInteractiveSubagentTools(
         };
       }
 
+      // A single explicit refresh can wait for its own host. A list must not
+      // wait for the slowest destination or start an unbounded SSH fan-out.
+      if (params.jobId && ssh.remote(states[0])) {
+        await ssh.poll(states[0]);
+        pruneDeadInteractiveSubagents(states);
+      }
       const sections = states.map((state) => {
         return formatInteractiveState(state);
       });
@@ -1187,8 +1313,12 @@ export function registerInteractiveSubagentTools(
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const registration = resolveInteractiveToolStates(toolToken);
       const ownedState = registration?.states.get(params.jobId);
+      const performCancellation =
+        ownedState && ssh.remote(ownedState)
+          ? () => ssh.stop(ownedState)
+          : cancelInteractiveSubagent;
       const state = ownedState
-        ? cancelInteractiveSubagent(
+        ? await performCancellation(
             params.jobId,
             "cancel_interactive_subagent",
             ownedState,
@@ -1211,6 +1341,17 @@ export function registerInteractiveSubagentTools(
         ctx.ui,
         registration?.scope ? sessionOwner(registration.scope) : undefined,
       );
+      if (ssh.remote(state) && state.status === "exited") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Interactive sub-agent ${state.id} already exited.`,
+            },
+          ],
+          details: { ...state },
+        };
+      }
       let snapshotText = "";
       if (state.cancellationSnapshot?.path) {
         snapshotText = ` Snapshot ${state.cancellationSnapshot.status}: ${state.cancellationSnapshot.path}`;
@@ -1266,30 +1407,33 @@ export function registerInteractiveSubagentTools(
       "system prompt to report completion. Use",
       "get_interactive_subagent_status to check the pane state first if you're not sure it's still alive.",
     ].join("\n"),
-    parameters: Type.Object({
-      id: Type.String({
-        description:
-          "Interactive sub-agent ID returned by subagent_interactive",
-      }),
-      ...SplitHandoffFields,
-      routingDescription: Type.Optional(
-        Type.String({
-          minLength: 1,
-          maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+    parameters: Type.Object(
+      {
+        id: Type.String({
           description:
-            "For an implicit split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
+            "Interactive sub-agent ID returned by subagent_interactive",
         }),
-      ),
-      message: Type.String({
-        description:
-          "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
-      }),
-    }),
+        ...SplitHandoffFields,
+        routingDescription: Type.Optional(
+          Type.String({
+            minLength: 1,
+            maxLength: MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+            description:
+              "For every split parent handoff, repeat the assessed or planned leaf description. This does not change the child's responsibility.",
+          }),
+        ),
+        message: Type.String({
+          description:
+            "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
+        }),
+      },
+      { additionalProperties: false },
+    ),
 
     async execute(
       _toolCallId,
       params,
-      _signal,
+      signal,
       _onUpdate,
       ctx,
     ): Promise<
@@ -1362,7 +1506,7 @@ export function registerInteractiveSubagentTools(
       }
       const registration = resolveInteractiveToolStates(toolToken);
       const state = registration?.states.get(params.id);
-      if (!state) {
+      if (!registration || !state) {
         return {
           content: [
             {
@@ -1410,24 +1554,66 @@ export function registerInteractiveSubagentTools(
               params.id,
             )
           : undefined;
-      if (plan?.error) {
+      let planError = plan?.error;
+      if (plan?.assertCurrent && registration) {
+        try {
+          if (
+            !(await isCurrentSplitRecipient(
+              registration.scope,
+              state,
+              ctx,
+              signal,
+            ))
+          ) {
+            planError =
+              "The selected owner is no longer eligible. Recheck current authority; do not substitute another child.";
+          }
+          plan.assertCurrent();
+        } catch {
+          planError =
+            "Cannot verify the current plan and owner. Do not dispatch.";
+        }
+      }
+      if (planError) {
         return {
-          content: [{ type: "text", text: plan.error }],
+          content: [{ type: "text", text: planError }],
           details: { id: params.id, status: "split_plan_required" },
           isError: true,
         };
       }
-      // sendCommandToPane uses send-keys + Enter; it throws synchronously if the
-      // pane is gone (e.g. the child exited between the status check and now).
-      // Wrap so the parent gets a structured error instead of an exception trace.
-      const startsNewTurn = state.status === "idle";
+      let startsNewTurn: boolean;
       try {
+        // Split already checked this recipient. Other Core sends must not
+        // treat an idle status from a previous poll as permission to send.
+        if (
+          state.mux === "herdr-core" &&
+          !plan?.assertCurrent &&
+          !ssh.remote(state)
+        ) {
+          const owner = sessionOwner(registration.scope);
+          const { paneId, muxServer } = state;
+          if (
+            (await getInteractivePaneLivenessAsync(state)) !== "alive" ||
+            signal?.aborted ||
+            resolveLiveSessionScope(owner) !== registration.scope ||
+            registration.scope.interactiveStates.get(params.id) !== state ||
+            state.mux !== "herdr-core" ||
+            state.paneId !== paneId ||
+            state.muxServer !== muxServer ||
+            (state.status !== "idle" && state.status !== "running") ||
+            isWorkflowOwnedRuntimeBlocked(state)
+          ) {
+            throw new Error("Cannot verify the current Herdr Core recipient");
+          }
+        }
+        startsNewTurn = state.status === "idle";
         const reminder =
           state.artifactDir &&
           existsSync(join(state.artifactDir, CAPTURE_RESPONSE_FILE))
             ? ""
             : FOLLOWUP_COMPLETION_REMINDER;
-        sendCommandToPane(state, params.message + reminder);
+        if (ssh.remote(state)) await ssh.send(state, params.message + reminder);
+        else sendCommandToPane(state, params.message + reminder);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return {

@@ -13,9 +13,11 @@ import type {
   ExtensionAPI,
   ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
+import * as ssh from "./ssh";
 import {
   artifactPath,
   readPendingCancellationWriteId,
+  clearPendingCancellationWriteMarker,
   assertNever,
   isCompletionEvent,
   MAX_EVENT_BATCH_BYTES,
@@ -39,7 +41,10 @@ import {
   getInteractivePaneLivenessDiagnosticAsync,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
-import type { PaneLivenessFailureReason } from "./multiplexer-contracts";
+import type {
+  PaneLivenessDiagnostic,
+  PaneLivenessFailureReason,
+} from "./multiplexer-contracts";
 import { isOrchestratorMode, isOrchestratorV2Enabled } from "./completion-turn";
 import { shouldNotify } from "./notifications";
 import {
@@ -89,6 +94,7 @@ import {
   runtimeFailureDedupeKey,
 } from "./telemetry-runtime";
 import { hasPendingStopFence } from "./pending-stop-fence";
+import { mayHaveOwnedChildren } from "./owned-reset";
 
 // ── Footer / Widget Status Keys ────────────────────────────────────────
 
@@ -688,20 +694,48 @@ const nextArtifactIndex = new WeakMap<
   Map<string, InteractiveSubagentState>,
   number
 >();
-const eventScans = new WeakMap<
-  InteractiveSubagentState,
-  { dir: string; cursor: ArtifactEventCursor }
+const nextMirrorIndex = new WeakMap<
+  Map<string, InteractiveSubagentState>,
+  number
 >();
-const pollsInFlight = new Map<string, Promise<void>>();
+const IDLE_CORE_PROBE_INTERVAL_MS = 30_000;
+interface EventScan {
+  dir: string;
+  cursor: ArtifactEventCursor;
+  idleCoreProbe?: { owner: string; due: number };
+}
+const eventScans = new WeakMap<InteractiveSubagentState, EventScan>();
+interface PollPass {
+  mirrorsOnly: boolean;
+  next?: "all" | "mirrors";
+  done: Promise<void>;
+}
+const pollsInFlight = new Map<string, PollPass>();
 // ── Poller ─────────────────────────────────────────────────────────────
 
 function pollOwnerKey(owner: SessionOwnerToken | undefined): string {
   return owner ? `${owner.id}:${owner.generation}` : "unscoped";
 }
 
+async function probePolledPane(
+  state: InteractiveSubagentState,
+): Promise<PaneLivenessDiagnostic> {
+  try {
+    if (ssh.remote(state))
+      return { liveness: ssh.last.get(state) ?? "unknown" };
+    return await getInteractivePaneLivenessDiagnosticAsync(state);
+  } catch (err) {
+    debugLog("error", "poller_liveness_error", {
+      stateId: state.id,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { liveness: "unknown" };
+  }
+}
+
 type PollLiveness = readonly [
   InteractiveSubagentState,
-  Awaited<ReturnType<typeof getInteractivePaneLivenessDiagnosticAsync>>,
+  PaneLivenessDiagnostic | undefined,
 ];
 
 async function readPolledArtifactBatch(
@@ -720,6 +754,15 @@ async function readPolledArtifactBatch(
       ? cached.cursor
       : { offset: cursor },
   );
+  // A deferred probe with no new data needs no new projection. Delivery
+  // retries run independently, including for panes with an unchanged log.
+  if (
+    !livenessDiagnostic &&
+    !batch.readBytes &&
+    !batch.issues.length &&
+    !batch.reset
+  )
+    return null;
   return {
     state,
     livenessDiagnostic,
@@ -734,13 +777,14 @@ async function readPolledArtifactBatches(
   stateMap: Map<string, InteractiveSubagentState>,
   liveness: readonly PollLiveness[],
   isCurrentOwner: () => boolean,
+  positions: typeof nextArtifactIndex,
 ) {
   const batches: NonNullable<
     Awaited<ReturnType<typeof readPolledArtifactBatch>>
   >[] = [];
   const count = liveness.length;
   if (count === 0) return { batches, nextIndex: 0 };
-  const start = (nextArtifactIndex.get(stateMap) ?? 0) % count;
+  const start = (positions.get(stateMap) ?? 0) % count;
   const limit = Math.min(count, MAX_ARTIFACTS_PER_TICK);
   let visited = 0;
   let bytesLeft = MAX_PREFETCH_BYTES_PER_TICK;
@@ -767,6 +811,19 @@ async function readPolledArtifactBatches(
       bytesLeft -= result.batch.readBytes;
     }
     visited += waveSize;
+  }
+  // Start all wake-up probes together so one slow pane cannot block later
+  // read waves. Even a turn that already finished gets a fresh check.
+  const wakeups = batches.filter(
+    ({ state, livenessDiagnostic }) =>
+      !livenessDiagnostic && stateMap.get(state.id) === state,
+  );
+  if (wakeups.length) {
+    await Promise.all(
+      wakeups.map(async (item) => {
+        item.livenessDiagnostic = await probePolledPane(item.state);
+      }),
+    );
   }
   return { batches, nextIndex: (start + visited) % count };
 }
@@ -810,7 +867,7 @@ function persistPolledState(
 type PolledProjection = {
   current: InteractiveSubagentState;
   draft: InteractiveSubagentState;
-  scan?: { dir: string; cursor: ArtifactEventCursor };
+  scan?: EventScan;
   retirementCandidate: boolean;
   retirementLivenessCurrent?: () => boolean;
   telemetry: Parameters<typeof captureTelemetry>[];
@@ -879,6 +936,7 @@ function hasUnresolvedCancellation(state: InteractiveSubagentState): boolean {
     return false;
   }
   if (pendingId === null) return true;
+  if (ssh.mirrorDrained(state) && ssh.recoveredExit(state)) return false;
   const lifecycle = state.lifecycle;
   return lifecycle?.parentCancellationEventId !== pendingId;
 }
@@ -898,17 +956,31 @@ function retirePolledProjection(projection: PolledProjection): void {
     return;
   const art = artifactPath(dirname(scan.dir), basename(scan.dir));
   try {
-    removeInteractiveState(
+    if (mayHaveOwnedChildren(current)) return;
+    const removed = removeInteractiveState(
       current.cwd,
       current.id,
       (entry) =>
         entry.artifactDir === scan.dir &&
+        (!current.paneId?.startsWith("ssh:") ||
+          (entry.paneId === current.paneId &&
+            entry.parentSessionId === current.parentSessionId)) &&
         entry.eventByteCursor === scan.cursor.offset &&
         (entry.pendingDeliveries?.length ?? 0) === 0 &&
         !hasUnresolvedCancellation(current) &&
         retirementLivenessCurrent?.() !== false &&
         artifactLogIsAtCommittedEnd(art, scan.cursor),
     );
+    if (removed) current.retiredByPoller = true;
+    // SSH needs the claim to validate and replay the remote parent event
+    // until its mirror and deliveries are durable and this exact row is gone.
+    const claim =
+      current.lifecycle?.parentCancellationEventId ??
+      (ssh.recoveredExit(current)
+        ? readPendingCancellationWriteId(scan.dir)
+        : undefined);
+    if (removed && claim && current.paneId?.startsWith("ssh:"))
+      clearPendingCancellationWriteMarker(scan.dir, claim);
   } catch {
     // Retry cleanup on the next poll.
   }
@@ -948,18 +1020,54 @@ export function pollArtifactChanges(
   _pi: ExtensionAPI,
   owner?: SessionOwnerToken,
 ): Promise<void> {
+  const scope = resolveLiveSessionScope(owner);
+  if (scope) {
+    for (const state of scope.interactiveStates.values()) {
+      if (ssh.remote(state)) ssh.schedule(state, () => refreshMirrors(owner));
+    }
+  }
+  return foldArtifacts(owner);
+}
+
+// A mirror can finish during a local read. Coalesce the wake without losing
+// it, and never start a new network round from the completion callback.
+function refreshMirrors(owner?: SessionOwnerToken): void {
+  void foldArtifacts(owner, true).catch((error) =>
+    debugLog("warn", "ssh_mirror_refresh_failed", { error: String(error) }),
+  );
+}
+
+function foldArtifacts(
+  owner?: SessionOwnerToken,
+  mirrorsOnly = false,
+): Promise<void> {
   const key = pollOwnerKey(owner);
   const inFlight = pollsInFlight.get(key);
-  if (inFlight) return inFlight;
-  const poll = runPollArtifactChanges(owner);
-  pollsInFlight.set(key, poll);
-  return poll.finally(() => {
-    if (pollsInFlight.get(key) === poll) pollsInFlight.delete(key);
-  });
+  if (inFlight) {
+    if (mirrorsOnly) inFlight.next ??= "mirrors";
+    else if (inFlight.mirrorsOnly) inFlight.next = "all";
+    return inFlight.done;
+  }
+  const pass: PollPass = { mirrorsOnly, done: Promise.resolve() };
+  pollsInFlight.set(key, pass);
+  pass.done = (async () => {
+    try {
+      for (;;) {
+        await runPollArtifactChanges(owner, pass.mirrorsOnly);
+        if (!pass.next || !resolveLiveSessionScope(owner)) break;
+        pass.mirrorsOnly = pass.next === "mirrors";
+        delete pass.next;
+      }
+    } finally {
+      pollsInFlight.delete(key);
+    }
+  })();
+  return pass.done;
 }
 
 async function runPollArtifactChanges(
   owner?: SessionOwnerToken,
+  mirrorsOnly = false,
 ): Promise<void> {
   // Top-level defensive try/catch: the poller runs from a setInterval, so any uncaught throw here
   // would crash the parent pi process. Better to swallow and let the next tick (with a refreshed
@@ -969,21 +1077,28 @@ async function runPollArtifactChanges(
     if (!ownerContext) return;
     const interactivePi = ownerContext.pi;
     const stateMap = ownerContext.interactiveStates;
-    const states = [...stateMap.values()];
+    const states = [...stateMap.values()].filter(
+      (state) => !mirrorsOnly || ssh.remote(state),
+    );
+    const ownerKey = pollOwnerKey(owner);
+    const pollStarted = performance.now();
     const liveness = await Promise.all(
-      states.map(async (state) => {
-        try {
-          return [
-            state,
-            await getInteractivePaneLivenessDiagnosticAsync(state),
-          ] as const;
-        } catch (err) {
-          debugLog("error", "poller_liveness_error", {
-            stateId: state.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-          return [state, { liveness: "unknown" as const }] as const;
+      states.map(async (state): Promise<PollLiveness> => {
+        if (
+          state.mux === "herdr-core" &&
+          state.status === "idle" &&
+          !ssh.remote(state)
+        ) {
+          const scan = eventScans.get(state);
+          if (
+            scan?.idleCoreProbe?.owner === ownerKey &&
+            scan.idleCoreProbe.due > pollStarted &&
+            scan.dir === state.artifactDir &&
+            scan.cursor.offset === state.eventByteCursor
+          )
+            return [state, undefined];
         }
+        return [state, await probePolledPane(state)];
       }),
     );
     const isCurrentOwner = () =>
@@ -992,15 +1107,17 @@ async function runPollArtifactChanges(
     if (!isCurrentOwner()) return;
     const ui = ownerContext.ui;
     const projections: PolledProjection[] = [];
+    const positions = mirrorsOnly ? nextMirrorIndex : nextArtifactIndex;
     const prefetch = await readPolledArtifactBatches(
       stateMap,
       liveness,
       isCurrentOwner,
+      positions,
     );
     // Lifecycle hooks can flush live intents during an await. Do not expose
     // any fold until all reads finish and the original sync commit can run.
     if (!prefetch || !isCurrentOwner()) return;
-    nextArtifactIndex.set(stateMap, prefetch.nextIndex);
+    positions.set(stateMap, prefetch.nextIndex);
     for (const {
       state: current,
       livenessDiagnostic,
@@ -1010,6 +1127,7 @@ async function runPollArtifactChanges(
       batch,
     } of prefetch.batches) {
       if (
+        !livenessDiagnostic ||
         stateMap.get(current.id) !== current ||
         current.artifactDir !== artifactDir ||
         (current.eventByteCursor ?? 0) !== cursor ||
@@ -1273,13 +1391,28 @@ async function runPollArtifactChanges(
       // A locally recorded parent cancellation can sit beyond this batch.
       // The snapshot alone is not proof: a stop attempt can fail before cancellation.
       const next =
-        current.status === "cancelled" && cancellationSnapshot
+        current.status === "cancelled" &&
+        (cancellationSnapshot || ssh.confirmedStop(current))
           ? "cancelled"
-          : deriveInteractiveSubagentStatusFromLifecycle(
-              lifecycle,
-              paneLiveness,
-            );
+          : current.status === "exited" && ssh.recoveredExit(current)
+            ? "exited"
+            : deriveInteractiveSubagentStatusFromLifecycle(
+                lifecycle,
+                paneLiveness,
+              );
       state.status = next;
+      if (
+        next === "idle" &&
+        state.mux === "herdr-core" &&
+        projection.scan &&
+        !batch.issues.length &&
+        !batch.moreAvailable
+      ) {
+        projection.scan.idleCoreProbe = {
+          owner: ownerKey,
+          due: pollStarted + IDLE_CORE_PROBE_INTERVAL_MS,
+        };
+      }
       if (next === "exited") {
         if (lifecycle.processExitCode !== undefined) {
           state.exitCode = lifecycle.processExitCode;
@@ -1292,8 +1425,15 @@ async function runPollArtifactChanges(
       if (!processExited) {
         projection.retirementLivenessCurrent = livenessDiagnostic.isCurrent;
       }
+      // SSH needs the recovery row to poll after Pi exits, including after
+      // reload. Retire only when the wrapper is also confirmed gone.
+      const canRetire = current.paneId?.startsWith("ssh:")
+        ? paneLiveness === "dead" &&
+          ssh.mirrorDrained(current) &&
+          (processExited || !!lifecycle.parentCancelled)
+        : paneLiveness === "dead" || processExited;
       projection.retirementCandidate =
-        (paneLiveness === "dead" || processExited) &&
+        canRetire &&
         !queueBlocked &&
         !batch.moreAvailable &&
         !batch.issues.some((issue) => issue.kind === "artifact_unreadable");

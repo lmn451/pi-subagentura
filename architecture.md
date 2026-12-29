@@ -228,17 +228,18 @@ compatibility, while the prompt directs this mode to interactive children.
 The optional `PI_ORCHESTRATOR_ROUTER=jev` integration adds the advisory
 `resolve_orchestrator_route` tool in v2 mode when the native Pi classifier API,
 configured model, and configured provider authentication are available.
-`--force-jev` registers the advisor without that opt-in and requires advice
-as prompt policy, not a runtime dispatch gate. `PI_ORCHESTRATOR_ROUTER_PROVIDER` and
+`--force-jev` registers the advisor without that opt-in. Outside split mode,
+required advice is prompt policy. `PI_ORCHESTRATOR_ROUTER_PROVIDER` and
 `PI_ORCHESTRATOR_ROUTER_MODEL` select an exact classifier entry from Pi's model
 registry (default `openrouter/~typesafe/jev-latest`); Pi's catalog determines
 its transport, such as System One or OpenAI Decisions. This selects the
 classifier, not the parent chat model or child owner. The extension calls Pi's
 native classifier API and has no HTTP adapter or fallback transport.
 `tools/orchestrator-router.ts` constructs candidates from current parent
-authority/runtime state and revalidates that state after liveness checks. With
-`--split`, the advisor can assess a safe whole description before per-part
-assessments. It cannot reserve, send to, create, or attach to a child.
+authority/runtime state, applies any owner constraint before selection, and
+revalidates that state after liveness checks. With `--split`, `split-dispatch.ts`
+checks planning before native sends and spawns. The advisor assesses the whole
+request before any parts. It cannot reserve, send to, create, or attach to a child.
 Configured authentication is an availability gate, not a live provider/credential
 health check. See [Jev routing](docs/jev-routing.md) for input and disclosure.
 
@@ -585,7 +586,13 @@ In `auto` mode, current process-environment markers provide bounded candidate
 selectors only. The activation-time prompt/telemetry snapshot is not native mux
 authority. `multiplexer-current-context.ts` combines bounded live backend
 queries with the process ancestry/TTY snapshot from
-`multiplexer-process-context.ts`. cmux verifies the exact socket, workspace, and
+`multiplexer-process-context.ts`. For a valid Herdr Core candidate on macOS,
+Pi reads PID/PPID links, requests details for each PID in its ancestry
+separately, then checks every link again in a fresh snapshot. This avoids
+slow PID-list queries. Each attempt has one deadline. These checks are not
+atomic with pane creation and cannot rule out PID reuse with identical links.
+
+cmux verifies the exact socket, workspace, and
 surface with `system.identify` on Pi's controlling TTY. kitty is a candidate
 only when `KITTY_LISTEN_ON` is a `unix:` address; `KITTY_WINDOW_ID` alone is not
 host evidence and leaves detached tmux available. The kitty probe runs
@@ -808,9 +815,10 @@ sequenceDiagram
   S->>P: tick(owner id + generation)
   P->>P: coalesce same-owner overlap
   P->>P: resolve live owner and owned states
-  P->>M: probe all pane liveness in parallel
+  P->>M: probe due panes in parallel
   M-->>P: complete liveness batch
   P->>A: async bounded v2 event read by byte cursor
+  P->>M: probe deferred Core panes with changed or unreadable artifacts
   P->>P: verify owner, state identity, and cursor
   loop physical records
     P->>P: fold lifecycle in file order
@@ -828,10 +836,24 @@ It processes only states whose `parentSessionId` matches that live owner.
 It also checks that the live registry still contains the exact same state object before mutation.
 These guards prevent a tick captured before shutdown or rehydrate from touching a replacement.
 
-Pane liveness is probed in parallel and is only a lifecycle input.
-Dead without a terminal artifact becomes `unknown`.
+Pane liveness is a lifecycle input, not a completion signal.
+An explicit dead result normally sets the status to `exited`. An inconclusive probe does not prove exit.
 A v2 done/error completion with a live pane becomes `idle`; with a dead pane, terminal outcomes are `exited`.
 Parent cancellation dominates the fold.
+
+After a live Herdr Core pane becomes idle, the committed in-memory scan sets a
+30-second deadline for that state and owner generation. Every ordinary tick
+still reads artifacts within the normal round-robin budget and retries pending
+deliveries. New bytes or a read error trigger a fresh probe on that tick.
+Running and unknown panes still get a probe every tick. A silent idle exit is
+visible at the first eligible poll at or after the deadline, subject to timer,
+read-budget and backend delays. Reload discards the deadline. Status requests
+and follow-ups use fresh checks, not the background schedule.
+
+In the controlled test in `tests/performance-regression.test.ts`, 12 idle Core
+panes over 12 simulated five-second ticks required 24 probes instead of 144.
+The active control still required 12. These are mock call counts, not CPU or
+live latency measurements.
 
 ### 8.4 Coordinated readiness, consumption, and dispatch
 

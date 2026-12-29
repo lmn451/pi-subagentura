@@ -12,6 +12,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -23,6 +24,9 @@ import {
   appendEvent,
   appendInteractiveState,
   artifactPath,
+  INTERACTIVE_ARTIFACT_OWNER_FILE,
+  loadInteractiveStates,
+  readPendingCancellationWriteId,
   MAX_TURN_ID_LENGTH,
   readEvents,
 } from "../src/artifact";
@@ -31,6 +35,7 @@ import * as interactiveTmux from "../src/interactive-tmux";
 import type { InteractiveSubagentState } from "../src/interactive-tmux";
 import {
   __setTmuxMultiplexer,
+  getMux,
   type Multiplexer,
   type PaneLiveness,
 } from "../src/multiplexer";
@@ -99,6 +104,7 @@ interface Registration {
     event?: { reason?: string },
     ctx?: {
       cwd?: string;
+      ui?: { notify: Mock };
       sessionManager?: { getSessionId?: () => string };
     },
   ) => void;
@@ -301,6 +307,258 @@ describe("session_shutdown handler", () => {
       tmpRoot = undefined;
     }
     vi.restoreAllMocks();
+  });
+
+  function coreFixture() {
+    cancelByStateSpy.mockRestore();
+    const cwd = (tmpRoot = mkdtempSync(join(tmpdir(), "reset-core-")));
+    const id = "aa11223344556677";
+    const art = artifactPath(join(cwd, "artifacts"), id);
+    mkdirSync(art.dir, { recursive: true });
+    const sessionId = "session-reset";
+    const session = `child-${id}.jsonl`;
+    const generation = "5b3cfe7a-59e7-4726-bcaa-b7388ccc8381";
+    const save = (name: string, content: string) =>
+      writeFileSync(join(art.dir, name), content, { mode: 0o600 });
+    save(INTERACTIVE_ARTIFACT_OWNER_FILE, sessionId);
+    save(
+      ".reset-owner",
+      JSON.stringify({
+        session,
+        generation,
+        pid: process.pid,
+        sessionId: "owner-session",
+      }),
+    );
+    appendInteractiveState(cwd, {
+      id,
+      mux: "herdr-core",
+      paneId: "t2",
+      windowName: "child-aabbccdd",
+      muxServer: join(cwd, "missing.sock"),
+      sessionFile: join(cwd, session),
+      workingCwd: cwd,
+      artifactDir: art.dir,
+      parentSessionId: sessionId,
+      eventByteCursor: 0,
+      deliveryReceipts: [],
+      lifecycle: {},
+    });
+    const registration = setupExtension({ cwd, startSession: false });
+    registration.start(sessionId, {}, "startup");
+    expect(registration.scope.interactiveStates.has(id)).toBe(true);
+    const notify = vi.fn();
+    const reset = () =>
+      registration.shutdown({ reason: "new" }, { cwd, ui: { notify } });
+    return { registration, id, sessionId, cwd, art, save, notify, reset };
+  }
+
+  it("does not treat a retired dead Core leaf as a missing owner", async () => {
+    const { registration, art, id, cwd, notify, reset } = coreFixture();
+    const mux = getMux({ preference: "herdr-core" });
+    vi.spyOn(mux, "getPaneLivenessAsync").mockResolvedValue("dead");
+    appendEvent(art, {
+      version: 2,
+      eventId: "leaf-exit",
+      turnId: "process",
+      ts: 1,
+      type: "process_exited",
+      status: "done",
+      exitCode: 0,
+    });
+    await pollArtifactChanges(
+      registration.api as unknown as ExtensionAPI,
+      sessionOwner(registration.scope),
+    );
+    expect(loadInteractiveStates(cwd)?.states[id]).toBeUndefined();
+    expect(registration.scope.interactiveStates.has(id)).toBe(true);
+    const sibling = ownedInteractive(
+      registration.scope,
+      "live-sibling",
+      "running",
+      { cwd, artifactDir: cwd },
+    );
+    const kill = vi.fn();
+    __setTmuxMultiplexer({
+      getPaneLiveness: () => "alive",
+      killPane: kill,
+    } as unknown as Multiplexer);
+    await reset();
+    expect(kill).toHaveBeenCalledWith(sibling.paneId, sibling.muxSession);
+    expect(notify).not.toHaveBeenCalled();
+    expect(readEvents(art)).toHaveLength(1);
+  });
+
+  it("keeps a quit Core owner's branch across poll retirement and parent reload", async () => {
+    const { registration, art, id, cwd, notify, reset, sessionId } =
+      coreFixture();
+    const child = setupExtension({ cwd, sessionId: "owner-session" });
+    const grandchild = ownedInteractive(child.scope, "grandchild", "idle", {
+      cwd,
+      artifactDir: join(cwd, "grandchild"),
+      parentSessionId: "owner-session",
+    });
+    appendInteractiveState(cwd, {
+      id: grandchild.id,
+      paneId: "%42",
+      mux: "tmux",
+      artifactDir: grandchild.artifactDir,
+      sessionFile: grandchild.sessionFile,
+      parentSessionId: grandchild.parentSessionId,
+    });
+    await child.shutdown({ reason: "quit" }, { cwd });
+    const mux = getMux({ preference: "herdr-core" });
+    vi.spyOn(mux, "getPaneLivenessAsync").mockResolvedValue("dead");
+    appendEvent(art, {
+      version: 2,
+      eventId: "owner-exit",
+      turnId: "process",
+      ts: 1,
+      type: "process_exited",
+      status: "done",
+      exitCode: 0,
+    });
+    await pollArtifactChanges(
+      registration.api as unknown as ExtensionAPI,
+      sessionOwner(registration.scope),
+    );
+    expect(loadInteractiveStates(cwd)?.states[id]).toBeDefined();
+    await registration.shutdown({ reason: "reload" }, { cwd });
+    registration.start(sessionId, {}, "reload");
+    const kill = vi.fn();
+    __setTmuxMultiplexer({
+      getPaneLiveness: () => "alive",
+      killPane: kill,
+    } as unknown as Multiplexer);
+    await reset();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining(id), "warning");
+    expect(kill).not.toHaveBeenCalled();
+    expect(Object.keys(loadInteractiveStates(cwd)!.states).sort()).toEqual([
+      id,
+      grandchild.id,
+    ]);
+  });
+
+  it("warns on an unconfirmed pending launch even after the launcher has settled", async () => {
+    const { registration, sessionId, art, id, cwd, notify, reset, save } =
+      coreFixture();
+    await registration.shutdown({ reason: "reload" }, { cwd });
+    save(".pending-launch", "");
+    registration.start(sessionId, {}, "reload");
+    expect(registration.scope.interactiveStates.has(id)).toBe(false);
+    await reset();
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining("pending launch"),
+      "warning",
+    );
+    expect(loadInteractiveStates(cwd)?.states[id]).toBeDefined();
+    expect(readEvents(art)).toHaveLength(0);
+  });
+
+  it("keeps an unverified Core stop recoverable for the same session", async () => {
+    const { registration, id, sessionId, art, notify, reset } = coreFixture();
+    await reset();
+    expect(
+      readEvents(art).filter((event) => event.type === "completion"),
+    ).toEqual([]);
+    expect(existsSync(join(art.dir, ".cancelled"))).toBe(false);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining(id), "warning");
+    registration.start(sessionId, {}, "resume");
+    expect(registration.scope.interactiveStates.has(id)).toBe(true);
+  });
+
+  it("retains a refused nested drain and retries only the same claim after resume", async () => {
+    const { registration, id, sessionId, cwd, art, save, notify, reset } =
+      coreFixture();
+    const mux = getMux({ preference: "herdr-core" });
+    const kill = vi.spyOn(mux, "killPane").mockImplementation(() => {});
+    const liveness = vi
+      .spyOn(mux, "getPaneLivenessAsync")
+      .mockResolvedValue("alive");
+    const requestPath = join(art.dir, ".reset-request");
+    const first = reset();
+    await vi.waitUntil(() => existsSync(requestPath));
+    const request = JSON.parse(readFileSync(requestPath, "utf8"));
+    save(".reset-reply", JSON.stringify({ ...request, drained: false }));
+    await first;
+    const claim = readPendingCancellationWriteId(art.dir);
+    expect(claim).toBe(request.attempt);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(loadInteractiveStates(cwd)?.states[id]).toBeDefined();
+    expect(readEvents(art)).toEqual([]);
+    registration.start(sessionId, {}, "resume");
+    const second = reset();
+    await vi.waitUntil(
+      () =>
+        JSON.parse(readFileSync(requestPath, "utf8")).request !==
+        request.request,
+    );
+    const retried = JSON.parse(readFileSync(requestPath, "utf8"));
+    expect(retried.attempt).toBe(claim);
+    save(".reset-reply", JSON.stringify({ ...retried, drained: true }));
+    liveness.mockResolvedValue("dead");
+    const probe = vi
+      .spyOn(process, "kill")
+      .mockImplementation((pid, signal) => {
+        expect([pid, signal]).toEqual([process.pid, 0]);
+        throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      });
+    await second;
+    probe.mockRestore();
+    expect(kill).not.toHaveBeenCalled();
+    expect(readPendingCancellationWriteId(art.dir)).toBeUndefined();
+    expect(loadInteractiveStates(cwd)?.states[id]).toBeUndefined();
+    expect(readEvents(art)).toMatchObject([
+      {
+        type: "completion",
+        eventId: claim,
+        outcome: "cancelled",
+        cancellationLifecycleReason: "new",
+      },
+    ]);
+  });
+
+  it("waits for launch rollback on /new without sending another command", async () => {
+    const cwd = (tmpRoot = mkdtempSync(join(tmpdir(), "reset-launch-")));
+    vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", cwd);
+    const ack = Promise.withResolvers<void>();
+    const close = Promise.withResolvers<void>();
+    const sendLaunchCommand = vi.fn(() => ack.promise);
+    const closeLaunchPane = vi.fn(() => close.promise);
+    __setTmuxMultiplexer({
+      name: "tmux",
+      isAvailable: () => true,
+      createPane: async () => ({ paneId: "%41" }),
+      sendLaunchCommand,
+      closeLaunchPane,
+    } as unknown as Multiplexer);
+    const registration = setupExtension({ cwd, sessionId: "launch-parent" });
+    try {
+      const launch = interactiveTmux.launchInteractiveSubagent({
+        name: "pending",
+        task: "pending",
+        cwd,
+        parentSessionId: "launch-parent",
+        sessionScope: registration.scope,
+        muxPreference: "tmux",
+      });
+      await vi.waitUntil(() => sendLaunchCommand.mock.calls.length === 1);
+      const done = vi.fn();
+      const shutdown = Promise.resolve(
+        registration.shutdown({ reason: "new" }, { cwd }),
+      ).then(done);
+      ack.resolve();
+      await vi.waitUntil(() => closeLaunchPane.mock.calls.length === 1);
+      expect(done).not.toHaveBeenCalled();
+      close.resolve();
+      await expect(launch).rejects.toThrow("no longer live");
+      await shutdown;
+      expect(done).toHaveBeenCalledOnce();
+      expect(sendLaunchCommand).toHaveBeenCalledOnce();
+      expect(closeLaunchPane).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   const validTurnId = ":turn_A.1-".padEnd(MAX_TURN_ID_LENGTH, "x");

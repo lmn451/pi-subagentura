@@ -278,9 +278,11 @@ successful `completion` with the expected output. Check the output through the
 parent tool if the change affects delivery. Terminal allocation, a visible Pi
 UI, or a checkout-only test does not prove the installed package works.
 
-For Herdr Core, `pnpm run test:herdr-core` checks first-turn completion with
-a real Pi child and a mock provider. It copies the checkout into a temporary
-package directory to simulate installation. It does not test the npm tarball.
+For Herdr Core, `pnpm run test:herdr-core` checks a first turn with a real Pi
+child and a mock provider. A separate test installs the npm tarball in a
+private profile. It runs `/new` in a disposable Core session, checks that both
+levels of child terminals and Pi processes exit, and verifies that an
+unrelated terminal stays live.
 
 ## Verification
 

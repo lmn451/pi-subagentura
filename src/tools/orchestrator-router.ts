@@ -14,6 +14,7 @@ import {
 } from "../routing-factory";
 import {
   MAX_ORCHESTRATOR_ROUTING_DESCRIPTION_BYTES,
+  buildOrchestratorAgentProjection,
   listOrchestratorRoutingAuthorityEntries,
   loadOrchestratorAgentRegistryView,
   type OrchestratorAgentRegistryView,
@@ -46,6 +47,7 @@ import {
   beginSplitAssessment,
   latestSplitRequest,
   registerSplitAdvisor,
+  type PendingSplitAssessment,
 } from "../split-dispatch";
 import { assertNever } from "../artifact";
 
@@ -68,26 +70,38 @@ const scopeCheckChildId = Type.Optional(
       "Only for a separate scope check of an existing child. Omit for owner selection. Never invent an ID.",
   }),
 );
-const routeFields = { routingDescription, scopeCheckChildId };
+const ownerConstraint = Type.Optional(
+  Type.String({
+    pattern: "^(?:new|[a-f0-9]{8}|[a-f0-9]{16})$",
+    maxLength: 16,
+    description:
+      "Only when the user constrained this work: an eligible listed child ID or 'new' to exclude reuse. Applied locally before selection, never instead of assessment. Omit for normal routing.",
+  }),
+);
+const routeFields = { routingDescription, scopeCheckChildId, ownerConstraint };
+const mixedChecks = { required: ["scopeCheckChildId", "ownerConstraint"] };
 const splitParams = Type.Object(
   {
     ...routeFields,
     part: Type.Optional(
       Type.Boolean({
         description:
-          "Set true only for one independent part after split_needed.",
+          "Set true for one independent part after split_needed or a parent-selected split after split_uncertain.",
       }),
     ),
   },
   {
     additionalProperties: false,
-    not: { required: ["scopeCheckChildId", "part"] },
+    not: { anyOf: [mixedChecks, { required: ["scopeCheckChildId", "part"] }] },
   },
 );
-const forcedParams = Type.Object(routeFields, { additionalProperties: false });
+const forcedParams = Type.Object(routeFields, {
+  additionalProperties: false,
+  not: mixedChecks,
+});
 const optionalParams = Type.Object(
   {
-    scopeCheckChildId,
+    ...routeFields,
     routingDescription: Type.Optional(routingDescription),
     task: Type.Optional(
       Type.String({
@@ -102,7 +116,13 @@ const optionalParams = Type.Object(
   {
     additionalProperties: false,
     oneOf: [{ required: ["routingDescription"] }, { required: ["task"] }],
-    not: { required: ["scopeCheckChildId", "task"] },
+    not: {
+      anyOf: [
+        mixedChecks,
+        { required: ["scopeCheckChildId", "task"] },
+        { required: ["ownerConstraint", "task"] },
+      ],
+    },
   },
 );
 
@@ -111,10 +131,11 @@ function routeParameters(split: boolean, forced: boolean) {
 }
 
 const routeCorrection =
-  'For the whole request, use only {"routingDescription":"<safe description>"}. Omit task, part and scopeCheckChildId. For a separate scope check, add only an existing scopeCheckChildId. In split mode, add part=true only for a distinct part after split_needed, never with a child ID.';
+  "Supply a safe routingDescription. Omit task and leave part unset for the whole request. Add ownerConstraint only to restrict owner selection. In split mode, add part=true only for a distinct part. For a separate scope check, supply only routingDescription and scopeCheckChildId.";
 
 interface RouteInput {
   scopeCheckChildId?: string;
+  ownerConstraint?: string;
   routingDescription?: string;
   task?: string;
   part?: boolean;
@@ -178,12 +199,8 @@ function startAssessment(
   signal?: AbortSignal,
 ) {
   const input = args && typeof args === "object" ? args : {};
-  if (
-    "scopeCheckChildId" in input &&
-    typeof input.scopeCheckChildId === "string" &&
-    Value.Check(splitParams, input)
-  )
-    return;
+  const valid = Value.Check(splitParams, input);
+  if (valid && input.scopeCheckChildId !== undefined) return;
   return beginSplitAssessment(
     scope,
     latestSplitRequest(parentBranchEntries(ctx))?.id,
@@ -192,6 +209,7 @@ function startAssessment(
       ? input.routingDescription
       : undefined,
     "part" in input && input.part === true,
+    valid ? input.ownerConstraint : undefined,
     signal,
   );
 }
@@ -232,7 +250,7 @@ export function registerOrchestratorRouterTool(
     name: "resolve_orchestrator_route",
     label: "Resolve Orchestrator Route",
     description:
-      "For a whole request, supply only routingDescription. Use a classifier-safe description, not a worker handoff. In split mode, assess the whole request first. After split_needed assess at least two distinct parts with part=true before dispatch, then repeat the exact leaf routingDescription on each send or spawn. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
+      "Use a classifier-safe routingDescription, not a worker handoff. Apply any ownerConstraint before selection. In split mode, assess the whole request first. For any split assess at least two distinct parts with part=true before dispatch, then repeat the exact leaf routingDescription on each send or spawn. The tool only advises; it never sends, spawns, attaches, or reserves a child.",
     parameters,
     // Parallel Pi batches prepare every call before executing the first one.
     // Keep rejected replacements in order with successful assessments.
@@ -268,6 +286,7 @@ export function registerOrchestratorRouterTool(
         pi,
         toolToken,
         params,
+        record,
         signal,
         ctx,
         forceJev,
@@ -275,7 +294,7 @@ export function registerOrchestratorRouterTool(
           ? createNativeEngine
           : (options.createEngine ?? createNativeEngine),
       });
-      record?.(result.details.decision);
+      record?.finish(result.details.decision);
       const advice =
         params?.scopeCheckChildId === undefined
           ? result
@@ -295,6 +314,7 @@ async function resolveOrchestratorRoute(params: {
   pi: ExtensionAPI;
   toolToken: SessionToolToken | undefined;
   params: RouteInput;
+  record?: PendingSplitAssessment;
   signal?: AbortSignal;
   ctx: Pick<ExtensionToolContext, "cwd" | "sessionManager">;
   forceJev: boolean;
@@ -343,7 +363,9 @@ async function resolveOrchestratorRoute(params: {
   const owner = sessionOwner(scope);
   const sessionId = sessionIdForScope(scope);
   const requestIdentity = latestUserRequestIdentity(params.ctx);
-  const target = params.params.scopeCheckChildId;
+  const constraint = params.record?.ownerConstraint ?? args.ownerConstraint;
+  const fresh = constraint === "new";
+  const target = args.scopeCheckChildId ?? (fresh ? undefined : constraint);
   const authorityEntries = parentBranchEntries(params.ctx);
   let initialAuthority: ReturnType<typeof routingAuthoritySnapshot>;
   let initialAuthorityUnchanged: boolean;
@@ -402,7 +424,7 @@ async function resolveOrchestratorRoute(params: {
       registryIncomplete(initialView, trustedIds, scope, owner, sessionId)) ||
     targetIsUncertain ||
     (target === undefined &&
-      initialCandidates.length === 0 &&
+      (fresh || initialCandidates.length === 0) &&
       hasUncertainRoutingOwner(
         initialView,
         trustedIds,
@@ -413,8 +435,9 @@ async function resolveOrchestratorRoute(params: {
   ) {
     return routingAdviceResult(errorDecision("incomplete_registry"));
   }
-  const offered =
-    target === undefined
+  const offered = fresh
+    ? []
+    : target === undefined
       ? initialCandidates
       : initialCandidates.filter(
           ({ candidate }) => candidate.childId === target,
@@ -422,10 +445,10 @@ async function resolveOrchestratorRoute(params: {
   if (target !== undefined && !offered.length)
     return routingAdviceResult(errorDecision("unavailable"));
   const assessSplit =
-    target === undefined &&
+    args.scopeCheckChildId === undefined &&
     split &&
     (recursiveSplit || params.params.part !== true);
-  if (initialCandidates.length === 0 && !assessSplit) {
+  if (offered.length === 0 && !assessSplit) {
     return routingAdviceResult({
       kind: "no_match",
       reason: "new_child_recommended",
@@ -439,7 +462,7 @@ async function resolveOrchestratorRoute(params: {
     view: entry.view,
   }));
   const siblingIds =
-    target === undefined
+    target === undefined && !fresh
       ? []
       : initialCandidates
           .map(({ candidate }) => candidate.childId)
@@ -456,7 +479,7 @@ async function resolveOrchestratorRoute(params: {
   const input = {
     ...(assessSplit ? { assessSplit } : {}),
     ...(recursiveSplit ? { recursiveSplit } : {}),
-    task: target === undefined ? description : redactSiblingIds(description),
+    task: redactSiblingIds(description),
     candidates: offered.map(({ candidate }) =>
       target === undefined
         ? candidate
@@ -601,7 +624,31 @@ async function resolveOrchestratorRoute(params: {
     return routingAdviceResult(errorDecision("incomplete_registry"));
   }
 
-  return routingAdviceResult(decision, recursiveSplit);
+  // Bind only this recipient, not unrelated siblings that can change as other parts launch.
+  const recipient = decision.kind === "match" ? decision.childId : target;
+  if (
+    params.record &&
+    recipient &&
+    (decision.kind === "match" || decision.kind === "no_match")
+  ) {
+    const selected = offered.find(
+      ({ candidate }) => candidate.childId === recipient,
+    );
+    if (!selected) return routingAdviceResult(errorDecision("state_changed"));
+    const { state, runtime } = selected;
+    const { digest } = routingAuthoritySnapshot(
+      cwd,
+      parentBranchEntries(params.ctx),
+      recipient,
+    );
+    params.record.bindRecipient(
+      (branch) =>
+        scope.interactiveStates.get(recipient) === state &&
+        sameRuntimeSnapshot(runtime, snapshotRuntime(state)) &&
+        routingAuthoritySnapshot(cwd, branch, recipient).digest === digest,
+    );
+  }
+  return routingAdviceResult(decision, recursiveSplit, target !== undefined);
 }
 
 /** Scope checks never return a route, a creation recommendation, or dispatch authority. */
@@ -672,21 +719,43 @@ function sessionIdForScope(scope: SessionScope): string | undefined {
 function latestUserRequestIdentity(
   ctx: Pick<ExtensionToolContext, "sessionManager">,
 ): UserRequestIdentity | undefined {
-  const request = latestSplitRequest(parentBranchEntries(ctx));
-  return request && { id: request.id };
+  return latestSplitRequest(parentBranchEntries(ctx));
 }
 
-function textContent(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) => {
-      if (typeof part === "string") return part;
-      if (!part || typeof part !== "object") return "";
-      const text = (part as { text?: unknown }).text;
-      return typeof text === "string" ? text : "";
-    })
-    .join("\n");
+/** Recheck only the selected direct child. Liveness can yield to a session or plan change. */
+export async function isCurrentSplitRecipient(
+  scope: SessionScope,
+  state: InteractiveSubagentState,
+  ctx: Pick<ExtensionToolContext, "cwd" | "sessionManager">,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const cwd = contextCwd(ctx, scope);
+  const owner = sessionOwner(scope);
+  const sessionId = sessionIdForScope(scope);
+  if (!cwd || !isStandaloneRoutingRuntime(state, owner, sessionId))
+    return false;
+  const runtime = snapshotRuntime(state);
+  const authority = () =>
+    listOrchestratorRoutingAuthorityEntries(cwd, parentBranchEntries(ctx)).find(
+      ({ childId }) => childId === state.id,
+    );
+  const record = authority();
+  if (!record) return false;
+  const view = await buildOrchestratorAgentProjection(
+    [record],
+    new Map([[state.id, state]]),
+    { signal },
+  );
+  return (
+    !signal?.aborted &&
+    view.agents[0]?.actionable === true &&
+    isCurrentSession(scope, owner) &&
+    sessionIdForScope(scope) === sessionId &&
+    (state.status === "idle" || state.status === "running") &&
+    scope.interactiveStates.get(runtime.id) === state &&
+    sameRuntimeSnapshot(runtime, snapshotRuntime(state)) &&
+    JSON.stringify(authority()) === JSON.stringify(record)
+  );
 }
 
 function eligibleCandidates(
@@ -1079,7 +1148,7 @@ function adviceText(
 ): string {
   switch (decision.kind) {
     case "split_uncertain":
-      return "Ask the user whether to split the request. Do not split, send, or create a child until the user answers.";
+      return "Decide in the parent. Ask only if scope or permissions are unclear. For independent work, assess at least two smaller parts with part=true. For indivisible work, reassess that scope once with a clearer safe description. Stop if unresolved. Do not dispatch this uncertain scope.";
     case "split_needed":
       return recursiveSplit
         ? "Separate the independent parts. Resolve each part with part=true and its own safe routingDescription. Do not dispatch intermediate tasks."
@@ -1106,9 +1175,14 @@ function adviceText(
 function routingAdviceResult(
   decision: RoutingDecision,
   recursiveSplit = false,
+  restrictedOwner = false,
 ): RoutingAdviceResult {
+  const restrictedAbstention = restrictedOwner && decision.kind === "no_match";
+  const guidance = restrictedAbstention
+    ? "No owner selected. Check the requested child's confirmed responsibility and access. If it does not fit, report the blocker. Do not substitute another child."
+    : adviceText(decision, recursiveSplit);
   const details: AdviceDetails =
-    recursiveSplit && isReadyDecision(decision)
+    recursiveSplit && !restrictedAbstention && isReadyDecision(decision)
       ? { status: "advice", decision, readyForOneOwner: true }
       : { status: "advice", decision };
   return {
@@ -1118,7 +1192,7 @@ function routingAdviceResult(
     content: [
       {
         type: "text",
-        text: `${adviceText(decision, recursiveSplit)}\n${JSON.stringify(decision)}`,
+        text: `${guidance}\n${JSON.stringify(decision)}`,
       },
     ],
     details,

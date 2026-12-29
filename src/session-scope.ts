@@ -55,6 +55,11 @@ export interface SessionScope {
   parentStreaming: boolean;
   inProcessJobs: Map<string, JobState>;
   interactiveStates: Map<string, InteractiveSubagentState>;
+  /** Local allocations that have not yet published or completed rollback. */
+  launching?: Set<Promise<boolean>>;
+  drainingChildren?: boolean;
+  /** Retire open and queued SSH dialogs when the parent generation ends. */
+  sshApprovalAbort?: AbortController;
   /** Anonymous correlation state for this exact lifecycle generation. */
   telemetry?: TelemetrySession;
 }
@@ -175,6 +180,7 @@ export function getSessionScopes(): SessionScope[] {
   return [...getSessionScopeRegistry().values()];
 }
 export function clearSessionScopes(): void {
+  for (const scope of getSessionScopes()) scope.sshApprovalAbort?.abort();
   getSessionScopeRegistry().clear();
   getGlobalState().__piSubagenturaPendingInteractiveLaunches?.clear();
   const state = getGlobalState();
@@ -307,6 +313,8 @@ export function findSessionScope(id: number): SessionScope | undefined {
 }
 
 function forgetPendingLaunchesOfScope(scope: SessionScope): void {
+  scope.sshApprovalAbort?.abort();
+  delete scope.sshApprovalAbort;
   const pending = getGlobalState().__piSubagenturaPendingInteractiveLaunches;
   if (!pending) return;
   for (const [id, attempt] of pending) {
