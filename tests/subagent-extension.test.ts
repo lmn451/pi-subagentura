@@ -531,7 +531,7 @@ describe("extension registration", () => {
       "current authoritative registry metadata",
       "without a redundant approval prompt",
       'On kind="cancelled", stop routing that request',
-      "Explicit child identity, explicit new-child instructions, and attach/focus",
+      "ownerConstraint",
       "uncertainty only about which current owner fits is a routing question",
     ]) {
       expect(normalizedPrompt).toContain(policy);
@@ -539,7 +539,9 @@ describe("extension registration", () => {
     expect(normalizedPrompt).toContain(
       "send_interactive_subagent_message and send only the authorized handoff",
     );
-    expect(normalizedPrompt).toContain("requests bypass the advisor");
+    expect(normalizedPrompt).toContain(
+      "Attach and focus are not task dispatch",
+    );
     expect(fetch).not.toHaveBeenCalled();
   });
 

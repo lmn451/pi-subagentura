@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InteractiveSubagentState } from "../src/interactive-tmux";
+import { getMux } from "../src/multiplexer";
 import {
   clearSessionScopes,
   getSessionScopes,
@@ -105,12 +106,39 @@ describe("send_interactive_subagent_message", () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    vi.restoreAllMocks();
     clearSessionScopes();
   });
 
   it("is registered with the expected name", () => {
     const toolDef = getToolDef(api, "send_interactive_subagent_message");
     expect(toolDef).toBeDefined();
+  });
+
+  it("rechecks Core liveness and the recipient before sending to an idle pane", async () => {
+    const scope = api.sessionScope;
+    const state = registerState(scope, {
+      mux: "herdr-core",
+      status: "idle",
+      paneId: "t1",
+    });
+    const probe = vi
+      .spyOn(getMux({ preference: "herdr-core" }), "getPaneLivenessAsync")
+      .mockResolvedValueOnce("unknown")
+      .mockResolvedValueOnce("dead")
+      .mockResolvedValue("alive");
+    const tool = getToolDef(api, "send_interactive_subagent_message");
+    const send = () =>
+      tool.execute("call-core", { id: state.id, message: "continue" });
+    expect((await send()).isError).toBe(true);
+    expect((await send()).isError).toBe(true);
+    const pending = send();
+    scope.interactiveStates.set(state.id, { ...state });
+    expect((await pending).isError).toBe(true);
+    expect(mockSendCommandToPane).not.toHaveBeenCalled();
+    expect((await send()).details.status).toBe("sent");
+    expect(probe).toHaveBeenCalledTimes(4);
+    expect(mockSendCommandToPane).toHaveBeenCalledOnce();
   });
 
   it("keeps the legacy id-based success result unchanged", async () => {

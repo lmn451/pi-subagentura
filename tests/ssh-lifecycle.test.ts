@@ -1,7 +1,7 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { pollArtifactChanges } from "../src/artifact-poller";
 import { cancelAllFlows } from "../src/cancel-all-flows";
 import { registerCancelAllFlows } from "../src/cancel-all-flows-registration";
@@ -42,6 +42,7 @@ import { __setTmuxMultiplexer, type Multiplexer } from "../src/multiplexer";
 import { registerInteractiveSubagentState } from "../src/interactive-tmux";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { createTestSessionScope } from "./session-scope-fixture";
+import { cliStdio, installTmuxFixture } from "./helpers/tmux-fixture";
 
 vi.mock("../src/interactive-supervisor-ui", async (original) => ({
   ...(await original<typeof import("../src/interactive-supervisor-ui")>()),
@@ -51,25 +52,29 @@ vi.mock("../src/interactive-supervisor-ui", async (original) => ({
 const online = 'test "$3" = dev || exit 255; exec sh -c "$4"';
 const offline = "exit 255";
 const lostReply = 'sh -c "$4"; exit 255';
-const cleanups: Array<() => void> = [];
+const idlePi = 'wait_for "$ARTIFACT_DIR/finish"';
+const cleanups: Array<() => Promise<void>> = [];
 const pollers = globalThis as typeof globalThis & {
   __piSubagenturaInteractivePollerHandle?: NodeJS.Timeout;
 };
 const initialPoller = pollers.__piSubagenturaInteractivePollerHandle;
 
-afterEach(() => {
+afterEach(async () => {
   // A simulated replacement can leave our original test scope registered.
   const timer = pollers.__piSubagenturaInteractivePollerHandle;
   if (timer && timer !== initialPoller) {
     clearInterval(timer);
     pollers.__piSubagenturaInteractivePollerHandle = initialPoller;
   }
-  for (const cleanup of cleanups.splice(0)) cleanup();
-  clearSessionScopes();
-  vi.unstubAllEnvs();
-  vi.clearAllMocks();
-  __setTmuxMultiplexer(undefined);
-  resetRuntimeChildArtifactOwnershipForTests();
+  try {
+    await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+  } finally {
+    clearSessionScopes();
+    vi.unstubAllEnvs();
+    vi.clearAllMocks();
+    __setTmuxMultiplexer(undefined);
+    resetRuntimeChildArtifactOwnershipForTests();
+  }
 });
 
 function fixture(maxNodes = 8) {
@@ -83,12 +88,26 @@ function fixture(maxNodes = 8) {
     if (/^(TMUX|HERDR_|HC_|WEZTERM_|KITTY_|ZELLIJ|CMUX_|REX_|SSH_)/.test(key))
       vi.stubEnv(key, undefined);
   }
-  vi.stubEnv("HOME", home);
-  vi.stubEnv("TMUX_TMPDIR", home);
+  const dispose = installTmuxFixture(home, home);
   vi.stubEnv("PI_CODING_AGENT_SESSION_DIR", cwd);
   vi.stubEnv("PATH", `${home}:${process.env.PATH}`);
   const executable = (name: string, body: string) =>
-    fs.writeFileSync(join(home, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+    fs.writeFileSync(
+      join(home, name),
+      `#!/bin/sh
+${name === "node" ? cliStdio : ""}
+wait_for() {
+  attempts=0
+  while [ -d "$HOME/launches" ] && [ ! -e "$1" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 1200 ] || exit 1
+    sleep 0.05
+  done
+}
+${body}
+`,
+      { mode: 0o700 },
+    );
   const ssh = (script: string) => executable("ssh", script);
   ssh(online);
   executable(
@@ -97,7 +116,7 @@ function fixture(maxNodes = 8) {
 printf '%s' "$2" > "$ARTIFACT_DIR/actual-session"
 echo ok > "$ARTIFACT_DIR/output.md"
 "$ARTIFACT_DIR/cli.mjs" done 0
-sleep 60`,
+${idlePi}`,
   );
   const entries: Array<{
     type: "custom";
@@ -119,18 +138,9 @@ sleep 60`,
     }),
   });
   const owner = sessionOwner(scope);
-  cleanups.push(() => {
+  cleanups.push(async () => {
     clearCompletionCoordinator(owner);
-    // Only the disposable server(s) created under this test's private HOME.
-    const root = join(home, ".pi/ssh");
-    if (fs.existsSync(root)) {
-      for (const id of fs.readdirSync(root)) {
-        if (/^[a-f0-9]{16}$/.test(id))
-          spawnSync("tmux", ["-L", `pi-${id}`, "kill-server"]);
-      }
-    }
-    // A terminating wrapper can append its final event after kill-server.
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+    await dispose();
   });
   const tools = new Map();
   const sendMessage = vi.fn();
@@ -214,11 +224,41 @@ describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
     expect(s.selectPaneCommand).toBe(command);
   });
 
+  it("drains every wrapper group before removing the SSH fixture", async () => {
+    const f = fixture();
+    fs.symlinkSync(process.execPath, join(f.home, "real-node"));
+    f.executable(
+      "node",
+      `if [ "$2" = process-exit ]; then
+  sleep 0.3
+  test -d "$ARTIFACT_DIR" || exit 1
+fi
+exec real-node "$@"`,
+    );
+    const groups: number[] = [];
+    for (let i = 0; i < 2; i++) {
+      const state = await f.start();
+      const dir = f.dir(state.id);
+      await vi.waitFor(
+        () => expect(fs.existsSync(join(dir, "outputs"))).toBe(true),
+        { timeout: 5000 },
+      );
+      const group = Number(
+        fs.readFileSync(join(dir, "started"), "utf8").split(" ")[1],
+      );
+      expect(group).toBeGreaterThan(1);
+      groups.push(group);
+    }
+    onTestFinished(() => {
+      expect(fs.existsSync(f.home)).toBe(false);
+      for (const group of groups)
+        expect(() => process.kill(-group, 0)).toThrow(/ESRCH/);
+    });
+  });
+
   it("keeps a stopped group launch independent when its acknowledgement arrives late", async () => {
     const f = fixture();
-    f.ssh(
-      'sh -c "$4"; touch "$HOME/waiting"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done',
-    );
+    f.ssh('sh -c "$4"; touch "$HOME/waiting"; wait_for "$HOME/release"');
     const launch = f.launch({
       completionPolicy: "group",
       completionGroupId: "late",
@@ -243,7 +283,7 @@ describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
 
   it("preserves a drained SSH exit across an offline status refresh before retirement", async () => {
     const f = fixture();
-    f.executable("pi", "sleep 60");
+    f.executable("pi", idlePi);
     const s = await f.start();
     await f.cancel(s.id);
     const status = () =>
@@ -261,7 +301,7 @@ describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
       encoding: "utf8",
     }).trim();
     const f = fixture();
-    f.executable("pi", "sleep 60");
+    f.executable("pi", idlePi);
     const s = await f.start();
     fs.symlinkSync(tmux, join(f.home, "real-tmux"));
     f.executable(
@@ -284,7 +324,7 @@ exec real-tmux "$@"`,
       "tmux",
       `if [ "$3" = kill-pane ]; then
   echo kill >> "$HOME/retried"
-  while [ ! -e "$HOME/release" ]; do sleep 0.02; done
+  wait_for "$HOME/release"
 fi
 exec real-tmux "$@"`,
     );
@@ -322,10 +362,7 @@ exec real-tmux "$@"`,
 fi
 exec real-node "$@"`,
       );
-      f.executable(
-        "pi",
-        'while [ ! -e "$HOME/finish" ]; do sleep 0.02; done; exit 1',
-      );
+      f.executable("pi", 'wait_for "$HOME/finish"; exit 1');
       const s = await f.start({
         completionPolicy: "group",
         completionGroupId: "interrupted",
@@ -361,7 +398,7 @@ exec real-node "$@"`,
         encoding: "utf8",
       }).trim();
       const f = fixture();
-      if (!prior) f.executable("pi", "sleep 60");
+      if (!prior) f.executable("pi", idlePi);
       const s = await f.start({
         completionPolicy: "group",
         completionGroupId: "stop-loss",
@@ -448,11 +485,11 @@ if [ "$3" = kill-pane ]; then echo killed >> "$HOME/kills"; exit 1; fi`,
         "node",
         `if [ "$2" = process-exit ]; then
   touch "$HOME/delayed"
-  while [ ! -e "$HOME/release" ]; do sleep 0.05; done
+  wait_for "$HOME/release"
 fi
 exec real-node "$@"`,
       );
-      f.executable("pi", "sleep 60");
+      f.executable("pi", idlePi);
       const s = await f.start();
       const dir = f.dir(s.id);
       const pid = Number(
@@ -514,7 +551,7 @@ exec real-node "$@"`,
       encoding: "utf8",
     }).trim();
     const f = fixture();
-    f.executable("pi", "sleep 60");
+    f.executable("pi", idlePi);
     const s = await f.start();
     const dir = f.dir(s.id);
     const pid = Number(
@@ -526,7 +563,7 @@ exec real-node "$@"`,
       `real-tmux "$@" || exit $?
 if [ "$3" = kill-pane ]; then
   touch "$HOME/killed"
-  while [ ! -e "$HOME/release" ]; do sleep 0.02; done
+  wait_for "$HOME/release"
 fi`,
     );
     const stop = f.cancel(s.id);
@@ -616,7 +653,7 @@ fi`,
         fs.mkdirSync(join(f.home, "private"));
         fs.symlinkSync(join(f.home, "private"), join(f.home, ".pi"));
       }
-      f.executable("pi", "sleep 60");
+      f.executable("pi", idlePi);
       const state = await f.start();
       const remote = f.dir(state.id);
       const bootstrap = fs
@@ -677,8 +714,7 @@ fi`,
     "never publishes a launch aborted %s dispatch",
     async (stage) => {
       const f = fixture(1);
-      const barrier =
-        'touch "$HOME/waiting"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done';
+      const barrier = 'touch "$HOME/waiting"; wait_for "$HOME/release"';
       f.ssh(
         stage === "before"
           ? barrier + '; exec sh -c "$4"'
@@ -711,9 +747,7 @@ fi`,
 
   it("retains the same abort claim through an offline stop and reload", async () => {
     const f = fixture(1);
-    f.ssh(
-      'sh -c "$4"; touch "$HOME/waiting"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done',
-    );
+    f.ssh('sh -c "$4"; touch "$HOME/waiting"; wait_for "$HOME/release"');
     const controller = new AbortController();
     const launch = f.launch(
       { completionPolicy: "group", completionGroupId: "aborted" },
@@ -769,7 +803,7 @@ fi`,
 
   it("mirrors 200 complete events without duplicates, even across offset replay", async () => {
     const f = fixture();
-    f.executable("pi", "sleep 60");
+    f.executable("pi", idlePi);
     const s = await f.start();
     const lines = Array.from({ length: 201 }, (_, n) =>
       JSON.stringify({
@@ -803,7 +837,7 @@ fi`,
 
   it("drains bounded batches promptly and does not publish an old generation's reply", async () => {
     const f = fixture();
-    f.executable("pi", "sleep 60");
+    f.executable("pi", idlePi);
     const s = await f.start();
     const remote = join(f.dir(s.id), "events.ndjson");
     const local = join(s.artifactDir, "events.ndjson");
@@ -820,9 +854,7 @@ fi`,
         }) + "\n",
     ).join("");
     fs.writeFileSync(remote, events);
-    f.ssh(
-      'sh -c "$4"; touch "$HOME/waiting"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done',
-    );
+    f.ssh('sh -c "$4"; touch "$HOME/waiting"; wait_for "$HOME/release"');
     const stale = poll(s);
     let current;
     try {
@@ -881,7 +913,7 @@ fi`,
     registerInteractiveSubagentState(local, f.scope);
     const calls = join(f.home, "slow-calls");
     f.ssh(
-      'if [ "$3" = slow ]; then echo call >> "$HOME/slow-calls"; while [ ! -e "$HOME/release" ]; do sleep 0.05; done; exit 255; fi; exec sh -c "$4"',
+      'if [ "$3" = slow ]; then echo call >> "$HOME/slow-calls"; wait_for "$HOME/release"; exit 255; fi; exec sh -c "$4"',
     );
     const tick = f.tick();
     try {
@@ -1193,7 +1225,7 @@ fi`,
       "tmux",
       `if [ "$1" = set-option ]; then
   touch "$ARTIFACT_DIR/waiting"
-  while [ ! -e "$ARTIFACT_DIR/release" ]; do sleep 0.05; done
+  wait_for "$ARTIFACT_DIR/release"
 fi
 exec real-tmux "$@"`,
     );
@@ -1539,10 +1571,7 @@ exec real-tmux "$@"`,
 
   it("keeps unknown agents at the cap but frees capacity after exit", async () => {
     const f = fixture(1);
-    f.executable(
-      "pi",
-      'while [ ! -e "$ARTIFACT_DIR/finish" ]; do sleep 0.05; done',
-    );
+    f.executable("pi", idlePi);
     const s = await f.start();
     f.ssh(offline);
     expect(await poll(s)).toBe("unknown");

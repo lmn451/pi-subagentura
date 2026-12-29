@@ -102,6 +102,34 @@ its existing terminal event and matching exit. Keep the recovered claim and
 verdict through reload until the final mirror and delivery checkpoint permit
 retirement.
 
+## Herdr Core reset recovery
+
+On `/new`, a parent asks each standalone Herdr Core child to close its own
+children first. This uses the child's one-use artifact ownership and current
+session generation, not the lineage viewer, terminal labels or inherited
+variables. The parent does not signal PIDs. It waits for the child to report
+that it has no unresolved children, for its Pi process to exit and for the
+backend to confirm the pane is gone. A previous task result is not proof of
+exit. The correlated stop records a separate administrative cancellation.
+
+If an owner is missing, uses an older version, cannot confirm a descendant
+stop or does not reply in time, a warning identifies the unresolved branch.
+The new session does not adopt that branch. Reopen the original saved parent
+and inspect its children before another reset. A later reset reuses the
+pending claim; it never resubmits the task. A damaged claim, missing owner or
+unreadable state can require manual investigation. Do not delete the state,
+claim or artifact files to force a retry. Reload, resume and quit do not
+request this cleanup.
+
+A dead owner can leave a live child after quit. A parent checks the dead
+owner's saved child records before it removes a terminal row. These records
+can prevent removal but do not authorize a stop. An allocation without an
+acknowledged terminal ID leaves a private attempt marker under
+`.pi/subagentura-core-allocations/` until the launcher records its recovery
+row or confirms that the allocation is gone. A missing reply is not proof
+that no terminal was created. An unacknowledged child cannot start another
+interactive child while its launch is pending.
+
 ## Pending interactive launches
 
 An asynchronous launch can have a pane before the multiplexer acknowledges the

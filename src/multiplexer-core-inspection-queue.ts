@@ -47,9 +47,14 @@ function release(): void {
 export async function withCoreInspectionSlot<T>(
   inspect: () => Promise<T>,
   signal?: AbortSignal,
+  onRejected?: (reason: "queue_full" | "queue_expired") => void,
 ): Promise<T | undefined> {
   const admitted = acquire(signal);
-  if (!(typeof admitted === "boolean" ? admitted : await admitted)) return;
+  if (!(typeof admitted === "boolean" ? admitted : await admitted)) {
+    if (!signal?.aborted)
+      onRejected?.(admitted === false ? "queue_full" : "queue_expired");
+    return;
+  }
   try {
     if (!signal?.aborted) return await inspect();
   } finally {

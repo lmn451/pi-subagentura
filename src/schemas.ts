@@ -149,14 +149,6 @@ export const SplitHandoffFields = {
       },
     ),
   ),
-  explicitTarget: Type.Optional(
-    Type.String({
-      minLength: 1,
-      maxLength: 256,
-      description:
-        "Only for a user-selected child or explicit new-child request in split mode: short exact quote of that instruction from the current user. Never quote private material.",
-    }),
-  ),
 };
 
 const InteractiveSpawnFields = Type.Object({

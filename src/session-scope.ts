@@ -55,6 +55,9 @@ export interface SessionScope {
   parentStreaming: boolean;
   inProcessJobs: Map<string, JobState>;
   interactiveStates: Map<string, InteractiveSubagentState>;
+  /** Local allocations that have not yet published or completed rollback. */
+  launching?: Set<Promise<boolean>>;
+  drainingChildren?: boolean;
   /** Retire open and queued SSH dialogs when the parent generation ends. */
   sshApprovalAbort?: AbortController;
   /** Anonymous correlation state for this exact lifecycle generation. */

@@ -4,8 +4,10 @@ import type { MuxName } from "./multiplexer-contracts";
 import { withCoreInspectionSlot } from "./multiplexer-core-inspection-queue";
 import { execMuxProbeAsync } from "./multiplexer-probe-io";
 export interface ProcessInspectionFailure {
-  stage: "links" | "details" | "process_table";
+  stage: "links" | "details" | "process_table" | "queue";
   reason:
+    | "queue_full"
+    | "queue_expired"
     | "ps_timeout"
     | "ps_failed"
     | "invalid_table"
@@ -15,6 +17,15 @@ export interface ProcessInspectionFailure {
   elapsedMs: number;
 }
 type ReportFailure = (failure: ProcessInspectionFailure) => void;
+type ObserveCoreInspection = (record: {
+  attempt: number;
+  queueMs: number;
+  linksMs: number;
+  detailsMs: number;
+  elapsedMs: number;
+  stage?: ProcessInspectionFailure["stage"];
+  reason?: ProcessInspectionFailure["reason"];
+}) => void;
 type CommandFailure = "ps_timeout" | "ps_failed";
 function commandFailure(error: unknown): { reason: CommandFailure } {
   // Node reports sync timeouts with ETIMEDOUT. Its async timer kills the child.
@@ -137,17 +148,21 @@ interface Inspection {
   timeout: number;
 }
 
+type InspectionPlan = Generator<
+  Inspection,
+  ProcessContext | undefined,
+  string | { reason: CommandFailure }
+>;
+type DetailWindow = { start?: number; end?: number };
+
 // Each attempt gets a fresh deadline shared by all reads in that attempt.
 function* inspectProcesses(
   pid: number,
   scope: InspectionScope,
   report?: ReportFailure,
   launchBudgetMs?: number,
-): Generator<
-  Inspection,
-  ProcessContext | undefined,
-  string | { reason: CommandFailure }
-> {
+  details: DetailWindow = {},
+): InspectionPlan {
   if (!supportedProcessPid(pid)) return undefined;
   const scoped = scope === "ancestry" && process.platform === "darwin";
   const start = performance.now();
@@ -164,46 +179,76 @@ function* inspectProcesses(
     });
     return undefined;
   };
-  let expected: ProcessLink[] | undefined;
-  let args = ["-axo", DETAIL_FIELDS];
-  let timeout = budgetMs;
-  if (scoped) {
-    const links = yield { args: ["-axo", "pid=,ppid="], timeout };
-    if (typeof links !== "string") return reject("links", links.reason);
-    const table = parseTable(links, parseLink);
-    if (!table) return reject("links", "invalid_table");
-    expected = processChain(table, pid);
-    if (!expected || expected.at(-1)?.pid !== 1)
-      return reject("links", "invalid_chain");
-    args = [
-      "-p",
-      expected.map((row) => row.pid).join(","),
-      "-o",
-      DETAIL_FIELDS,
-    ];
-    timeout = Math.floor(deadline - performance.now());
-    if (timeout <= 0) return reject("links", "deadline_elapsed");
-  }
-  const detailStage = scoped ? "details" : "process_table";
-  const details = yield { args, timeout };
-  if (typeof details !== "string") return reject(detailStage, details.reason);
-  const processes = parseTable(details, parseIdentity);
+  if (scoped)
+    return yield* inspectAncestry(pid, budgetMs, deadline, reject, details);
+  const output = yield { args: ["-axo", DETAIL_FIELDS], timeout: budgetMs };
+  if (typeof output !== "string") return reject("process_table", output.reason);
+  const processes = parseTable(output, parseIdentity);
+  if (!processes) return reject("process_table", "invalid_table");
   const chain = processChain(processes, pid);
-  if (!processes) return reject(detailStage, "invalid_table");
-  if (!chain) return reject(detailStage, "invalid_chain");
-  if (
-    expected &&
-    (processes.size !== expected.length ||
-      chain.length !== expected.length ||
-      chain.some((row, index) => row.pid !== expected[index]!.pid))
-  )
-    return reject(detailStage, "chain_mismatch");
-  if (
-    (expected || launchBudgetMs !== undefined) &&
-    performance.now() >= deadline
-  )
-    return reject(detailStage, "deadline_elapsed");
+  if (!chain) return reject("process_table", "invalid_chain");
+  if (launchBudgetMs !== undefined && performance.now() >= deadline)
+    return reject("process_table", "deadline_elapsed");
   return { pid, processes, ancestors: chain.slice(1) };
+}
+
+function* inspectAncestry(
+  pid: number,
+  budgetMs: number,
+  deadline: number,
+  reject: (
+    stage: ProcessInspectionFailure["stage"],
+    reason: ProcessInspectionFailure["reason"],
+  ) => undefined,
+  details: DetailWindow,
+): InspectionPlan {
+  const linkArgs = ["-axo", "pid=,ppid="];
+  const links = yield { args: linkArgs, timeout: budgetMs };
+  if (typeof links !== "string") return reject("links", links.reason);
+  const table = parseTable(links, parseLink);
+  if (!table) return reject("links", "invalid_table");
+  const expected = processChain(table, pid);
+  if (!expected || expected.at(-1)?.pid !== 1)
+    return reject("links", "invalid_chain");
+
+  // Darwin ps can be much slower for a PID list than for one PID at a time.
+  const processes = new Map<number, ProcessIdentity>();
+  let bytes = 0;
+  details.start = performance.now();
+  for (const link of expected) {
+    const timeout = Math.floor(deadline - performance.now());
+    if (timeout <= 0)
+      return reject(processes.size ? "details" : "links", "deadline_elapsed");
+    const output = yield {
+      args: ["-p", String(link.pid), "-o", DETAIL_FIELDS],
+      timeout,
+    };
+    if (typeof output !== "string") return reject("details", output.reason);
+    bytes += Buffer.byteLength(output);
+    if (bytes > MAX_PROCESS_BYTES) return reject("details", "invalid_table");
+    const rows = parseTable(output, parseIdentity);
+    if (!rows) return reject("details", "invalid_table");
+    const row = rows.get(link.pid);
+    if (rows.size !== 1 || !row || row.parentPid !== link.parentPid)
+      return reject("details", "chain_mismatch");
+    processes.set(row.pid, row);
+  }
+
+  // An earlier PID could have been reparented while later details were read.
+  // Recheck every edge together, ignoring unrelated process churn.
+  details.end = performance.now();
+  const timeout = Math.floor(deadline - details.end);
+  if (timeout <= 0) return reject("details", "deadline_elapsed");
+  const finalLinks = yield { args: linkArgs, timeout };
+  if (typeof finalLinks !== "string") return reject("links", finalLinks.reason);
+  const latest = parseTable(finalLinks, parseLink);
+  if (!latest) return reject("links", "invalid_table");
+  if (
+    expected.some((link) => latest.get(link.pid)?.parentPid !== link.parentPid)
+  )
+    return reject("links", "chain_mismatch");
+  if (performance.now() >= deadline) return reject("links", "deadline_elapsed");
+  return { pid, processes, ancestors: [...processes.values()].slice(1) };
 }
 
 export function readProcessContext(
@@ -239,27 +284,71 @@ export async function readProcessContextAsync(
   signal?: AbortSignal,
   report?: ReportFailure,
   purpose: "advisory" | "launch" = "advisory",
+  observe?: ObserveCoreInspection,
 ): Promise<ProcessContext | undefined> {
   const scoped = scope === "ancestry" && process.platform === "darwin";
-  const attempt = (launchBudgetMs?: number, onFailure = report) =>
-    inspectProcessesAsync(
-      inspectProcesses(pid, scope, onFailure, launchBudgetMs),
-      scoped,
-      signal,
-    );
+  const queuedAt = performance.now();
   const inspect = async () => {
-    if (purpose === "advisory") return attempt();
-    // Restart from scratch on a command timeout, not on rejected evidence.
-    let timedOut = false;
-    const context = await attempt(LAUNCH_TIMEOUT_MS, (failure) => {
-      if (failure.reason === "ps_timeout") timedOut = true;
-      else report?.(failure);
-    });
-    return timedOut && !signal?.aborted
-      ? attempt(LAUNCH_RETRY_TIMEOUT_MS)
-      : context;
+    const queueMs = Math.round(performance.now() - queuedAt);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const budget =
+        purpose === "advisory"
+          ? undefined
+          : attempt === 1
+            ? LAUNCH_TIMEOUT_MS
+            : LAUNCH_RETRY_TIMEOUT_MS;
+      const start = performance.now();
+      const details: DetailWindow = {};
+      let failure: ProcessInspectionFailure | undefined;
+      const plan = inspectProcesses(
+        pid,
+        scope,
+        (value) => {
+          failure = value;
+        },
+        budget,
+        details,
+      );
+      const context = await inspectProcessesAsync(plan, scoped, signal);
+      if (signal?.aborted) return undefined;
+      if (scoped && observe) {
+        const end = performance.now();
+        const detailTime =
+          details.start === undefined
+            ? 0
+            : (details.end ?? end) - details.start;
+        observe({
+          attempt,
+          queueMs: attempt === 1 ? queueMs : 0,
+          elapsedMs: Math.round(end - start),
+          linksMs: Math.round(end - start - detailTime),
+          detailsMs: Math.round(detailTime),
+          ...failure,
+        });
+      }
+      // Restart from scratch on a launch command timeout, never rejected evidence.
+      if (
+        purpose === "launch" &&
+        attempt === 1 &&
+        failure?.reason === "ps_timeout"
+      )
+        continue;
+      if (failure) report?.(failure);
+      return context;
+    }
   };
-  return scoped ? withCoreInspectionSlot(inspect, signal) : inspect();
+  if (!scoped) return inspect();
+  return withCoreInspectionSlot(inspect, signal, (reason) => {
+    const failure = { stage: "queue", reason, elapsedMs: 0 } as const;
+    report?.(failure);
+    observe?.({
+      ...failure,
+      attempt: 0,
+      queueMs: Math.round(performance.now() - queuedAt),
+      linksMs: 0,
+      detailsMs: 0,
+    });
+  });
 }
 
 async function inspectProcessesAsync(

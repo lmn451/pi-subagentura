@@ -23,6 +23,7 @@ import {
   type InteractiveSubagentState,
 } from "../src/interactive-tmux";
 import { HerdrCoreMultiplexer } from "../src/multiplexer-herdr-core";
+import { settleLaunches } from "../src/owned-reset";
 import { rehydrateInteractiveSubagents } from "../src/rehydrate";
 import { clearSessionScopes } from "../src/session-scope";
 import { registerInteractiveSubagentTools } from "../src/tools/interactive";
@@ -169,7 +170,6 @@ it.each(["clean", "polluted"] as const)(
     }
     const start = createLauncher();
     const batch = Array.from({ length: 10 }, () => start());
-    const outstanding: Command[] = [];
     let nextChild = 0;
     let settled = 0;
     const results = Promise.all(
@@ -180,15 +180,19 @@ it.each(["clean", "polluted"] as const)(
       }),
     );
     for (let wave = 0; wave < 5; wave++) {
-      // The synthetic process table can serve two selected reads per wave.
-      await delay(0);
-      for (const command of takePending("ps", "-axo"))
-        command.reply(null, `${process.pid} 1\n1 0\n`, "");
-      await delay(0);
-      outstanding.push(...takePending("ps", "-p"));
-      now += 850;
-      for (const command of outstanding.splice(0, 2))
-        command.reply(null, `${process.pid} 1 ttys1 node\n1 0 ? init\n`, "");
+      // A slot covers links, both per-PID reads and the final links check.
+      for (const [operation, output] of [
+        ["-axo", `${process.pid} 1\n1 0\n`],
+        ["-p", `${process.pid} 1 ttys1 node\n`],
+        ["-p", "1 0 ? init\n"],
+        ["-axo", `${process.pid} 1\n1 0\n`],
+      ] as const) {
+        await delay(0);
+        const reads = takePending("ps", operation);
+        expect(reads).toHaveLength(2);
+        now += 210;
+        for (const read of reads) read.reply(null, output, "");
+      }
       nextChild = answerBatchHostCommands(nextChild);
     }
     await vi.waitFor(() => {
@@ -202,7 +206,7 @@ it.each(["clean", "polluted"] as const)(
         .mock.calls.filter(
           ([file, args]) => file === "ps" && args?.[0] === "-axo",
         ),
-    ).toHaveLength(10);
+    ).toHaveLength(20);
     expect(
       vi.mocked(execFile).mock.calls.filter(([file]) => file === "kitty"),
     ).toHaveLength(markers === "polluted" ? 10 : 0);
@@ -296,14 +300,35 @@ async function takeCommand(file: string, operation?: string) {
   return invocation!;
 }
 
-async function answerProcessInspection() {
+it("does not allocate if the final ancestry check loses the caller", async () => {
+  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+  const { launch, scope } = startLaunch();
+  await answerProcessInspection("1 0\n");
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: {
+      error: expect.stringMatching(/chain_mismatch.*No pane was created/),
+    },
+  });
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(pending).toEqual([]);
+  expect(vi.mocked(execFile).mock.calls.every(([file]) => file === "ps")).toBe(
+    true,
+  );
+});
+
+async function answerProcessInspection(finalLinks = `${process.pid} 1\n1 0\n`) {
   const inspection = await takeCommand("ps");
   if (process.platform === "darwin") {
     expect(inspection.args).toEqual(["-axo", "pid=,ppid="]);
     inspection.reply(null, `${process.pid} 1\n1 0\n`, "");
     const details = await takeCommand("ps");
-    expect(details.args.slice(0, 2)).toEqual(["-p", `${process.pid},1`]);
-    details.reply(null, `${process.pid} 1 ttys1 node\n1 0 ? init\n`, "");
+    expect(details.args.slice(0, 2)).toEqual(["-p", String(process.pid)]);
+    details.reply(null, `${process.pid} 1 ttys1 node\n`, "");
+    const init = await takeCommand("ps", "-p");
+    expect(init.args[1]).toBe("1");
+    init.reply(null, "1 0 ? init\n", "");
+    (await takeCommand("ps", "-axo")).reply(null, finalLinks, "");
   } else {
     inspection.reply(null, `${process.pid} 1 pts/1 node\n1 0 ? init\n`, "");
   }
@@ -457,7 +482,11 @@ it.each(["abort", "generation"] as const)(
     create.reply(null, JSON.stringify({ address: child }), "");
     const close = await takeCommand("hc", "kill");
     expect(close.args).toEqual(["kill", "--json", child]);
-    close.reply(null, "", "");
+    close.reply(
+      null,
+      JSON.stringify({ address: child, state: "finished" }),
+      "",
+    );
     await expect(launch).resolves.toMatchObject({
       isError: true,
       details: {
@@ -469,6 +498,52 @@ it.each(["abort", "generation"] as const)(
     expect(existsSync(join(cwd, ".pi/subagentura-state.json"))).toBe(false);
   },
 );
+
+it("keeps a late Core allocation fenced if the close reply is still live", async () => {
+  const { launch, scope } = startLaunch("herdr-core");
+  const create = await takeCommand("hc", "run");
+  scope.generation++;
+  create.reply(null, JSON.stringify({ address: child }), "");
+  const close = await takeCommand("hc", "kill");
+  close.reply(null, JSON.stringify({ address: child, state: "live" }), "");
+  await expect(launch).resolves.toMatchObject({
+    isError: true,
+    details: {
+      error: expect.stringContaining("pane close could not be confirmed"),
+    },
+  });
+  const [state] = Object.values(loadInteractiveStates(cwd)?.states ?? {});
+  expect(state?.paneId).toBe(child);
+  expect(existsSync(join(state!.artifactDir, ".pending-launch"))).toBe(true);
+  expect(scope.interactiveStates.size).toBe(0);
+  expect(pending).toEqual([]);
+});
+
+it("keeps a lost Core allocation unresolved on retry and owner recovery", async () => {
+  const { launch, scope } = startLaunch("herdr-core");
+  const create = await takeCommand("hc", "run");
+  scope.cwd = cwd;
+  scope.sessionManager = { getSessionId: () => parent };
+  scope.drainingChildren = true;
+  const drain = settleLaunches(scope);
+  create.reply(
+    Object.assign(new Error("reply lost"), { code: "ETIMEDOUT" }),
+    "",
+    "",
+  );
+  await expect(drain).rejects.toThrow();
+  await expect(launch).resolves.toMatchObject({ isError: true });
+  await expect(settleLaunches(scope)).rejects.toThrow();
+  const restored = createTestSessionScope({
+    cwd,
+    sessionManager: { getSessionId: () => parent },
+  });
+  await expect(settleLaunches(restored)).rejects.toThrow();
+  await expect(
+    settleLaunches(createTestSessionScope({ cwd })),
+  ).resolves.toBeUndefined();
+  expect(pending).toEqual([]);
+});
 
 it("keeps the Core allocation error diagnostics without spawning or killing a pane", async () => {
   const { launch, scope } = startLaunch("herdr-core");
@@ -559,7 +634,11 @@ it("does not submit a whole Core command after the supervisor starts a close", a
   } finally {
     release.resolve();
     for (const send of takePending("hc", "send")) send.reply(null, "", "");
-    close?.reply(null, "", "");
+    close?.reply(
+      null,
+      JSON.stringify({ address: child, state: "finished" }),
+      "",
+    );
     await Promise.all([stopping, launch]);
   }
   expect(scope.interactiveStates.size).toBe(0);
@@ -617,7 +696,11 @@ it.each([
         launchScriptFile: "",
       });
       const close = await takeCommand("hc", "kill");
-      close.reply(null, "", "");
+      close.reply(
+        null,
+        JSON.stringify({ address: child, state: "finished" }),
+        "",
+      );
       await cancel;
       rmSync(join(record!.artifactDir, ".cancelled"));
     }
@@ -650,7 +733,11 @@ it.each([
       change !== "supervisor cancel without marker"
     ) {
       const close = await takeCommand("hc", "kill");
-      close.reply(null, "", "");
+      close.reply(
+        null,
+        JSON.stringify({ address: child, state: "finished" }),
+        "",
+      );
     }
     await expect(launch).resolves.toMatchObject({
       isError: true,

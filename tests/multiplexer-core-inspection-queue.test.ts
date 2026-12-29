@@ -45,10 +45,12 @@ it("expires queued work without starting a read and restores queue space", async
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   const active = [holdSlot(), holdSlot()];
   const read = vi.fn(async () => "fresh");
-  const expired = withCoreInspectionSlot(read);
+  const rejected = vi.fn();
+  const expired = withCoreInspectionSlot(read, undefined, rejected);
   try {
     await vi.advanceTimersByTimeAsync(7_500);
     await expect(expired).resolves.toBeUndefined();
+    expect(rejected).toHaveBeenCalledWith("queue_expired");
     expect(read).not.toHaveBeenCalled();
     const fresh = withCoreInspectionSlot(read);
     active[0]!.resolve();

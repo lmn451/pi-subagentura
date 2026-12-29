@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import {
   mkdtempSync,
   rmSync,
-  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -53,8 +52,11 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
         "60",
       ).address;
       const parentPid = hc("get", "--json", parent).pid;
-      const context = readProcessContext(parentPid);
-      expect(context).toBeDefined();
+      let diagnostic: string | undefined;
+      const context = readProcessContext(parentPid, "ancestry", (failure) => {
+        diagnostic = JSON.stringify(failure);
+      });
+      expect(context, diagnostic).toBeDefined();
       if (!context) throw new Error("No process context for real hc terminal");
       process.env.HC_TERMINAL_ID = parent;
       const target = {
@@ -140,15 +142,26 @@ function readJsonLines(path: string) {
 }
 
 function setUpPiPackages(agentDir: string, cwd: string): void {
-  // Mirror Pi's managed npm install with a separate copy of this checkout.
+  // Use the package files Pi would load from a managed npm install.
   const installed = join(agentDir, "npm/node_modules/pi-subagentura");
   mkdirSync(installed, { recursive: true });
-  const prompts = readdirSync(repo).filter((name) =>
-    name.endsWith("_SYSTEM_PROMPT.md"),
-  );
-  for (const file of ["package.json", "src", "skills", ...prompts]) {
-    cpSync(join(repo, file), join(installed, file), { recursive: true });
-  }
+
+  const archive = execFileSync(
+    "npm",
+    ["pack", "--pack-destination", agentDir, "--silent"],
+    { cwd: repo, encoding: "utf8" },
+  )
+    .trim()
+    .split("\n")
+    .at(-1)!;
+  execFileSync("tar", [
+    "-xzf",
+    join(agentDir, archive),
+    "--strip-components=1",
+    "-C",
+    installed,
+  ]);
+
   symlinkSync(join(repo, "node_modules"), join(installed, "node_modules"));
   const source = "npm:pi-subagentura";
   mkdirSync(join(cwd, ".pi"), { recursive: true });
@@ -160,6 +173,7 @@ function setUpPiPackages(agentDir: string, cwd: string): void {
       extensions: [join(fixture, "mock-provider.ts"), "-builtin:mcp"],
     }),
   );
+
   writeFileSync(
     join(cwd, ".pi/settings.json"),
     JSON.stringify({
@@ -171,9 +185,11 @@ function setUpPiPackages(agentDir: string, cwd: string): void {
   );
 }
 
-it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
-  "starts a real Pi child after trusting a project that masks the global extension",
-  async () => {
+it
+  .runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")
+  .each([false, true])(
+  "starts a real Pi child in Core and checks /new cleanup (nested: %s)",
+  async (nested) => {
     // Keep Core and Pi off the host's sockets, configuration and credentials.
     const root = mkdtempSync("/tmp/pi-hc-child-");
     const cwd = join(root, "project");
@@ -204,9 +220,13 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
     const hc = (...args: string[]) =>
       execFileSync("hc", args, { cwd, env, encoding: "utf8", timeout: 5_000 });
     const screen = (address: string) => hc("read", "--lines", "40", address);
-    const poll = { timeout: 12_000, interval: 150 };
+    const poll = { timeout: 20_000, interval: 150 };
     try {
       setUpPiPackages(agentDir, cwd);
+      // An implicit macOS Core start can discard the isolated Pi profile,
+      // offline setting and network guard before the parent even starts.
+      hc("server", "start", "--json");
+      if (nested) rmSync(join(cwd, ".pi/settings.json"));
       const { address: parent } = JSON.parse(
         hc(
           "run",
@@ -215,11 +235,12 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
           "--",
           "pi",
           "--approve",
-          "--orchestratorv2",
-          "--split",
+          ...(nested ? [] : ["--orchestratorv2", "--split"]),
           "--model",
           "subagentura-e2e/mock",
-          "[E2E:HERDR_CORE_INTERACTIVE] Start one native review child.",
+          nested
+            ? "[E2E:CORE_TREE_INTERACTIVE] Start one nested tree."
+            : "[E2E:HERDR_CORE_INTERACTIVE] Start one native review child.",
         ),
       );
       const child = await vi
@@ -235,6 +256,97 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
             { cause: error },
           );
         });
+      if (nested) {
+        const peer = JSON.parse(
+          hc("run", "--bg", "--json", "--", "/bin/sleep", "60"),
+        );
+        const grandchild = await vi.waitUntil(
+          () =>
+            JSON.parse(hc("ls", "--all", "--json")).terminals.find(
+              (terminal: { parent?: string }) =>
+                terminal.parent === child.address,
+            ),
+          poll,
+        );
+        await vi.waitUntil(
+          () =>
+            readJsonLines(providerLog).some(
+              (event) =>
+                event.marker === "[E2E:CHILD_SMOKE]" &&
+                event.eventType === "done",
+            ),
+          poll,
+        );
+        const pids = new Set<number>(
+          readJsonLines(providerLog).map((event) => event.pid),
+        );
+        expect(pids.size).toBe(3);
+        const dead = (pid: number) => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch (error) {
+            return (error as NodeJS.ErrnoException).code === "ESRCH";
+          }
+        };
+        const wrappers = [child, grandchild].map(
+          (terminal) => JSON.parse(hc("get", "--json", terminal.address)).pid,
+        );
+        expect(wrappers.every(Number.isSafeInteger)).toBe(true);
+        hc("keys", parent, "/", "n", "e", "w", "enter");
+        for (const terminal of [child, grandchild]) {
+          await expect
+            .poll(
+              () => JSON.parse(hc("get", "--json", terminal.address)).state,
+              {
+                ...poll,
+                message: terminal === child ? "direct child" : "grandchild",
+              },
+            )
+            .toBe("finished");
+        }
+        await expect.poll(() => wrappers.every(dead), poll).toBe(true);
+        await expect.poll(() => [...pids].filter(dead).length, poll).toBe(2);
+        for (const address of [peer.address, parent])
+          expect(JSON.parse(hc("get", "--json", address)).state).toBe("live");
+        const dirs = readdirSync(join(sessions, "subagentura")).flatMap(
+          (label) => {
+            const base = join(sessions, "subagentura", label, "artifacts");
+            return existsSync(base)
+              ? readdirSync(base).map((id) => join(base, id))
+              : [];
+          },
+        );
+        expect(dirs).toHaveLength(2);
+        await vi.waitUntil(
+          () =>
+            dirs.every((dir) =>
+              readJsonLines(join(dir, "events.ndjson")).some(
+                (event) => event.cancellationLifecycleReason === "new",
+              ),
+            ),
+          poll,
+        );
+        for (const dir of dirs) {
+          const events = readJsonLines(join(dir, "events.ndjson"));
+          expect(
+            events.filter(
+              (event) => event.cancellationLifecycleReason === "new",
+            ),
+          ).toHaveLength(1);
+          expect(events.some((event) => event.type === "process_exited")).toBe(
+            true,
+          );
+        }
+        for (const pid of pids)
+          expect(readJsonLines(networkLog)).toContainEqual(
+            expect.objectContaining({ kind: "armed", pid }),
+          );
+        expect(
+          readJsonLines(networkLog).filter((event) => event.kind !== "armed"),
+        ).toEqual([]);
+        return;
+      }
       await expect
         .poll(() => screen(child.address), poll)
         .toContain("Trust (this session only)");
@@ -291,8 +403,12 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
           source: "agent_settled",
         },
       ]);
+      const completion = events.find((event) => event.type === "completion");
+      expect(readFileSync(completion.output.path, "utf8")).toContain(
+        "[E2E:INTERACTIVE_OUTPUT_1]",
+      );
       expect(screen(child.address)).toContain(
-        "Child result for [E2E:CHILD_SMOKE].",
+        "Child result for [E2E:CHILD_HERDR_CORE].",
       );
 
       const network = readJsonLines(networkLog);
@@ -313,5 +429,5 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
       }
     }
   },
-  45_000,
+  75_000,
 );
