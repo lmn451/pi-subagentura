@@ -26,7 +26,7 @@ describe("incremental TypeScript checks", () => {
   it("runs the stricter core check as part of the mandatory typecheck", () => {
     const scripts = readJson("package.json").scripts as Record<string, string>;
     expect(scripts["typecheck:core"]).toBe("tsc -p tsconfig.core.json");
-    expect(scripts.typecheck).toContain("npm run typecheck:core");
+    expect(scripts.typecheck).toContain("pnpm run typecheck:core");
   });
 
   it("checks the JavaScript worker and RPC decoder in the mandatory typecheck", () => {
@@ -43,6 +43,6 @@ describe("incremental TypeScript checks", () => {
     );
     const scripts = readJson("package.json").scripts as Record<string, string>;
     expect(scripts["typecheck:worker"]).toBe("tsc -p tsconfig.worker.json");
-    expect(scripts.typecheck).toContain("npm run typecheck:worker");
+    expect(scripts.typecheck).toContain("pnpm run typecheck:worker");
   });
 });

@@ -18,15 +18,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Verify tag matches package version
         run: |
@@ -39,14 +42,14 @@ jobs:
           fi
 
       - name: Typecheck
-        run: npm run typecheck
+        run: pnpm run typecheck
 
       - name: Run tests
-        run: npm test
+        run: pnpm test
       - name: "Verify published tarball is loadable (regression: v2.0.0 missing helpers.ts)"
-        run: npx vitest run published-tarball.test.ts
+        run: pnpm exec vitest run published-tarball.test.ts
       - name: Verify package can be packed
-        run: npm run pack:check
+        run: pnpm run pack:check
 
       - name: Publish to npm
         run: npm publish --provenance --access public

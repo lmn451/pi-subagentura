@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
+import { resolvePiCli } from "./helpers/pi-cli";
 import { artifactPath, readEvents } from "../src/artifact";
 import {
   CHILD_ARTIFACT_BOOTSTRAP_ENV,
@@ -27,7 +28,7 @@ it("exits cleanly after a fast print-mode child records its persisted turn", () 
       [
         "--require",
         join(fixtures, "deny-network.cjs"),
-        join(repo, "node_modules/.bin/pi"),
+        resolvePiCli(),
         "--offline",
         "--approve",
         "--no-extensions",

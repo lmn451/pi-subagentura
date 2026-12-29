@@ -15,7 +15,7 @@
  * `dump-screen` capture, focus, and `write-chars`/`write` delivery.
  *
  * Excluded from the default `test` script (see `package.json`); run via
- * `npm run test:zellij`. Skipped entirely when zellij is not installed, and the
+ * `pnpm run test:zellij`. Skipped entirely when zellij is not installed, and the
  * suite is self-cleaning (each spawn gets a pid-scoped background session that
  * `afterEach` deletes).
  */

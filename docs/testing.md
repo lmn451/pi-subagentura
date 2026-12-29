@@ -95,7 +95,7 @@ shell startup files or installed tools.
 
 ## cmux socket contract and tarball lifecycle
 
-Run `npm run test:cmux` for the controlled socket tests and the `npm pack`
+Run `pnpm run test:cmux` for the controlled socket tests and the `npm pack`
 consumer test. The consumer loads the installed package in a fresh Pi agent
 directory and uses its registered tools to launch a real child Pi with a mock
 provider. It checks the first turn and a multiline follow-up in the child's
@@ -120,7 +120,7 @@ worker before any test runs (`KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`, `KITTY_PID`,
 `KITTY_PUBLIC_KEY`, `KITTY_RC_PASSWORD`, and any other `KITTY_` name). A test
 that needs kitty markers sets synthetic values itself and restores them.
 
-CI does not run kitty: `npm test` covers the backend through a fake `kitty`
+CI does not run kitty: `pnpm test` covers the backend through a fake `kitty`
 executable, and the real-kitty suite below is opt-in.
 
 ### Fake-binary contract
@@ -165,8 +165,8 @@ while `close-window --ignore-no-match`, `send-text`, and `send-key` succeed.
 
 ### Real-kitty suite
 
-`tests/kitty.integration.test.ts` is excluded from `npm test`, `test:unit`,
-and `coverage:check`, and runs only with `npm run test:kitty`. It skips unless
+`tests/kitty.integration.test.ts` is excluded from `pnpm test`, `test:unit`,
+and `coverage:check`, and runs only with `pnpm run test:kitty`. It skips unless
 both `PI_SUBAGENTURA_TEST_KITTY_LISTEN_ON` and
 `PI_SUBAGENTURA_TEST_KITTY_WINDOW_ID` are set. The backend is tested with
 kitty **0.51.1**, the release whose remote-control flags it was verified
@@ -206,7 +206,7 @@ Procedure (macOS or Linux, from any shell, including one inside kitty):
 
 ```sh
 eval "$(node tests/helpers/kitty-disposable.mjs start)"
-npm run test:kitty
+pnpm run test:kitty
 node tests/helpers/kitty-disposable.mjs stop "$PI_SUBAGENTURA_TEST_KITTY_DIR"
 unset PI_SUBAGENTURA_TEST_KITTY_LISTEN_ON PI_SUBAGENTURA_TEST_KITTY_WINDOW_ID PI_SUBAGENTURA_TEST_KITTY_DIR
 ```
@@ -240,7 +240,7 @@ a stale nonce leaving the window open); a kill confirmed by a listing; and
 auto ownership from `tests/helpers/kitty-ownership-probe.mjs` running inside a
 disposable window, including refusal of a marker that names another window.
 The focus test raises the disposable OS window and gives it keyboard focus:
-**do not type while `npm run test:kitty` runs**, or keystrokes can land in the
+**do not type while `pnpm run test:kitty` runs**, or keystrokes can land in the
 disposable kitty and disturb the send and capture assertions.
 
 ### Live checklist
@@ -248,7 +248,7 @@ disposable kitty and disturb the send and capture assertions.
 Run before a release that changes the kitty backend, in a disposable instance
 with telemetry and provider credentials disabled. Record the kitty version.
 
-1. `npm run test:kitty` passes against the disposable instance.
+1. `pnpm run test:kitty` passes against the disposable instance.
 2. In a shell inside the disposable kitty, start Pi from this checkout with
    `mux: "auto"` and confirm it selects kitty. With `TMUX` also exported in
    that shell, confirm auto selection fails closed instead of guessing.
@@ -278,7 +278,7 @@ successful `completion` with the expected output. Check the output through the
 parent tool if the change affects delivery. Terminal allocation, a visible Pi
 UI, or a checkout-only test does not prove the installed package works.
 
-For Herdr Core, `npm run test:herdr-core` checks a first turn with a real Pi
+For Herdr Core, `pnpm run test:herdr-core` checks a first turn with a real Pi
 child and a mock provider. A separate test installs the npm tarball in a
 private profile. It runs `/new` in a disposable Core session, checks that both
 levels of child terminals and Pi processes exit, and verifies that an
@@ -290,8 +290,8 @@ Run the focused suite, followed by the standard repository checks:
 
 ```sh
 ./node_modules/.bin/vitest run tests/multiplexer.test.ts
-npm run typecheck
-npm test
-npm run format:check
-npm run pack:check
+pnpm run typecheck
+pnpm test
+pnpm run format:check
+pnpm run pack:check
 ```

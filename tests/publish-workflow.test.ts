@@ -14,8 +14,8 @@
  *   - Tag-version mismatch is checked before typecheck (early-exit)
  *   - npmjs publish uses --provenance and --access public
  *   - GitHub Packages publish uses the scoped package name and GITHUB_TOKEN
- *   - npm ci (not npm install) is used
- *   - Node version is 24 with npm cache
+ *   - pnpm install --frozen-lockfile (not npm install) is used
+ *   - Node version is 24 with pnpm cache
  */
 
 import { describe, it, expect } from "vitest";
@@ -288,8 +288,8 @@ describe("publish workflow (.github/workflows/publish.yml)", () => {
       expect(idx).toBeLessThan(npmPublishStepIdx);
     });
 
-    it("has a test step (npm test) before npm publish", () => {
-      const idx = findStepIndex(steps, "npm test");
+    it("has a test step (pnpm test) before npm publish", () => {
+      const idx = findStepIndex(steps, "pnpm test");
       expect(idx).not.toBe(-1);
       expect(idx).toBeLessThan(npmPublishStepIdx);
     });
@@ -310,7 +310,7 @@ describe("publish workflow (.github/workflows/publish.yml)", () => {
       const validationIndexes = [
         findStepIndex(steps, "pack:check"),
         findStepIndex(steps, "published-tarball.test"),
-        findStepIndex(steps, "npm test"),
+        findStepIndex(steps, "pnpm test"),
         findStepIndex(steps, "typecheck"),
       ];
       expect(npmPublishStepIdx).toBeGreaterThan(Math.max(...validationIndexes));
@@ -403,14 +403,16 @@ describe("publish workflow (.github/workflows/publish.yml)", () => {
   // ---- Dependencies installation ----
 
   describe("dependency installation", () => {
-    it("uses npm ci (not npm install) for deterministic installs", () => {
-      const ciIdx = findStepIndex(steps, "npm ci");
+    it("uses pnpm install --frozen-lockfile (not npm install) for deterministic installs", () => {
+      const ciIdx = findStepIndex(steps, "pnpm install --frozen-lockfile");
       expect(ciIdx).not.toBe(-1);
-      expect(findStepIndex(steps, "npm install")).toBe(-1);
+      expect(
+        steps.some(({ run }) => /\bnpm (ci|install)\b/.test(run ?? "")),
+      ).toBe(false);
     });
 
     it("runs before typecheck and tests", () => {
-      const ciIdx = findStepIndex(steps, "npm ci");
+      const ciIdx = findStepIndex(steps, "pnpm install --frozen-lockfile");
       const typecheckIdx = findStepIndex(steps, "typecheck");
       expect(ciIdx).toBeLessThan(typecheckIdx);
     });
@@ -425,7 +427,7 @@ describe("publish workflow (.github/workflows/publish.yml)", () => {
       expect(publish?.["runs-on"]).toBe("ubuntu-latest");
     });
 
-    it("sets up Node.js v24 with npm cache", () => {
+    it("sets up Node.js v24 with pnpm cache", () => {
       const setupStep = steps.find((s) =>
         (s.uses ?? "").startsWith("actions/setup-node"),
       );
@@ -433,7 +435,7 @@ describe("publish workflow (.github/workflows/publish.yml)", () => {
       expect(setupStep!.with).toBeDefined();
       const withOpts = setupStep!.with as Record<string, unknown>;
       expect(withOpts["node-version"]).toBe("24");
-      expect(withOpts["cache"]).toBe("npm");
+      expect(withOpts["cache"]).toBe("pnpm");
       expect(withOpts["registry-url"]).toBe("https://registry.npmjs.org");
     });
 

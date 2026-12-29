@@ -3,7 +3,7 @@
   "mutate": ["src/completion-presentation.ts"],
   "testRunner": "command",
   "commandRunner": {
-    "command": "npx --no-install vitest run --config vitest.mutation.config.ts"
+    "command": "pnpm exec vitest run --config vitest.mutation.config.ts"
   },
   "coverageAnalysis": "off",
   "tsconfigFile": ".stryker-unused-tsconfig.json",

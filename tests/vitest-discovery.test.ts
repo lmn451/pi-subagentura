@@ -59,7 +59,7 @@ function listFiles(fixtureRoot: string, extraArgs: string[] = []): string[] {
 
 describe("root Vitest discovery", () => {
   it(
-    "lists only root test trees and keeps the npm test exclusions",
+    "lists only root test trees and keeps the pnpm test exclusions",
     { timeout: 30_000 },
     () => {
       const fixtureRoot = realpathSync(

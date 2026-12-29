@@ -9,3 +9,5 @@ coverage/
 terminal-e2e-recordings/
 /monitoring/
 .context/
+!/pnpm-lock.yaml
+!/pnpm-workspace.yaml

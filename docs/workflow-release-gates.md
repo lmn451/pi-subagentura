@@ -117,8 +117,8 @@ recovery on every filesystem, or exactly-once external side effects.
 Run from the repository root:
 
 ```sh
-npm test -- tests/workflow-routing-gate.test.ts --disableConsoleIntercept
-PI_WORKFLOW_STRICT_GATE=1 npm test -- tests/workflow-routing-gate.test.ts --disableConsoleIntercept
+pnpm test tests/workflow-routing-gate.test.ts --disableConsoleIntercept
+PI_WORKFLOW_STRICT_GATE=1 pnpm test tests/workflow-routing-gate.test.ts --disableConsoleIntercept
 ```
 
 Both commands now require zero errors on all regression sets. The environment
@@ -297,7 +297,7 @@ at the cap without a third dispatch.
 
 ### Stage 57: Zellij launch recovery
 
-Run `npm run test:zellij -- -t 'workflow parent exit'`. Each case uses a
+Run `pnpm run test:zellij -t 'workflow parent exit'`. Each case uses a
 separate background session and the same writer fixture as the tmux suite.
 The writer exits before or after recording pane assignment, before sending
 the command, or after the CLI accepts the text or Enter. The first four cases
@@ -308,7 +308,7 @@ CI-pinned Linux 0.44.3 binary in a container.
 
 ### Stage 55: parent exit during real tmux launch
 
-Run `npm run test:tmux -- -t 'workflow parent exit'`. An isolated writer
+Run `pnpm run test:tmux -t 'workflow parent exit'`. An isolated writer
 exits without unwinding the production launch stack. Each case uses a new
 detached tmux socket, a private directory and a fake Pi executable.
 
@@ -372,7 +372,7 @@ of production accuracy or a reason to enable routing by default.
 
 ### Root and child snapshot recovery
 
-Run `npm test -- tests/workflow-root-checkpoint.test.ts`. A separate Node
+Run `pnpm test tests/workflow-root-checkpoint.test.ts`. A separate Node
 process loads a root and a child from an isolated workflow directory. It
 commits the first agent result and exits during the second call. The test
 removes both source files before another process resumes. Only the unfinished
@@ -381,7 +381,7 @@ The agent is a fixture. Separate tests use a simulated Pi confirmation dialog.
 
 ### Session writer checks
 
-Run `npm test -- tests/workflow-lease.test.ts`. Two Node processes wait for
+Run `pnpm test tests/workflow-lease.test.ts`. Two Node processes wait for
 a start signal and then try to resume work in one session. The winner keeps
 the lock until both processes have reported their results. The test requires
 one winner, one refusal and no epoch change for the losing run. It covers
@@ -394,7 +394,7 @@ storage. They do not establish lock behavior on network file systems.
 
 ### Storage failure checks
 
-Run `npm test -- tests/workflow-storage-faults.test.ts`. The tests inject
+Run `pnpm test tests/workflow-storage-faults.test.ts`. The tests inject
 write, sync, link and scratch cleanup errors without filling a real disk.
 They also check that a failed approval write does not consume the request.
 
@@ -407,7 +407,7 @@ record would survive power loss. These tests cover process exit only.
 
 ### Group delivery after a writer exits
 
-Run `npm test -- tests/workflow-delivery.test.ts`. A separate Node process
+Run `pnpm test tests/workflow-delivery.test.ts`. A separate Node process
 uses a temporary home and writes three group members. It saves one result,
 cancels one member and leaves the third running. It exits with code 77 before
 it releases the claims or publishes any notice. The next owner must send one

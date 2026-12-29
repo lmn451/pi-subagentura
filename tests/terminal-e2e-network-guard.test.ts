@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 // Needs neither tmux nor Pi, so it lives in the normal unit suite and runs on
-// every `npm test` rather than only under `test:tui`.
+// every `pnpm test` rather than only under `test:tui`.
 const guard = fileURLToPath(
   new URL("./terminal-e2e/fixtures/deny-network.cjs", import.meta.url),
 );

@@ -1,0 +1,11 @@
+overrides:
+  # Preserve the distinct Stryker transitive versions from the npm lock.
+  "minimatch@11.0.5>@isaacs/nonrecursive-glob-match": 1.1.0
+  "execa@9.6.1>cross-spawn": 7.0.6
+  "@stryker-mutator/core@^10.1.1>minimatch": 11.0.5
+  "typed-rest-client@2.3.1>qs": 6.17.1
+
+allowBuilds:
+  "@google/genai": false
+  protobufjs: false
+  simple-git-hooks: false

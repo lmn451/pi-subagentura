@@ -4,6 +4,8 @@
   "sortPackageJson": false,
   "ignorePatterns": [
     "node_modules/",
+    "pnpm-lock.yaml",
+    ".context/",
     "dist/",
     "build/",
     "*.tsbuildinfo",

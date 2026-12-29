@@ -270,7 +270,7 @@ export interface MultiplexerCapabilities {
  * documented public CLI; activity remains unknown and capture is bounded by a
  * hard subprocess buffer ceiling because Rex has no server-side capture limit.
  * Herdr's real-binary suite is wired into CI but self-skips on runners without
- * Herdr; run `npm run test:herdr` by hand when changing its row.
+ * Herdr; run `pnpm run test:herdr` by hand when changing its row.
  */
 export const MUX_CAPABILITIES: Readonly<
   Record<MuxName, MultiplexerCapabilities>

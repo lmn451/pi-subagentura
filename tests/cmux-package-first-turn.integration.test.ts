@@ -6,7 +6,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -18,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { resolvePiCli } from "./helpers/pi-cli";
 
 const REPO = resolve(fileURLToPath(import.meta.url), "..", "..");
 const MOCK_PROVIDER = join(
@@ -103,7 +103,7 @@ function prepareFixture(root: string) {
     mkdirSync(dir, { recursive: true });
   }
   const packageInstall = installTarball(root, agentDir);
-  const piCli = realpathSync(join(REPO, "node_modules/.bin/pi"));
+  const piCli = resolvePiCli();
   const nodeExe = process.execPath;
   writeFileSync(
     join(parentBin, "pi"),
