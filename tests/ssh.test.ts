@@ -7,9 +7,9 @@ import { registerInteractiveSubagentTools } from "../src/tools/interactive";
 import { commandExists } from "../src/multiplexer-contracts";
 import {
   getInteractivePaneLiveness,
+  getInteractivePaneLivenessAsync,
   getInteractivePaneLivenessDiagnosticAsync,
 } from "../src/interactive-tmux";
-import { poll } from "../src/ssh";
 
 it.skipIf(!commandExists("tmux"))("recovers SSH", async () => {
   const cwd = fs.mkdtempSync(tmpdir() + "/ssh'");
@@ -53,9 +53,9 @@ it.skipIf(!commandExists("tmux"))("recovers SSH", async () => {
     file("ssh", 'exec sh -c "$4"');
     const marker = `${cwd}/.pi/ssh/${s.id}/.parent-session-id`;
     fs.writeFileSync(marker, "peer");
-    expect(await poll(s)).toBe("unknown");
+    expect(await getInteractivePaneLivenessAsync(s)).toBe("unknown");
     fs.writeFileSync(marker, "p");
-    expect(await poll(s)).toBe("alive");
+    expect(await getInteractivePaneLivenessAsync(s)).toBe("alive");
     expect(getInteractivePaneLiveness(s)).toBe("alive");
     const sent = await run("send_interactive_subagent_message", {
       id: s.id,
@@ -67,7 +67,7 @@ it.skipIf(!commandExists("tmux"))("recovers SSH", async () => {
       run("cancel_interactive_subagent", { jobId: s.id }),
     ).rejects.toThrow(/SSH/);
     file("ssh", 'exec sh -c "$4"');
-    expect(await poll(s)).toBe("dead");
+    expect(await getInteractivePaneLivenessAsync(s)).toBe("dead");
     expect(fs.readdirSync(s.artifactDir + "/outputs")).toHaveLength(1);
   } finally {
     vi.unstubAllEnvs();

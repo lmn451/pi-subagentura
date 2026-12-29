@@ -216,6 +216,14 @@ ${idlePi}`,
 }
 
 describe.skipIf(!commandExists("tmux"))("SSH lifecycle", () => {
+  it("returns remote attach and focus commands before recovery", async () => {
+    const f = fixture();
+    const s = await f.start();
+    const command = `ssh -t -- dev tmux -L pi-${s.id} attach -t pi-${s.id}`;
+    expect(s.attachCommand).toBe(command);
+    expect(s.selectPaneCommand).toBe(command);
+  });
+
   it("drains every wrapper group before removing the SSH fixture", async () => {
     const f = fixture();
     fs.symlinkSync(process.execPath, join(f.home, "real-node"));

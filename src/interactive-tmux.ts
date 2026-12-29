@@ -1084,8 +1084,14 @@ async function launchInteractive(
 
   // Wait for live mux evidence before mutating launch state. Recheck the
   // owning generation and tree admission before using that evidence.
-  let mux: Multiplexer | ReturnType<typeof ssh.stage>;
-  let muxContext: MuxLaunchContext | undefined;
+  let mux:
+    | {
+        kind: "local";
+        name: MuxName;
+        adapter: Multiplexer;
+        context?: MuxLaunchContext;
+      }
+    | ReturnType<typeof ssh.stage>;
   try {
     if (host) mux = ssh.stage(host, id);
     else {
@@ -1095,8 +1101,12 @@ async function launchInteractive(
       );
       const resolved =
         resolution instanceof Promise ? await resolution : resolution;
-      mux = resolved.adapter;
-      muxContext = resolved.context;
+      mux = {
+        kind: "local",
+        name: resolved.adapter.name,
+        adapter: resolved.adapter,
+        context: resolved.context,
+      };
     }
   } catch (err) {
     assertLaunchCurrent();
@@ -1251,7 +1261,7 @@ async function launchInteractive(
     }
   }
 
-  const local = "pane" in mux ? undefined : mux;
+  const local = mux.kind === "local" ? mux.adapter : undefined;
   const usesPendingFence = local?.sendLaunchCommand !== undefined;
   const retireFence = async (): Promise<void> => {
     if (!usesPendingFence) return;
@@ -1302,13 +1312,13 @@ async function launchInteractive(
       : undefined;
   try {
     const allocation =
-      "pane" in mux
+      mux.kind === "ssh"
         ? mux.pane
-        : mux.createPane({
+        : mux.adapter.createPane({
             name: params.name,
             cwd,
             background,
-            context: muxContext,
+            context: mux.context,
             signal: params.signal,
             assertCurrent: () => assertLaunchCurrent(mux.name),
             allocationNotDispatched: (reason) => {
@@ -1791,7 +1801,7 @@ async function launchInteractive(
   } finally {
     pending?.release();
   }
-  if ("pane" in mux) {
+  if (mux.kind === "ssh") {
     let acknowledged = false;
     try {
       await mux.start(state, assertCurrent);
