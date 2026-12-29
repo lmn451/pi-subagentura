@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { debugLog } from "./helpers";
 import { asStringIdentifier, type WakeId } from "./identifier-types";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { MAX_MANIFEST_RECORDS } from "./completion-contracts";
 
 type CompletionMessage = Parameters<ExtensionAPI["sendMessage"]>[0];
 
@@ -9,6 +10,7 @@ interface CompletionTurnOptions {
   deliverAs: "followUp";
   triggerTurn: boolean;
   parentStreaming: boolean;
+  completionIds?: readonly string[];
   /**
    * Called once when native custom-message wake attempts reach their bounded retry cap
    * without entering before_agent_start. The caller may release any
@@ -20,6 +22,7 @@ interface CompletionTurnOptions {
 interface WakeState {
   activeWakeId: string;
   wakeIds: Set<string>;
+  completionIds?: string[];
   inFlight: boolean;
   wakeTurnStarted: boolean;
   wakeTurnSettled: boolean;
@@ -185,6 +188,7 @@ function scheduleWakeAcknowledgementRetry(
 export function markCompletionTurnWakeStarted(
   pi: ExtensionAPI,
   message: CompletionMessage,
+  onMatch?: (completionIds?: readonly string[]) => void,
 ): boolean {
   const state = wakeStates.get(pi);
   const details = isRecord(message.details) ? message.details : undefined;
@@ -195,6 +199,7 @@ export function markCompletionTurnWakeStarted(
   ) {
     return false;
   }
+  onMatch?.(state.completionIds);
   state.wakeTurnStarted = true;
   state.wakeTurnSettled = false;
   state.inFlight = false;
@@ -320,6 +325,7 @@ export function sendCompletionTurn(
     state = {
       activeWakeId: wakeId,
       wakeIds: new Set([wakeId]),
+      completionIds: [],
       inFlight: false,
       wakeTurnStarted: false,
       wakeTurnSettled: false,
@@ -334,6 +340,7 @@ export function sendCompletionTurn(
     clearWakeAcknowledgementRetry(state);
     state.wakeTurnStarted = false;
     state.wakeTurnSettled = false;
+    state.completionIds = [];
     state.wakeAttempts = 0;
     state.ackAttempts = 0;
     state.wakeExhaustedCallbacks.clear();
@@ -372,6 +379,16 @@ export function sendCompletionTurn(
     deliverAs: options.deliverAs,
     triggerTurn: false,
   });
+  // Recovered wakes lack the live parent handoff bindings. Never use a
+  // partial list if an overflow or unknown manifest shares this wake.
+  if (
+    state.completionIds &&
+    options.completionIds?.length &&
+    state.completionIds.length + options.completionIds.length <=
+      MAX_MANIFEST_RECORDS
+  )
+    state.completionIds.push(...options.completionIds);
+  else state.completionIds = undefined;
   requestNativeWake(pi, state);
 }
 

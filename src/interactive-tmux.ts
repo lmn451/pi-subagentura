@@ -844,6 +844,7 @@ interface InteractiveLaunchParams {
   requireActivePaneForUserAttention?: boolean;
   /** Recheck the parent plan after asynchronous mux operations. */
   assertSplitPlanCurrent?: () => void;
+  prepareSplitHandoff?: (prompt: string) => string;
   /**
    * The parent session's working directory, used for the state file location.
    * If omitted, falls back to `cwd` (backward-compatible for tests).
@@ -1181,7 +1182,11 @@ async function launchInteractive(
         { encoding: "utf8", mode: 0o600 },
       );
     }
-    writeFileSync(paths.promptFile, prompt, { encoding: "utf8", mode: 0o600 });
+    writeFileSync(
+      paths.promptFile,
+      params.prepareSplitHandoff?.(prompt) ?? prompt,
+      { encoding: "utf8", mode: 0o600 },
+    );
   } catch (error) {
     reportSpawnFailure("state_persistence", undefined, "artifact_write");
     throw error;

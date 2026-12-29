@@ -1031,6 +1031,7 @@ export function registerInteractiveSubagentTools(
           spawnTreeContext: registration.scope?.spawnTreeContext,
           requireActivePaneForUserAttention: topLevelOrchestratorV2,
           assertSplitPlanCurrent: plan?.assertCurrent,
+          prepareSplitHandoff: plan?.origin?.prepare,
           telemetryInvocationSource: "interactive",
           telemetryAsync: true,
           spawnRequestedAt: spawnStartedAt,
@@ -1081,6 +1082,8 @@ export function registerInteractiveSubagentTools(
           }
           captureInteractiveSubagentCreatedTelemetry(state);
         }
+        plan?.origin?.reserve(state);
+        plan?.origin?.settle(true);
         launchResolution({
           outcome: "started",
           execution: "interactive",
@@ -1612,9 +1615,14 @@ export function registerInteractiveSubagentTools(
           existsSync(join(state.artifactDir, CAPTURE_RESPONSE_FILE))
             ? ""
             : FOLLOWUP_COMPLETION_REMINDER;
-        if (ssh.remote(state)) await ssh.send(state, params.message + reminder);
-        else sendCommandToPane(state, params.message + reminder);
+        const prompt = params.message + reminder;
+        const message = plan?.origin?.prepare(prompt, true) ?? prompt;
+        plan?.origin?.reserve(state);
+        if (ssh.remote(state)) await ssh.send(state, message);
+        else sendCommandToPane(state, message);
+        plan?.origin?.settle(true);
       } catch (err) {
+        plan?.origin?.settle(false);
         const msg = err instanceof Error ? err.message : String(err);
         return {
           content: [

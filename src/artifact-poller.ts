@@ -94,6 +94,7 @@ import {
   runtimeFailureDedupeKey,
 } from "./telemetry-runtime";
 import { hasPendingStopFence } from "./pending-stop-fence";
+import { bindSplitTurn } from "./split-request";
 import { mayHaveOwnedChildren } from "./owned-reset";
 
 // ── Footer / Widget Status Keys ────────────────────────────────────────
@@ -865,6 +866,7 @@ function persistPolledState(
 }
 
 type PolledProjection = {
+  splitTurns?: Array<() => void>;
   current: InteractiveSubagentState;
   draft: InteractiveSubagentState;
   scan?: EventScan;
@@ -895,6 +897,7 @@ function promotePolledProjection(projection: PolledProjection): void {
   const { current, draft, scan, telemetry } = projection;
   Object.assign(current, draft);
   if (scan) eventScans.set(current, scan);
+  for (const bind of projection.splitTurns ?? []) bind();
   for (const capture of telemetry) captureTelemetry(...capture);
 }
 
@@ -1187,6 +1190,17 @@ async function runPollArtifactChanges(
 
         if ("version" in ev && ev.version === 2 && ev.type === "turn_started") {
           state.activeTurnId = ev.turnId;
+          const handoffId = ev.splitHandoffId;
+          if (handoffId && state.parentSessionId) {
+            const deliveryId = deliveryIdFor({
+              parentSessionId: state.parentSessionId,
+              subagentId: state.id,
+              turnId: ev.turnId,
+            });
+            (projection.splitTurns ??= []).push(() =>
+              bindSplitTurn(ownerContext, current, handoffId, deliveryId),
+            );
+          }
           const telemetryEligible =
             state.telemetryEligible === true &&
             state.telemetryCorrelationId ===

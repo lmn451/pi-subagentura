@@ -104,6 +104,7 @@
     "src/usage.ts",
     "src/orchestrator-routing.ts",
     "src/split-dispatch.ts",
+    "src/split-request.ts",
     "src/routing-engine.ts",
     "src/routing-factory.ts",
     "src/system-one-choice.ts",

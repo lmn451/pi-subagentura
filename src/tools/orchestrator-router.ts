@@ -45,10 +45,10 @@ import {
 } from "../settings";
 import {
   beginSplitAssessment,
-  latestSplitRequest,
   registerSplitAdvisor,
   type PendingSplitAssessment,
 } from "../split-dispatch";
+import { latestSplitRequest, SPLIT_REQUEST_UNVERIFIED } from "../split-request";
 import { assertNever } from "../artifact";
 
 /** Maximum task size handed to the provider adapter. */
@@ -159,10 +159,6 @@ const ROUTING_NO_MATCH_REASONS: ReadonlySet<string> = new Set([
   "ambiguous",
 ]);
 
-interface UserRequestIdentity {
-  id: string;
-}
-
 interface CandidateSnapshot {
   candidate: RoutingCandidate;
   state: InteractiveSubagentState;
@@ -203,7 +199,7 @@ function startAssessment(
   if (valid && input.scopeCheckChildId !== undefined) return;
   return beginSplitAssessment(
     scope,
-    latestSplitRequest(parentBranchEntries(ctx))?.id,
+    latestSplitRequest(scope, parentBranchEntries(ctx)),
     "routingDescription" in input &&
       typeof input.routingDescription === "string"
       ? input.routingDescription
@@ -306,10 +302,6 @@ export function registerOrchestratorRouterTool(
   return true;
 }
 
-const splitBudgets = new WeakMap<
-  SessionScope,
-  { owner: ReturnType<typeof sessionOwner>; requestId?: string; calls: number }
->();
 async function resolveOrchestratorRoute(params: {
   pi: ExtensionAPI;
   toolToken: SessionToolToken | undefined;
@@ -362,7 +354,14 @@ async function resolveOrchestratorRoute(params: {
 
   const owner = sessionOwner(scope);
   const sessionId = sessionIdForScope(scope);
-  const requestIdentity = latestUserRequestIdentity(params.ctx);
+  const currentRequest = () =>
+    latestSplitRequest(scope, parentBranchEntries(params.ctx));
+  const requestIdentity = currentRequest();
+  if (split && !requestIdentity && args.scopeCheckChildId === undefined) {
+    const result = routingAdviceResult(errorDecision("state_changed"));
+    result.content[0].text += "\n" + SPLIT_REQUEST_UNVERIFIED;
+    return result;
+  }
   const constraint = params.record?.ownerConstraint ?? args.ownerConstraint;
   const fresh = constraint === "new";
   const target = args.scopeCheckChildId ?? (fresh ? undefined : constraint);
@@ -390,7 +389,7 @@ async function resolveOrchestratorRoute(params: {
     }
     if (
       !isCurrentSession(scope, owner) ||
-      !sameUserRequest(requestIdentity, latestUserRequestIdentity(params.ctx))
+      requestIdentity !== currentRequest()
     ) {
       return routingAdviceResult({ kind: "cancelled" });
     }
@@ -406,10 +405,7 @@ async function resolveOrchestratorRoute(params: {
     owner,
     sessionId,
   );
-  if (
-    !isCurrentSession(scope, owner) ||
-    !sameUserRequest(requestIdentity, latestUserRequestIdentity(params.ctx))
-  ) {
+  if (!isCurrentSession(scope, owner) || requestIdentity !== currentRequest()) {
     return routingAdviceResult({ kind: "cancelled" });
   }
   if (!initialAuthorityUnchanged) {
@@ -496,16 +492,8 @@ async function resolveOrchestratorRoute(params: {
     const engine = params.createEngine?.();
     if (!engine) return routingAdviceResult(errorDecision("unavailable"));
     if (recursiveSplit) {
-      let budget = splitBudgets.get(scope);
-      if (
-        !budget ||
-        budget.owner.generation !== owner.generation ||
-        budget.requestId !== requestIdentity?.id
-      ) {
-        budget = { owner, requestId: requestIdentity?.id, calls: 0 };
-        splitBudgets.set(scope, budget);
-      }
-      if (budget.calls >= 32)
+      const budget = requestIdentity?.origin;
+      if (!budget || budget.calls >= 32)
         return routingAdviceResult(errorDecision("planning_limit"));
       budget.calls++;
     }
@@ -516,7 +504,7 @@ async function resolveOrchestratorRoute(params: {
     }
     if (
       !isCurrentSession(scope, owner) ||
-      !sameUserRequest(requestIdentity, latestUserRequestIdentity(params.ctx))
+      requestIdentity !== currentRequest()
     ) {
       return routingAdviceResult({ kind: "cancelled" });
     }
@@ -525,10 +513,7 @@ async function resolveOrchestratorRoute(params: {
   if (params.signal?.aborted) {
     return routingAdviceResult({ kind: "cancelled" });
   }
-  if (
-    !isCurrentSession(scope, owner) ||
-    !sameUserRequest(requestIdentity, latestUserRequestIdentity(params.ctx))
-  ) {
+  if (!isCurrentSession(scope, owner) || requestIdentity !== currentRequest()) {
     return routingAdviceResult({ kind: "cancelled" });
   }
 
@@ -569,7 +554,7 @@ async function resolveOrchestratorRoute(params: {
     }
     if (
       !isCurrentSession(scope, owner) ||
-      !sameUserRequest(requestIdentity, latestUserRequestIdentity(params.ctx))
+      requestIdentity !== currentRequest()
     ) {
       return routingAdviceResult({ kind: "cancelled" });
     }
@@ -578,10 +563,7 @@ async function resolveOrchestratorRoute(params: {
   if (params.signal?.aborted) {
     return routingAdviceResult({ kind: "cancelled" });
   }
-  if (
-    !isCurrentSession(scope, owner) ||
-    !sameUserRequest(requestIdentity, latestUserRequestIdentity(params.ctx))
-  ) {
+  if (!isCurrentSession(scope, owner) || requestIdentity !== currentRequest()) {
     return routingAdviceResult({ kind: "cancelled" });
   }
   if (
@@ -714,12 +696,6 @@ function sessionIdForScope(scope: SessionScope): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function latestUserRequestIdentity(
-  ctx: Pick<ExtensionToolContext, "sessionManager">,
-): UserRequestIdentity | undefined {
-  return latestSplitRequest(parentBranchEntries(ctx));
 }
 
 /** Recheck only the selected direct child. Liveness can yield to a session or plan change. */
@@ -1020,13 +996,6 @@ function sameStrings(
     left.length === right.length &&
     left.every((value, index) => value === right[index])
   );
-}
-
-function sameUserRequest(
-  left: UserRequestIdentity | undefined,
-  right: UserRequestIdentity | undefined,
-): boolean {
-  return left?.id === right?.id;
 }
 
 function sanitizeDecision(
