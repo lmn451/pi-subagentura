@@ -2,7 +2,6 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
 import {
   type FlowInstances,
-  type FlowReport,
   missingInstanceMessage,
   type GateDecision,
   type FlowMetricRow,
@@ -139,6 +138,7 @@ import { createLaunchResolutionReporter } from "./telemetry-launch";
 import {
   inspectCheckpoint,
   inspectCheckpointMessages,
+  type FlowReport,
   readRootSnapshot,
   PlanChangeSchema,
   approvalJournal,
